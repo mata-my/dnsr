@@ -14,6 +14,7 @@ path = "src/main.rs"
 doc = false
 
 [dependencies]
+dnsr-axp = { workspace = true }
 dnsr-server = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal"] }
 

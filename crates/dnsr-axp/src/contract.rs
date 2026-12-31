@@ -36,13 +36,15 @@ pub enum AdminCommand {
     Diagnostics,
     /// Trigger atomic configuration or zone reload (mutating operation).
     Reload,
+    /// Restore the previously active configuration and zone generation (mutating operation).
+    Rollback,
 }
 
 impl AdminCommand {
     /// Returns `true` when this command can mutate runtime state.
     #[must_use]
     pub const fn is_mutating(self) -> bool {
-        matches!(self, Self::Reload)
+        matches!(self, Self::Reload | Self::Rollback)
     }
 
     /// Returns the canonical lowercase command name.
@@ -55,6 +57,7 @@ impl AdminCommand {
             Self::Metrics => "metrics",
             Self::Diagnostics => "diagnostics",
             Self::Reload => "reload",
+            Self::Rollback => "rollback",
         }
     }
 }
@@ -102,6 +105,13 @@ pub enum AdminPayload {
         applied: bool,
         /// Human-readable outcome summary.
         message: String,
+    },
+    /// Rollback outcome metadata.
+    Rollback {
+        /// Active monotonic publication revision after rollback (or current on `dry_run`).
+        revision: u64,
+        /// Restored content revision after rollback (or current on `dry_run`).
+        content_revision: u64,
     },
 }
 
@@ -208,6 +218,10 @@ mod tests {
                         String::from("reload applied")
                     },
                 },
+                AdminCommand::Rollback => AdminPayload::Rollback {
+                    revision: if request.dry_run { 1 } else { 2 },
+                    content_revision: 1,
+                },
             };
             Ok(AdminResponse::ok(request.command, request.dry_run, payload))
         }
@@ -220,13 +234,19 @@ mod tests {
             calls: Arc::clone(&calls),
         });
 
-        // Counterfactual: ReadOnly cannot execute Reload, and inner handler is NEVER invoked.
+        // Counterfactual: ReadOnly cannot execute Reload or Rollback, and inner handler is NEVER invoked.
         let denied = dispatcher.dispatch(&AdminRequest::new(
             AdminCommand::Reload,
             AdminRole::ReadOnly,
             false,
         ));
         assert_eq!(denied, Err(AdminError::ReadOnlyViolation("reload")));
+        let denied_rb = dispatcher.dispatch(&AdminRequest::new(
+            AdminCommand::Rollback,
+            AdminRole::ReadOnly,
+            false,
+        ));
+        assert_eq!(denied_rb, Err(AdminError::ReadOnlyViolation("rollback")));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
 
         // ReadOnly CAN execute every non-mutating command.
@@ -278,6 +298,20 @@ mod tests {
                 message: String::from("reload applied")
             }
         );
-        assert_eq!(calls.load(Ordering::SeqCst), 7);
+        let rolled = dispatcher
+            .dispatch(&AdminRequest::new(
+                AdminCommand::Rollback,
+                AdminRole::Operator,
+                false,
+            ))
+            .unwrap();
+        assert_eq!(
+            rolled.payload,
+            AdminPayload::Rollback {
+                revision: 2,
+                content_revision: 1
+            }
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 8);
     }
 }

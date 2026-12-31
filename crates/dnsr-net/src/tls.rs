@@ -136,6 +136,37 @@ impl TlsTransport {
         })
     }
 
+    /// Opens a strictly verified TLS stream to `server` for HTTPS/DoH clients.
+    pub async fn connect_tls(
+        &self,
+        server: SocketAddr,
+        timeout: Duration,
+    ) -> Result<impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send, TransportError>
+    {
+        let deadline = Instant::now().checked_add(timeout);
+        let remaining = || -> Result<Duration, TransportError> {
+            let Some(dl) = deadline else {
+                return Ok(timeout);
+            };
+            let now = Instant::now();
+            if now >= dl {
+                return Err(TransportError::Timeout);
+            }
+            Ok(dl.saturating_duration_since(now))
+        };
+        let tcp = tokio::time::timeout(remaining()?, TcpStream::connect(server))
+            .await
+            .map_err(|_| TransportError::Timeout)??;
+        let _ = tcp.set_nodelay(true);
+        let tls = tokio::time::timeout(
+            remaining()?,
+            self.connector.connect(self.server_name.clone(), tcp),
+        )
+        .await
+        .map_err(|_| TransportError::Timeout)??;
+        Ok(tls)
+    }
+
     /// Executes a single RFC 7858 framed DNS-over-TLS exchange against `server`.
     pub async fn exchange_tls(
         &self,
@@ -368,6 +399,39 @@ pub struct RunningDotServer {
     acceptor: Arc<RwLock<Arc<TlsAcceptor>>>,
     shutdown_tx: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
+}
+
+/// Thread-safe TLS acceptor handle supporting zero-downtime atomic certificate rotation
+/// without exposing `rustls` or `tokio-rustls` types to downstream crates.
+#[derive(Clone)]
+pub struct ReloadableTlsAcceptor {
+    acceptor: Arc<RwLock<Arc<TlsAcceptor>>>,
+}
+
+impl ReloadableTlsAcceptor {
+    /// Constructs a [`ReloadableTlsAcceptor`] from PEM certificate chain and private key bytes.
+    pub fn new(cert: &TlsServerCertConfig) -> Result<Self, TlsError> {
+        Ok(Self {
+            acceptor: Arc::new(RwLock::new(Arc::new(build_tls_acceptor(cert)?))),
+        })
+    }
+
+    /// Validates `new_cert` and atomically replaces the active TLS acceptor for new handshakes.
+    pub fn reload_cert(&self, new_cert: &TlsServerCertConfig) -> Result<(), TlsError> {
+        let next = Arc::new(build_tls_acceptor(new_cert)?);
+        let mut guard = self.acceptor.write().unwrap_or_else(|err| err.into_inner());
+        *guard = next;
+        Ok(())
+    }
+
+    /// Performs a TLS server handshake over `tcp` using the currently active certificate.
+    pub async fn accept(
+        &self,
+        tcp: TcpStream,
+    ) -> io::Result<impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> {
+        let active = Arc::clone(&self.acceptor.read().unwrap_or_else(|err| err.into_inner()));
+        active.accept(tcp).await
+    }
 }
 
 impl RunningDotServer {

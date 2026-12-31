@@ -2,6 +2,7 @@
 
 pub mod builder;
 pub mod catalog;
+pub mod catalog_zone;
 pub mod diff;
 pub mod document;
 pub mod error;
@@ -18,6 +19,10 @@ pub mod writer;
 
 pub use builder::compile_snapshot;
 pub use catalog::{FrozenZoneCatalog, ZoneCatalog};
+pub use catalog_zone::{
+    CATALOG_ZONE_VERSION, CatalogDiff, CatalogMember, diff_catalog_members, generate_catalog_zone,
+    parse_catalog_members,
+};
 pub use diff::{RrsetChange, ZoneDiff, diff_snapshots};
 pub use document::ZoneDocument;
 pub use error::ZoneError;
@@ -26,7 +31,7 @@ pub use limits::ZoneLimits;
 pub use parser::parse_zone;
 pub use rrset::{Rrset, RrsetInsertOutcome, RrsetKey, TtlPolicy};
 pub use snapshot::{DelegationReferral, LookupOutcome, ZoneNode, ZoneSnapshot};
-pub use source::ZoneSource;
+pub use source::{FileZoneSource, ZoneSource, ZoneSourceLoader};
 pub use store::AtomicZone;
 pub use text_codec::{
     decode_base32hex, decode_base64, decode_hex, encode_base32hex, encode_base64, encode_hex,

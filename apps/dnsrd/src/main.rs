@@ -1,5 +1,6 @@
 //! Standalone `dnsrd` DNS server daemon composition root.
 
+mod admin;
 mod args;
 
 use std::path::{Path, PathBuf};

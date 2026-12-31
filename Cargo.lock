@@ -402,6 +402,7 @@ dependencies = [
 name = "dnsrd"
 version = "0.1.0"
 dependencies = [
+ "dnsr-axp",
  "dnsr-net",
  "dnsr-proto",
  "dnsr-resolver",

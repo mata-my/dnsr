@@ -29,6 +29,9 @@ pub struct RedactedEvent {
     pub category: &'static str,
     /// Event summary with secret/token/key values replaced by `[REDACTED]`.
     pub message: String,
+    /// Explicit untrusted-content marker required when messages may carry DNS-derived text
+    /// (`INV-014`). Always set to `true` on events captured from runtime subsystems.
+    pub untrusted_dns_content: bool,
 }
 
 /// Redacted runtime diagnostics snapshot shared across CLI and AXP endpoints.
@@ -74,6 +77,7 @@ impl RedactedDiagnostics {
                 level: ev.level.to_string(),
                 category: ev.category,
                 message: redact_sensitive_text(&ev.message),
+                untrusted_dns_content: true,
             })
             .collect();
         Self {
@@ -156,6 +160,7 @@ mod tests {
         assert_eq!(diag.dropped_events, 1);
         assert_eq!(diag.recent_events.len(), 2);
         let msg = &diag.recent_events.first().unwrap().message;
+        assert!(diag.recent_events.first().unwrap().untrusted_dns_content);
         assert!(msg.contains("secret=[REDACTED],"));
         assert!(msg.contains("token:[REDACTED]"));
         assert!(msg.contains("key=[REDACTED]"));

@@ -603,6 +603,27 @@ pub struct ResolvedAccessControl {
     pub default_profile: Option<String>,
 }
 
+fn default_doh_path() -> String {
+    String::from("/dns-query")
+}
+
+/// Optional RFC 8484 DNS-over-HTTPS (`DoH`) listener configuration (`[listeners.doh]`).
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TomlDohConfig {
+    /// Socket address bound for HTTP/HTTPS DoH requests.
+    pub listen: SocketAddr,
+    /// HTTP request path serving DNS queries (defaults to `"/dns-query"`).
+    #[serde(default = "default_doh_path")]
+    pub path: String,
+    /// Optional PEM certificate chain path (must be paired with `key_pem`).
+    #[serde(default)]
+    pub cert_pem: Option<PathBuf>,
+    /// Optional PEM private key path (must be paired with `cert_pem`).
+    #[serde(default)]
+    pub key_pem: Option<PathBuf>,
+}
+
 /// Listener bind addresses and bounded concurrency parameters.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -622,6 +643,9 @@ pub struct ListenersConfig {
     /// PEM private key file path required when `dot` is non-empty.
     #[serde(default)]
     pub dot_key_file: Option<PathBuf>,
+    /// Optional RFC 8484 DNS-over-HTTPS listener (`[listeners.doh]`).
+    #[serde(default)]
+    pub doh: Option<TomlDohConfig>,
     /// Optional HTTP operational endpoint address (`/metrics`, `/readyz`, `/healthz`,
     /// `/diagnostics/decisions`).
     #[serde(default)]
@@ -1377,6 +1401,31 @@ fn resolve_config(
     if let Some(p) = raw.listeners.dot_key_file.take() {
         raw.listeners.dot_key_file = Some(if p.is_absolute() { p } else { base_dir.join(p) });
     }
+    if let Some(ref mut doh) = raw.listeners.doh {
+        if doh.path.is_empty()
+            || !doh.path.starts_with('/')
+            || doh
+                .path
+                .chars()
+                .any(|c| c == '?' || c == '#' || c.is_whitespace())
+        {
+            return Err(ServerError::ConfigValidation(format!(
+                "listeners.doh.path `{}` must be non-empty, start with '/', and contain no query/fragment/whitespace",
+                doh.path
+            )));
+        }
+        if doh.cert_pem.is_some() != doh.key_pem.is_some() {
+            return Err(ServerError::ConfigValidation(String::from(
+                "listeners.doh.cert_pem and listeners.doh.key_pem must both be set or both omitted",
+            )));
+        }
+        if let Some(p) = doh.cert_pem.take() {
+            doh.cert_pem = Some(if p.is_absolute() { p } else { base_dir.join(p) });
+        }
+        if let Some(p) = doh.key_pem.take() {
+            doh.key_pem = Some(if p.is_absolute() { p } else { base_dir.join(p) });
+        }
+    }
 
     let mut seen_views: BTreeSet<String> = BTreeSet::new();
     let mut default_count: usize = 0;
@@ -2120,6 +2169,7 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
         dot: old_dot,
         dot_cert_file: _,
         dot_key_file: _,
+        doh: old_doh,
         admin_http: old_admin_http,
         max_in_flight: old_max_in_flight,
         max_tcp_connections: old_max_tcp_connections,
@@ -2133,6 +2183,7 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
         dot: new_dot,
         dot_cert_file: _,
         dot_key_file: _,
+        doh: new_doh,
         admin_http: new_admin_http,
         max_in_flight: new_max_in_flight,
         max_tcp_connections: new_max_tcp_connections,
@@ -2179,6 +2230,15 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
     let dot_changed = old_dot != new_dot;
     if dot_changed {
         restart_required_fields.push("listeners.dot");
+    }
+    let doh_changed = old_doh
+        .as_ref()
+        .map(|d| (d.listen, d.path.as_str(), d.cert_pem.is_some()))
+        != new_doh
+            .as_ref()
+            .map(|d| (d.listen, d.path.as_str(), d.cert_pem.is_some()));
+    if doh_changed {
+        restart_required_fields.push("listeners.doh");
     }
     let admin_http_changed = old_admin_http != new_admin_http;
     if admin_http_changed {

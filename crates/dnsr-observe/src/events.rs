@@ -126,6 +126,13 @@ impl BoundedEventQueue {
         guard.drain(..).collect()
     }
 
+    /// Returns a cloned snapshot of all currently buffered events in FIFO order without draining.
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<OperationalEvent> {
+        let guard = self.queue.lock().unwrap_or_else(|err| err.into_inner());
+        guard.iter().cloned().collect()
+    }
+
     fn record_drop(&self) {
         self.dropped_total.fetch_add(1, Ordering::Relaxed);
         if let Some(metrics) = &self.metrics {

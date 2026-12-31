@@ -33,6 +33,7 @@ use crate::config::{
     build_resolvers_with_cache, compile_candidate, compile_candidate_from_source,
     compile_deployment, current_epoch_secs, diff_configs, normalize_bundle_key,
 };
+use crate::doh::{BoundDohServer, DohListenerConfig, RunningDohServer};
 use crate::error::ServerError;
 use crate::http::{AdminHttpState, RunningAdminHttp};
 use crate::recovery::{LkgBundle, write_lkg_bundle_atomic};
@@ -790,6 +791,7 @@ pub struct DnsRuntime {
     secondary_shutdown_tx: Option<tokio::sync::watch::Sender<bool>>,
     secondary_handle: Option<SecondaryRuntimeHandle>,
     dot_server: Option<RunningDotServer>,
+    doh_server: Option<RunningDohServer>,
     server: RunningDnsServer,
 }
 
@@ -797,6 +799,21 @@ fn load_dot_cert(cfg: &ResolvedConfig) -> Result<Option<TlsServerCertConfig>, Se
     let (Some(cert_path), Some(key_path)) =
         (&cfg.listeners.dot_cert_file, &cfg.listeners.dot_key_file)
     else {
+        return Ok(None);
+    };
+    let cert_chain_pem = std::fs::read(cert_path)?;
+    let private_key_pem = std::fs::read(key_path)?;
+    Ok(Some(TlsServerCertConfig {
+        cert_chain_pem,
+        private_key_pem,
+    }))
+}
+
+fn load_doh_cert(cfg: &ResolvedConfig) -> Result<Option<TlsServerCertConfig>, ServerError> {
+    let Some(ref doh) = cfg.listeners.doh else {
+        return Ok(None);
+    };
+    let (Some(cert_path), Some(key_path)) = (&doh.cert_pem, &doh.key_pem) else {
         return Ok(None);
     };
     let cert_chain_pem = std::fs::read(cert_path)?;
@@ -1000,7 +1017,7 @@ impl DnsRuntime {
             let ntx = handle.notify_sender();
             (Some(sec_tx), Some(handle), Some(ntx))
         };
-        let (server, dot_server) = if use_async {
+        let (server, dot_server, doh_server) = if use_async {
             let handler = Arc::new(AsyncRuntimeHandler {
                 runtime_id,
                 snapshot_epoch: Arc::clone(&snapshot_epoch),
@@ -1037,7 +1054,7 @@ impl DnsRuntime {
                 dot_cfg.max_tcp_connections = cfg_arc.listeners.max_tcp_connections;
                 dot_cfg.tcp_idle_timeout = cfg_arc.tcp_idle_timeout();
                 dot_cfg.tcp_read_timeout = cfg_arc.tcp_read_timeout();
-                match BoundDotServer::bind_async(dot_cfg, handler).await {
+                match BoundDotServer::bind_async(dot_cfg, handler.clone()).await {
                     Ok(bound) => Some(bound.spawn()),
                     Err(err) => {
                         server.shutdown().await;
@@ -1049,7 +1066,39 @@ impl DnsRuntime {
             } else {
                 None
             };
-            (server, dot_server)
+            let doh_server = if let Some(ref doh_cfg) = cfg_arc.listeners.doh {
+                let cert = match load_doh_cert(&cfg_arc) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        if let Some(dot) = dot_server {
+                            dot.shutdown().await;
+                        }
+                        server.shutdown().await;
+                        return Err(err);
+                    }
+                };
+                let bound_cfg = DohListenerConfig {
+                    listen: doh_cfg.listen,
+                    path: doh_cfg.path.clone(),
+                    cert,
+                    max_in_flight: cfg_arc.listeners.max_in_flight,
+                };
+                match BoundDohServer::bind_async(bound_cfg, handler).await {
+                    Ok(bound) => Some(bound.spawn()),
+                    Err(err) => {
+                        if let Some(dot) = dot_server {
+                            dot.shutdown().await;
+                        }
+                        server.shutdown().await;
+                        return Err(ServerError::ConfigValidation(format!(
+                            "failed to bind DoH listener: {err}"
+                        )));
+                    }
+                }
+            } else {
+                None
+            };
+            (server, dot_server, doh_server)
         } else {
             let handler = Arc::new(RuntimeHandler {
                 runtime_id,
@@ -1087,7 +1136,7 @@ impl DnsRuntime {
                 dot_cfg.max_tcp_connections = cfg_arc.listeners.max_tcp_connections;
                 dot_cfg.tcp_idle_timeout = cfg_arc.tcp_idle_timeout();
                 dot_cfg.tcp_read_timeout = cfg_arc.tcp_read_timeout();
-                match BoundDotServer::bind(dot_cfg, handler).await {
+                match BoundDotServer::bind(dot_cfg, handler.clone()).await {
                     Ok(bound) => Some(bound.spawn()),
                     Err(err) => {
                         server.shutdown().await;
@@ -1099,7 +1148,39 @@ impl DnsRuntime {
             } else {
                 None
             };
-            (server, dot_server)
+            let doh_server = if let Some(ref doh_cfg) = cfg_arc.listeners.doh {
+                let cert = match load_doh_cert(&cfg_arc) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        if let Some(dot) = dot_server {
+                            dot.shutdown().await;
+                        }
+                        server.shutdown().await;
+                        return Err(err);
+                    }
+                };
+                let bound_cfg = DohListenerConfig {
+                    listen: doh_cfg.listen,
+                    path: doh_cfg.path.clone(),
+                    cert,
+                    max_in_flight: cfg_arc.listeners.max_in_flight,
+                };
+                match BoundDohServer::bind(bound_cfg, handler).await {
+                    Ok(bound) => Some(bound.spawn()),
+                    Err(err) => {
+                        if let Some(dot) = dot_server {
+                            dot.shutdown().await;
+                        }
+                        server.shutdown().await;
+                        return Err(ServerError::ConfigValidation(format!(
+                            "failed to bind DoH listener: {err}"
+                        )));
+                    }
+                }
+            } else {
+                None
+            };
+            (server, dot_server, doh_server)
         };
 
         let admin_http = if let Some(addr) = admin_http_cfg {
@@ -1116,6 +1197,9 @@ impl DnsRuntime {
             match RunningAdminHttp::bind_and_spawn(addr, http_state).await {
                 Ok(handle) => Some(handle),
                 Err(err) => {
+                    if let Some(doh) = doh_server {
+                        doh.shutdown().await;
+                    }
                     if let Some(dot) = dot_server {
                         dot.shutdown().await;
                     }
@@ -1154,6 +1238,7 @@ impl DnsRuntime {
             secondary_shutdown_tx,
             secondary_handle,
             dot_server,
+            doh_server,
             server,
         })
     }
@@ -1323,6 +1408,21 @@ impl DnsRuntime {
             });
             return Err(ServerError::ConfigValidation(format!(
                 "DoT certificate reload failed: {err}"
+            )));
+        }
+        if let Some(ref doh) = self.doh_server
+            && let Some(cert) = load_doh_cert(cfg)?
+            && let Err(err) = doh.reload_cert(&cert)
+        {
+            self.metrics.record_zone_reload(false);
+            let _ = self.events.push(OperationalEvent {
+                timestamp_epoch_secs: now,
+                level: EventLevel::Error,
+                category: "reload",
+                message: format!("DoH certificate reload rejected: {err}"),
+            });
+            return Err(ServerError::ConfigValidation(format!(
+                "DoH certificate reload failed: {err}"
             )));
         }
         let next_snapshot = Arc::new(ServingSnapshot {
@@ -1675,12 +1775,39 @@ impl DnsRuntime {
         self.server.local_tcp_addrs()
     }
 
+    /// Returns `true` when a previous snapshot is available for [`Self::rollback`].
+    #[must_use]
+    pub fn has_previous_snapshot(&self) -> bool {
+        self.previous_snapshot
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .is_some()
+    }
+
     /// Returns the actual bound DNS-over-TLS socket addresses (empty when DoT is disabled).
     #[must_use]
     pub fn local_dot_addrs(&self) -> &[SocketAddr] {
         self.dot_server
             .as_ref()
             .map_or(&[], RunningDotServer::local_addrs)
+    }
+
+    /// Returns the actual bound DNS-over-HTTPS socket address (`None` when DoH is disabled).
+    #[must_use]
+    pub fn local_doh_addr(&self) -> Option<SocketAddr> {
+        self.doh_server.as_ref().map(RunningDohServer::local_addr)
+    }
+
+    /// Atomically reloads the TLS certificate on the running DoH listener, if TLS is enabled.
+    pub fn reload_doh_cert(&self, cert: &TlsServerCertConfig) -> Result<(), ServerError> {
+        let Some(ref doh) = self.doh_server else {
+            return Err(ServerError::ConfigValidation(String::from(
+                "DoH listener is not enabled",
+            )));
+        };
+        doh.reload_cert(cert).map_err(|err| {
+            ServerError::ConfigValidation(format!("DoH certificate reload failed: {err}"))
+        })
     }
 
     /// Transitions readiness to [`ReadinessState::Draining`], signals shutdown, and waits for all
@@ -1696,6 +1823,9 @@ impl DnsRuntime {
         }
         if let Some(http) = self.admin_http {
             http.shutdown().await;
+        }
+        if let Some(doh) = self.doh_server {
+            doh.shutdown().await;
         }
         if let Some(dot) = self.dot_server {
             dot.shutdown().await;
