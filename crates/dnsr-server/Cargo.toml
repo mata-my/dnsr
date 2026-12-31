@@ -1,0 +1,28 @@
+[package]
+name = "dnsr-server"
+description = "Versioned TOML configuration, atomic reload, readiness, and async runtime for dnsr."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+dnsr-proto = { workspace = true, features = ["std"] }
+dnsr-net = { workspace = true }
+dnsr-zone = { workspace = true }
+dnsr-authoritative = { workspace = true, default-features = false }
+dnsr-service = { workspace = true }
+dnsr-observe = { workspace = true }
+serde = { workspace = true }
+toml = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["net", "time", "io-util", "sync", "rt", "macros"] }
+
+[dev-dependencies]
+dnsr-net = { workspace = true, features = ["tokio"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

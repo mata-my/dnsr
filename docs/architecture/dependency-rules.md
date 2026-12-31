@@ -56,7 +56,7 @@ flowchart BT
 | `dnsr-recursor` | `dnsr-proto`, `dnsr-net`, `dnsr-cache`, `dnsr-dnssec` | `dnsr-authoritative`, `dnsr-server`, database, `dnsr-axp` |
 | `dnsr-proxy` | `dnsr-proto`, `dnsr-net` | `dnsr-authoritative`, `dnsr-recursor`, `dnsr-server`, `dnsr-axp` |
 | `dnsr-service` | `dnsr-proto`, feature-gated engines (`dnsr-authoritative`, `dnsr-resolver`, `dnsr-recursor`, `dnsr-proxy`), `dnsr-zone`, `dnsr-net`, `dnsr-policy`, `dnsr-observe` | Concrete daemon lifecycle, management plane |
-| `dnsr-server` | `dnsr-service`, `dnsr-observe`, runtime libraries | Commercial components |
+| `dnsr-server` | `dnsr-proto`, `dnsr-net`, `dnsr-zone`, `dnsr-authoritative`, `dnsr-service`, `dnsr-observe`, runtime libraries | Commercial components |
 | `dnsr-axp` | Administrative contracts, AXP SDK | Direct engine internals |
 | `dnsr` | Public library crates behind feature flags | Daemon lifecycle (`dnsrd`) |
 | `dnsrd` | Composition root (`dnsr-server`, `dnsr-axp`, `dnsr-service`) | Business-specific external logic |

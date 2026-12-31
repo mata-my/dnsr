@@ -33,3 +33,6 @@ pub use dnsr_observe as observe;
 
 #[cfg(feature = "service")]
 pub use dnsr_service as service;
+
+#[cfg(feature = "server")]
+pub use dnsr_server as server;

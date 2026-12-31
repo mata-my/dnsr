@@ -123,7 +123,14 @@ fn policy_for(crate_name: &str) -> Option<CratePolicy> {
             forbidden_external_prefixes: &[],
         }),
         "dnsr-server" => Some(CratePolicy {
-            allowed_internal: &["dnsr-proto", "dnsr-net", "dnsr-service", "dnsr-observe"],
+            allowed_internal: &[
+                "dnsr-proto",
+                "dnsr-net",
+                "dnsr-zone",
+                "dnsr-authoritative",
+                "dnsr-service",
+                "dnsr-observe",
+            ],
             forbidden_external_prefixes: &[],
         }),
         "dnsr-axp" => Some(CratePolicy {
