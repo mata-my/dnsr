@@ -1,0 +1,537 @@
+//! RFC standards registry, obligation ledger validation, and scoreboard generation for **dnsr**.
+
+use core::fmt;
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Error returned while loading or checking the RFC registry and obligation ledger.
+#[derive(Debug, Error)]
+pub enum ConformanceError {
+    /// Failed to read a ledger file from disk.
+    #[error("failed to read {path}: {source}")]
+    Io {
+        /// File path that failed to read.
+        path: String,
+        /// Underlying OS error.
+        source: std::io::Error,
+    },
+    /// Failed to parse TOML content.
+    #[error("failed to parse TOML in {path}: {source}")]
+    Parse {
+        /// File path that failed to parse.
+        path: String,
+        /// Underlying TOML parser error.
+        source: toml::de::Error,
+    },
+    /// One or more semantic integrity violations were detected in the ledger.
+    #[error("conformance ledger validation failed with {} error(s):\n{}", .0.len(), .0.join("\n"))]
+    Validation(Vec<String>),
+}
+
+/// Canonical public scoreboard categories for tracked RFC obligations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScoreboardCategory {
+    /// Wire format, names, types, EDNS, unknown records.
+    Protocol,
+    /// Zone parsing, wildcards, delegations, glue, snapshots.
+    Zone,
+    /// Authoritative serving semantics.
+    Authoritative,
+    /// AXFR, IXFR, NOTIFY, and replication.
+    Transfers,
+    /// Iterative resolution, negative caching, failure caching.
+    Recursive,
+    /// DNSSEC validation, signed serving, TSIG.
+    Dnssec,
+    /// UDP, TCP, DoT, DoH, DoQ framing and fragmentation avoidance.
+    Transport,
+    /// Protective DNS policy and RPZ behavior.
+    Policy,
+}
+
+impl fmt::Display for ScoreboardCategory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Protocol => f.write_str("protocol"),
+            Self::Zone => f.write_str("zone"),
+            Self::Authoritative => f.write_str("authoritative"),
+            Self::Transfers => f.write_str("transfers"),
+            Self::Recursive => f.write_str("recursive"),
+            Self::Dnssec => f.write_str("dnssec"),
+            Self::Transport => f.write_str("transport"),
+            Self::Policy => f.write_str("policy"),
+        }
+    }
+}
+
+/// DNS role governed by an RFC or obligation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DnsRole {
+    /// Shared protocol layer (`dnsr-proto`).
+    Protocol,
+    /// Zone representation and publication (`dnsr-zone`).
+    Zone,
+    /// Authoritative server role (`dnsr-authoritative`).
+    Authoritative,
+    /// Primary/secondary transfer role.
+    Transfers,
+    /// Recursive resolver role (`dnsr-recursor`).
+    Recursive,
+    /// DNSSEC and authentication role (`dnsr-dnssec`).
+    Dnssec,
+    /// Transport and framing role (`dnsr-net`).
+    Transport,
+    /// Policy evaluation role (`dnsr-policy`).
+    Policy,
+}
+
+/// Top-level `coverage/rfc/registry.toml` document.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct RfcRegistry {
+    /// Registered RFC entries.
+    pub rfc: Vec<RfcEntry>,
+}
+
+/// Single RFC metadata record.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct RfcEntry {
+    /// Numeric RFC identifier (for example, `1035`).
+    pub number: u32,
+    /// Protocol family label.
+    pub family: String,
+    /// Official RFC title.
+    pub title: String,
+    /// DNS roles governed by this RFC.
+    pub roles: Vec<DnsRole>,
+}
+
+/// Top-level `coverage/rfc/obligations.toml` document.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ObligationLedger {
+    /// Tracked protocol obligations.
+    pub obligation: Vec<Obligation>,
+}
+
+/// Normative requirement level of an obligation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequirementLevel {
+    /// Mandatory for the role's conformance claim.
+    Required,
+    /// Optional capability or extension.
+    Optional,
+}
+
+/// Lifecycle status of a tracked RFC obligation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObligationStatus {
+    /// Applicable, not yet implemented.
+    Planned,
+    /// Production code exists.
+    Implemented,
+    /// Automated unit/property tests pass.
+    Tested,
+    /// Independent interoperability demonstrated.
+    Interoperable,
+    /// All required implementation, test, and evidence checks pass.
+    Verified,
+    /// Explicit applicable capability gap (counted in denominator).
+    Unsupported,
+    /// Role-specific exclusion (excluded from applicable denominator).
+    NotApplicable,
+    /// Replaced by a newer requirement with traceability (excluded from applicable denominator).
+    Superseded,
+}
+
+impl ObligationStatus {
+    /// Returns `true` when this status counts toward the applicable denominator.
+    #[must_use]
+    pub const fn is_applicable(self) -> bool {
+        !matches!(self, Self::NotApplicable | Self::Superseded)
+    }
+}
+
+/// Single traceable RFC requirement record.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct Obligation {
+    /// Stable obligation identifier (for example, `DNSR-PROTO-001`).
+    pub id: String,
+    /// Public scoreboard category.
+    pub category: ScoreboardCategory,
+    /// Referenced RFC number.
+    pub rfc: u32,
+    /// RFC section reference.
+    pub section: String,
+    /// DNS role governed by the obligation.
+    pub role: DnsRole,
+    /// Mandatory or optional requirement level.
+    pub level: RequirementLevel,
+    /// Current lifecycle status.
+    pub status: ObligationStatus,
+    /// Concise statement of the requirement.
+    pub summary: String,
+    /// Repository-relative paths implementing the requirement.
+    #[serde(default)]
+    pub implementation: Vec<String>,
+    /// Automated positive test identifiers.
+    #[serde(default)]
+    pub positive_tests: Vec<String>,
+    /// Automated negative/rejection test identifiers.
+    #[serde(default)]
+    pub negative_tests: Vec<String>,
+    /// Independent interoperability test identifiers.
+    #[serde(default)]
+    pub interop_tests: Vec<String>,
+    /// Evidence artifacts or references supporting `verified` status.
+    #[serde(default)]
+    pub evidence: Vec<String>,
+}
+
+/// Aggregated scoreboard metrics for one category and requirement level.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CategoryScore {
+    /// Total applicable obligations (including `unsupported`).
+    pub applicable: usize,
+    /// Obligations in `verified` state.
+    pub verified: usize,
+    /// Obligations in `tested` or `interoperable` state.
+    pub tested_or_interop: usize,
+    /// Obligations explicitly marked `unsupported`.
+    pub unsupported: usize,
+    /// Obligations in `planned` or `implemented` state.
+    pub remaining: usize,
+}
+
+impl CategoryScore {
+    /// Computes `verified / applicable * 100.0`, or `0.0` when `applicable == 0`.
+    #[must_use]
+    pub fn verified_coverage_pct(&self) -> f64 {
+        if self.applicable == 0 {
+            return 0.0;
+        }
+        (self.verified as f64 / self.applicable as f64) * 100.0
+    }
+}
+
+/// Loads `coverage/rfc/registry.toml` and `coverage/rfc/obligations.toml` from `repo_root`.
+pub fn load_from_repo(
+    repo_root: &Path,
+) -> Result<(RfcRegistry, ObligationLedger), ConformanceError> {
+    let registry_path = repo_root.join("coverage/rfc/registry.toml");
+    let obligations_path = repo_root.join("coverage/rfc/obligations.toml");
+
+    let registry_raw =
+        fs::read_to_string(&registry_path).map_err(|source| ConformanceError::Io {
+            path: registry_path.display().to_string(),
+            source,
+        })?;
+    let obligations_raw =
+        fs::read_to_string(&obligations_path).map_err(|source| ConformanceError::Io {
+            path: obligations_path.display().to_string(),
+            source,
+        })?;
+
+    let registry: RfcRegistry =
+        toml::from_str(&registry_raw).map_err(|source| ConformanceError::Parse {
+            path: registry_path.display().to_string(),
+            source,
+        })?;
+    let ledger: ObligationLedger =
+        toml::from_str(&obligations_raw).map_err(|source| ConformanceError::Parse {
+            path: obligations_path.display().to_string(),
+            source,
+        })?;
+
+    Ok((registry, ledger))
+}
+
+fn looks_like_repo_path(value: &str) -> bool {
+    !value.starts_with("http://")
+        && !value.starts_with("https://")
+        && (value.contains('/')
+            || value.ends_with(".md")
+            || value.ends_with(".toml")
+            || value.ends_with(".json"))
+}
+
+/// Checks semantic integrity of the RFC registry and obligation ledger.
+pub fn validate(
+    repo_root: &Path,
+    registry: &RfcRegistry,
+    ledger: &ObligationLedger,
+) -> Result<(), ConformanceError> {
+    let mut errors = Vec::new();
+    let mut registered_rfcs = HashSet::new();
+
+    for entry in &registry.rfc {
+        if !registered_rfcs.insert(entry.number) {
+            errors.push(format!("duplicate RFC {} in registry.toml", entry.number));
+        }
+        if entry.title.trim().is_empty() {
+            errors.push(format!("RFC {} has an empty title", entry.number));
+        }
+        if entry.roles.is_empty() {
+            errors.push(format!(
+                "RFC {} must declare at least one role",
+                entry.number
+            ));
+        }
+    }
+
+    let mut seen_ids = HashSet::new();
+    for ob in &ledger.obligation {
+        if ob.id.trim().is_empty() {
+            errors.push("obligation has an empty ID".into());
+        } else if !seen_ids.insert(ob.id.as_str()) {
+            errors.push(format!("duplicate obligation ID '{}'", ob.id));
+        }
+        if !registered_rfcs.contains(&ob.rfc) {
+            errors.push(format!(
+                "obligation '{}' references unregistered RFC {}",
+                ob.id, ob.rfc
+            ));
+        }
+        if ob.section.trim().is_empty() {
+            errors.push(format!("obligation '{}' has an empty RFC section", ob.id));
+        }
+        if ob.summary.trim().is_empty() {
+            errors.push(format!("obligation '{}' has an empty summary", ob.id));
+        }
+
+        let needs_impl = matches!(
+            ob.status,
+            ObligationStatus::Implemented
+                | ObligationStatus::Tested
+                | ObligationStatus::Interoperable
+                | ObligationStatus::Verified
+        );
+        if needs_impl && ob.implementation.is_empty() {
+            errors.push(format!(
+                "obligation '{}' with status {:?} requires at least one implementation path",
+                ob.id, ob.status
+            ));
+        }
+        for rel in &ob.implementation {
+            if !repo_root.join(rel).exists() {
+                errors.push(format!(
+                    "obligation '{}' references missing implementation file '{rel}'",
+                    ob.id
+                ));
+            }
+        }
+
+        let needs_tests = matches!(
+            ob.status,
+            ObligationStatus::Tested | ObligationStatus::Interoperable | ObligationStatus::Verified
+        );
+        if needs_tests && ob.positive_tests.is_empty() && ob.negative_tests.is_empty() {
+            errors.push(format!(
+                "obligation '{}' with status {:?} requires at least one automated test",
+                ob.id, ob.status
+            ));
+        }
+
+        if matches!(ob.status, ObligationStatus::Interoperable) && ob.interop_tests.is_empty() {
+            errors.push(format!(
+                "obligation '{}' with status Interoperable requires interop_tests",
+                ob.id
+            ));
+        }
+
+        if matches!(ob.status, ObligationStatus::Verified) && ob.evidence.is_empty() {
+            errors.push(format!(
+                "obligation '{}' with status Verified requires non-empty evidence",
+                ob.id
+            ));
+        }
+
+        for ev in &ob.evidence {
+            if looks_like_repo_path(ev) && !repo_root.join(ev).exists() {
+                errors.push(format!(
+                    "obligation '{}' references missing evidence path '{ev}'",
+                    ob.id
+                ));
+            }
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(ConformanceError::Validation(errors))
+    }
+}
+
+/// Computes per-category conformance scores for a specific requirement level.
+#[must_use]
+pub fn score_by_category(
+    ledger: &ObligationLedger,
+    level: RequirementLevel,
+) -> BTreeMap<ScoreboardCategory, CategoryScore> {
+    let mut scores: BTreeMap<ScoreboardCategory, CategoryScore> = BTreeMap::new();
+    for ob in &ledger.obligation {
+        if ob.level != level || !ob.status.is_applicable() {
+            continue;
+        }
+        let entry = scores.entry(ob.category).or_default();
+        entry.applicable += 1;
+        match ob.status {
+            ObligationStatus::Verified => entry.verified += 1,
+            ObligationStatus::Tested | ObligationStatus::Interoperable => {
+                entry.tested_or_interop += 1;
+            }
+            ObligationStatus::Unsupported => entry.unsupported += 1,
+            ObligationStatus::Planned | ObligationStatus::Implemented => entry.remaining += 1,
+            ObligationStatus::NotApplicable | ObligationStatus::Superseded => {}
+        }
+    }
+    scores
+}
+
+/// Formats a Markdown scoreboard splitting required and optional obligations.
+#[must_use]
+pub fn render_markdown_scoreboard(ledger: &ObligationLedger) -> String {
+    let mut out = String::new();
+    out.push_str("### Required RFC obligations\n\n");
+    append_table(
+        &mut out,
+        &score_by_category(ledger, RequirementLevel::Required),
+    );
+    out.push_str("\n### Optional RFC obligations\n\n");
+    append_table(
+        &mut out,
+        &score_by_category(ledger, RequirementLevel::Optional),
+    );
+    out
+}
+
+fn append_table(out: &mut String, rows: &BTreeMap<ScoreboardCategory, CategoryScore>) {
+    out.push_str(
+        "| Category | Applicable | Verified | Tested/Interop | Unsupported | Verified Coverage |\n",
+    );
+    out.push_str("|---|---:|---:|---:|---:|---:|\n");
+    for (category, score) in rows {
+        out.push_str(&format!(
+            "| {category} | {} | {} | {} | {} | {:.1}% |\n",
+            score.applicable,
+            score.verified,
+            score.tested_or_interop,
+            score.unsupported,
+            score.verified_coverage_pct()
+        ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn workspace_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .unwrap_or_else(|_| PathBuf::from("../.."))
+    }
+
+    #[test]
+    fn repository_ledger_is_valid() {
+        let root = workspace_root();
+        let loaded = load_from_repo(&root);
+        assert!(loaded.is_ok(), "failed to load ledger: {loaded:?}");
+        if let Ok((registry, ledger)) = loaded {
+            assert!(registry.rfc.len() >= 30);
+            let check = validate(&root, &registry, &ledger);
+            assert!(check.is_ok(), "ledger validation failed: {check:?}");
+            let required = score_by_category(&ledger, RequirementLevel::Required);
+            assert!(required.contains_key(&ScoreboardCategory::Protocol));
+        }
+    }
+
+    #[test]
+    fn rejects_empty_section_and_missing_evidence_path() {
+        let root = workspace_root();
+        let registry = RfcRegistry {
+            rfc: vec![RfcEntry {
+                number: 1035,
+                family: "fundamentals".into(),
+                title: "DNS".into(),
+                roles: vec![DnsRole::Protocol],
+            }],
+        };
+        let ledger = ObligationLedger {
+            obligation: vec![Obligation {
+                id: "T-BAD".into(),
+                category: ScoreboardCategory::Protocol,
+                rfc: 1035,
+                section: "   ".into(),
+                role: DnsRole::Protocol,
+                level: RequirementLevel::Required,
+                status: ObligationStatus::Verified,
+                summary: "bad entry".into(),
+                implementation: vec!["crates/dnsr-proto/src/lib.rs".into()],
+                positive_tests: vec!["test".into()],
+                negative_tests: vec![],
+                interop_tests: vec![],
+                evidence: vec!["coverage/nonexistent.md".into()],
+            }],
+        };
+        let res = validate(&root, &registry, &ledger);
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn unsupported_stays_in_coverage_denominator() {
+        let ledger = ObligationLedger {
+            obligation: vec![
+                Obligation {
+                    id: "T-1".into(),
+                    category: ScoreboardCategory::Protocol,
+                    rfc: 1035,
+                    section: "1".into(),
+                    role: DnsRole::Protocol,
+                    level: RequirementLevel::Required,
+                    status: ObligationStatus::Verified,
+                    summary: "verified".into(),
+                    implementation: vec![],
+                    positive_tests: vec![],
+                    negative_tests: vec![],
+                    interop_tests: vec![],
+                    evidence: vec!["ci".into()],
+                },
+                Obligation {
+                    id: "T-2".into(),
+                    category: ScoreboardCategory::Protocol,
+                    rfc: 1035,
+                    section: "2".into(),
+                    role: DnsRole::Protocol,
+                    level: RequirementLevel::Required,
+                    status: ObligationStatus::Unsupported,
+                    summary: "gap".into(),
+                    implementation: vec![],
+                    positive_tests: vec![],
+                    negative_tests: vec![],
+                    interop_tests: vec![],
+                    evidence: vec![],
+                },
+            ],
+        };
+        let scores = score_by_category(&ledger, RequirementLevel::Required);
+        let proto = scores.get(&ScoreboardCategory::Protocol);
+        assert!(proto.is_some());
+        if let Some(s) = proto {
+            assert_eq!(s.applicable, 2);
+            assert_eq!(s.verified, 1);
+            assert_eq!(s.unsupported, 1);
+            assert!((s.verified_coverage_pct() - 50.0).abs() < f64::EPSILON);
+        }
+    }
+}

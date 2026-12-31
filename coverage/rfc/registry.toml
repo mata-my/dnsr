@@ -1,0 +1,206 @@
+# DNS RFC standards registry for dnsr.
+# Maintained as a starting inventory; update with errata and superseding RFCs as phases progress.
+
+[[rfc]]
+number = 1034
+family = "fundamentals"
+title = "Domain Names - Concepts and Facilities"
+roles = ["protocol", "zone", "authoritative", "recursive"]
+
+[[rfc]]
+number = 1035
+family = "fundamentals"
+title = "Domain Names - Implementation and Specification"
+roles = ["protocol", "zone", "authoritative", "recursive", "transport"]
+
+[[rfc]]
+number = 1982
+family = "serial_arithmetic"
+title = "Serial Number Arithmetic"
+roles = ["protocol", "zone", "transfers"]
+
+[[rfc]]
+number = 1995
+family = "transfers"
+title = "Incremental Zone Transfer in DNS"
+roles = ["transfers", "authoritative"]
+
+[[rfc]]
+number = 1996
+family = "transfers"
+title = "A Mechanism for Prompt Notification of Zone Changes (DNS NOTIFY)"
+roles = ["transfers", "authoritative"]
+
+[[rfc]]
+number = 2136
+family = "updates"
+title = "Dynamic Updates in the Domain Name System (DNS UPDATE)"
+roles = ["protocol", "authoritative"]
+
+[[rfc]]
+number = 2181
+family = "clarifications"
+title = "Clarifications to the DNS Specification"
+roles = ["protocol", "zone", "authoritative", "recursive"]
+
+[[rfc]]
+number = 2308
+family = "negative_caching"
+title = "Negative Caching of DNS Queries (DNS NCACHE)"
+roles = ["recursive", "authoritative"]
+
+[[rfc]]
+number = 3597
+family = "unknown_records"
+title = "Handling of Unknown DNS Resource Record (RR) Types"
+roles = ["protocol", "zone", "authoritative", "recursive"]
+
+[[rfc]]
+number = 4033
+family = "dnssec"
+title = "DNS Security Introduction and Requirements"
+roles = ["dnssec", "recursive", "authoritative"]
+
+[[rfc]]
+number = 4034
+family = "dnssec"
+title = "Resource Records for the DNS Security Extensions"
+roles = ["protocol", "dnssec", "zone"]
+
+[[rfc]]
+number = 4035
+family = "dnssec"
+title = "Protocol Modifications for the DNS Security Extensions"
+roles = ["dnssec", "authoritative", "recursive"]
+
+[[rfc]]
+number = 4592
+family = "wildcards"
+title = "The Role of Wildcards in the Domain Name System"
+roles = ["zone", "authoritative"]
+
+[[rfc]]
+number = 5155
+family = "dnssec"
+title = "DNS Security (DNSSEC) Hashed Authenticated Denial of Existence (NSEC3)"
+roles = ["protocol", "dnssec", "authoritative", "recursive"]
+
+[[rfc]]
+number = 5936
+family = "transfers"
+title = "DNS Zone Transfer Protocol (AXFR)"
+roles = ["transfers", "authoritative"]
+
+[[rfc]]
+number = 6781
+family = "dnssec"
+title = "DNSSEC Operational Practices, Version 2"
+roles = ["dnssec"]
+
+[[rfc]]
+number = 6891
+family = "edns"
+title = "Extension Mechanisms for DNS (EDNS(0))"
+roles = ["protocol", "transport", "authoritative", "recursive"]
+
+[[rfc]]
+number = 7766
+family = "transport"
+title = "DNS Transport over TCP - Implementation Requirements"
+roles = ["transport"]
+
+[[rfc]]
+number = 7858
+family = "transport"
+title = "Specification for DNS over Transport Layer Security (TLS)"
+roles = ["transport"]
+
+[[rfc]]
+number = 7873
+family = "cookies"
+title = "Domain Name System (DNS) Cookies"
+roles = ["protocol", "transport"]
+
+[[rfc]]
+number = 8198
+family = "dnssec"
+title = "Aggressive Use of DNSSEC-Validated Cache"
+roles = ["dnssec", "recursive"]
+
+[[rfc]]
+number = 8484
+family = "transport"
+title = "DNS Queries over HTTPS (DoH)"
+roles = ["transport"]
+
+[[rfc]]
+number = 8767
+family = "caching"
+title = "Serving Stale Data to Improve DNS Resiliency"
+roles = ["recursive"]
+
+[[rfc]]
+number = 8914
+family = "edns"
+title = "Extended DNS Errors"
+roles = ["protocol", "authoritative", "recursive", "policy"]
+
+[[rfc]]
+number = 8945
+family = "tsig"
+title = "Secret Key Transaction Authentication for DNS (TSIG)"
+roles = ["dnssec", "transfers", "transport"]
+
+[[rfc]]
+number = 9018
+family = "cookies"
+title = "Interoperable Domain Name System (DNS) Server Cookies"
+roles = ["protocol", "transport"]
+
+[[rfc]]
+number = 9156
+family = "privacy"
+title = "DNS Query Name Minimisation to Improve Privacy"
+roles = ["recursive"]
+
+[[rfc]]
+number = 9250
+family = "transport"
+title = "DNS over Dedicated QUIC Connections"
+roles = ["transport"]
+
+[[rfc]]
+number = 9432
+family = "transfers"
+title = "DNS Catalog Zones"
+roles = ["transfers", "zone"]
+
+[[rfc]]
+number = 9460
+family = "svcb"
+title = "Service Binding and Parameter Specification via the DNS (SVCB and HTTPS RRs)"
+roles = ["protocol", "zone"]
+
+[[rfc]]
+number = 9471
+family = "glue"
+title = "Glue Is Not Optional"
+roles = ["zone", "authoritative"]
+
+[[rfc]]
+number = 9499
+family = "terminology"
+title = "DNS Terminology"
+roles = ["protocol", "zone", "authoritative", "recursive"]
+
+[[rfc]]
+number = 9520
+family = "caching"
+title = "Negative Caching of DNS Resolution Failures"
+roles = ["recursive"]
+
+[[rfc]]
+number = 9715
+family = "transport"
+title = "IP Fragmentation Avoidance in DNS over UDP"
+roles = ["transport"]

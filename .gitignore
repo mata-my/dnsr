@@ -1,0 +1,27 @@
+# Build outputs
+/target/
+**/*.rs.bk
+*.pdb
+
+# Local agent and planning notes (never committed to public history)
+/.agents/
+/.claude/
+
+# Benchmarks and temporary outputs
+/benchmarks/results/*.json
+/benchmarks/results/*.csv
+/benchmarks/datasets/*.zone
+/benchmarks/datasets/*.gz
+/fuzz/artifacts/
+/fuzz/corpus/
+
+# OS and editor artifacts
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+!.vscode/extensions.json
+!.vscode/settings.json

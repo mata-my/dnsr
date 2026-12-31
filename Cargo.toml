@@ -1,0 +1,56 @@
+[workspace]
+members = [
+    "crates/dnsr",
+    "crates/dnsr-proto",
+    "tools/dnsr-bench",
+    "tools/dnsr-conformance",
+    "tools/dnsr-testkit",
+    "tools/dnsr-xtask",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+authors = ["Malaysia AI Technical Alliance (MATA) Contributors"]
+repository = "https://github.com/mata-my/dnsr"
+readme = "README.md"
+keywords = ["dns", "networking", "protocol", "dnssec", "resolver"]
+categories = ["network-programming", "parser-implementations"]
+
+[workspace.dependencies]
+# Internal workspace crates
+dnsr-proto = { version = "0.1.0", path = "crates/dnsr-proto", default-features = false }
+dnsr-conformance = { version = "0.1.0", path = "tools/dnsr-conformance" }
+
+# Tooling dependencies (never imported by dnsr-proto)
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+toml = "1.2"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

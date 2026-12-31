@@ -1,0 +1,90 @@
+# Component readiness ledger for dnsr.
+# Levels: R0 (Planned), R1 (Experimental), R2 (Tested), R3 (Interoperable), R4 (Pilot-ready), R5 (Production-ready).
+
+[[component]]
+id = "protocol-l0"
+name = "Protocol (L0 types)"
+crate = "dnsr-proto"
+version = "0.1.0"
+readiness = "R1"
+notes = "no_std + alloc names, labels, TTL, RFC 1982 serials, limits, typed errors."
+
+[[component]]
+id = "protocol-l1"
+name = "Protocol (L1 wire)"
+crate = "dnsr-proto"
+version = ""
+readiness = "R0"
+notes = "Planned for Phase 1 (v0.1): wire codec, compression, EDNS, P0/P1 RDATA."
+
+[[component]]
+id = "transport"
+name = "Transport & Client"
+crate = "dnsr-net"
+version = ""
+readiness = "R0"
+notes = "Planned for Phase 2 (v0.2): UDP, TCP, in-memory, deadlines, cancellation."
+
+[[component]]
+id = "zone"
+name = "Zone Infrastructure"
+crate = "dnsr-zone"
+version = ""
+readiness = "R0"
+notes = "Planned for Phase 3 (v0.3): zone parser, validator, indexed immutable snapshots."
+
+[[component]]
+id = "authoritative"
+name = "Authoritative Server"
+crate = "dnsr-authoritative"
+version = ""
+readiness = "R0"
+notes = "Planned for Phase 4 (v0.4): multi-zone serving, wildcards, delegations, views."
+
+[[component]]
+id = "secondary"
+name = "Secondary & Transfers"
+crate = "dnsr-authoritative"
+version = ""
+readiness = "R0"
+notes = "Planned for Phase 5 (v0.5): AXFR, IXFR, NOTIFY, TSIG, journal, recovery."
+
+[[component]]
+id = "resolver"
+name = "Embedded Resolver & Forwarder"
+crate = "dnsr-resolver"
+version = ""
+readiness = "R0"
+notes = "Planned for Phase 6 (v0.6): embedded resolution, cache, profile isolation, DoT/DoH/DoQ."
+
+[[component]]
+id = "policy"
+name = "Protective Policy"
+crate = "dnsr-policy"
+version = ""
+readiness = "R0"
+notes = "Planned for Phase 7 (v0.7): RPZ, domain/suffix matching, atomic policy generations."
+
+[[component]]
+id = "dnssec-recursor"
+name = "DNSSEC & Recursive Resolver"
+crate = "dnsr-recursor"
+version = ""
+readiness = "R0"
+notes = "Planned for Phase 8 (v0.8): iterative resolution, DNSSEC validation, QNAME minimisation."
+
+[[component]]
+id = "proxy"
+name = "DNS Traffic Proxy"
+crate = "dnsr-proxy"
+version = ""
+readiness = "R0"
+notes = "Planned for Phase 9 (v0.9): backend pools, health checks, routing, draining."
+
+[[component]]
+id = "testkit"
+name = "Deterministic Testkit"
+crate = "dnsr-testkit"
+version = "0.1.0"
+readiness = "R1"
+notes = "VirtualClock, DeterministicRng, EventRecorder, ResourceBudget."

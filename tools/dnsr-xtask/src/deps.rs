@@ -1,0 +1,369 @@
+//! Dependency boundary checker enforcing `docs/architecture/dependency-rules.md`.
+//!
+//! Traverses the full transitive normal and build dependency graph from `cargo metadata`
+//! so indirect forbidden dependencies cannot slip past workspace layer rules.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::Path;
+use std::process::Command;
+
+use serde::Deserialize;
+
+#[derive(Debug, Deserialize)]
+struct CargoMetadata {
+    packages: Vec<MetadataPackage>,
+    workspace_members: Vec<String>,
+    resolve: MetadataResolve,
+}
+
+#[derive(Debug, Deserialize)]
+struct MetadataPackage {
+    id: String,
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct MetadataResolve {
+    nodes: Vec<ResolveNode>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ResolveNode {
+    id: String,
+    deps: Vec<NodeDep>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NodeDep {
+    pkg: String,
+    dep_kinds: Vec<DepKindInfo>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DepKindInfo {
+    kind: Option<String>,
+}
+
+struct CratePolicy {
+    allowed_internal: &'static [&'static str],
+    forbidden_external_prefixes: &'static [&'static str],
+}
+
+fn policy_for(crate_name: &str) -> Option<CratePolicy> {
+    match crate_name {
+        "dnsr-proto" => Some(CratePolicy {
+            allowed_internal: &[],
+            forbidden_external_prefixes: &[
+                "tokio",
+                "async-std",
+                "smol",
+                "futures",
+                "reqwest",
+                "hyper",
+                "axum",
+                "quinn",
+                "rustls",
+                "serde_json",
+                "axp-",
+                "sqlx",
+            ],
+        }),
+        "dnsr-net" => Some(CratePolicy {
+            allowed_internal: &["dnsr-proto"],
+            forbidden_external_prefixes: &["axp-", "sqlx"],
+        }),
+        "dnsr-zone" => Some(CratePolicy {
+            allowed_internal: &["dnsr-proto"],
+            forbidden_external_prefixes: &["tokio", "async-std", "reqwest", "axp-", "sqlx"],
+        }),
+        "dnsr-dnssec" => Some(CratePolicy {
+            allowed_internal: &["dnsr-proto"],
+            forbidden_external_prefixes: &["axp-", "sqlx"],
+        }),
+        "dnsr-cache" => Some(CratePolicy {
+            allowed_internal: &["dnsr-proto"],
+            forbidden_external_prefixes: &["reqwest", "axp-", "sqlx"],
+        }),
+        "dnsr-policy" => Some(CratePolicy {
+            allowed_internal: &["dnsr-proto"],
+            forbidden_external_prefixes: &["reqwest", "axp-", "sqlx"],
+        }),
+        "dnsr-resolver" => Some(CratePolicy {
+            allowed_internal: &["dnsr-proto", "dnsr-net", "dnsr-cache", "dnsr-dnssec"],
+            forbidden_external_prefixes: &["axp-"],
+        }),
+        "dnsr-authoritative" => Some(CratePolicy {
+            allowed_internal: &["dnsr-proto", "dnsr-zone", "dnsr-dnssec", "dnsr-net"],
+            forbidden_external_prefixes: &["axp-"],
+        }),
+        "dnsr-recursor" => Some(CratePolicy {
+            allowed_internal: &["dnsr-proto", "dnsr-net", "dnsr-cache", "dnsr-dnssec"],
+            forbidden_external_prefixes: &["axp-", "sqlx"],
+        }),
+        "dnsr-proxy" => Some(CratePolicy {
+            allowed_internal: &["dnsr-proto", "dnsr-net"],
+            forbidden_external_prefixes: &["axp-"],
+        }),
+        "dnsr-service" => Some(CratePolicy {
+            allowed_internal: &[
+                "dnsr-proto",
+                "dnsr-policy",
+                "dnsr-observe",
+                "dnsr-resolver",
+                "dnsr-authoritative",
+                "dnsr-recursor",
+                "dnsr-proxy",
+            ],
+            forbidden_external_prefixes: &[],
+        }),
+        "dnsr-observe" => Some(CratePolicy {
+            allowed_internal: &["dnsr-proto"],
+            forbidden_external_prefixes: &[],
+        }),
+        "dnsr-server" => Some(CratePolicy {
+            allowed_internal: &["dnsr-proto", "dnsr-net", "dnsr-service", "dnsr-observe"],
+            forbidden_external_prefixes: &[],
+        }),
+        "dnsr-axp" => Some(CratePolicy {
+            allowed_internal: &["dnsr-proto", "dnsr-service", "dnsr-observe"],
+            forbidden_external_prefixes: &[],
+        }),
+        "dnsr" => Some(CratePolicy {
+            allowed_internal: &[
+                "dnsr-proto",
+                "dnsr-net",
+                "dnsr-zone",
+                "dnsr-dnssec",
+                "dnsr-cache",
+                "dnsr-policy",
+                "dnsr-resolver",
+                "dnsr-authoritative",
+                "dnsr-recursor",
+                "dnsr-proxy",
+                "dnsr-service",
+                "dnsr-server",
+                "dnsr-observe",
+                "dnsr-axp",
+            ],
+            forbidden_external_prefixes: &[],
+        }),
+        "dnsr-cli" | "dnsrd" => Some(CratePolicy {
+            allowed_internal: &[
+                "dnsr",
+                "dnsr-proto",
+                "dnsr-net",
+                "dnsr-zone",
+                "dnsr-dnssec",
+                "dnsr-cache",
+                "dnsr-policy",
+                "dnsr-resolver",
+                "dnsr-authoritative",
+                "dnsr-recursor",
+                "dnsr-proxy",
+                "dnsr-service",
+                "dnsr-server",
+                "dnsr-observe",
+                "dnsr-axp",
+            ],
+            forbidden_external_prefixes: &[],
+        }),
+        "dnsr-testkit" => Some(CratePolicy {
+            allowed_internal: &["dnsr-proto"],
+            forbidden_external_prefixes: &["reqwest"],
+        }),
+        "dnsr-conformance" => Some(CratePolicy {
+            allowed_internal: &["dnsr-proto", "dnsr-testkit"],
+            forbidden_external_prefixes: &[],
+        }),
+        "dnsr-bench" => Some(CratePolicy {
+            allowed_internal: &["dnsr-proto", "dnsr-testkit"],
+            forbidden_external_prefixes: &[],
+        }),
+        "dnsr-xtask" => Some(CratePolicy {
+            allowed_internal: &["dnsr-conformance"],
+            forbidden_external_prefixes: &[],
+        }),
+        _ => None,
+    }
+}
+
+fn is_normal_or_build(dep: &NodeDep) -> bool {
+    dep.dep_kinds.is_empty()
+        || dep
+            .dep_kinds
+            .iter()
+            .any(|k| k.kind.as_deref() != Some("dev"))
+}
+
+fn collect_transitive_deps<'a>(
+    root_id: &'a str,
+    nodes: &HashMap<&'a str, &'a ResolveNode>,
+) -> HashSet<&'a str> {
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    queue.push_back(root_id);
+
+    while let Some(current) = queue.pop_front() {
+        let Some(node) = nodes.get(current) else {
+            continue;
+        };
+        for dep in &node.deps {
+            if !is_normal_or_build(dep) {
+                continue;
+            }
+            if visited.insert(dep.pkg.as_str()) {
+                queue.push_back(dep.pkg.as_str());
+            }
+        }
+    }
+    visited
+}
+
+fn validate_metadata(metadata: &CargoMetadata) -> Result<usize, String> {
+    let member_ids: HashSet<&str> = metadata
+        .workspace_members
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let id_to_name: HashMap<&str, &str> = metadata
+        .packages
+        .iter()
+        .map(|pkg| (pkg.id.as_str(), pkg.name.as_str()))
+        .collect();
+    let workspace_names: HashSet<&str> = metadata
+        .packages
+        .iter()
+        .filter(|pkg| member_ids.contains(pkg.id.as_str()))
+        .map(|pkg| pkg.name.as_str())
+        .collect();
+    let node_map: HashMap<&str, &ResolveNode> = metadata
+        .resolve
+        .nodes
+        .iter()
+        .map(|node| (node.id.as_str(), node))
+        .collect();
+
+    let mut violations = Vec::new();
+    let mut checked = 0usize;
+
+    for pkg in &metadata.packages {
+        if !member_ids.contains(pkg.id.as_str()) {
+            continue;
+        }
+        checked += 1;
+
+        let Some(policy) = policy_for(&pkg.name) else {
+            violations.push(format!(
+                "crate '{}' is missing from tools/dnsr-xtask/src/deps.rs dependency policy",
+                pkg.name
+            ));
+            continue;
+        };
+
+        for dep_id in collect_transitive_deps(&pkg.id, &node_map) {
+            let Some(&dep_name) = id_to_name.get(dep_id) else {
+                continue;
+            };
+            if dep_name == pkg.name {
+                continue;
+            }
+            if workspace_names.contains(dep_name) {
+                if !policy.allowed_internal.contains(&dep_name) {
+                    violations.push(format!(
+                        "forbidden internal dependency: '{}' -> '{}' (allowed: {:?})",
+                        pkg.name, dep_name, policy.allowed_internal
+                    ));
+                }
+                continue;
+            }
+
+            for prefix in policy.forbidden_external_prefixes {
+                if dep_name.starts_with(prefix) {
+                    violations.push(format!(
+                        "forbidden transitive external dependency: '{}' -> '{}' (matched prefix '{}')",
+                        pkg.name, dep_name, prefix
+                    ));
+                }
+            }
+        }
+    }
+
+    if violations.is_empty() {
+        Ok(checked)
+    } else {
+        Err(format!(
+            "dependency boundary check failed with {} violation(s):\n- {}",
+            violations.len(),
+            violations.join("\n- ")
+        ))
+    }
+}
+
+/// Checks every workspace crate's direct and transitive dependencies against the binding matrix.
+pub fn check_workspace_dependencies(repo_root: &Path) -> Result<usize, String> {
+    let output = Command::new("cargo")
+        .args(["metadata", "--format-version", "1"])
+        .current_dir(repo_root)
+        .output()
+        .map_err(|err| format!("failed to run `cargo metadata`: {err}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("`cargo metadata` exited with failure:\n{stderr}"));
+    }
+
+    let metadata: CargoMetadata = serde_json::from_slice(&output.stdout)
+        .map_err(|err| format!("failed to parse `cargo metadata` JSON: {err}"))?;
+
+    validate_metadata(&metadata)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catches_transitive_forbidden_external_dependency() {
+        let metadata = CargoMetadata {
+            packages: vec![
+                MetadataPackage {
+                    id: "proto".into(),
+                    name: "dnsr-proto".into(),
+                },
+                MetadataPackage {
+                    id: "helper".into(),
+                    name: "innocent-helper".into(),
+                },
+                MetadataPackage {
+                    id: "tokio".into(),
+                    name: "tokio".into(),
+                },
+            ],
+            workspace_members: vec!["proto".into()],
+            resolve: MetadataResolve {
+                nodes: vec![
+                    ResolveNode {
+                        id: "proto".into(),
+                        deps: vec![NodeDep {
+                            pkg: "helper".into(),
+                            dep_kinds: vec![DepKindInfo { kind: None }],
+                        }],
+                    },
+                    ResolveNode {
+                        id: "helper".into(),
+                        deps: vec![NodeDep {
+                            pkg: "tokio".into(),
+                            dep_kinds: vec![DepKindInfo { kind: None }],
+                        }],
+                    },
+                ],
+            },
+        };
+
+        let result = validate_metadata(&metadata);
+        assert!(result.is_err());
+        if let Err(msg) = result {
+            assert!(msg.contains("tokio"), "unexpected error: {msg}");
+        }
+    }
+}

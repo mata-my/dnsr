@@ -1,0 +1,23 @@
+name: Feature or RFC proposal
+description: Propose a new capability, RFC obligation, or architecture change
+labels: ["type/enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Motivation and RFC reference
+      description: Cite applicable RFC numbers/sections and target layer (L0-L9).
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed design and dependency impact
+      description: Confirm whether this stays within existing dependency rules or needs an ADR.
+    validations:
+      required: true
+  - type: textarea
+    id: verification
+    attributes:
+      label: Test and benchmark plan
+      description: Describe deterministic testkit scenarios and interoperability references.

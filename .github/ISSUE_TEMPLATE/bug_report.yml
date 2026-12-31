@@ -1,0 +1,30 @@
+name: Bug report
+description: Report incorrect DNS behavior, a crash, or a conformance violation
+labels: ["type/bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Problem description
+      description: State what failed and what RFC or expected behavior requires.
+    validations:
+      required: true
+  - type: input
+    id: crate
+    attributes:
+      label: Affected crate or component
+      placeholder: e.g. dnsr-proto, dnsr-testkit
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal reproduction
+      description: Provide a failing test case, presentation name, or hex wire packet.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      placeholder: e.g. rustc 1.95+, Linux x86_64

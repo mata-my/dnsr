@@ -1,0 +1,57 @@
+# Standard benchmark hardware profiles for dnsr.
+
+[[profile]]
+id = "development"
+name = "Development Baseline"
+cpu = "AMD Ryzen 9 5900X"
+vcpus = 12
+memory_mib = 32768
+notes = "Initial reproducible single-host development baseline."
+
+[[profile]]
+id = "lightweight"
+name = "Lightweight"
+cpu = "Generic x86_64"
+vcpus = 1
+memory_mib = 512
+notes = "Resource-constrained edge or container target."
+
+[[profile]]
+id = "appliance-s"
+name = "Appliance S"
+cpu = "Generic x86_64"
+vcpus = 2
+memory_mib = 2048
+notes = "Small DNS appliance profile."
+
+[[profile]]
+id = "appliance-m"
+name = "Appliance M"
+cpu = "Generic x86_64"
+vcpus = 4
+memory_mib = 8192
+notes = "Medium DNS appliance profile."
+
+[[profile]]
+id = "appliance-l"
+name = "Appliance L"
+cpu = "Generic x86_64"
+vcpus = 8
+memory_mib = 16384
+notes = "Large DNS appliance profile."
+
+[[profile]]
+id = "enterprise"
+name = "Enterprise"
+cpu = "16+ physical cores, dedicated NIC"
+vcpus = 16
+memory_mib = 65536
+notes = "Dedicated load-generator enterprise qualification profile."
+
+[[profile]]
+id = "arm"
+name = "ARM64 Server"
+cpu = "ARM64 server or appliance"
+vcpus = 8
+memory_mib = 16384
+notes = "Linux ARM64 qualification baseline."
