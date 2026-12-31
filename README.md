@@ -36,7 +36,7 @@ Read [docs/architecture/overview.md](docs/architecture/overview.md), [docs/archi
 | Package | Layer | Readiness | Role |
 |---|---|---|---|
 | `dnsr-proto` | L0/L1 | `R3` | `no_std + alloc` names, labels, TTL, RFC 1982 serials, wire codecs, EDNS(0), RDATA |
-| `dnsr-net` | L2 | `R2` | Transport contracts, RFC 7766 TCP framing/pipelining, UDP/TCP client, shared `BoundDnsServer` engine |
+| `dnsr-net` | L2 | `R2` | Transport contracts, RFC 7766 TCP framing/pipelining, UDP/TCP client, sync `DnsServerHandler` and async `AsyncDnsServerHandler` `BoundDnsServer` engine |
 | `dnsr-zone` | L3 | `R2` | Master file parser/writer, validator, canonical `ZoneSnapshot`, `ZoneDiff`, O(L) `ZoneCatalog` |
 | `dnsr-dnssec` | L4 | `R2` | RFC 4034/4035 validation (`ring`), trust anchors with DS matching, RFC 8945 TSIG |
 | `dnsr-cache` | L5 | `R2` | Sharded positive, RFC 2308 negative, RFC 9520 failure, and RFC 8767 serve-stale caches with validation metadata |
@@ -45,13 +45,13 @@ Read [docs/architecture/overview.md](docs/architecture/overview.md), [docs/archi
 | `dnsr-authoritative` | L6 | `R3` | Authoritative query engine, views, RFC 4035 `NSEC`+`RRSIG` proofs, AXFR/IXFR/NOTIFY, server handle |
 | `dnsr-recursor` | L6 | `R2` | Experimental iterative recursor with RFC 9156 QNAME minimisation and validation-aware caching |
 | `dnsr-proxy` | L6 | `R2` | Backend pools, health checks, admission quotas, failover, graceful draining |
-| `dnsr-service` | L7 | `R2` | Runtime-independent query service composition layer |
+| `dnsr-service` | L7 | `R2` | Runtime-independent `QueryService`, `AsyncQueryService`, `DnsPipeline` (policy/RPZ + auth + forwarding), and bounded `DecisionLog` |
 | `dnsr-observe` | L8 | `R2` | Lock-free metrics registry, bounded operational events, Prometheus exposition |
-| `dnsr-server` | L8 | `R2` | Versioned TOML config, strict reload classification, unified runtime with optional TCP AXFR |
+| `dnsr-server` | L8 | `R2` | Versioned TOML config, atomic `ServingSnapshot` with CAS reload and rollback, protective forwarding, profiles/RPZ, optional TCP AXFR, and opt-in HTTP endpoints |
 | `dnsr-axp` | L9 | `R1` | Experimental admin command contracts, RBAC, capability inventory, redacted diagnostics |
 | `dnsr` | L9 | `R2` | Feature-gated public library facade |
 | `dnsr-cli` | L9 | `R2` | `dnsr` CLI utility (`query`, `zone`, `policy`, `resolve`, `version`) |
-| `dnsrd` | L9 | `R2` | Standalone authoritative daemon (`SIGHUP` reload, `SIGTERM` graceful exit) |
+| `dnsrd` | L9 | `R2` | Standalone DNS daemon (`[forwarding]`, `[[profiles]]`, opt-in `/metrics`, `/readyz`, `/healthz`, `/diagnostics/decisions`, `SIGHUP` reload, `SIGTERM` exit) |
 | `dnsr-testkit` | Cross-cutting | `R1` | `VirtualClock`, `DeterministicRng`, `EventRecorder`, `ResourceBudget` |
 | `dnsr-conformance` | Cross-cutting | `R2` | RFC registry, obligation ledger, strict JSON evidence validator, scoreboard generator |
 | `dnsr-bench` | Cross-cutting | `R2` | Benchmark binaries (`proto_bench`, `proto_compare_bench`, `zone_bench`, `auth_bench`, `policy_bench`) |
@@ -77,8 +77,8 @@ Source of truth: [coverage/capabilities/readiness.toml](coverage/capabilities/re
 | Protective Policy (`L5`) | `0.1.0` | `R2` Tested | Automated tests and `policy_bench` pass; independent interop is pending |
 | DNSSEC & Recursion (`L4`/`L6`) | `0.1.0` | `R2` Tested (Experimental) | Simulated-hierarchy tests pass; Unbound/PowerDNS interop is pending |
 | Traffic Proxy (`L6`) | `0.1.0` | `R2` Tested | Automated tests pass; `dnsdist` interop is pending |
-| Observability (`L8`) | `0.1.0` | `R2` Tested | Unit tests pass for metrics, event queue, and Prometheus output |
-| Server Runtime & Daemon (`L8`/`L9`) | `0.1.0` | `R2` Tested | Strict config reload, unified `dnsr-net::server`, `SIGHUP`/`SIGTERM` E2E pass |
+| Observability (`L8`) | `0.1.0` | `R2` Tested | Metrics, bounded event queue, Prometheus renderer, and live HTTP `/metrics` endpoint pass tests |
+| Server Runtime & Daemon (`L8`/`L9`) | `0.1.0` | `R2` Tested | Atomic snapshots with CAS reload/rollback, protective forwarding, profiles/RPZ, HTTP endpoints, and `SIGHUP`/`SIGTERM` E2E pass |
 | AXP Admin Contracts (`L9`) | `0.1.0` | `R1` Experimental | Contracts and RBAC only; no live AXP provider is wired |
 
 ### RFC conformance ledger

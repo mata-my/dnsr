@@ -75,8 +75,8 @@ Enforced automatically by `cargo xtask check-deps` against [docs/architecture/de
 | `dnsr-recursor` | `dnsr-proto`, `dnsr-net`, `dnsr-cache`, `dnsr-dnssec` | `axp-`, `sqlx` |
 | `dnsr-proxy` | `dnsr-proto`, `dnsr-net` | `axp-` |
 | `dnsr-observe` | `dnsr-proto` | None |
-| `dnsr-service` | `dnsr-proto`, `dnsr-net`, `dnsr-zone`, `dnsr-dnssec`, `dnsr-policy`, `dnsr-observe`, `dnsr-resolver`, `dnsr-authoritative`, `dnsr-recursor`, `dnsr-proxy` | Engine deps stay feature-gated |
-| `dnsr-server` | `dnsr-proto`, `dnsr-net`, `dnsr-zone`, `dnsr-dnssec`, `dnsr-authoritative`, `dnsr-service`, `dnsr-observe` | None |
+| `dnsr-service` | `dnsr-proto`, `dnsr-net`, `dnsr-zone`, `dnsr-dnssec`, `dnsr-cache`, `dnsr-policy`, `dnsr-observe`, `dnsr-resolver`, `dnsr-authoritative`, `dnsr-recursor`, `dnsr-proxy` | Engine deps stay feature-gated; `check-deps` checks both default and optional edges |
+| `dnsr-server` | `dnsr-proto`, `dnsr-net`, `dnsr-zone`, `dnsr-dnssec`, `dnsr-authoritative`, `dnsr-policy`, `dnsr-resolver`, `dnsr-cache`, `dnsr-service`, `dnsr-observe` | None |
 | `dnsr-axp` | `dnsr-proto`, `dnsr-service`, `dnsr-observe` | Preparation contracts and RBAC only (no live AXP SDK) |
 | `dnsr` | All library crates behind feature flags | Never depends on `dnsrd` or `dnsr-cli` |
 | `dnsr-cli`, `dnsrd` | Composition roots (all library crates) | Business-specific external logic |

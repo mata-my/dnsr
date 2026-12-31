@@ -1,6 +1,6 @@
 # Crate Dependency Rules
 
-Crate dependency boundaries are binding and enforced in CI by `cargo xtask check-deps` (implemented in `tools/dnsr-xtask/src/deps.rs`).
+Crate dependency boundaries are binding and enforced in CI by `cargo xtask check-deps` (implemented in `tools/dnsr-xtask/src/deps.rs`), which checks both default resolved edges and all declared optional/feature-gated edges.
 
 ## Dependency graph
 
@@ -33,6 +33,7 @@ flowchart BT
     R --> S
     Q --> S
     X --> S
+    C --> S
     Y --> S
     O --> S
 
@@ -41,6 +42,9 @@ flowchart BT
     A --> V
     Z --> V
     D --> V
+    Y --> V
+    R --> V
+    C --> V
     O --> V
 
     V --> B[dnsrd]
@@ -68,8 +72,8 @@ Matches `tools/dnsr-xtask/src/deps.rs`:
 | `dnsr-recursor` | `dnsr-proto`, `dnsr-net`, `dnsr-cache`, `dnsr-dnssec` | `axp-`, `sqlx` |
 | `dnsr-proxy` | `dnsr-proto`, `dnsr-net` | `axp-` |
 | `dnsr-observe` | `dnsr-proto` | None |
-| `dnsr-service` | `dnsr-proto`, `dnsr-net`, `dnsr-zone`, `dnsr-dnssec`, `dnsr-policy`, `dnsr-observe`, `dnsr-resolver`, `dnsr-authoritative`, `dnsr-recursor`, `dnsr-proxy` | Engine dependencies remain feature-gated |
-| `dnsr-server` | `dnsr-proto`, `dnsr-net`, `dnsr-zone`, `dnsr-dnssec`, `dnsr-authoritative`, `dnsr-service`, `dnsr-observe` | None |
+| `dnsr-service` | `dnsr-proto`, `dnsr-net`, `dnsr-zone`, `dnsr-dnssec`, `dnsr-cache`, `dnsr-policy`, `dnsr-observe`, `dnsr-resolver`, `dnsr-authoritative`, `dnsr-recursor`, `dnsr-proxy` | Engine dependencies remain feature-gated |
+| `dnsr-server` | `dnsr-proto`, `dnsr-net`, `dnsr-zone`, `dnsr-dnssec`, `dnsr-authoritative`, `dnsr-policy`, `dnsr-resolver`, `dnsr-cache`, `dnsr-service`, `dnsr-observe` | None |
 | `dnsr-axp` | `dnsr-proto`, `dnsr-service`, `dnsr-observe` | Experimental preparation contracts and RBAC only (no live AXP SDK wired) |
 | `dnsr` | Public library crates behind feature flags | Never depends on `dnsrd` or `dnsr-cli` |
 | `dnsr-cli` | Composition root (library crates) | Business-specific external logic |

@@ -13,8 +13,8 @@
 | L4 | `dnsr-dnssec` | DNSSEC validation, signed-zone preservation, trust anchors, TSIG, signing provider traits |
 | L5 | `dnsr-cache`, `dnsr-policy` | Positive/negative/failure caching, request coalescing, RPZ and view policies |
 | L6 | `dnsr-resolver`, `dnsr-authoritative`, `dnsr-recursor`, `dnsr-proxy` | Independently compilable DNS engines |
-| L7 | `dnsr-service` | Explicit query pipelines, view routing, admission, and policy hooks |
-| L8 | `dnsr-server`, `dnsr-observe` | Versioned config, strict reload, graceful shutdown, metrics (delegates UDP/TCP socket loops to `dnsr-net::server`) |
+| L7 | `dnsr-service` | Explicit sync/async query pipelines (`DnsPipeline`), protective policy hooks, bounded `DecisionLog`, and engine adapters |
+| L8 | `dnsr-server`, `dnsr-observe` | Versioned config, atomic `ServingSnapshot` with CAS reload/rollback, protective forwarding, opt-in operational HTTP endpoints (`/metrics`, `/readyz`, `/healthz`, `/diagnostics/decisions`), metrics (delegates UDP/TCP loops to `dnsr-net::server`) |
 | L9 | `dnsr`, `dnsr-cli`, `dnsrd`, `dnsr-axp` | Public facade, operator CLI, standalone daemon, shared admin operations |
 | Cross-cutting | `dnsr-testkit`, `dnsr-conformance`, `dnsr-bench`, `dnsr-xtask` | Deterministic simulation, RFC verification, benchmarks, workspace governance |
 

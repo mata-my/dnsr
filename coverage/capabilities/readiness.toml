@@ -55,7 +55,7 @@ name = "Embedded Resolver & Forwarder"
 crate = "dnsr-resolver"
 version = "0.1.0"
 readiness = "R2"
-notes = "Profile-isolated dnsr-cache (positive, RFC 2308 negative, RFC 9520 failure, RFC 8767 serve-stale), EmbeddedResolver with upstream failover, POSIX ndots search domains, Tokio in-flight coalescing, dnsr resolve CLI, and loopback integration suites pass. R3 requires independent interop."
+notes = "Profile-isolated dnsr-cache (sharded with global entry/memory caps, positive, RFC 2308 negative, RFC 9520 failure, RFC 8767 serve-stale), EmbeddedResolver with SERVFAIL/REFUSED failover, POSIX ndots search domains, Tokio in-flight coalescing, dnsr resolve CLI, and loopback integration suites pass. R3 requires independent interop."
 
 [[component]]
 id = "policy"
@@ -63,7 +63,7 @@ name = "Protective Policy"
 crate = "dnsr-policy"
 version = "0.1.0"
 readiness = "R2"
-notes = "O(1) exact and O(label_count) suffix PolicySnapshot compiler, client-CIDR/qtype scoping, RPZ trigger parser with RFC 8914 EDE codes, AtomicPolicy reload, dnsr policy CLI, and policy_bench pass automated suites. R3 requires independent interop."
+notes = "O(1) exact and O(label_count) suffix PolicySnapshot compiler, client-CIDR/qtype scoping, RPZ trigger parser with RFC 8914 EDE codes (emitted only when client advertised EDNS), AtomicPolicy reload, DnsPipeline integration with bounded DecisionLog, dnsr policy CLI, and policy_bench pass automated suites. R3 requires independent interop."
 
 [[component]]
 id = "dnssec-recursor"
@@ -71,7 +71,7 @@ name = "DNSSEC & Recursive Resolver"
 crate = "dnsr-recursor"
 version = "0.1.0"
 readiness = "R2"
-notes = "Experimental: RFC 4034/4035 validation (ECDSA P-256/P-384, Ed25519, RSA-SHA256/512 via ring, trust-anchor DS matching, generation tracking, validation-aware cache with RFC 1982 signature expiry bounds, signed negative proofs) and iterative recursor with RFC 9156 QNAME minimisation pass simulated-hierarchy tests. R3 requires independent interop against Unbound/PowerDNS."
+notes = "Experimental: RFC 4034/4035 validation (ECDSA P-256/P-384, Ed25519, RSA-SHA256/512 via ring, trust-anchor DS matching, generation tracking, validation-aware cache with RFC 1982 signature expiry bounds, signed negative proofs) and iterative recursor with RFC 9156 QNAME minimisation, UDP TC=1 TCP fallback, and overall deadline pass simulated-hierarchy tests. R3 requires independent interop against Unbound/PowerDNS."
 
 [[component]]
 id = "proxy"
@@ -79,7 +79,7 @@ name = "DNS Traffic Proxy"
 crate = "dnsr-proxy"
 version = "0.1.0"
 readiness = "R2"
-notes = "BackendPool with RoundRobin/Weighted/LeastOutstanding/LowestLatency policies, integer EWMA latency, health transitions, graceful draining, bounded admission quotas with RAII guards, and automatic failover pass automated suites. R3 requires independent interop against dnsdist."
+notes = "BackendPool with RoundRobin/Weighted/LeastOutstanding/LowestLatency policies, integer EWMA latency, HalfOpen cooldown recovery with cancel-safe RAII probe guards, graceful draining, bounded admission quotas, and automatic failover pass automated suites. R3 requires independent interop against dnsdist."
 
 [[component]]
 id = "observe"
@@ -87,7 +87,7 @@ name = "Observability"
 crate = "dnsr-observe"
 version = "0.1.0"
 readiness = "R2"
-notes = "Lock-free MetricsRegistry, bounded operational event queue, and Prometheus text exposition renderer pass automated unit tests."
+notes = "Lock-free MetricsRegistry, bounded operational event queue with real Unix-epoch timestamps, Prometheus text exposition renderer, and live HTTP /metrics endpoint pass automated unit and E2E tests."
 
 [[component]]
 id = "server-daemon"
@@ -95,7 +95,7 @@ name = "Server Runtime & Daemon"
 crate = "dnsrd"
 version = "0.1.0"
 readiness = "R2"
-notes = "Versioned TOML config, strict ConfigDiff reload classification rejecting restart-required edits, unified dnsr-net::server runtime with optional TCP AXFR serving, and live SIGHUP/SIGTERM daemon E2E tests pass."
+notes = "Versioned TOML config, atomic ServingSnapshot with monotonic revisions, zone generation continuity, CAS reload, rollback, strict ConfigDiff rejecting restart-required edits, protective forwarding with SERVFAIL failover and serve-stale, CIDR profiles/RPZ, opt-in HTTP endpoints (/metrics, /readyz, /healthz, /diagnostics/decisions), optional TCP AXFR serving, enterprise E2E, and live SIGHUP/SIGTERM daemon E2E tests pass."
 
 [[component]]
 id = "axp"
