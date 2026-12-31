@@ -9,11 +9,20 @@ authors.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+compare-hickory = ["dep:hickory-proto"]
+
+[[bin]]
+name = "proto_compare_bench"
+path = "src/bin/proto_compare_bench.rs"
+required-features = ["compare-hickory"]
+
 [dependencies]
 dnsr-proto = { workspace = true, features = ["std"] }
 dnsr-zone = { workspace = true }
 dnsr-policy = { workspace = true }
 dnsr-authoritative = { workspace = true, default-features = false }
+hickory-proto = { version = "0.24", optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 

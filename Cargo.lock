@@ -141,6 +141,7 @@ dependencies = [
  "dnsr-policy",
  "dnsr-proto",
  "dnsr-zone",
+ "hickory-proto",
  "serde",
  "serde_json",
 ]
