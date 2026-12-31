@@ -109,6 +109,7 @@ dependencies = [
  "dnsr-server",
  "dnsr-service",
  "dnsr-zone",
+ "ring",
 ]
 
 [[package]]

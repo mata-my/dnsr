@@ -227,6 +227,70 @@ impl ZoneSnapshot {
         self.nodes.get(idx)
     }
 
+    /// Extracts an `RRSIG` RRset covering `covered` at `owner`, if present.
+    #[must_use]
+    pub fn rrsig_for_type(&self, owner: &Name, covered: RecordType) -> Option<Rrset> {
+        self.find_node(owner)?.rrsig_for(covered)
+    }
+
+    /// Returns the exact owner `NSEC` RRset and its covering `RRSIG(NSEC)` RRset, if present.
+    #[must_use]
+    pub fn nsec_with_sig(&self, owner: &Name) -> Option<(Rrset, Option<Rrset>)> {
+        let node = self.find_node(owner)?;
+        let nsec = node.rrset(RecordType::NSEC)?.clone();
+        let sig = node.rrsig_for(RecordType::NSEC);
+        Some((nsec, sig))
+    }
+
+    /// Finds the canonical `NSEC` RRset whose `(owner, next_domain_name)` interval strictly covers
+    /// `target` per RFC 4034 section 6.1, handling zone-end wrap-around and skipping nodes without
+    /// `NSEC` (such as empty non-terminals and below-cut glue).
+    #[must_use]
+    pub fn covering_nsec_with_sig(&self, target: &Name) -> Option<(Rrset, Option<Rrset>)> {
+        let target_ref = target.as_name_ref();
+        if !target_ref.is_subdomain_of(self.origin.as_name_ref()) {
+            return None;
+        }
+        for node in &self.nodes {
+            let Some(nsec) = node.rrset(RecordType::NSEC) else {
+                continue;
+            };
+            let Some(RData::NSEC(nsec_data)) = nsec.rdata().first() else {
+                continue;
+            };
+            let owner_ref = node.owner.as_name_ref();
+            let next_ref = nsec_data.next_domain_name.as_name_ref();
+            let covers = if owner_ref < next_ref {
+                owner_ref < target_ref && target_ref < next_ref
+            } else {
+                // Zone-end wrap-around (including single-node zones where owner == next).
+                target_ref > owner_ref || target_ref < next_ref
+            };
+            if covers {
+                return Some((nsec.clone(), node.rrsig_for(RecordType::NSEC)));
+            }
+        }
+        None
+    }
+
+    /// Returns the longest existing ancestor node name (including empty non-terminals) for `qname`,
+    /// defaulting to the zone apex `origin`.
+    #[must_use]
+    pub fn closest_encloser(&self, qname: &Name) -> Name {
+        let origin_ref = self.origin.as_name_ref();
+        let mut cursor = Some(qname.as_name_ref());
+        while let Some(name) = cursor {
+            if self.find_node_ref(name).is_some() {
+                return name.to_owned_name();
+            }
+            if name == origin_ref {
+                break;
+            }
+            cursor = name.parent();
+        }
+        self.origin.clone()
+    }
+
     /// Performs an authoritative lookup for `(qname, qtype)` applying RFC 1034 section 4.3.2,
     /// RFC 4035 section 3.1.4.1, RFC 4592 section 2.2, RFC 6672, and RFC 9471 section 3.
     #[must_use]
@@ -445,4 +509,99 @@ fn synthesize_rrset(source: &Rrset, qname: &Name) -> Rrset {
         );
     }
     synthesized
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+mod tests {
+    use dnsr_proto::Serial;
+
+    use crate::{ZoneLimits, compile_snapshot, parse_zone};
+
+    use super::*;
+
+    fn n(s: &str) -> Name {
+        Name::from_presentation(s).unwrap()
+    }
+
+    #[test]
+    fn canonical_nsec_covering_wrap_around_ent_and_closest_encloser() {
+        let origin = n("example.my.");
+        let src = "\
+$TTL 300
+@ IN SOA ns1.example.my. hm.example.my. 1 3600 900 1209600 300
+@ IN NS ns1.example.my.
+@ IN NSEC a.example.my. NS SOA NSEC
+a IN A 192.0.2.1
+a IN NSEC sub.ent.example.my. A NSEC
+sub.ent IN A 192.0.2.2
+sub.ent IN NSEC z.example.my. A NSEC
+z IN A 192.0.2.3
+z IN NSEC example.my. A NSEC
+";
+        let doc = parse_zone(src, &origin, RecordClass::IN, ZoneLimits::DEFAULT).unwrap();
+        let snap = compile_snapshot(
+            &doc,
+            ZoneGeneration::new(0, Serial::new(1), 1_700_000_000),
+            ZoneLimits::DEFAULT,
+        )
+        .unwrap();
+
+        // Middle interval: `b.example.my.` is covered by `a.example.my. -> sub.ent.example.my.`.
+        let (mid, _) = snap.covering_nsec_with_sig(&n("b.example.my.")).unwrap();
+        assert_eq!(mid.owner(), &n("a.example.my."));
+
+        // Empty non-terminal `ent.example.my.` has no own NSEC, so covering_nsec_with_sig skips it.
+        assert!(snap.nsec_with_sig(&n("ent.example.my.")).is_none());
+        let (ent_cov, _) = snap.covering_nsec_with_sig(&n("ent.example.my.")).unwrap();
+        assert_eq!(ent_cov.owner(), &n("a.example.my."));
+
+        // Zone-end wrap-around: `zz.example.my.` is covered by `z.example.my. -> example.my.`.
+        let (wrap, _) = snap.covering_nsec_with_sig(&n("zz.example.my.")).unwrap();
+        assert_eq!(wrap.owner(), &n("z.example.my."));
+
+        // Out-of-zone returns None.
+        assert!(snap.covering_nsec_with_sig(&n("other.org.")).is_none());
+
+        // Exact node match is not strictly covered.
+        assert_eq!(
+            snap.nsec_with_sig(&n("a.example.my.")).unwrap().0.owner(),
+            &n("a.example.my.")
+        );
+
+        // Closest encloser finds ENT and falls back to origin.
+        assert_eq!(
+            snap.closest_encloser(&n("miss.ent.example.my.")),
+            n("ent.example.my.")
+        );
+        assert_eq!(
+            snap.closest_encloser(&n("miss.deep.example.my.")),
+            n("example.my.")
+        );
+
+        // Single-node zone wrap-around (`origin -> origin`).
+        let single_src = "\
+$TTL 300
+@ IN SOA ns1.single.my. hm.single.my. 1 3600 900 1209600 300
+@ IN NS ns1.single.my.
+@ IN NSEC single.my. NS SOA NSEC
+";
+        let single_doc = parse_zone(
+            single_src,
+            &n("single.my."),
+            RecordClass::IN,
+            ZoneLimits::DEFAULT,
+        )
+        .unwrap();
+        let single_snap = compile_snapshot(
+            &single_doc,
+            ZoneGeneration::new(0, Serial::new(1), 1_700_000_000),
+            ZoneLimits::DEFAULT,
+        )
+        .unwrap();
+        let (s_cov, _) = single_snap
+            .covering_nsec_with_sig(&n("anything.single.my."))
+            .unwrap();
+        assert_eq!(s_cov.owner(), &n("single.my."));
+    }
 }

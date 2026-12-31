@@ -207,21 +207,76 @@ impl AuthoritativeEngine {
                 } => {
                     authoritative = true;
                     answers.push(synthesized.to_records());
-                    if dnssec_ok && let Some(sig) = rrsig {
-                        answers.push(sig.to_records());
+                    if dnssec_ok {
+                        if let Some(sig) = rrsig {
+                            answers.push(sig.to_records());
+                        }
+                        let mut seen_nsec = Vec::new();
+                        push_nsec_proof(
+                            &mut authorities,
+                            &mut seen_nsec,
+                            snap.covering_nsec_with_sig(&current_qname),
+                        );
                     }
                     break;
                 }
-                LookupOutcome::NoData { soa, .. } | LookupOutcome::WildcardNoData { soa, .. } => {
+                LookupOutcome::NoData { owner, soa, .. } => {
                     authoritative = true;
                     rcode = ResponseCode::NOERROR;
-                    authorities.push(cap_negative_soa(&soa));
+                    push_negative_soa(&mut authorities, &snap, &soa, dnssec_ok);
+                    if dnssec_ok {
+                        let mut seen_nsec = Vec::new();
+                        let proof = snap
+                            .nsec_with_sig(&owner)
+                            .or_else(|| snap.covering_nsec_with_sig(&owner));
+                        push_nsec_proof(&mut authorities, &mut seen_nsec, proof);
+                    }
                     break;
                 }
-                LookupOutcome::NxDomain { soa, .. } => {
+                LookupOutcome::WildcardNoData {
+                    source_of_synthesis,
+                    soa,
+                } => {
+                    authoritative = true;
+                    rcode = ResponseCode::NOERROR;
+                    push_negative_soa(&mut authorities, &snap, &soa, dnssec_ok);
+                    if dnssec_ok {
+                        let mut seen_nsec = Vec::new();
+                        push_nsec_proof(
+                            &mut authorities,
+                            &mut seen_nsec,
+                            snap.nsec_with_sig(&source_of_synthesis),
+                        );
+                        push_nsec_proof(
+                            &mut authorities,
+                            &mut seen_nsec,
+                            snap.covering_nsec_with_sig(&current_qname),
+                        );
+                    }
+                    break;
+                }
+                LookupOutcome::NxDomain {
+                    soa,
+                    closest_encloser,
+                } => {
                     authoritative = true;
                     rcode = ResponseCode::NXDOMAIN;
-                    authorities.push(cap_negative_soa(&soa));
+                    push_negative_soa(&mut authorities, &snap, &soa, dnssec_ok);
+                    if dnssec_ok {
+                        let mut seen_nsec = Vec::new();
+                        push_nsec_proof(
+                            &mut authorities,
+                            &mut seen_nsec,
+                            snap.covering_nsec_with_sig(&current_qname),
+                        );
+                        if let Some(wildcard) = make_wildcard_name(&closest_encloser) {
+                            push_nsec_proof(
+                                &mut authorities,
+                                &mut seen_nsec,
+                                snap.covering_nsec_with_sig(&wildcard),
+                            );
+                        }
+                    }
                     break;
                 }
                 LookupOutcome::Delegation(referral) => {
@@ -231,6 +286,19 @@ impl AuthoritativeEngine {
                         authorities.push(referral.ns.to_records());
                         if let Some(ds) = referral.ds {
                             authorities.push(ds.to_records());
+                            if dnssec_ok
+                                && let Some(ds_sig) =
+                                    snap.rrsig_for_type(&referral.zone_cut, RecordType::DS)
+                            {
+                                authorities.push(ds_sig.to_records());
+                            }
+                        } else if dnssec_ok {
+                            let mut seen_nsec = Vec::new();
+                            push_nsec_proof(
+                                &mut authorities,
+                                &mut seen_nsec,
+                                snap.nsec_with_sig(&referral.zone_cut),
+                            );
                         }
                         if !self.config.minimal_responses {
                             for glue_rrset in referral.glue {
@@ -336,6 +404,57 @@ fn cap_negative_soa(soa: &Rrset) -> Vec<ResourceRecord> {
             rr
         })
         .collect()
+}
+
+fn push_negative_soa(
+    authorities: &mut Vec<Vec<ResourceRecord>>,
+    snap: &dnsr_zone::ZoneSnapshot,
+    soa: &Rrset,
+    dnssec_ok: bool,
+) {
+    let capped = cap_negative_soa(soa);
+    let capped_ttl = capped.first().map(|rr| rr.ttl);
+    authorities.push(capped);
+    if dnssec_ok && let Some(soa_sig) = snap.rrsig_for_type(snap.origin(), RecordType::SOA) {
+        let mut recs = soa_sig.to_records();
+        if let Some(ttl) = capped_ttl {
+            for rr in &mut recs {
+                rr.ttl = rr.ttl.min(ttl);
+            }
+        }
+        authorities.push(recs);
+    }
+}
+
+fn push_nsec_proof(
+    authorities: &mut Vec<Vec<ResourceRecord>>,
+    seen_owners: &mut Vec<Name>,
+    proof: Option<(Rrset, Option<Rrset>)>,
+) {
+    let Some((nsec, sig)) = proof else {
+        return;
+    };
+    if seen_owners.iter().any(|n| n == nsec.owner()) {
+        return;
+    }
+    seen_owners.push(nsec.owner().clone());
+    authorities.push(nsec.to_records());
+    if let Some(rrsig) = sig {
+        authorities.push(rrsig.to_records());
+    }
+}
+
+fn make_wildcard_name(closest_encloser: &Name) -> Option<Name> {
+    let enc_wire = closest_encloser.as_wire();
+    let total_len = enc_wire.len().checked_add(2)?;
+    if total_len > MAX_NAME_LEN {
+        return None;
+    }
+    let mut wire = Vec::with_capacity(total_len);
+    wire.push(1);
+    wire.push(b'*');
+    wire.extend_from_slice(enc_wire);
+    Name::from_wire_uncompressed(&wire).ok()
 }
 
 fn extract_cname_target(rrset: &Rrset) -> Option<Name> {
@@ -991,5 +1110,150 @@ sub.dest IN A 192.0.2.31
         let tcp_view = MessageView::parse(&tcp_raw, ResourceLimits::DEFAULT).unwrap();
         assert!(!tcp_view.header().flags.is_truncated());
         assert_eq!(tcp_view.answers().count(), 40);
+    }
+
+    #[test]
+    fn dnssec_negative_wildcard_and_delegation_proofs_with_do_flag() {
+        let origin = Name::from_presentation("signed.my.").unwrap();
+        let dummy_sig = "AAAA";
+        let ds_digest = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";
+        let src = format!(
+            "$TTL 300\n\
+             @ IN SOA ns1.signed.my. hm.signed.my. 1 3600 900 1209600 120\n\
+             @ IN RRSIG SOA 13 2 300 20270101000000 20260101000000 12345 signed.my. {dummy_sig}\n\
+             @ IN NS ns1.signed.my.\n\
+             @ IN NSEC a.signed.my. NS SOA NSEC RRSIG\n\
+             @ IN RRSIG NSEC 13 2 300 20270101000000 20260101000000 12345 signed.my. {dummy_sig}\n\
+             *.wild IN TXT \"wc\"\n\
+             *.wild IN RRSIG TXT 13 3 300 20270101000000 20260101000000 12345 signed.my. {dummy_sig}\n\
+             *.wild IN NSEC signed.my. TXT NSEC RRSIG\n\
+             *.wild IN RRSIG NSEC 13 3 300 20270101000000 20260101000000 12345 signed.my. {dummy_sig}\n\
+             a IN A 192.0.2.10\n\
+             a IN NSEC sub.ent.signed.my. A NSEC RRSIG\n\
+             a IN RRSIG NSEC 13 3 300 20270101000000 20260101000000 12345 signed.my. {dummy_sig}\n\
+             sub.ent IN A 192.0.2.20\n\
+             sub.ent IN NSEC secured.signed.my. A NSEC RRSIG\n\
+             sub.ent IN RRSIG NSEC 13 4 300 20270101000000 20260101000000 12345 signed.my. {dummy_sig}\n\
+             secured IN NS ns1.secured.signed.my.\n\
+             secured IN DS 12345 13 2 {ds_digest}\n\
+             secured IN RRSIG DS 13 3 300 20270101000000 20260101000000 12345 signed.my. {dummy_sig}\n\
+             ns1.secured IN A 198.51.100.1\n\
+             unsigned IN NS ns1.unsigned.signed.my.\n\
+             unsigned IN NSEC *.wild.signed.my. NS NSEC RRSIG\n\
+             unsigned IN RRSIG NSEC 13 3 300 20270101000000 20260101000000 12345 signed.my. {dummy_sig}\n\
+             ns1.unsigned IN A 198.51.100.2\n"
+        );
+        let doc = parse_zone(&src, &origin, RecordClass::IN, ZoneLimits::DEFAULT).unwrap();
+        let snap = compile_snapshot(
+            &doc,
+            ZoneGeneration::new(0, Serial::new(1), 1_700_000_000),
+            ZoneLimits::DEFAULT,
+        )
+        .unwrap();
+        let cat = ZoneCatalog::new();
+        cat.insert_or_publish(snap).unwrap();
+        let engine = AuthoritativeEngine::new(cat, AuthoritativeConfig::default());
+        let do_opt = Some(OptRecord::default().with_dnssec_ok(true));
+
+        let count_types = |view: &MessageView<'_>, rt: RecordType| -> usize {
+            view.authorities().filter(|r| r.rtype() == rt).count()
+        };
+
+        // 1. NoData (DO=1 -> SOA + RRSIG(SOA) + owner NSEC + RRSIG(NSEC); DO=0 -> SOA only).
+        let q_nd = build_query(
+            "a.signed.my.",
+            RecordType::AAAA,
+            OperationCode::QUERY,
+            do_opt.clone(),
+        );
+        let raw_nd = query_and_parse(&engine, &q_nd, false);
+        let v_nd = MessageView::parse(&raw_nd, ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(count_types(&v_nd, RecordType::SOA), 1);
+        assert_eq!(count_types(&v_nd, RecordType::NSEC), 1);
+        assert_eq!(count_types(&v_nd, RecordType::RRSIG), 2);
+
+        let q_nd0 = build_query("a.signed.my.", RecordType::AAAA, OperationCode::QUERY, None);
+        let raw_nd0 = query_and_parse(&engine, &q_nd0, false);
+        let v_nd0 = MessageView::parse(&raw_nd0, ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(count_types(&v_nd0, RecordType::SOA), 1);
+        assert_eq!(count_types(&v_nd0, RecordType::NSEC), 0);
+        assert_eq!(count_types(&v_nd0, RecordType::RRSIG), 0);
+
+        // 2. ENT NoData (DO=1 -> covering NSEC + RRSIG(NSEC)).
+        let q_ent = build_query(
+            "ent.signed.my.",
+            RecordType::A,
+            OperationCode::QUERY,
+            do_opt.clone(),
+        );
+        let raw_ent = query_and_parse(&engine, &q_ent, false);
+        let v_ent = MessageView::parse(&raw_ent, ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(count_types(&v_ent, RecordType::NSEC), 1);
+        assert_eq!(count_types(&v_ent, RecordType::RRSIG), 2);
+
+        // 3. NxDomain (DO=1 -> qname covering NSEC + wildcard covering NSEC).
+        let q_nx = build_query(
+            "b.signed.my.",
+            RecordType::A,
+            OperationCode::QUERY,
+            do_opt.clone(),
+        );
+        let raw_nx = query_and_parse(&engine, &q_nx, false);
+        let v_nx = MessageView::parse(&raw_nx, ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(v_nx.header().flags.rcode(), ResponseCode::NXDOMAIN);
+        assert_eq!(count_types(&v_nx, RecordType::SOA), 1);
+        assert_eq!(count_types(&v_nx, RecordType::NSEC), 2);
+        assert_eq!(count_types(&v_nx, RecordType::RRSIG), 3);
+
+        // 4. WildcardNoData (DO=1 -> wildcard NSEC + covering NSEC deduplicated to 1).
+        let q_wnd = build_query(
+            "hit.wild.signed.my.",
+            RecordType::A,
+            OperationCode::QUERY,
+            do_opt.clone(),
+        );
+        let raw_wnd = query_and_parse(&engine, &q_wnd, false);
+        let v_wnd = MessageView::parse(&raw_wnd, ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(count_types(&v_wnd, RecordType::SOA), 1);
+        assert_eq!(count_types(&v_wnd, RecordType::NSEC), 1);
+        assert_eq!(count_types(&v_wnd, RecordType::RRSIG), 2);
+
+        // 5. Wildcard positive (DO=1 -> answer + RRSIG + authority covering NSEC + RRSIG(NSEC)).
+        let q_wc = build_query(
+            "hit.wild.signed.my.",
+            RecordType::TXT,
+            OperationCode::QUERY,
+            do_opt.clone(),
+        );
+        let raw_wc = query_and_parse(&engine, &q_wc, false);
+        let v_wc = MessageView::parse(&raw_wc, ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(v_wc.answers().count(), 2); // TXT + RRSIG
+        assert_eq!(count_types(&v_wc, RecordType::NSEC), 1);
+        assert_eq!(count_types(&v_wc, RecordType::RRSIG), 1);
+
+        // 6. Signed delegation (DS + RRSIG(DS)) vs unsigned delegation (NSEC + RRSIG(NSEC)).
+        let q_sd = build_query(
+            "www.secured.signed.my.",
+            RecordType::A,
+            OperationCode::QUERY,
+            do_opt.clone(),
+        );
+        let raw_sd = query_and_parse(&engine, &q_sd, false);
+        let v_sd = MessageView::parse(&raw_sd, ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(count_types(&v_sd, RecordType::DS), 1);
+        assert_eq!(count_types(&v_sd, RecordType::RRSIG), 1);
+        assert_eq!(count_types(&v_sd, RecordType::NSEC), 0);
+
+        let q_ud = build_query(
+            "www.unsigned.signed.my.",
+            RecordType::A,
+            OperationCode::QUERY,
+            do_opt,
+        );
+        let raw_ud = query_and_parse(&engine, &q_ud, false);
+        let v_ud = MessageView::parse(&raw_ud, ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(count_types(&v_ud, RecordType::DS), 0);
+        assert_eq!(count_types(&v_ud, RecordType::NSEC), 1);
+        assert_eq!(count_types(&v_ud, RecordType::RRSIG), 1);
     }
 }
