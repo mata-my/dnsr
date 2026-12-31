@@ -18,3 +18,6 @@
 
 #[cfg(feature = "proto")]
 pub use dnsr_proto as proto;
+
+#[cfg(feature = "net")]
+pub use dnsr_net as net;

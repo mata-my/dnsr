@@ -1,0 +1,13 @@
+//! DNS transport contracts, RFC 7766 TCP framing, and deterministic in-memory transport (`L2`).
+
+pub mod config;
+pub mod error;
+pub mod framing;
+pub mod memory;
+pub mod transport;
+
+pub use config::{DEFAULT_TIMEOUT, DEFAULT_UDP_PAYLOAD_SIZE, TransportLimits, TransportProtocol};
+pub use error::TransportError;
+pub use framing::{TCP_LEN_PREFIX_BYTES, decode_tcp_frame, encode_tcp_frame, read_tcp_frame_len};
+pub use memory::InMemoryTransport;
+pub use transport::{DnsTransport, ExchangeRequest, ExchangeResponse};

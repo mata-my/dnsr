@@ -14,10 +14,12 @@ categories.workspace = true
 [features]
 default = ["proto", "std"]
 proto = ["dep:dnsr-proto"]
+net = ["dep:dnsr-net", "proto", "std"]
 std = ["dnsr-proto?/std"]
 
 [dependencies]
 dnsr-proto = { workspace = true, optional = true }
+dnsr-net = { workspace = true, optional = true }
 
 [lints]
 workspace = true
