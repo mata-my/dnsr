@@ -1,0 +1,658 @@
+//! Sync and async UDP/TCP/DoT/DoH server handlers backed by thread-local snapshot caching.
+
+use std::cell::RefCell;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::Instant;
+
+use dnsr_authoritative::{AxfrServePolicy, handle_tcp_axfr_query};
+use dnsr_net::{
+    AsyncDnsServerHandler, CookieEngine, DnsServerHandler, ServerHandlerFuture, SyncFastPath,
+    TcpQueryOutcome, apply_cookie_echo, apply_nsid_echo,
+};
+use dnsr_observe::{MetricsRegistry, QueryObservation, TransportKind};
+use dnsr_proto::{RecordType, ResponseCode};
+use dnsr_service::{AsyncQueryService, DecisionLog, QueryContext, SyncFastPathMeta};
+
+use crate::config::{ResolvedSecondaryZoneConfig, current_epoch_secs};
+use crate::publish::PublicationCoordinator;
+use crate::runtime::ServingSnapshot;
+use crate::secondary::{handle_inbound_notify, maybe_build_expired_secondary_servfail};
+use crate::update::{UpdateContext, handle_inbound_update};
+
+thread_local! {
+    static CACHED_SNAPSHOT: RefCell<Option<(u64, u64, Arc<ServingSnapshot>)>> =
+        const { RefCell::new(None) };
+}
+
+fn with_current_snapshot<R>(
+    runtime_id: u64,
+    snapshot_epoch: &AtomicU64,
+    snapshot: &RwLock<Arc<ServingSnapshot>>,
+    f: impl FnOnce(&ServingSnapshot) -> R,
+) -> R {
+    let epoch = snapshot_epoch.load(Ordering::Acquire);
+    CACHED_SNAPSHOT.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if let Some((cached_rt, cached_epoch, snap)) = slot.as_ref()
+            && *cached_rt == runtime_id
+            && *cached_epoch == epoch
+        {
+            return f(snap);
+        }
+        let fresh = Arc::clone(&snapshot.read().unwrap_or_else(|err| err.into_inner()));
+        let res = f(&fresh);
+        *slot = Some((runtime_id, epoch, fresh));
+        res
+    })
+}
+
+fn load_cached_snapshot(
+    runtime_id: u64,
+    snapshot_epoch: &AtomicU64,
+    snapshot: &RwLock<Arc<ServingSnapshot>>,
+) -> Arc<ServingSnapshot> {
+    let epoch = snapshot_epoch.load(Ordering::Acquire);
+    CACHED_SNAPSHOT.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if let Some((cached_rt, cached_epoch, snap)) = slot.as_ref()
+            && *cached_rt == runtime_id
+            && *cached_epoch == epoch
+        {
+            return Arc::clone(snap);
+        }
+        let fresh = Arc::clone(&snapshot.read().unwrap_or_else(|err| err.into_inner()));
+        let out = Arc::clone(&fresh);
+        *slot = Some((runtime_id, epoch, fresh));
+        out
+    })
+}
+
+pub(crate) struct RuntimeHandler {
+    pub(crate) runtime_id: u64,
+    pub(crate) publisher: Arc<PublicationCoordinator>,
+    pub(crate) decision_log: Arc<DecisionLog>,
+    pub(crate) metrics: Arc<MetricsRegistry>,
+    pub(crate) observability_enabled: bool,
+    pub(crate) axfr_policy: Option<Arc<AxfrServePolicy>>,
+    pub(crate) cookies: Option<Arc<CookieEngine>>,
+    pub(crate) secondary_zones: Arc<[ResolvedSecondaryZoneConfig]>,
+    pub(crate) notify_tx: Option<tokio::sync::mpsc::Sender<dnsr_proto::Name>>,
+}
+
+impl DnsServerHandler for RuntimeHandler {
+    fn handle_udp(&self, peer: SocketAddr, query: &[u8], resp_buf: &mut [u8]) -> Option<usize> {
+        if !self.secondary_zones.is_empty()
+            && let Some(len) = handle_inbound_notify(
+                &self.secondary_zones,
+                self.notify_tx.as_ref(),
+                peer.ip(),
+                query,
+                resp_buf,
+            )
+        {
+            return Some(len);
+        }
+        if let Some(len) = handle_inbound_update(
+            &UpdateContext {
+                publisher: &self.publisher,
+                decision_log: &self.decision_log,
+            },
+            peer.ip(),
+            query,
+            resp_buf,
+        ) {
+            return Some(len);
+        }
+        let started = self.observability_enabled.then(Instant::now);
+        let result = with_current_snapshot(
+            self.runtime_id,
+            self.publisher.snapshot_epoch(),
+            self.publisher.snapshot_lock(),
+            |snap| {
+                if let Some(len) =
+                    maybe_build_expired_secondary_servfail(snap, peer.ip(), query, resp_buf)
+                {
+                    return Ok(Some(dnsr_authoritative::QueryResponseMeta {
+                        len,
+                        rcode: ResponseCode::SERVFAIL,
+                        truncated: false,
+                        qtype: None,
+                    }));
+                }
+                let res = snap
+                    .router
+                    .handle_query_for_with_meta(peer.ip(), query, resp_buf, false);
+                match res {
+                    Ok(Some(mut meta)) => {
+                        if let Some(ref nsid) = snap.config.identity.nsid {
+                            let cap = resp_buf.len();
+                            meta.len =
+                                apply_nsid_echo(nsid.as_bytes(), query, resp_buf, meta.len, cap);
+                        }
+                        Ok(Some(meta))
+                    }
+                    other => other,
+                }
+            },
+        );
+        match result {
+            Ok(Some(meta)) => {
+                let len = match self.cookies.as_deref() {
+                    Some(engine) => {
+                        let cap = resp_buf.len();
+                        apply_cookie_echo(engine, peer.ip(), query, resp_buf, meta.len, cap)
+                    }
+                    None => meta.len,
+                };
+                if let Some(started) = started {
+                    let latency_us =
+                        u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                    self.metrics.record_query(&QueryObservation {
+                        transport: TransportKind::Udp,
+                        qtype: meta.qtype,
+                        rcode: meta.rcode,
+                        truncated: meta.truncated,
+                        latency_us,
+                        response_bytes: len,
+                    });
+                }
+                Some(len)
+            }
+            Ok(None) => None,
+            Err(_) => {
+                self.metrics.record_error();
+                None
+            }
+        }
+    }
+
+    fn handle_tcp(&self, peer: SocketAddr, query: &[u8], resp_buf: &mut [u8]) -> TcpQueryOutcome {
+        if !self.secondary_zones.is_empty()
+            && let Some(len) = handle_inbound_notify(
+                &self.secondary_zones,
+                self.notify_tx.as_ref(),
+                peer.ip(),
+                query,
+                resp_buf,
+            )
+        {
+            return TcpQueryOutcome::Single(len);
+        }
+        if let Some(len) = handle_inbound_update(
+            &UpdateContext {
+                publisher: &self.publisher,
+                decision_log: &self.decision_log,
+            },
+            peer.ip(),
+            query,
+            resp_buf,
+        ) {
+            return TcpQueryOutcome::Single(len);
+        }
+        let started = self.observability_enabled.then(Instant::now);
+        enum TcpDispatch {
+            Axfr(ResponseCode, dnsr_net::TcpFrameStream),
+            Query(Result<Option<dnsr_authoritative::QueryResponseMeta>, dnsr_proto::EncodeError>),
+        }
+        let dispatched = with_current_snapshot(
+            self.runtime_id,
+            self.publisher.snapshot_epoch(),
+            self.publisher.snapshot_lock(),
+            |snap| {
+                if let Some(len) =
+                    maybe_build_expired_secondary_servfail(snap, peer.ip(), query, resp_buf)
+                {
+                    return TcpDispatch::Query(Ok(Some(dnsr_authoritative::QueryResponseMeta {
+                        len,
+                        rcode: ResponseCode::SERVFAIL,
+                        truncated: false,
+                        qtype: None,
+                    })));
+                }
+                if let Some(axfr) = handle_tcp_axfr_query(
+                    &snap.router,
+                    self.axfr_policy.as_deref(),
+                    peer.ip(),
+                    query,
+                ) {
+                    TcpDispatch::Axfr(axfr.rcode(), axfr.into_frames())
+                } else {
+                    TcpDispatch::Query(snap.router.handle_query_for_with_meta(
+                        peer.ip(),
+                        query,
+                        resp_buf,
+                        true,
+                    ))
+                }
+            },
+        );
+        match dispatched {
+            TcpDispatch::Axfr(rcode, frames) => {
+                if let Some(started) = started {
+                    let latency_us =
+                        u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                    self.metrics.record_query(&QueryObservation {
+                        transport: TransportKind::Tcp,
+                        qtype: Some(RecordType::AXFR),
+                        rcode,
+                        truncated: false,
+                        latency_us,
+                        response_bytes: 0,
+                    });
+                }
+                TcpQueryOutcome::Stream(frames)
+            }
+            TcpDispatch::Query(Ok(Some(meta))) => {
+                if let Some(started) = started {
+                    let latency_us =
+                        u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                    self.metrics.record_query(&QueryObservation {
+                        transport: TransportKind::Tcp,
+                        qtype: meta.qtype,
+                        rcode: meta.rcode,
+                        truncated: meta.truncated,
+                        latency_us,
+                        response_bytes: meta.len,
+                    });
+                }
+                TcpQueryOutcome::Single(meta.len)
+            }
+            TcpDispatch::Query(Ok(None)) => TcpQueryOutcome::Drop,
+            TcpDispatch::Query(Err(_)) => {
+                self.metrics.record_error();
+                TcpQueryOutcome::Drop
+            }
+        }
+    }
+
+    fn on_drop(&self) {
+        self.metrics.record_dropped_query();
+    }
+
+    fn on_error(&self) {
+        self.metrics.record_error();
+    }
+}
+
+pub(crate) struct AsyncRuntimeHandler {
+    pub(crate) runtime_id: u64,
+    pub(crate) publisher: Arc<PublicationCoordinator>,
+    pub(crate) decision_log: Arc<DecisionLog>,
+    pub(crate) metrics: Arc<MetricsRegistry>,
+    pub(crate) observability_enabled: bool,
+    pub(crate) axfr_policy: Option<Arc<AxfrServePolicy>>,
+    pub(crate) cookies: Option<Arc<CookieEngine>>,
+    pub(crate) secondary_zones: Arc<[ResolvedSecondaryZoneConfig]>,
+    pub(crate) notify_tx: Option<tokio::sync::mpsc::Sender<dnsr_proto::Name>>,
+}
+
+impl AsyncRuntimeHandler {
+    fn current_snapshot(&self) -> Arc<ServingSnapshot> {
+        load_cached_snapshot(
+            self.runtime_id,
+            self.publisher.snapshot_epoch(),
+            self.publisher.snapshot_lock(),
+        )
+    }
+}
+
+impl AsyncDnsServerHandler for AsyncRuntimeHandler {
+    fn try_handle_udp_sync(
+        &self,
+        peer: SocketAddr,
+        query: &[u8],
+        resp_buf: &mut [u8],
+    ) -> SyncFastPath {
+        if !self.secondary_zones.is_empty()
+            && let Some(len) = handle_inbound_notify(
+                &self.secondary_zones,
+                self.notify_tx.as_ref(),
+                peer.ip(),
+                query,
+                resp_buf,
+            )
+        {
+            return SyncFastPath::Handled(Some(len));
+        }
+        if let Some(len) = handle_inbound_update(
+            &UpdateContext {
+                publisher: &self.publisher,
+                decision_log: &self.decision_log,
+            },
+            peer.ip(),
+            query,
+            resp_buf,
+        ) {
+            return SyncFastPath::Handled(Some(len));
+        }
+        let started = self.observability_enabled.then(Instant::now);
+        let outcome = with_current_snapshot(
+            self.runtime_id,
+            self.publisher.snapshot_epoch(),
+            self.publisher.snapshot_lock(),
+            |snap| {
+                if let Some(len) =
+                    maybe_build_expired_secondary_servfail(snap, peer.ip(), query, resp_buf)
+                {
+                    return SyncFastPathMeta::Handled(Some(dnsr_service::ServiceResponse {
+                        bytes_written: len,
+                        rcode: ResponseCode::SERVFAIL,
+                        truncated: false,
+                        qtype: None,
+                    }));
+                }
+                if let Some(ref pipeline) = snap.pipeline {
+                    let received_at_us = if self.observability_enabled {
+                        current_epoch_secs().saturating_mul(1_000_000)
+                    } else {
+                        0
+                    };
+                    let ctx = QueryContext::new(peer.ip(), TransportKind::Udp, received_at_us);
+                    match pipeline.try_handle_sync_with_meta(&ctx, query, resp_buf) {
+                        SyncFastPathMeta::Handled(Some(mut resp)) => {
+                            if let Some(ref nsid) = snap.config.identity.nsid {
+                                let cap = resp_buf.len();
+                                resp.bytes_written = apply_nsid_echo(
+                                    nsid.as_bytes(),
+                                    query,
+                                    resp_buf,
+                                    resp.bytes_written,
+                                    cap,
+                                );
+                            }
+                            SyncFastPathMeta::Handled(Some(resp))
+                        }
+                        other => other,
+                    }
+                } else {
+                    match snap
+                        .router
+                        .handle_query_for_with_meta(peer.ip(), query, resp_buf, false)
+                    {
+                        Ok(Some(meta)) => {
+                            let mut len = meta.len;
+                            if let Some(ref nsid) = snap.config.identity.nsid {
+                                let cap = resp_buf.len();
+                                len = apply_nsid_echo(nsid.as_bytes(), query, resp_buf, len, cap);
+                            }
+                            SyncFastPathMeta::Handled(Some(dnsr_service::ServiceResponse {
+                                bytes_written: len,
+                                rcode: meta.rcode,
+                                truncated: meta.truncated,
+                                qtype: meta.qtype,
+                            }))
+                        }
+                        Ok(None) => SyncFastPathMeta::Handled(None),
+                        Err(_) => {
+                            self.metrics.record_error();
+                            SyncFastPathMeta::Handled(None)
+                        }
+                    }
+                }
+            },
+        );
+        match outcome {
+            SyncFastPathMeta::Handled(Some(resp)) => {
+                let len = match self.cookies.as_deref() {
+                    Some(engine) => {
+                        let cap = resp_buf.len();
+                        apply_cookie_echo(
+                            engine,
+                            peer.ip(),
+                            query,
+                            resp_buf,
+                            resp.bytes_written,
+                            cap,
+                        )
+                    }
+                    None => resp.bytes_written,
+                };
+                if let Some(started) = started {
+                    let latency_us =
+                        u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                    self.metrics.record_query(&QueryObservation {
+                        transport: TransportKind::Udp,
+                        qtype: resp.qtype,
+                        rcode: resp.rcode,
+                        truncated: resp.truncated,
+                        latency_us,
+                        response_bytes: len,
+                    });
+                }
+                SyncFastPath::Handled(Some(len))
+            }
+            SyncFastPathMeta::Handled(None) => SyncFastPath::Handled(None),
+            SyncFastPathMeta::NeedsAsync => SyncFastPath::NeedsAsync,
+        }
+    }
+
+    fn handle_udp<'a>(
+        &'a self,
+        peer: SocketAddr,
+        query: &'a [u8],
+        resp_buf: &'a mut [u8],
+    ) -> ServerHandlerFuture<'a, Option<usize>> {
+        Box::pin(async move {
+            let snap = self.current_snapshot();
+            let started = self.observability_enabled.then(Instant::now);
+            if let Some(len) =
+                maybe_build_expired_secondary_servfail(&snap, peer.ip(), query, resp_buf)
+            {
+                if let Some(started) = started {
+                    let latency_us =
+                        u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                    self.metrics.record_query(&QueryObservation {
+                        transport: TransportKind::Udp,
+                        qtype: None,
+                        rcode: ResponseCode::SERVFAIL,
+                        truncated: false,
+                        latency_us,
+                        response_bytes: len,
+                    });
+                }
+                return Some(len);
+            }
+            if let Some(ref pipeline) = snap.pipeline {
+                let received_at_us = current_epoch_secs().saturating_mul(1_000_000);
+                let ctx = QueryContext::new(peer.ip(), TransportKind::Udp, received_at_us);
+                match pipeline.handle_async(&ctx, query, resp_buf, 0).await {
+                    Ok(Some(resp)) => {
+                        let mut len = resp.bytes_written;
+                        if let Some(ref nsid) = snap.config.identity.nsid {
+                            let cap = resp_buf.len();
+                            len = apply_nsid_echo(nsid.as_bytes(), query, resp_buf, len, cap);
+                        }
+                        if let Some(engine) = self.cookies.as_deref() {
+                            let cap = resp_buf.len();
+                            len = apply_cookie_echo(engine, peer.ip(), query, resp_buf, len, cap);
+                        }
+                        if let Some(started) = started {
+                            let latency_us =
+                                u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                            self.metrics.record_query(&QueryObservation {
+                                transport: TransportKind::Udp,
+                                qtype: resp.qtype,
+                                rcode: resp.rcode,
+                                truncated: resp.truncated,
+                                latency_us,
+                                response_bytes: len,
+                            });
+                        }
+                        Some(len)
+                    }
+                    Ok(None) => None,
+                    Err(_) => {
+                        self.metrics.record_error();
+                        None
+                    }
+                }
+            } else {
+                match snap
+                    .router
+                    .handle_query_for_with_meta(peer.ip(), query, resp_buf, false)
+                {
+                    Ok(Some(meta)) => {
+                        let mut len = meta.len;
+                        if let Some(ref nsid) = snap.config.identity.nsid {
+                            let cap = resp_buf.len();
+                            len = apply_nsid_echo(nsid.as_bytes(), query, resp_buf, len, cap);
+                        }
+                        if let Some(engine) = self.cookies.as_deref() {
+                            let cap = resp_buf.len();
+                            len = apply_cookie_echo(engine, peer.ip(), query, resp_buf, len, cap);
+                        }
+                        if let Some(started) = started {
+                            let latency_us =
+                                u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                            self.metrics.record_query(&QueryObservation {
+                                transport: TransportKind::Udp,
+                                qtype: meta.qtype,
+                                rcode: meta.rcode,
+                                truncated: meta.truncated,
+                                latency_us,
+                                response_bytes: len,
+                            });
+                        }
+                        Some(len)
+                    }
+                    Ok(None) => None,
+                    Err(_) => {
+                        self.metrics.record_error();
+                        None
+                    }
+                }
+            }
+        })
+    }
+
+    fn handle_tcp<'a>(
+        &'a self,
+        peer: SocketAddr,
+        query: &'a [u8],
+        resp_buf: &'a mut [u8],
+    ) -> ServerHandlerFuture<'a, TcpQueryOutcome> {
+        Box::pin(async move {
+            if !self.secondary_zones.is_empty()
+                && let Some(len) = handle_inbound_notify(
+                    &self.secondary_zones,
+                    self.notify_tx.as_ref(),
+                    peer.ip(),
+                    query,
+                    resp_buf,
+                )
+            {
+                return TcpQueryOutcome::Single(len);
+            }
+            if let Some(len) = handle_inbound_update(
+                &UpdateContext {
+                    publisher: &self.publisher,
+                    decision_log: &self.decision_log,
+                },
+                peer.ip(),
+                query,
+                resp_buf,
+            ) {
+                return TcpQueryOutcome::Single(len);
+            }
+            let snap = self.current_snapshot();
+            let started = self.observability_enabled.then(Instant::now);
+            if let Some(len) =
+                maybe_build_expired_secondary_servfail(&snap, peer.ip(), query, resp_buf)
+            {
+                if let Some(started) = started {
+                    let latency_us =
+                        u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                    self.metrics.record_query(&QueryObservation {
+                        transport: TransportKind::Tcp,
+                        qtype: None,
+                        rcode: ResponseCode::SERVFAIL,
+                        truncated: false,
+                        latency_us,
+                        response_bytes: len,
+                    });
+                }
+                return TcpQueryOutcome::Single(len);
+            }
+            if let Some(axfr) =
+                handle_tcp_axfr_query(&snap.router, self.axfr_policy.as_deref(), peer.ip(), query)
+            {
+                if let Some(started) = started {
+                    let latency_us =
+                        u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                    self.metrics.record_query(&QueryObservation {
+                        transport: TransportKind::Tcp,
+                        qtype: Some(RecordType::AXFR),
+                        rcode: axfr.rcode(),
+                        truncated: false,
+                        latency_us,
+                        response_bytes: 0,
+                    });
+                }
+                return TcpQueryOutcome::Stream(axfr.into_frames());
+            }
+
+            if let Some(ref pipeline) = snap.pipeline {
+                let received_at_us = current_epoch_secs().saturating_mul(1_000_000);
+                let ctx = QueryContext::new(peer.ip(), TransportKind::Tcp, received_at_us);
+                match pipeline.handle_async(&ctx, query, resp_buf, 0).await {
+                    Ok(Some(resp)) => {
+                        if let Some(started) = started {
+                            let latency_us =
+                                u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                            self.metrics.record_query(&QueryObservation {
+                                transport: TransportKind::Tcp,
+                                qtype: resp.qtype,
+                                rcode: resp.rcode,
+                                truncated: resp.truncated,
+                                latency_us,
+                                response_bytes: resp.bytes_written,
+                            });
+                        }
+                        TcpQueryOutcome::Single(resp.bytes_written)
+                    }
+                    Ok(None) => TcpQueryOutcome::Drop,
+                    Err(_) => {
+                        self.metrics.record_error();
+                        TcpQueryOutcome::Drop
+                    }
+                }
+            } else {
+                match snap
+                    .router
+                    .handle_query_for_with_meta(peer.ip(), query, resp_buf, true)
+                {
+                    Ok(Some(meta)) => {
+                        if let Some(started) = started {
+                            let latency_us =
+                                u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                            self.metrics.record_query(&QueryObservation {
+                                transport: TransportKind::Tcp,
+                                qtype: meta.qtype,
+                                rcode: meta.rcode,
+                                truncated: meta.truncated,
+                                latency_us,
+                                response_bytes: meta.len,
+                            });
+                        }
+                        TcpQueryOutcome::Single(meta.len)
+                    }
+                    Ok(None) => TcpQueryOutcome::Drop,
+                    Err(_) => {
+                        self.metrics.record_error();
+                        TcpQueryOutcome::Drop
+                    }
+                }
+            }
+        })
+    }
+
+    fn on_drop(&self) {
+        self.metrics.record_dropped_query();
+    }
+
+    fn on_error(&self) {
+        self.metrics.record_error();
+    }
+}

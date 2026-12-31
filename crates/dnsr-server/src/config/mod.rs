@@ -1,0 +1,38 @@
+//! Versioned TOML server configuration, semantic diffing, and dry-run zone validation.
+
+mod compile;
+mod diff;
+mod load;
+mod schema;
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests;
+
+#[cfg(test)]
+pub(crate) use compile::compile_profiles;
+pub use compile::{
+    CompilationSource, CompiledCandidate, CompiledZoneState, ValidatedDeployment, ZoneGenMap,
+    ZoneStateMap, compile_candidate, compile_candidate_from_source, compile_candidate_with_inlined,
+    compile_deployment, dry_run_validate, dry_run_validate_with_history,
+    dry_run_validate_with_state, normalize_bundle_key,
+};
+pub(crate) use compile::{
+    ResolverCacheMap, build_resolvers_with_cache, current_epoch_secs, read_bounded_utf8,
+};
+pub use diff::{ConfigDiff, ReloadClass, diff_configs};
+pub(crate) use load::parse_config_str_with_token_override;
+pub use load::{
+    load_config, load_config_with_lkg_fallback, load_config_with_token_override, parse_config_str,
+    write_lkg_atomic,
+};
+pub use schema::{
+    AccessControlConfig, CONFIG_SCHEMA_VERSION, ConditionalForwardConfig, ForwardingConfig,
+    IdentityConfig, ListenersConfig, MAX_CONFIG_FILE_BYTES, MAX_UDP_WORKERS, ObservabilityConfig,
+    ProfileConfig, ReloadSerialPolicy, ResolvedAccessControl, ResolvedConfig,
+    ResolvedProfileConfig, ResolvedSecondaryZoneConfig, ResolvedSecurityConfig,
+    ResolvedUpdateAclConfig, ResolvedViewConfig, ResolvedZoneEntry, RollbackSerialPolicy,
+    SecondaryZoneConfig, SecurityConfig, SerialPolicy, ServerFileConfig, TomlClientRedaction,
+    TomlCookieConfig, TomlDecisionLogMode, TomlDohConfig, TomlEcsConfig, TomlRebindingConfig,
+    TomlRrlConfig, TomlUnmatchedClientPolicy, UpdateAclConfig, UpstreamGroupConfig, ViewConfig,
+    ZoneEntry, ZoneOwnership,
+};

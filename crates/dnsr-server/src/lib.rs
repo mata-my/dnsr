@@ -7,6 +7,7 @@
 pub mod config;
 pub mod doh;
 pub mod error;
+mod handlers;
 mod http;
 mod publish;
 pub mod recovery;
