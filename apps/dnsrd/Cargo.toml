@@ -20,6 +20,7 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal"] }
 [dev-dependencies]
 dnsr-net = { workspace = true, features = ["tokio"] }
 dnsr-proto = { workspace = true, features = ["std"] }
+dnsr-resolver = { workspace = true }
 tokio = { workspace = true, features = ["time"] }
 
 [lints]

@@ -521,3 +521,181 @@ async fn dnsrd_cli_lkg_path_overrides_config_lkg_state_path() {
         Some(0)
     );
 }
+
+#[tokio::test]
+async fn two_process_dnsrd_automatic_client_failover_and_lkg_restart() {
+    use dnsr_resolver::{EmbeddedResolver, ResolveStatus, ResolverConfig};
+
+    let dir = TempDirGuard::create();
+    dir.write_atomic(
+        "campus.edu.my.zone",
+        "$ORIGIN campus.edu.my.\n\
+         $TTL 300\n\
+         @ IN SOA ns1.campus.edu.my. hm.campus.edu.my. 1 3600 900 1209600 300\n\
+         @ IN NS ns1.campus.edu.my.\n\
+         ns1 IN A 10.1.0.1\n\
+         www IN A 10.1.0.10\n",
+    );
+    dir.write_atomic("block.rpz", "blocked.example CNAME .\n");
+
+    let cfg_body = "\
+schema_version = 1
+[listeners]
+udp = [\"127.0.0.1:0\"]
+[[profiles]]
+name = \"campus\"
+rpz_file = \"block.rpz\"
+[[views]]
+name = \"default\"
+default = true
+[[views.zones]]
+origin = \"campus.edu.my.\"
+file = \"campus.edu.my.zone\"
+";
+    let cfg_a = dir.write_atomic("node-a.toml", cfg_body);
+    let cfg_b = dir.write_atomic("node-b.toml", cfg_body);
+    let lkg_a = dir.path.join("node-a-lkg.toml");
+    let lkg_b = dir.path.join("node-b-lkg.toml");
+
+    // 1. Spawn two independent dnsrd processes.
+    let mut child_a = Command::new(env!("CARGO_BIN_EXE_dnsrd"))
+        .args([
+            "--config",
+            cfg_a.to_str().unwrap(),
+            "--lkg-path",
+            lkg_a.to_str().unwrap(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout_a = child_a.stdout.take().unwrap();
+    let _stderr_a = spawn_stderr_reader(child_a.stderr.take().unwrap());
+    let mut guard_a = ChildGuard::new(child_a);
+    let mut banner_a = String::new();
+    BufReader::new(stdout_a).read_line(&mut banner_a).unwrap();
+    let udp_a = parse_first_addr(&banner_a, "udp=[");
+
+    let mut child_b = Command::new(env!("CARGO_BIN_EXE_dnsrd"))
+        .args([
+            "--config",
+            cfg_b.to_str().unwrap(),
+            "--lkg-path",
+            lkg_b.to_str().unwrap(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout_b = child_b.stdout.take().unwrap();
+    let _stderr_b = spawn_stderr_reader(child_b.stderr.take().unwrap());
+    let mut guard_b = ChildGuard::new(child_b);
+    let mut banner_b = String::new();
+    BufReader::new(stdout_b).read_line(&mut banner_b).unwrap();
+    let udp_b = parse_first_addr(&banner_b, "udp=[");
+
+    // 2. Multi-upstream client targets [node-a, node-b].
+    let mut rcfg = ResolverConfig::new(vec![udp_a, udp_b]);
+    rcfg.timeout = Duration::from_millis(300);
+    rcfg.max_udp_retries = 0;
+    rcfg.coalesce_in_flight = false;
+    let client = EmbeddedResolver::new(rcfg).unwrap();
+
+    let campus_name = Name::from_presentation("www.campus.edu.my.").unwrap();
+    let blocked_name = Name::from_presentation("blocked.example.").unwrap();
+
+    // 3. Initial query served by node-a.
+    let r1 = client
+        .resolve("initial", &campus_name, RecordType::A)
+        .await
+        .unwrap();
+    assert_eq!(r1.status, ResolveStatus::Answer);
+    assert_eq!(r1.trace.upstreams_tried, vec![udp_a]);
+    assert!(matches!(
+        r1.records[0].rdata,
+        dnsr_proto::RData::A(ip) if ip == Ipv4Addr::new(10, 1, 0, 10)
+    ));
+
+    // 4. Stop node-a via SIGTERM and wait for clean exit.
+    send_signal(guard_a.id(), "-TERM");
+    let mut raw_a = guard_a.take();
+    assert_eq!(
+        tokio::task::spawn_blocking(move || raw_a.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .code(),
+        Some(0)
+    );
+
+    // 5. Same client automatically fails over to node-b for both allowed and blocked queries.
+    let r2 = client
+        .resolve("failover", &campus_name, RecordType::A)
+        .await
+        .unwrap();
+    assert_eq!(r2.status, ResolveStatus::Answer);
+    assert_eq!(r2.trace.upstreams_tried, vec![udp_a, udp_b]);
+    assert!(matches!(
+        r2.records[0].rdata,
+        dnsr_proto::RData::A(ip) if ip == Ipv4Addr::new(10, 1, 0, 10)
+    ));
+
+    let r_blk = client
+        .resolve("failover", &blocked_name, RecordType::A)
+        .await
+        .unwrap();
+    assert_eq!(r_blk.status, ResolveStatus::NxDomain);
+    assert_eq!(r_blk.trace.upstreams_tried, vec![udp_a, udp_b]);
+
+    // 6. Corrupt node-a primary TOML and restart -> recovers automatically from node-a-lkg.toml.
+    dir.write_atomic("node-a.toml", "schema_version = 999\nbroken = [");
+    let mut child_a2 = Command::new(env!("CARGO_BIN_EXE_dnsrd"))
+        .args([
+            "--config",
+            cfg_a.to_str().unwrap(),
+            "--lkg-path",
+            lkg_a.to_str().unwrap(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout_a2 = child_a2.stdout.take().unwrap();
+    let stderr_a2_rx = spawn_stderr_reader(child_a2.stderr.take().unwrap());
+    let mut guard_a2 = ChildGuard::new(child_a2);
+
+    wait_for_stderr_substring(
+        &stderr_a2_rx,
+        "recovered from last-known-good bundle",
+        Duration::from_secs(5),
+    );
+    let mut banner_a2 = String::new();
+    BufReader::new(stdout_a2).read_line(&mut banner_a2).unwrap();
+    let udp_a2 = parse_first_addr(&banner_a2, "udp=[");
+    assert_eq!(
+        query_a(udp_a2, QueryMode::UdpOnly, &campus_name).await,
+        Ipv4Addr::new(10, 1, 0, 10)
+    );
+
+    // 7. Stop both processes cleanly.
+    send_signal(guard_a2.id(), "-TERM");
+    send_signal(guard_b.id(), "-TERM");
+    let mut raw_a2 = guard_a2.take();
+    let mut raw_b = guard_b.take();
+    assert_eq!(
+        tokio::task::spawn_blocking(move || raw_a2.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        tokio::task::spawn_blocking(move || raw_b.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .code(),
+        Some(0)
+    );
+}

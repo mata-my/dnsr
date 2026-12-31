@@ -1,0 +1,574 @@
+//! End-to-end full-server loopback and multicore scaling benchmark runner for `dnsr`.
+
+use std::fmt::Write as _;
+use std::hint::black_box;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use dnsr_cache::{CacheConfig, CacheKey, CacheLookup, CacheValidationMeta, DnsCache, ManualClock};
+use dnsr_net::{Client, ClientConfig, QueryMode};
+use dnsr_policy::{DomainMatch, PolicyAction, PolicyQuery, PolicyRule, PolicySnapshot};
+use dnsr_proto::{
+    ExtendedDnsErrorCode, HeaderFlags, MessageBuilder, MessageView, Name, RData, RecordClass,
+    RecordType, ResourceLimits, ResourceRecord, ResponseCode, Ttl, WireWriter,
+};
+use dnsr_server::{DnsRuntime, parse_config_str};
+use serde::Serialize;
+use tokio::net::UdpSocket;
+
+static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn create() -> Result<Self, String> {
+        let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("dnsr-srv-bench-{}-{id}", std::process::id()));
+        std::fs::create_dir_all(&path).map_err(|err| format!("create temp dir: {err}"))?;
+        Ok(Self { path })
+    }
+
+    fn write(&self, name: &str, contents: &str) -> Result<PathBuf, String> {
+        let full = self.path.join(name);
+        std::fs::write(&full, contents).map_err(|err| format!("write `{name}`: {err}"))?;
+        Ok(full)
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct ServerBenchReport {
+    smoke: bool,
+    reproduction_command: &'static str,
+    authoritative_udp_loopback: LatencyReport,
+    authoritative_tcp_loopback: LatencyReport,
+    protective_forwarding_loopback: ProtectiveForwardReport,
+    cache_multicore_scaling: Vec<CacheThreadReport>,
+    policy_large_scale: PolicyScaleReport,
+}
+
+#[derive(Debug, Serialize)]
+struct LatencyReport {
+    queries: usize,
+    median_us: f64,
+    p95_us: f64,
+    p99_us: f64,
+    qps: f64,
+}
+
+#[derive(Debug, Serialize)]
+struct ProtectiveForwardReport {
+    rpz_rules: usize,
+    blocked_rpz_hit: LatencyReport,
+    warm_cached_forward_hit: LatencyReport,
+}
+
+#[derive(Debug, Serialize)]
+struct CacheThreadReport {
+    threads: usize,
+    ops_total: usize,
+    ops_per_sec: f64,
+    scaling_vs_1t: f64,
+}
+
+#[derive(Debug, Serialize)]
+struct PolicyScaleReport {
+    rule_count: usize,
+    compile_ms: f64,
+    median_ns_per_query: f64,
+    qps: f64,
+}
+
+fn percentile(sorted: &[f64], num: usize, den: usize) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = sorted
+        .len()
+        .saturating_mul(num)
+        .checked_div(den)
+        .unwrap_or(0)
+        .min(sorted.len().saturating_sub(1));
+    sorted.get(idx).copied().unwrap_or(0.0)
+}
+
+fn summarize_latencies(mut samples_us: Vec<f64>, total_elapsed: Duration) -> LatencyReport {
+    samples_us.sort_by(f64::total_cmp);
+    let queries = samples_us.len();
+    let elapsed_secs = total_elapsed.as_secs_f64();
+    let qps = if elapsed_secs > 0.0 {
+        (queries as f64) / elapsed_secs
+    } else {
+        0.0
+    };
+    LatencyReport {
+        queries,
+        median_us: percentile(&samples_us, 50, 100),
+        p95_us: percentile(&samples_us, 95, 100),
+        p99_us: percentile(&samples_us, 99, 100),
+        qps,
+    }
+}
+
+fn synth_zone(record_count: usize) -> String {
+    let mut out = String::with_capacity(record_count.saturating_mul(32).saturating_add(256));
+    out.push_str(
+        "$ORIGIN bench.local.\n\
+         $TTL 300\n\
+         @ IN SOA ns1.bench.local. hm.bench.local. 1 3600 900 1209600 300\n\
+         @ IN NS ns1.bench.local.\n\
+         ns1 IN A 192.0.2.1\n",
+    );
+    for i in 0..record_count {
+        let _ = writeln!(
+            out,
+            "h{i} IN A 10.{}.{}.{}",
+            (i / 65_536) % 250,
+            (i / 256) % 256,
+            i % 256
+        );
+    }
+    out
+}
+
+fn synth_rpz(rule_count: usize) -> String {
+    let mut out = String::with_capacity(rule_count.saturating_mul(32));
+    for i in 0..rule_count {
+        let _ = writeln!(out, "blk-{i}.example CNAME .");
+    }
+    out
+}
+
+async fn spawn_mock_upstream() -> Result<SocketAddr, String> {
+    let sock = UdpSocket::bind("127.0.0.1:0")
+        .await
+        .map_err(|err| format!("bind mock upstream: {err}"))?;
+    let addr = sock
+        .local_addr()
+        .map_err(|err| format!("upstream local_addr: {err}"))?;
+    tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        let mut out = [0u8; 2048];
+        loop {
+            let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+                break;
+            };
+            let Some(packet) = buf.get(..n) else {
+                continue;
+            };
+            let Ok(view) = MessageView::parse(packet, ResourceLimits::DEFAULT) else {
+                continue;
+            };
+            let Some(q) = view.questions().next() else {
+                continue;
+            };
+            let qowned = q.to_owned_question();
+            let Ok(mut b) = MessageBuilder::new(
+                WireWriter::new(&mut out, ResourceLimits::DEFAULT),
+                view.header().id,
+                HeaderFlags::response_from(view.header().flags, ResponseCode::NOERROR),
+                true,
+            ) else {
+                continue;
+            };
+            if b.push_question(&qowned).is_err() {
+                continue;
+            }
+            let rr = ResourceRecord::new(
+                qowned.qname,
+                RecordClass::IN,
+                Ttl::from_wire(300),
+                RData::A(Ipv4Addr::new(198, 51, 100, 77)),
+            );
+            let _ = b.try_push_answer(&rr);
+            let Ok(len) = b.finish() else {
+                continue;
+            };
+            if let Some(reply) = out.get(..len) {
+                let _ = sock.send_to(reply, peer).await;
+            }
+        }
+    });
+    Ok(addr)
+}
+
+async fn bench_loopback_queries(
+    addr: SocketAddr,
+    mode: QueryMode,
+    qname: &Name,
+    warmup: usize,
+    iters: usize,
+) -> Result<LatencyReport, String> {
+    let mut ccfg = ClientConfig::new(addr);
+    ccfg.mode = mode;
+    ccfg.timeout = Duration::from_secs(2);
+    ccfg.max_udp_retries = 0;
+    let client = Client::new(ccfg);
+
+    for _ in 0..warmup {
+        let _ = client
+            .query(qname, RecordType::A, RecordClass::IN)
+            .await
+            .map_err(|err| format!("warmup query failed: {err}"))?;
+    }
+
+    let mut samples_us = Vec::with_capacity(iters);
+    let total_start = Instant::now();
+    for _ in 0..iters {
+        let start = Instant::now();
+        let _ = black_box(
+            client
+                .query(qname, RecordType::A, RecordClass::IN)
+                .await
+                .map_err(|err| format!("measured query failed: {err}"))?,
+        );
+        samples_us.push(start.elapsed().as_nanos() as f64 / 1_000.0);
+    }
+    Ok(summarize_latencies(samples_us, total_start.elapsed()))
+}
+
+fn bench_cache_multicore(smoke: bool) -> Result<Vec<CacheThreadReport>, String> {
+    let clock = Arc::new(ManualClock::new(0));
+    let cache = Arc::new(DnsCache::new(CacheConfig::default(), clock));
+    let key_count = 256usize;
+    let mut keys = Vec::with_capacity(key_count);
+    for i in 0..key_count {
+        let qname = Name::from_presentation(&format!("item-{i}.cache.example."))
+            .map_err(|err| format!("cache key name: {err}"))?;
+        let key = CacheKey::new("default", qname.clone(), RecordType::A, RecordClass::IN);
+        let ans = vec![ResourceRecord::new(
+            qname,
+            RecordClass::IN,
+            Ttl::from_wire(300),
+            RData::A(Ipv4Addr::new(192, 0, 2, (i % 250) as u8)),
+        )];
+        let auth = vec![ResourceRecord::new(
+            Name::from_presentation("cache.example.").map_err(|err| format!("auth name: {err}"))?,
+            RecordClass::IN,
+            Ttl::from_wire(120),
+            RData::NS(
+                Name::from_presentation("ns1.cache.example.")
+                    .map_err(|err| format!("ns name: {err}"))?,
+            ),
+        )];
+        let _ = cache.insert_positive_with_sections(
+            key.clone(),
+            ans,
+            auth,
+            Vec::new(),
+            None,
+            CacheValidationMeta::default(),
+        );
+        keys.push(key);
+    }
+    let keys = Arc::new(keys);
+    let ops_per_thread = if smoke { 2_000usize } else { 50_000usize };
+    let thread_counts: &[usize] = if smoke { &[1, 4] } else { &[1, 4, 8] };
+
+    let mut base_ops_per_sec = 0.0f64;
+    let mut reports = Vec::with_capacity(thread_counts.len());
+    for &threads in thread_counts {
+        let start = Instant::now();
+        let mut handles = Vec::with_capacity(threads);
+        for tid in 0..threads {
+            let c = Arc::clone(&cache);
+            let ks = Arc::clone(&keys);
+            handles.push(std::thread::spawn(move || {
+                let mut hits = 0usize;
+                for i in 0..ops_per_thread {
+                    let idx = (i.wrapping_add(tid.wrapping_mul(17))) % ks.len();
+                    if let Some(k) = ks.get(idx)
+                        && matches!(black_box(c.lookup(k, false)), CacheLookup::Positive(_))
+                    {
+                        hits = hits.saturating_add(1);
+                    }
+                }
+                hits
+            }));
+        }
+        let mut ops_total = 0usize;
+        for handle in handles {
+            let hits = handle
+                .join()
+                .map_err(|_| String::from("cache benchmark worker thread panicked"))?;
+            ops_total = ops_total.saturating_add(hits);
+        }
+        let secs = start.elapsed().as_secs_f64();
+        let ops_per_sec = if secs > 0.0 {
+            (ops_total as f64) / secs
+        } else {
+            0.0
+        };
+        if threads == 1 {
+            base_ops_per_sec = ops_per_sec;
+        }
+        let scaling_vs_1t = if base_ops_per_sec > 0.0 {
+            ops_per_sec / base_ops_per_sec
+        } else {
+            0.0
+        };
+        reports.push(CacheThreadReport {
+            threads,
+            ops_total,
+            ops_per_sec,
+            scaling_vs_1t,
+        });
+    }
+    Ok(reports)
+}
+
+fn bench_policy_large_scale(rule_count: usize, smoke: bool) -> Result<PolicyScaleReport, String> {
+    let mut rules = Vec::with_capacity(rule_count);
+    for i in 0..rule_count {
+        let is_suffix = i % 4 == 0;
+        let label = format!(
+            "{}p{i}.scale.example.",
+            if is_suffix { "" } else { "host." }
+        );
+        let name = Name::from_presentation(&label)
+            .map_err(|err| format!("policy synthetic name: {err}"))?;
+        let domain = if is_suffix {
+            DomainMatch::Suffix(name)
+        } else {
+            DomainMatch::Exact(name)
+        };
+        rules.push(PolicyRule {
+            id: format!("r-{i}"),
+            priority: 10,
+            is_exception: false,
+            domain: Some(domain),
+            client_cidr: None,
+            qtype: None,
+            action: PolicyAction::NxDomain,
+            ede: Some(ExtendedDnsErrorCode::FILTERED),
+            tags: Vec::new(),
+        });
+    }
+    let compile_start = Instant::now();
+    let snap = PolicySnapshot::compile(1, rules);
+    let compile_ms = compile_start.elapsed().as_secs_f64() * 1_000.0;
+
+    let ip: IpAddr = "192.0.2.10"
+        .parse()
+        .map_err(|_| String::from("invalid client IP"))?;
+    let query = PolicyQuery {
+        client_ip: ip,
+        qname: Name::from_presentation("sub.p0.scale.example.")
+            .map_err(|err| format!("policy query name: {err}"))?,
+        qtype: RecordType::A,
+    };
+    let iterations = if smoke { 1_000usize } else { 50_000usize };
+    let samples = if smoke { 3usize } else { 5usize };
+    let mut timings = Vec::with_capacity(samples);
+    for _ in 0..samples {
+        let start = Instant::now();
+        for _ in 0..iterations {
+            let _ = black_box(snap.evaluate(black_box(&query)));
+        }
+        timings.push(start.elapsed().as_nanos() as f64 / (iterations as f64));
+    }
+    timings.sort_by(f64::total_cmp);
+    let median_ns_per_query = timings.get(samples / 2).copied().unwrap_or(0.0);
+    let qps = if median_ns_per_query > 0.0 {
+        1_000_000_000.0 / median_ns_per_query
+    } else {
+        0.0
+    };
+    Ok(PolicyScaleReport {
+        rule_count: snap.rule_count(),
+        compile_ms,
+        median_ns_per_query,
+        qps,
+    })
+}
+
+async fn run_bench(smoke: bool, policy_rules: usize) -> Result<ServerBenchReport, String> {
+    let dir = TempDirGuard::create()?;
+    let zone_records = if smoke { 64usize } else { 1_000usize };
+    let rpz_rules = if smoke { 256usize } else { 10_000usize };
+    let warmup = if smoke { 10usize } else { 100usize };
+    let iters = if smoke { 50usize } else { 1_000usize };
+
+    let _ = dir.write("bench.zone", &synth_zone(zone_records))?;
+    let _ = dir.write("bench.rpz", &synth_rpz(rpz_rules))?;
+
+    let auth_cfg_text = "\
+schema_version = 1
+[listeners]
+udp = [\"127.0.0.1:0\"]
+tcp = [\"127.0.0.1:0\"]
+[[views]]
+name = \"default\"
+default = true
+[[views.zones]]
+origin = \"bench.local.\"
+file = \"bench.zone\"
+";
+    let auth_cfg =
+        parse_config_str(auth_cfg_text, &dir.path).map_err(|err| format!("auth cfg: {err}"))?;
+    let auth_rt = DnsRuntime::start(auth_cfg)
+        .await
+        .map_err(|err| format!("start auth runtime: {err}"))?;
+    let auth_udp = auth_rt
+        .local_udp_addrs()
+        .first()
+        .copied()
+        .ok_or_else(|| String::from("missing auth UDP address"))?;
+    let auth_tcp = auth_rt
+        .local_tcp_addrs()
+        .first()
+        .copied()
+        .ok_or_else(|| String::from("missing auth TCP address"))?;
+    let auth_qname =
+        Name::from_presentation("h10.bench.local.").map_err(|err| format!("auth qname: {err}"))?;
+
+    let authoritative_udp_loopback =
+        bench_loopback_queries(auth_udp, QueryMode::UdpOnly, &auth_qname, warmup, iters).await?;
+    let authoritative_tcp_loopback =
+        bench_loopback_queries(auth_tcp, QueryMode::TcpOnly, &auth_qname, warmup, iters).await?;
+    auth_rt.shutdown().await;
+
+    let upstream_addr = spawn_mock_upstream().await?;
+    let fwd_cfg_text = format!(
+        "schema_version = 1\n\
+         [listeners]\n\
+         udp = [\"127.0.0.1:0\"]\n\
+         [forwarding]\n\
+         upstreams = [\"{upstream_addr}\"]\n\
+         timeout_ms = 500\n\
+         [[profiles]]\n\
+         name = \"bench\"\n\
+         rpz_file = \"bench.rpz\"\n"
+    );
+    let fwd_cfg =
+        parse_config_str(&fwd_cfg_text, &dir.path).map_err(|err| format!("fwd cfg: {err}"))?;
+    let fwd_rt = DnsRuntime::start(fwd_cfg)
+        .await
+        .map_err(|err| format!("start fwd runtime: {err}"))?;
+    let fwd_udp = fwd_rt
+        .local_udp_addrs()
+        .first()
+        .copied()
+        .ok_or_else(|| String::from("missing fwd UDP address"))?;
+    let blk_qname =
+        Name::from_presentation("blk-0.example.").map_err(|err| format!("blk qname: {err}"))?;
+    let ext_qname = Name::from_presentation("warm.external.example.")
+        .map_err(|err| format!("ext qname: {err}"))?;
+
+    let blocked_rpz_hit =
+        bench_loopback_queries(fwd_udp, QueryMode::UdpOnly, &blk_qname, warmup, iters).await?;
+    let warm_cached_forward_hit =
+        bench_loopback_queries(fwd_udp, QueryMode::UdpOnly, &ext_qname, warmup, iters).await?;
+    fwd_rt.shutdown().await;
+
+    let cache_multicore_scaling = bench_cache_multicore(smoke)?;
+    let policy_large_scale = bench_policy_large_scale(policy_rules, smoke)?;
+
+    Ok(ServerBenchReport {
+        smoke,
+        reproduction_command: "cargo run --release -p dnsr-bench --bin server_bench",
+        authoritative_udp_loopback,
+        authoritative_tcp_loopback,
+        protective_forwarding_loopback: ProtectiveForwardReport {
+            rpz_rules,
+            blocked_rpz_hit,
+            warm_cached_forward_hit,
+        },
+        cache_multicore_scaling,
+        policy_large_scale,
+    })
+}
+
+fn parse_cli() -> Result<(bool, usize), String> {
+    let mut smoke = false;
+    let mut policy_rules: Option<usize> = None;
+    let mut iter = std::env::args().skip(1);
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--smoke" => smoke = true,
+            "--policy-rules" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| String::from("missing value for `--policy-rules`"))?;
+                let parsed: usize = raw
+                    .parse()
+                    .map_err(|_| format!("invalid `--policy-rules` value `{raw}`"))?;
+                if parsed == 0 {
+                    return Err(String::from("`--policy-rules` must be greater than zero"));
+                }
+                policy_rules = Some(parsed);
+            }
+            other => return Err(format!("unknown argument `{other}`")),
+        }
+    }
+    let default_rules = if smoke { 1_000 } else { 100_000 };
+    Ok((smoke, policy_rules.unwrap_or(default_rules)))
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let (smoke, policy_rules) = match parse_cli() {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match run_bench(smoke, policy_rules).await {
+        Ok(report) => match serde_json::to_string_pretty(&report) {
+            Ok(json) => {
+                println!("{json}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("error: failed to serialize report: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn smoke_bench_runs_cleanly() {
+        let report = run_bench(true, 256).await.unwrap();
+        assert!(report.smoke);
+        assert!(report.authoritative_udp_loopback.queries > 0);
+        assert!(report.authoritative_tcp_loopback.queries > 0);
+        assert!(
+            report
+                .protective_forwarding_loopback
+                .blocked_rpz_hit
+                .queries
+                > 0
+        );
+        assert!(
+            report
+                .protective_forwarding_loopback
+                .warm_cached_forward_hit
+                .queries
+                > 0
+        );
+        assert_eq!(report.cache_multicore_scaling.len(), 2);
+        assert_eq!(report.policy_large_scale.rule_count, 256);
+    }
+}
