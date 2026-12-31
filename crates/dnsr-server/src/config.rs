@@ -185,30 +185,81 @@ impl ResolvedConfig {
     }
 }
 
+/// Reloadability classification for a [`ConfigDiff`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReloadClass {
+    /// Both configurations are semantically identical.
+    NoChange,
+    /// Every difference can be applied atomically without restarting listeners.
+    HotReload,
+    /// At least one startup-only field changed and requires a full daemon restart.
+    RestartRequired,
+}
+
 /// Semantic difference between two [`ResolvedConfig`] instances.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigDiff {
-    /// `true` when listener bindings, concurrency caps, or timeouts changed.
+    /// `true` when `schema_version` changed.
+    pub schema_version_changed: bool,
+    /// `true` when UDP or TCP listener bind addresses changed.
     pub listeners_changed: bool,
+    /// `true` when connection or in-flight concurrency limits changed.
+    pub limits_changed: bool,
+    /// `true` when TCP timeout settings changed.
+    pub timeouts_changed: bool,
     /// `true` when observability enablement or queue capacity changed.
     pub observability_changed: bool,
+    /// Exact field names requiring a full restart before taking effect.
+    pub restart_required_fields: Vec<&'static str>,
     /// View names added in the new configuration.
     pub views_added: Vec<String>,
     /// View names removed from the old configuration.
     pub views_removed: Vec<String>,
     /// View names present in both configurations with changed selectors or zones.
     pub views_modified: Vec<String>,
+    /// `true` when the relative order of views present in both configurations changed.
+    pub views_reordered: bool,
 }
 
 impl ConfigDiff {
     /// Returns `true` when both configurations are semantically identical.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        !self.listeners_changed
+        !self.schema_version_changed
+            && !self.listeners_changed
+            && !self.limits_changed
+            && !self.timeouts_changed
             && !self.observability_changed
+            && self.restart_required_fields.is_empty()
             && self.views_added.is_empty()
             && self.views_removed.is_empty()
             && self.views_modified.is_empty()
+            && !self.views_reordered
+    }
+
+    /// Returns `true` when any startup-only field changed and requires a restart.
+    #[must_use]
+    pub fn requires_restart(&self) -> bool {
+        !self.restart_required_fields.is_empty()
+    }
+
+    /// Returns the names of fields that require a restart before taking effect.
+    #[must_use]
+    pub fn restart_required_fields(&self) -> &[&'static str] {
+        &self.restart_required_fields
+    }
+
+    /// Classifies this diff as [`ReloadClass::NoChange`], [`ReloadClass::HotReload`], or
+    /// [`ReloadClass::RestartRequired`].
+    #[must_use]
+    pub fn classification(&self) -> ReloadClass {
+        if self.requires_restart() {
+            ReloadClass::RestartRequired
+        } else if self.is_empty() {
+            ReloadClass::NoChange
+        } else {
+            ReloadClass::HotReload
+        }
     }
 }
 
@@ -340,32 +391,131 @@ fn resolve_config(raw: ServerFileConfig, base_dir: &Path) -> Result<ResolvedConf
 /// Computes a semantic diff between two validated configurations.
 #[must_use]
 pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
-    let listeners_changed = old.listeners != new.listeners;
-    let observability_changed = old.observability != new.observability;
+    let ResolvedConfig {
+        schema_version: old_schema_version,
+        listeners: old_listeners,
+        views: old_views,
+        observability: old_observability,
+    } = old;
+    let ResolvedConfig {
+        schema_version: new_schema_version,
+        listeners: new_listeners,
+        views: new_views,
+        observability: new_observability,
+    } = new;
+
+    let ListenersConfig {
+        udp: old_udp,
+        tcp: old_tcp,
+        max_in_flight: old_max_in_flight,
+        max_tcp_connections: old_max_tcp_connections,
+        tcp_idle_timeout_ms: old_tcp_idle_timeout_ms,
+        tcp_read_timeout_ms: old_tcp_read_timeout_ms,
+    } = old_listeners;
+    let ListenersConfig {
+        udp: new_udp,
+        tcp: new_tcp,
+        max_in_flight: new_max_in_flight,
+        max_tcp_connections: new_max_tcp_connections,
+        tcp_idle_timeout_ms: new_tcp_idle_timeout_ms,
+        tcp_read_timeout_ms: new_tcp_read_timeout_ms,
+    } = new_listeners;
+
+    let ObservabilityConfig {
+        enabled: old_obs_enabled,
+        event_queue_capacity: old_obs_cap,
+    } = old_observability;
+    let ObservabilityConfig {
+        enabled: new_obs_enabled,
+        event_queue_capacity: new_obs_cap,
+    } = new_observability;
+
+    let mut restart_required_fields = Vec::new();
+    let schema_version_changed = old_schema_version != new_schema_version;
+    if schema_version_changed {
+        restart_required_fields.push("schema_version");
+    }
+
+    let udp_changed = old_udp != new_udp;
+    if udp_changed {
+        restart_required_fields.push("listeners.udp");
+    }
+    let tcp_changed = old_tcp != new_tcp;
+    if tcp_changed {
+        restart_required_fields.push("listeners.tcp");
+    }
+    let listeners_changed = udp_changed || tcp_changed;
+
+    let max_in_flight_changed = old_max_in_flight != new_max_in_flight;
+    if max_in_flight_changed {
+        restart_required_fields.push("listeners.max_in_flight");
+    }
+    let max_tcp_conns_changed = old_max_tcp_connections != new_max_tcp_connections;
+    if max_tcp_conns_changed {
+        restart_required_fields.push("listeners.max_tcp_connections");
+    }
+    let limits_changed = max_in_flight_changed || max_tcp_conns_changed;
+
+    let idle_timeout_changed = old_tcp_idle_timeout_ms != new_tcp_idle_timeout_ms;
+    if idle_timeout_changed {
+        restart_required_fields.push("listeners.tcp_idle_timeout_ms");
+    }
+    let read_timeout_changed = old_tcp_read_timeout_ms != new_tcp_read_timeout_ms;
+    if read_timeout_changed {
+        restart_required_fields.push("listeners.tcp_read_timeout_ms");
+    }
+    let timeouts_changed = idle_timeout_changed || read_timeout_changed;
+
+    let obs_enabled_changed = old_obs_enabled != new_obs_enabled;
+    if obs_enabled_changed {
+        restart_required_fields.push("observability.enabled");
+    }
+    let obs_cap_changed = old_obs_cap != new_obs_cap;
+    if obs_cap_changed {
+        restart_required_fields.push("observability.event_queue_capacity");
+    }
+    let observability_changed = obs_enabled_changed || obs_cap_changed;
 
     let mut views_added = Vec::new();
     let mut views_removed = Vec::new();
     let mut views_modified = Vec::new();
 
-    for old_view in &old.views {
-        match new.views.iter().find(|v| v.name == old_view.name) {
+    for old_view in old_views {
+        match new_views.iter().find(|v| v.name == old_view.name) {
             None => views_removed.push(old_view.name.clone()),
             Some(new_view) if new_view != old_view => views_modified.push(old_view.name.clone()),
             Some(_) => {}
         }
     }
-    for new_view in &new.views {
-        if !old.views.iter().any(|v| v.name == new_view.name) {
+    for new_view in new_views {
+        if !old_views.iter().any(|v| v.name == new_view.name) {
             views_added.push(new_view.name.clone());
         }
     }
 
+    let old_shared: Vec<&str> = old_views
+        .iter()
+        .map(|v| v.name.as_str())
+        .filter(|name| new_views.iter().any(|nv| nv.name == *name))
+        .collect();
+    let new_shared: Vec<&str> = new_views
+        .iter()
+        .map(|v| v.name.as_str())
+        .filter(|name| old_views.iter().any(|ov| ov.name == *name))
+        .collect();
+    let views_reordered = old_shared != new_shared;
+
     ConfigDiff {
+        schema_version_changed,
         listeners_changed,
+        limits_changed,
+        timeouts_changed,
         observability_changed,
+        restart_required_fields,
         views_added,
         views_removed,
         views_modified,
+        views_reordered,
     }
 }
 

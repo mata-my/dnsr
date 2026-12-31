@@ -14,6 +14,12 @@ pub enum ServerError {
     /// Semantic configuration validation error.
     #[error("configuration validation error: {0}")]
     ConfigValidation(String),
+    /// Configuration reload included fields that require a full daemon restart.
+    #[error("configuration reload rejected; restart required for: {}", fields.join(", "))]
+    RestartRequired {
+        /// Exact names of fields that cannot be hot-reloaded.
+        fields: Vec<&'static str>,
+    },
     /// Failed to read, parse, validate, or compile a configured zone file.
     #[error("zone load error for `{path}`: {message}")]
     ZoneLoad {

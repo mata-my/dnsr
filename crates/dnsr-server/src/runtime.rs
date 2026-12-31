@@ -1,8 +1,8 @@
 //! Async dual-stack UDP/TCP server runtime backed by [`AuthoritativeService`] and metrics.
 
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use dnsr_net::{TCP_LEN_PREFIX_BYTES, TransportLimits, encode_tcp_frame, read_tcp_frame_len};
@@ -16,7 +16,7 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
-use crate::config::{ResolvedConfig, dry_run_validate};
+use crate::config::{ResolvedConfig, diff_configs, dry_run_validate};
 use crate::error::ServerError;
 
 const MAX_UDP_BUF_BYTES: usize = 4096;
@@ -49,6 +49,7 @@ impl ReadinessState {
 /// Running DNS server runtime owning listeners, service composition, metrics, and events.
 pub struct DnsRuntime {
     service: Arc<AuthoritativeService>,
+    active_config: RwLock<Arc<ResolvedConfig>>,
     metrics: Arc<MetricsRegistry>,
     events: Arc<BoundedEventQueue>,
     readiness: Arc<AtomicU8>,
@@ -134,6 +135,7 @@ impl DnsRuntime {
 
         Ok(Self {
             service,
+            active_config: RwLock::new(Arc::new(cfg)),
             metrics,
             events,
             readiness,
@@ -144,11 +146,39 @@ impl DnsRuntime {
         })
     }
 
+    /// Returns the currently active [`ResolvedConfig`].
+    #[must_use]
+    pub fn active_config(&self) -> Arc<ResolvedConfig> {
+        let guard = self
+            .active_config
+            .read()
+            .unwrap_or_else(|err| err.into_inner());
+        Arc::clone(&guard)
+    }
+
     /// Re-validates all zones from `cfg` before atomically swapping the active [`dnsr_authoritative::ViewRouter`].
     ///
-    /// On any error, records the reload failure, enqueues an error event, and preserves the prior
-    /// active snapshot completely untouched.
+    /// Rejects any change to startup-only fields (listeners, limits, timeouts, observability, or
+    /// schema version) with [`ServerError::RestartRequired`]. On any error, records the reload
+    /// failure, enqueues an error event, and preserves the prior active snapshot and config
+    /// completely untouched.
     pub fn reload_from_config(&self, cfg: &ResolvedConfig) -> Result<(), ServerError> {
+        let current = self.active_config();
+        let diff = diff_configs(&current, cfg);
+        if diff.requires_restart() {
+            let err = ServerError::RestartRequired {
+                fields: diff.restart_required_fields().to_vec(),
+            };
+            self.metrics.record_zone_reload(false);
+            let _ = self.events.push(OperationalEvent {
+                timestamp_epoch_secs: 0,
+                level: EventLevel::Error,
+                category: "reload",
+                message: format!("reload rejected: {err}"),
+            });
+            return Err(err);
+        }
+
         let (candidate, zone_count) = match dry_run_validate(cfg) {
             Ok(res) => res,
             Err(err) => {
@@ -164,6 +194,10 @@ impl DnsRuntime {
         };
 
         self.service.reload_router(candidate);
+        *self
+            .active_config
+            .write()
+            .unwrap_or_else(|err| err.into_inner()) = Arc::new(cfg.clone());
         self.metrics.set_active_zones(zone_count as u64);
         self.metrics.record_zone_reload(true);
         let _ = self.events.push(OperationalEvent {
@@ -462,7 +496,9 @@ mod tests {
     use dnsr_proto::{MessageView, Name, RDataRef, RecordClass, RecordType, ResourceLimits};
 
     use super::*;
-    use crate::config::{CONFIG_SCHEMA_VERSION, diff_configs, load_config, parse_config_str};
+    use crate::config::{
+        CONFIG_SCHEMA_VERSION, ReloadClass, diff_configs, load_config, parse_config_str,
+    };
 
     static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
 
@@ -541,7 +577,9 @@ mod tests {
         modified.listeners.max_in_flight = 512;
         modified.views[0].zones[0].file = dir.path().join("other.zone");
         let diff = diff_configs(&resolved, &modified);
-        assert!(diff.listeners_changed);
+        assert!(diff.limits_changed);
+        assert!(diff.requires_restart());
+        assert_eq!(diff.classification(), ReloadClass::RestartRequired);
         assert_eq!(diff.views_modified, vec!["default"]);
 
         // Rejects unknown field and wrong schema_version.
@@ -683,6 +721,212 @@ file = \"example.zone\"
         assert_eq!(
             ao_view.answers().next().unwrap().rdata(),
             RDataRef::A(Ipv4Addr::new(192, 0, 2, 99))
+        );
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn reload_rejects_restart_required_changes_and_preserves_active_runtime() {
+        let dir = TempDirGuard::create();
+        dir.write("example.zone", &zone_text(1, "192.0.2.10"));
+        let cfg_text = "\
+schema_version = 1
+[listeners]
+udp = [\"127.0.0.1:0\"]
+tcp = [\"127.0.0.1:0\"]
+[observability]
+enabled = true
+event_queue_capacity = 16
+[[views]]
+name = \"default\"
+default = true
+[[views.zones]]
+origin = \"example.my.\"
+file = \"example.zone\"
+";
+        let cfg_path = dir.write("dnsrd.toml", cfg_text);
+        let base_cfg = load_config(&cfg_path).unwrap();
+        let runtime = DnsRuntime::start(base_cfg.clone()).await.unwrap();
+        let udp_addr = runtime.local_udp_addrs()[0];
+
+        let mut ucfg = ClientConfig::new(udp_addr);
+        ucfg.mode = QueryMode::UdpOnly;
+        let uclient = Client::new(ucfg);
+
+        // 1. Removing a UDP listener must fail with RestartRequired and keep serving.
+        let mut no_udp = base_cfg.clone();
+        no_udp.listeners.udp.clear();
+        let err = runtime.reload_from_config(&no_udp).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ServerError::RestartRequired { ref fields } if fields.contains(&"listeners.udp")
+            ),
+            "expected RestartRequired containing listeners.udp, got {err:?}"
+        );
+        assert_eq!(
+            runtime.active_config().listeners.udp,
+            base_cfg.listeners.udp
+        );
+        assert_eq!(runtime.metrics().zone_reload_errors_total, 1);
+
+        let resp = uclient
+            .query(
+                &Name::from_presentation("www.example.my.").unwrap(),
+                RecordType::A,
+                RecordClass::IN,
+            )
+            .await
+            .unwrap();
+        let view = MessageView::parse(&resp.wire, ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(
+            view.answers().next().unwrap().rdata(),
+            RDataRef::A(Ipv4Addr::new(192, 0, 2, 10))
+        );
+
+        // 2. Modifying connection limits fails with RestartRequired.
+        let mut changed_limits = base_cfg.clone();
+        changed_limits.listeners.max_in_flight = 256;
+        assert!(matches!(
+            runtime.reload_from_config(&changed_limits),
+            Err(ServerError::RestartRequired { ref fields })
+                if fields.contains(&"listeners.max_in_flight")
+        ));
+        assert_eq!(
+            runtime.active_config().listeners.max_in_flight,
+            base_cfg.listeners.max_in_flight
+        );
+
+        // 3. Modifying timeouts fails with RestartRequired.
+        let mut changed_timeout = base_cfg.clone();
+        changed_timeout.listeners.tcp_idle_timeout_ms = 2_000;
+        assert!(matches!(
+            runtime.reload_from_config(&changed_timeout),
+            Err(ServerError::RestartRequired { ref fields })
+                if fields.contains(&"listeners.tcp_idle_timeout_ms")
+        ));
+        assert_eq!(
+            runtime.active_config().listeners.tcp_idle_timeout_ms,
+            base_cfg.listeners.tcp_idle_timeout_ms
+        );
+
+        // 4. Modifying observability fails with RestartRequired.
+        let mut changed_obs = base_cfg.clone();
+        changed_obs.observability.enabled = false;
+        assert!(matches!(
+            runtime.reload_from_config(&changed_obs),
+            Err(ServerError::RestartRequired { ref fields })
+                if fields.contains(&"observability.enabled")
+        ));
+        assert!(runtime.active_config().observability.enabled);
+        assert_eq!(runtime.metrics().zone_reload_errors_total, 4);
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn reload_reorders_views_and_updates_zones_and_active_config() {
+        let dir = TempDirGuard::create();
+        dir.write("v1.zone", &zone_text(1, "192.0.2.1"));
+        dir.write("v2.zone", &zone_text(1, "192.0.2.2"));
+        dir.write(
+            "extra.zone",
+            "$ORIGIN extra.my.\n\
+             $TTL 300\n\
+             @ IN SOA ns1.extra.my. hm.extra.my. 1 3600 900 1209600 300\n\
+             @ IN NS ns1.extra.my.\n\
+             app IN A 192.0.2.55\n",
+        );
+
+        let cfg_text = "\
+schema_version = 1
+[listeners]
+udp = [\"127.0.0.1:0\"]
+[[views]]
+name = \"first\"
+match_clients = [\"127.0.0.0/8\"]
+[[views.zones]]
+origin = \"example.my.\"
+file = \"v1.zone\"
+[[views]]
+name = \"second\"
+match_clients = [\"127.0.0.0/8\"]
+[[views.zones]]
+origin = \"example.my.\"
+file = \"v2.zone\"
+";
+        let cfg = parse_config_str(cfg_text, dir.path()).unwrap();
+        let runtime = DnsRuntime::start(cfg.clone()).await.unwrap();
+        let udp_addr = runtime.local_udp_addrs()[0];
+
+        let mut ucfg = ClientConfig::new(udp_addr);
+        ucfg.mode = QueryMode::UdpOnly;
+        let uclient = Client::new(ucfg);
+
+        let r1 = uclient
+            .query(
+                &Name::from_presentation("www.example.my.").unwrap(),
+                RecordType::A,
+                RecordClass::IN,
+            )
+            .await
+            .unwrap();
+        let v1 = MessageView::parse(&r1.wire, ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(
+            v1.answers().next().unwrap().rdata(),
+            RDataRef::A(Ipv4Addr::new(192, 0, 2, 1))
+        );
+
+        // Reorder views: second now precedes first.
+        let mut reordered = cfg.clone();
+        reordered.views.swap(0, 1);
+        let diff = diff_configs(&cfg, &reordered);
+        assert!(diff.views_reordered);
+        assert!(!diff.requires_restart());
+        assert_eq!(diff.classification(), ReloadClass::HotReload);
+
+        runtime.reload_from_config(&reordered).unwrap();
+        assert_eq!(runtime.active_config().views[0].name, "second");
+
+        let r2 = uclient
+            .query(
+                &Name::from_presentation("www.example.my.").unwrap(),
+                RecordType::A,
+                RecordClass::IN,
+            )
+            .await
+            .unwrap();
+        let v2 = MessageView::parse(&r2.wire, ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(
+            v2.answers().next().unwrap().rdata(),
+            RDataRef::A(Ipv4Addr::new(192, 0, 2, 2))
+        );
+
+        // Adding a zone to the active view hot-reloads and updates active_config.
+        let mut with_extra = reordered.clone();
+        with_extra.views[0]
+            .zones
+            .push(crate::config::ResolvedZoneEntry {
+                origin: Name::from_presentation("extra.my.").unwrap(),
+                file: dir.path().join("extra.zone"),
+                class: RecordClass::IN,
+            });
+        runtime.reload_from_config(&with_extra).unwrap();
+        assert_eq!(runtime.active_config().views[0].zones.len(), 2);
+
+        let r3 = uclient
+            .query(
+                &Name::from_presentation("app.extra.my.").unwrap(),
+                RecordType::A,
+                RecordClass::IN,
+            )
+            .await
+            .unwrap();
+        let v3 = MessageView::parse(&r3.wire, ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(
+            v3.answers().next().unwrap().rdata(),
+            RDataRef::A(Ipv4Addr::new(192, 0, 2, 55))
         );
 
         runtime.shutdown().await;

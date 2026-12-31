@@ -10,8 +10,8 @@ pub mod runtime;
 
 pub use config::{
     CONFIG_SCHEMA_VERSION, ConfigDiff, ListenersConfig, MAX_CONFIG_FILE_BYTES, ObservabilityConfig,
-    ResolvedConfig, ResolvedViewConfig, ResolvedZoneEntry, ServerFileConfig, ViewConfig, ZoneEntry,
-    diff_configs, dry_run_validate, load_config, parse_config_str,
+    ReloadClass, ResolvedConfig, ResolvedViewConfig, ResolvedZoneEntry, ServerFileConfig,
+    ViewConfig, ZoneEntry, diff_configs, dry_run_validate, load_config, parse_config_str,
 };
 pub use error::ServerError;
 pub use runtime::{DnsRuntime, ReadinessState};
