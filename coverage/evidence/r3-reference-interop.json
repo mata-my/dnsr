@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
   "kind": "live_wire_interop",
-  "reference_implementation": "Knot DNS 3.3.4 (/usr/sbin/knotd), NSD 4.8.0 (/usr/sbin/nsd)",
-  "commit": "5a91011",
+  "reference_implementation": "BIND 9.18.39 (/usr/sbin/named), Knot DNS 3.3.4 (/usr/sbin/knotd), NSD 4.8.0 (/usr/sbin/nsd), Unbound 1.19.2 (/usr/sbin/unbound)",
+  "commit": "dde81b8",
   "rustc": "1.100.0 (0ef1bc386 2026-11-09)",
-  "command": "cargo nextest run -p dnsr-server --test reference_interop --run-ignored all --locked interop_tcp_pipelining_and_tc_fallback_vs_knot_and_nsd interop_axfr_and_tsig_vs_knot_and_nsd interop_wildcard_ent_and_glue_parity_vs_knot_and_nsd interop_forwarding_and_negative_cache_vs_knot",
+  "command": "cargo nextest run -p dnsr-server --test reference_interop --run-ignored all --locked",
   "outcome": "pass",
   "obligations": [
     "DNSR-TRANS-001",
@@ -17,8 +17,10 @@
   ],
   "tests": [
     "interop_tcp_pipelining_and_tc_fallback_vs_knot_and_nsd",
+    "interop_tcp_pipelining_and_tc_fallback_vs_bind",
     "interop_axfr_and_tsig_vs_knot_and_nsd",
     "interop_wildcard_ent_and_glue_parity_vs_knot_and_nsd",
-    "interop_forwarding_and_negative_cache_vs_knot"
+    "interop_forwarding_and_negative_cache_vs_knot",
+    "interop_forwarding_and_negative_cache_vs_unbound"
   ]
 }

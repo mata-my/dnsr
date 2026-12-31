@@ -11,9 +11,9 @@ Licensed under Apache-2.0 and maintained under the Malaysia AI Technical Allianc
 
 ## What you can build
 
-- **Authoritative DNS:** Isolated client views, RFC 4035 NSEC and RRSIG negative proofs, streaming AXFR and IXFR zone transfers, NOTIFY, TSIG authentication, and SOA serial-aware reloads and rollbacks.
-- **Protective forwarding:** Named upstream groups with failover and RFC 8767 serve-stale answers, split-horizon conditional forwarding, deterministic client admission control, RPZ filtering, allowlist exceptions, and RFC 8914 extended error codes.
-- **Safe operations:** Atomic hot reloads with unchanged zone reuse, compare-and-swap protection, instant rollback, and secret-free self-contained last-known-good bundles (`--lkg-path`) that recover automatically if primary configs, zones, or RPZ files break.
+- **Authoritative DNS:** Isolated client views, RFC 4035 NSEC and RFC 5155 NSEC3 negative proofs with RFC 9276 defaults, inline signing, key rollover, BIND key import, streaming AXFR and IXFR zone transfers, automated secondary replication with NOTIFY, RFC 2136 dynamic updates with TSIG access lists, RFC 8976 ZONEMD verification, RFC 9432 catalog zones, RFC 5001 NSID, CHAOS identity hiding, and SOA serial-aware reloads and rollbacks.
+- **Protective forwarding:** DNS-over-TLS and DNS-over-HTTPS listeners with atomic certificate reload, named upstream groups with failover and RFC 8767 serve-stale answers, split-horizon conditional forwarding, deterministic client admission control, per-subnet response rate limiting with TCP slip, RFC 9018 DNS Cookies, case randomization, selective RFC 7871 EDNS Client Subnet, DNS rebinding protection covering HTTPS and SVCB hints, response-phase RPZ filtering (IP, NSIP, NSDNAME, CNAME) with truncate, mirror, and hit counters, RFC 6147 DNS64 synthesis, allowlist exceptions, and RFC 8914 extended error codes.
+- **Safe operations:** Atomic hot reloads verified under concurrent load with unchanged zone reuse, compare-and-swap protection, instant rollback, a role-checked live admin backend, and secret-free self-contained last-known-good bundles (`--lkg-path`) that recover automatically if primary configs, zones, or RPZ files break.
 - **Privacy-aware observability:** Opt-in HTTP endpoints (`/metrics`, `/readyz`, `/healthz`, and `/diagnostics/decisions`) with environment-injected Bearer authentication (`DNSR_ADMIN_AUTH_TOKEN`), opaque rule IDs, and default IPv4 `/24`, IPv6 `/48`, and query-name redaction.
 - **Portable core:** The protocol library builds with `no_std` and `alloc` with zero async runtime, socket, or filesystem dependencies.
 
@@ -61,6 +61,7 @@ See [examples/enterprise/README.md](examples/enterprise/README.md) for the compl
 cargo check -p dnsr-proto --no-default-features --locked
 cargo nextest run --workspace --all-targets --all-features --locked
 cargo nextest run -p dnsr-authoritative --features server --test dig_interop --run-ignored all --locked
+cargo nextest run -p dnsr-server --test reference_interop --run-ignored all --locked
 cargo test --workspace --doc --locked
 cargo xtask verify
 ```
@@ -124,16 +125,17 @@ See [benchmarks/README.md](benchmarks/README.md) for methodology. Run reproducib
 
 ## Project status
 
-Status source of truth: [coverage/capabilities/readiness.toml](coverage/capabilities/readiness.toml). Conformance ledger: [coverage/rfc/obligations.toml](coverage/rfc/obligations.toml) (10 verified and 15 tested out of 25 tracked obligations across 35 registered RFCs).
+Status source of truth: [coverage/capabilities/readiness.toml](coverage/capabilities/readiness.toml). Conformance ledger: [coverage/rfc/obligations.toml](coverage/rfc/obligations.toml) (17 verified and 8 tested out of 25 tracked obligations across 35 registered RFCs).
 
 | Area | Status | Notes |
 |---|---|---|
 | Protocol types and wire codecs | Wire-verified | Bidirectional interop verified against Hickory Proto 0.24.4 |
 | Authoritative server | Wire-verified | Live BIND `dig` interop verified, including NSEC and RRSIG negative proofs |
-| Transport, zones, cache, policy, resolver, proxy | In progress | Unit, loopback, and scaling suites pass; external server interop pending |
-| Server runtime, daemon, and observability | In progress | Hot reload, rollback, recovery, two-process failover, and HTTP endpoints pass |
-| Recursive resolver and DNSSEC validation | Experimental | Simulated-hierarchy and TCP fallback tests pass; external interop pending |
-| Admin contracts | Early | Shared command contracts and role checks; no external provider wired |
+| Transport, zones, and secondary transfers | Interoperable | Live BIND 9, Knot DNS, NSD, and Unbound interop verified |
+| Cache, policy, resolver, and proxy | In progress | Automated, negative-cache interop against Unbound and Knot DNS, and scaling suites pass |
+| Server runtime, daemon, and observability | In progress | Reload-under-load zero-loss, DoT, DoH, secondary replication, dynamic updates, and live admin backend pass |
+| Recursive resolver and DNSSEC validation | Experimental | Typed validation wrappers, NSEC3, RFC 5011 lifecycle, and negative-cache interop pass |
+| Admin contracts | Tested | Role-checked live runtime backend wired into the daemon binary |
 
 ## More docs
 

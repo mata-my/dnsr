@@ -45,10 +45,10 @@ evidence_note = "ResolutionBudget is shared across descendant NS glue resolution
 [[invariant]]
 id = "INV-006"
 domain = "S04"
-status = "implemented"
+status = "tested"
 owning_crate = "dnsr-cache"
 statement = "Cache provenance tracks credibility and source kind and refuses fresh lower-credibility overwrites."
-evidence_note = "RecordCredibility and RecordSourceKind on CacheValidationMeta with SEC-030 anti-downgrade check in insert_positive_with_sections."
+evidence_note = "RecordCredibility and RecordSourceKind on CacheValidationMeta with SEC-030 anti-downgrade check in insert_positive_with_sections, tested in dnsr-cache and dnsr-recursor."
 
 [[invariant]]
 id = "INV-007"
@@ -77,10 +77,10 @@ evidence_note = "classify_delegation_ds returns InsecureReason::UnsupportedDsAlg
 [[invariant]]
 id = "INV-010"
 domain = "S03"
-status = "gap"
+status = "tested"
 owning_crate = "dnsr-dnssec"
 statement = "NSEC3 policy enforces RFC 9276 defaults and resolution-wide hash budgets without fixed insecure iteration exemptions."
-evidence_note = "Authoritative NSEC3 signing and recursive NSEC3 validation remain planned."
+evidence_note = "RFC 5155/9276 NSEC3 signing and validation with strict max_iterations ceiling and remaining_hashes budget tested in dnsr-dnssec (unit_h6) and dnsr-authoritative (nsec3_e2e)."
 
 [[invariant]]
 id = "INV-011"
@@ -93,10 +93,10 @@ evidence_note = "CIDR profiles, cache_partition, resolver_group, and ViewRouter 
 [[invariant]]
 id = "INV-012"
 domain = "S04"
-status = "tested"
+status = "interoperable"
 owning_crate = "dnsr-recursor"
 statement = "Bailiwick and RFC 9471 glue filtering prevents out-of-bailiwick cache poisoning."
-evidence_note = "extract_glue checks zone-cut bailiwick; RFC 9471 glue classification planned."
+evidence_note = "extract_glue enforces zone-cut bailiwick; RFC 9471 in-domain and sibling glue parity verified live against Knot DNS 3.3.4 and NSD 4.8.0 (reference_interop.rs)."
 
 [[invariant]]
 id = "INV-013"
@@ -144,7 +144,7 @@ domain = "S09"
 status = "tested"
 owning_crate = "dnsr-server"
 statement = "All operational mutations go through shared domain handlers with secret-free LKG persistence."
-evidence_note = "LkgBundle strips admin tokens and TSIG secrets before persistence."
+evidence_note = "LkgBundle strips admin tokens and TSIG secrets before persistence; RFC 2136 UPDATE (update_e2e) and live RuntimeAdminBackend (apps/dnsrd/src/admin.rs) route mutations through shared handlers."
 
 [[invariant]]
 id = "INV-019"
@@ -157,7 +157,7 @@ evidence_note = "Constant-time Bearer token checks and DecisionLogMode redaction
 [[invariant]]
 id = "INV-020"
 domain = "S08"
-status = "gap"
+status = "tested"
 owning_crate = "dnsr-zone"
 statement = "Zone integrity is verifiable via RFC 8976 ZONEMD and published via atomic snapshot swap."
-evidence_note = "Atomic snapshot swap is tested; RFC 8976 ZONEMD verification remains planned."
+evidence_note = "RFC 8976 ZONEMD SIMPLE SHA-384 verification (crates/dnsr-dnssec/src/zonemd.rs) and zero-loss atomic snapshot swap (crates/dnsr-server/tests/reload_under_load_e2e.rs) pass automated tests."

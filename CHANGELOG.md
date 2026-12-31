@@ -8,13 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- Portable `no_std` DNS protocol library with zero-copy decoding and compression.
-- Authoritative DNS server with views, DNSSEC negative proofs, and zone transfers.
-- Sharded DNS cache with per-record mixed-TTL expiry and serve-stale support.
-- Embedded forwarding resolver with failover, flag preservation, and AD provenance checks.
-- Protective policy engine with RPZ triggers, allowlist exceptions, and extended errors.
-- Traffic proxy with weighted routing, health-check cooldown recovery, and graceful draining.
-- Hot-reloadable daemon with rollback, SOA serial policies, and self-contained recovery bundles.
+- Portable zero-copy DNS protocol library with message compression and extended errors.
+- Authoritative server with views, NSEC and NSEC3 proofs, and inline signing.
+- Automated secondary replication, catalog zones, ZONEMD verification, and dynamic updates.
+- DNS-over-TLS and DNS-over-HTTPS listeners with zero-downtime certificate reload.
+- Sharded cache with mixed-TTL expiry, provenance tracking, and serve-stale support.
+- Embedded forwarding resolver with failover, case randomization, and selective ECS.
+- Protective policy engine with response-phase RPZ filtering, truncate, mirror, and DNS64.
+- Response rate limiting, DNS Cookies, rebinding protection, and identity hiding.
+- Traffic proxy with weighted routing, health-check recovery, and graceful draining.
+- Hot-reloadable daemon with rollback, self-contained recovery bundles, and live admin backend.
 - Opt-in HTTP metrics, health, and privacy-redacted diagnostics with Bearer authentication.
-- Runnable enterprise deployment example, multi-process failover tests, and server benchmarks.
-- Multi-worker UDP listeners, pooled sockets, zero-alloc exact hits, and load generator.
+- Multi-worker UDP listeners, reload-under-load verification, benchmarks, and live server interop.
