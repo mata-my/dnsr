@@ -5,6 +5,8 @@ use std::io;
 use dnsr_proto::{DecodeError, EncodeError, Name, RecordClass, RecordType, Ttl};
 use thiserror::Error;
 
+use crate::validate::ZoneValidation;
+
 /// Error returned while constructing, parsing, or validating DNS zone data.
 #[derive(Debug, Error)]
 pub enum ZoneError {
@@ -77,6 +79,9 @@ pub enum ZoneError {
     /// Wire encoding error encountered while formatting a record.
     #[error("zone encode error: {0}")]
     Encode(#[from] EncodeError),
+    /// Semantic validation failed with one or more `Error` diagnostics.
+    #[error("zone validation failed")]
+    ValidationFailed(Box<ZoneValidation>),
     /// Underlying filesystem or stream I/O error.
     #[error("zone I/O error: {0}")]
     Io(#[from] io::Error),

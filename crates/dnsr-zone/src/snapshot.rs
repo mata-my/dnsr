@@ -1,0 +1,448 @@
+//! Immutable compiled zone snapshot with canonical lookup, RFC 4592 wildcards, and RFC 9471 glue.
+
+use std::collections::BTreeSet;
+
+use dnsr_proto::{MAX_NAME_LEN, Name, NameRef, RData, RecordClass, RecordType, ResourceRecord};
+
+use crate::generation::ZoneGeneration;
+use crate::rrset::{Rrset, TtlPolicy};
+
+/// One domain-name node inside a [`ZoneSnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZoneNode {
+    /// Owner domain name.
+    pub owner: Name,
+    /// `true` when this node exists solely as an ancestor of deeper records (no RRsets of its own).
+    pub is_empty_non_terminal: bool,
+    /// `true` when this node is a delegation cut strictly below the zone apex owning `NS`.
+    pub is_delegation: bool,
+    /// RRsets owned by this node, sorted by `(rclass, rtype)`.
+    pub rrsets: Vec<Rrset>,
+}
+
+impl ZoneNode {
+    /// Finds the RRset with record type `rtype`, if present at this node.
+    #[must_use]
+    pub fn rrset(&self, rtype: RecordType) -> Option<&Rrset> {
+        self.rrsets.iter().find(|rrset| rrset.rtype() == rtype)
+    }
+
+    /// Extracts an `RRSIG` RRset covering `type_covered` from this node, if any signatures match.
+    #[must_use]
+    pub fn rrsig_for(&self, type_covered: RecordType) -> Option<Rrset> {
+        let sig_rrset = self.rrset(RecordType::RRSIG)?;
+        let mut collected: Option<Rrset> = None;
+        for data in sig_rrset.rdata() {
+            if let RData::RRSIG(sig) = data
+                && sig.type_covered == type_covered
+            {
+                let rr = ResourceRecord::new(
+                    self.owner.clone(),
+                    sig_rrset.rclass(),
+                    sig_rrset.ttl(),
+                    data.clone(),
+                );
+                if let Some(existing) = collected.as_mut() {
+                    let _ = existing.push(rr, TtlPolicy::NormalizeLowest);
+                } else {
+                    collected = Some(Rrset::new(rr));
+                }
+            }
+        }
+        collected
+    }
+}
+
+/// Referral payload returned when a query hits or descends beneath a delegation zone cut.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DelegationReferral {
+    /// Delegation zone cut owner domain name.
+    pub zone_cut: Name,
+    /// Delegation `NS` RRset.
+    pub ns: Rrset,
+    /// Optional `DS` RRset present at the zone cut.
+    pub ds: Option<Rrset>,
+    /// Deduplicated in-domain and sibling glue `A`/`AAAA` RRsets (RFC 9471 section 3).
+    pub glue: Vec<Rrset>,
+}
+
+/// Outcome of an authoritative lookup against a [`ZoneSnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LookupOutcome {
+    /// Exact owner and type match (or authoritative `DS` at a zone cut per RFC 4035 section 3.1.4.1).
+    Exact {
+        /// Matching RRset.
+        rrset: Rrset,
+        /// Covering `RRSIG` RRset, if signed.
+        rrsig: Option<Rrset>,
+    },
+    /// Exact owner holds a `CNAME` instead of the queried type.
+    Cname {
+        /// Owner name holding the `CNAME`.
+        owner: Name,
+        /// `CNAME` RRset.
+        rrset: Rrset,
+        /// Covering `RRSIG` RRset for `CNAME`, if signed.
+        rrsig: Option<Rrset>,
+    },
+    /// Owner exists (including empty non-terminals) but lacks the queried type.
+    NoData {
+        /// Queried owner name.
+        owner: Name,
+        /// Zone apex `SOA` RRset for negative caching.
+        soa: Rrset,
+        /// Closest existing encloser name.
+        closest_encloser: Name,
+    },
+    /// Synthesized match from a wildcard owner (RFC 4592 section 2.2).
+    Wildcard {
+        /// Wildcard source of synthesis (`*.<closest_encloser>`).
+        source_of_synthesis: Name,
+        /// Synthesized RRset with owner rewritten to `qname`.
+        synthesized: Rrset,
+        /// Covering `RRSIG` RRset with owner rewritten to `qname`, if signed.
+        rrsig: Option<Rrset>,
+    },
+    /// Synthesized `CNAME` match from a wildcard owner (RFC 4592 section 2.2).
+    WildcardCname {
+        /// Wildcard source of synthesis (`*.<closest_encloser>`).
+        source_of_synthesis: Name,
+        /// Synthesized `CNAME` RRset with owner rewritten to `qname`.
+        synthesized: Rrset,
+        /// Covering `RRSIG` RRset with owner rewritten to `qname`, if signed.
+        rrsig: Option<Rrset>,
+    },
+    /// Wildcard matched (or is an ENT such as `sub.*.example.`) but lacks the queried type.
+    WildcardNoData {
+        /// Wildcard source of synthesis (`*.<closest_encloser>`).
+        source_of_synthesis: Name,
+        /// Zone apex `SOA` RRset for negative caching.
+        soa: Rrset,
+    },
+    /// Referral to a child zone delegation cut with optional `DS` and RFC 9471 glue.
+    Delegation(DelegationReferral),
+    /// Query lies strictly beneath an ancestor `DNAME` owner (RFC 6672).
+    Dname {
+        /// Owner name holding the `DNAME`.
+        owner: Name,
+        /// `DNAME` RRset.
+        rrset: Rrset,
+        /// Covering `RRSIG` RRset for `DNAME`, if signed.
+        rrsig: Option<Rrset>,
+    },
+    /// Name does not exist in the zone and no wildcard applies.
+    NxDomain {
+        /// Zone apex `SOA` RRset for negative caching.
+        soa: Rrset,
+        /// Longest existing ancestor domain name (including empty non-terminals).
+        closest_encloser: Name,
+    },
+    /// Query name falls outside the zone apex origin.
+    OutOfZone,
+}
+
+/// Immutable, thread-safe authoritative zone snapshot backed by canonical RFC 4034 node order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZoneSnapshot {
+    origin: Name,
+    class: RecordClass,
+    generation: ZoneGeneration,
+    soa: Rrset,
+    nodes: Vec<ZoneNode>,
+    rrset_count: usize,
+}
+
+impl ZoneSnapshot {
+    pub(crate) const fn new(
+        origin: Name,
+        class: RecordClass,
+        generation: ZoneGeneration,
+        soa: Rrset,
+        nodes: Vec<ZoneNode>,
+        rrset_count: usize,
+    ) -> Self {
+        Self {
+            origin,
+            class,
+            generation,
+            soa,
+            nodes,
+            rrset_count,
+        }
+    }
+
+    /// Returns the zone apex origin name.
+    #[must_use]
+    pub const fn origin(&self) -> &Name {
+        &self.origin
+    }
+
+    /// Returns the zone record class.
+    #[must_use]
+    pub const fn class(&self) -> RecordClass {
+        self.class
+    }
+
+    /// Returns the snapshot publication generation.
+    #[must_use]
+    pub const fn generation(&self) -> ZoneGeneration {
+        self.generation
+    }
+
+    /// Returns the apex `SOA` RRset.
+    #[must_use]
+    pub const fn soa(&self) -> &Rrset {
+        &self.soa
+    }
+
+    /// Returns the total number of nodes (including empty non-terminals).
+    #[must_use]
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Returns the total number of RRsets across all nodes.
+    #[must_use]
+    pub const fn rrset_count(&self) -> usize {
+        self.rrset_count
+    }
+
+    /// Returns all nodes in canonical RFC 4034 section 6.1 owner order.
+    #[must_use]
+    pub fn nodes(&self) -> &[ZoneNode] {
+        &self.nodes
+    }
+
+    /// Looks up a node by owner name in `O(log N)` using canonical binary search.
+    #[must_use]
+    pub fn find_node(&self, owner: &Name) -> Option<&ZoneNode> {
+        self.find_node_ref(owner.as_name_ref())
+    }
+
+    fn find_node_ref(&self, owner: NameRef<'_>) -> Option<&ZoneNode> {
+        let idx = self
+            .nodes
+            .binary_search_by(|node| node.owner.as_name_ref().cmp(&owner))
+            .ok()?;
+        self.nodes.get(idx)
+    }
+
+    /// Performs an authoritative lookup for `(qname, qtype)` applying RFC 1034 section 4.3.2,
+    /// RFC 4035 section 3.1.4.1, RFC 4592 section 2.2, RFC 6672, and RFC 9471 section 3.
+    #[must_use]
+    pub fn lookup(&self, qname: &Name, qtype: RecordType) -> LookupOutcome {
+        let origin_ref = self.origin.as_name_ref();
+        let qname_ref = qname.as_name_ref();
+        if !qname_ref.is_subdomain_of(origin_ref) {
+            return LookupOutcome::OutOfZone;
+        }
+
+        // Collect ancestor chain from origin down to qname (inclusive).
+        let mut ancestors: Vec<NameRef<'_>> = Vec::new();
+        let mut cursor = Some(qname_ref);
+        while let Some(name) = cursor {
+            ancestors.push(name);
+            if name == origin_ref {
+                break;
+            }
+            cursor = name.parent();
+        }
+        ancestors.reverse();
+
+        // Walk top-down to catch zone cuts and ancestor DNAMEs before exact/wildcard checks.
+        for &ancestor in &ancestors {
+            let Some(node) = self.find_node_ref(ancestor) else {
+                continue;
+            };
+            if ancestor != origin_ref && node.is_delegation {
+                if ancestor == qname_ref && qtype == RecordType::DS {
+                    return match node.rrset(RecordType::DS) {
+                        Some(ds) => LookupOutcome::Exact {
+                            rrset: ds.clone(),
+                            rrsig: node.rrsig_for(RecordType::DS),
+                        },
+                        None => LookupOutcome::NoData {
+                            owner: qname.clone(),
+                            soa: self.soa.clone(),
+                            closest_encloser: qname.clone(),
+                        },
+                    };
+                }
+                if let Some(referral) = self.build_referral(node) {
+                    return LookupOutcome::Delegation(referral);
+                }
+            }
+            if ancestor != qname_ref
+                && let Some(dname) = node.rrset(RecordType::DNAME)
+            {
+                return LookupOutcome::Dname {
+                    owner: node.owner.clone(),
+                    rrset: dname.clone(),
+                    rrsig: node.rrsig_for(RecordType::DNAME),
+                };
+            }
+        }
+
+        // Exact node lookup (including empty non-terminals and literal wildcard queries).
+        if let Some(node) = self.find_node_ref(qname_ref) {
+            if node.is_empty_non_terminal {
+                return LookupOutcome::NoData {
+                    owner: qname.clone(),
+                    soa: self.soa.clone(),
+                    closest_encloser: qname.clone(),
+                };
+            }
+            if qtype != RecordType::CNAME
+                && qtype != RecordType::RRSIG
+                && let Some(cname) = node.rrset(RecordType::CNAME)
+            {
+                return LookupOutcome::Cname {
+                    owner: node.owner.clone(),
+                    rrset: cname.clone(),
+                    rrsig: node.rrsig_for(RecordType::CNAME),
+                };
+            }
+            if let Some(rrset) = node.rrset(qtype) {
+                let rrsig = if qtype == RecordType::RRSIG {
+                    None
+                } else {
+                    node.rrsig_for(qtype)
+                };
+                return LookupOutcome::Exact {
+                    rrset: rrset.clone(),
+                    rrsig,
+                };
+            }
+            return LookupOutcome::NoData {
+                owner: qname.clone(),
+                soa: self.soa.clone(),
+                closest_encloser: qname.clone(),
+            };
+        }
+
+        // Missing exact match: locate closest existing encloser (including ENTs).
+        let closest_encloser = ancestors
+            .iter()
+            .rev()
+            .skip(1)
+            .find_map(|&anc| self.find_node_ref(anc).map(|n| n.owner.clone()))
+            .unwrap_or_else(|| self.origin.clone());
+
+        let Some(wildcard) = make_wildcard_name(&closest_encloser) else {
+            return LookupOutcome::NxDomain {
+                soa: self.soa.clone(),
+                closest_encloser,
+            };
+        };
+
+        if let Some(wc_node) = self.find_node(&wildcard) {
+            if wc_node.is_empty_non_terminal {
+                return LookupOutcome::WildcardNoData {
+                    source_of_synthesis: wildcard,
+                    soa: self.soa.clone(),
+                };
+            }
+            if qtype != RecordType::CNAME
+                && qtype != RecordType::RRSIG
+                && let Some(cname) = wc_node.rrset(RecordType::CNAME)
+            {
+                return LookupOutcome::WildcardCname {
+                    source_of_synthesis: wildcard,
+                    synthesized: synthesize_rrset(cname, qname),
+                    rrsig: wc_node
+                        .rrsig_for(RecordType::CNAME)
+                        .map(|sig| synthesize_rrset(&sig, qname)),
+                };
+            }
+            if let Some(rrset) = wc_node.rrset(qtype) {
+                let rrsig = if qtype == RecordType::RRSIG {
+                    None
+                } else {
+                    wc_node
+                        .rrsig_for(qtype)
+                        .map(|sig| synthesize_rrset(&sig, qname))
+                };
+                return LookupOutcome::Wildcard {
+                    source_of_synthesis: wildcard,
+                    synthesized: synthesize_rrset(rrset, qname),
+                    rrsig,
+                };
+            }
+            return LookupOutcome::WildcardNoData {
+                source_of_synthesis: wildcard,
+                soa: self.soa.clone(),
+            };
+        }
+
+        LookupOutcome::NxDomain {
+            soa: self.soa.clone(),
+            closest_encloser,
+        }
+    }
+
+    fn build_referral(&self, cut_node: &ZoneNode) -> Option<DelegationReferral> {
+        let ns = cut_node.rrset(RecordType::NS)?.clone();
+        let ds = cut_node.rrset(RecordType::DS).cloned();
+        let mut glue: Vec<Rrset> = Vec::new();
+        let mut seen: BTreeSet<(NameRef<'_>, RecordType)> = BTreeSet::new();
+
+        for data in ns.rdata() {
+            let RData::NS(target) = data else {
+                continue;
+            };
+            if !target.is_subdomain_of(&self.origin) {
+                continue;
+            }
+            let Some(target_node) = self.find_node(target) else {
+                continue;
+            };
+            for glue_type in [RecordType::A, RecordType::AAAA] {
+                if let Some(glue_rrset) = target_node.rrset(glue_type)
+                    && seen.insert((glue_rrset.owner().as_name_ref(), glue_type))
+                {
+                    glue.push(glue_rrset.clone());
+                }
+            }
+        }
+
+        Some(DelegationReferral {
+            zone_cut: cut_node.owner.clone(),
+            ns,
+            ds,
+            glue,
+        })
+    }
+}
+
+fn make_wildcard_name(closest_encloser: &Name) -> Option<Name> {
+    let enc_wire = closest_encloser.as_wire();
+    let total_len = enc_wire.len().checked_add(2)?;
+    if total_len > MAX_NAME_LEN {
+        return None;
+    }
+    let mut wire = Vec::with_capacity(total_len);
+    wire.push(1);
+    wire.push(b'*');
+    wire.extend_from_slice(enc_wire);
+    Name::from_wire_uncompressed(&wire).ok()
+}
+
+fn synthesize_rrset(source: &Rrset, qname: &Name) -> Rrset {
+    let mut iter = source.rdata().iter();
+    let Some(first) = iter.next() else {
+        return source.clone();
+    };
+    let mut synthesized = Rrset::new(ResourceRecord::new(
+        qname.clone(),
+        source.rclass(),
+        source.ttl(),
+        first.clone(),
+    ));
+    for data in iter {
+        let _ = synthesized.push(
+            ResourceRecord::new(qname.clone(), source.rclass(), source.ttl(), data.clone()),
+            TtlPolicy::NormalizeLowest,
+        );
+    }
+    synthesized
+}
