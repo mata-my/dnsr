@@ -51,6 +51,7 @@ dnsr-conformance = { version = "0.1.0", path = "tools/dnsr-conformance" }
 # Tooling dependencies (never imported by dnsr-proto)
 getrandom = "0.4"
 hmac = "0.12"
+ring = "0.17"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"

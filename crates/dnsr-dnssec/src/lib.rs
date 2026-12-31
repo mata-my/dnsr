@@ -1,10 +1,17 @@
-//! DNSSEC and RFC 8945 TSIG authentication primitives (`L4`).
+//! DNSSEC validation (RFC 4034, RFC 4035) and RFC 8945 TSIG authentication primitives (`L4`).
 //!
-//! Uses established cryptographic crates (`hmac`, `sha2`, `subtle`) with constant-time MAC
+//! Uses established cryptographic crates (`ring`, `hmac`, `sha2`, `subtle`) with constant-time
 //! verification, redacted key `Debug` output, and caller-supplied deterministic timestamps.
 
 pub mod error;
+pub mod trust;
 pub mod tsig;
+pub mod validate;
 
-pub use error::TsigError;
+pub use error::{DnssecError, TsigError};
+pub use trust::{
+    DigestType, DnssecAlgorithm, TrustAnchor, TrustAnchorStore, compute_ds_digest, compute_key_tag,
+    verify_ds_matches_dnskey,
+};
 pub use tsig::{TsigAlgorithm, TsigKey, VerifiedTsig, sign_message, verify_message};
+pub use validate::{ValidationStatus, build_rrsig_signed_data, validate_rrset, verify_rrsig};

@@ -48,3 +48,23 @@ impl TsigError {
         }
     }
 }
+
+/// Error returned by DNSSEC key-tag, DS digest, or RRSIG canonicalization helpers.
+#[derive(Debug, Error)]
+pub enum DnssecError {
+    /// Requested DS digest algorithm is not supported.
+    #[error("unsupported DS digest type `{0}`")]
+    UnsupportedDigestType(u8),
+    /// Requested DNSSEC signing algorithm is not supported.
+    #[error("unsupported DNSSEC algorithm `{0}`")]
+    UnsupportedAlgorithm(u8),
+    /// Malformed or inconsistent `RRSIG` metadata.
+    #[error("invalid RRSIG: {0}")]
+    InvalidRrsig(&'static str),
+    /// Malformed `DNSKEY` public key material.
+    #[error("invalid DNSKEY: {0}")]
+    InvalidDnskey(&'static str),
+    /// Underlying canonical wire encoding error.
+    #[error("DNSSEC encode error: {0}")]
+    Encode(#[from] EncodeError),
+}
