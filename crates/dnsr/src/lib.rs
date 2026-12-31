@@ -28,6 +28,9 @@ pub use dnsr_zone as zone;
 #[cfg(feature = "authoritative")]
 pub use dnsr_authoritative as authoritative;
 
+#[cfg(feature = "dnssec")]
+pub use dnsr_dnssec as dnssec;
+
 #[cfg(feature = "observe")]
 pub use dnsr_observe as observe;
 

@@ -260,3 +260,37 @@ fn facade_service_contract_runs_runtime_independently() {
     assert_eq!(resp.bytes_written, 12);
     assert_eq!(resp.rcode, ResponseCode::NOERROR);
 }
+
+#[cfg(feature = "dnssec")]
+#[test]
+fn facade_dnssec_tsig_signs_and_verifies() {
+    use dnsr::dnssec::{TsigAlgorithm, TsigKey, sign_message, verify_message};
+
+    let key = TsigKey::new(
+        Name::from_presentation("xfer.example.my.").unwrap(),
+        TsigAlgorithm::HmacSha256,
+        b"facade-test-secret".to_vec(),
+    )
+    .unwrap();
+    let mut qbuf = [0u8; 512];
+    let mut qb = MessageBuilder::new(
+        WireWriter::new(&mut qbuf, ResourceLimits::DEFAULT),
+        0x2222,
+        HeaderFlags::query(true),
+        false,
+    )
+    .unwrap();
+    qb.push_question(&Question::new(
+        Name::from_presentation("example.my.").unwrap(),
+        RecordType::AXFR,
+        RecordClass::IN,
+    ))
+    .unwrap();
+    let qlen = qb.finish().unwrap();
+
+    let mut signed = [0u8; 512];
+    let (slen, mac) =
+        sign_message(&qbuf[..qlen], &key, 1_700_000_000, 300, None, &mut signed).unwrap();
+    let verified = verify_message(&signed[..slen], &key, 1_700_000_000, None).unwrap();
+    assert_eq!(verified.mac, mac);
+}

@@ -4,6 +4,7 @@ members = [
     "apps/dnsrd",
     "crates/dnsr",
     "crates/dnsr-authoritative",
+    "crates/dnsr-dnssec",
     "crates/dnsr-net",
     "crates/dnsr-observe",
     "crates/dnsr-proto",
@@ -35,6 +36,7 @@ dnsr-proto = { version = "0.1.0", path = "crates/dnsr-proto", default-features =
 dnsr-net = { version = "0.1.0", path = "crates/dnsr-net" }
 dnsr-zone = { version = "0.1.0", path = "crates/dnsr-zone" }
 dnsr-authoritative = { version = "0.1.0", path = "crates/dnsr-authoritative" }
+dnsr-dnssec = { version = "0.1.0", path = "crates/dnsr-dnssec" }
 dnsr-observe = { version = "0.1.0", path = "crates/dnsr-observe" }
 dnsr-service = { version = "0.1.0", path = "crates/dnsr-service" }
 dnsr-server = { version = "0.1.0", path = "crates/dnsr-server" }
@@ -42,8 +44,11 @@ dnsr-conformance = { version = "0.1.0", path = "tools/dnsr-conformance" }
 
 # Tooling dependencies (never imported by dnsr-proto)
 getrandom = "0.4"
+hmac = "0.12"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = "0.10"
+subtle = "2.6"
 thiserror = "2.0"
 tokio = { version = "1", default-features = false }
 toml = "1.2"

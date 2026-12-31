@@ -1,0 +1,19 @@
+[package]
+name = "dnsr-dnssec"
+description = "DNSSEC and RFC 8945 TSIG cryptographic authentication primitives for dnsr."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+dnsr-proto = { workspace = true, features = ["std"] }
+hmac = { workspace = true }
+sha2 = { workspace = true }
+subtle = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true
