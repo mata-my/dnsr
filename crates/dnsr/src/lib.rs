@@ -37,6 +37,9 @@ pub use dnsr_resolver as resolver;
 #[cfg(feature = "recursor")]
 pub use dnsr_recursor as recursor;
 
+#[cfg(feature = "proxy")]
+pub use dnsr_proxy as proxy;
+
 #[cfg(feature = "authoritative")]
 pub use dnsr_authoritative as authoritative;
 

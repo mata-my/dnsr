@@ -77,9 +77,9 @@ notes = "RFC 4034/4035 validation (ECDSA P-256/P-384, Ed25519, RSA-SHA256/512 vi
 id = "proxy"
 name = "DNS Traffic Proxy"
 crate = "dnsr-proxy"
-version = ""
-readiness = "R0"
-notes = "Planned for Phase 9 (v0.9): backend pools, health checks, routing, draining."
+version = "0.1.0"
+readiness = "R2"
+notes = "BackendPool with RoundRobin/Weighted/LeastOutstanding/LowestLatency policies, integer EWMA latency, health transitions, graceful draining, bounded admission quotas with RAII guards, and automatic failover pass automated suites. R3 requires independent interop against dnsdist."
 
 [[component]]
 id = "testkit"

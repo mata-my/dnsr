@@ -42,6 +42,7 @@ Active crates (expanded incrementally per phase; no empty placeholders):
 | `crates/dnsr-policy` | L5 | Protective DNS policy compiler, exact/suffix/CIDR matcher, and atomic reload |
 | `crates/dnsr-resolver` | L6 | Embedded stub/forwarding DNS resolver with coalescing and profile isolation |
 | `crates/dnsr-recursor` | L6 | Deterministic iterative DNS recursor with RFC 9156 minimisation and DNSSEC validation |
+| `crates/dnsr-proxy` | L6 | DNS traffic proxy with pools, routing policies, health checks, quotas, and draining |
 | `crates/dnsr-authoritative` | L6 | Runtime-independent authoritative DNS query engine |
 | `crates/dnsr-service` | L7 | Runtime-independent query service composition and engine adapters |
 | `crates/dnsr-server` | L8 | Versioned TOML configuration, atomic reload, readiness, and server runtime |

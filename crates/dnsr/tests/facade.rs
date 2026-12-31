@@ -507,3 +507,73 @@ fn facade_recursor_runs_deterministically() {
         RData::A(Ipv4Addr::new(192, 0, 2, 111))
     );
 }
+
+#[cfg(feature = "proxy")]
+#[test]
+fn facade_proxy_forwards_with_backend_pool() {
+    use core::future::Future;
+    use core::task::{Context, Poll, Waker};
+    use std::sync::Arc;
+
+    use dnsr::net::{InMemoryTransport, TransportProtocol};
+    use dnsr::proxy::{BackendConfig, BackendPool, DnsProxy, ProxyConfig};
+
+    fn block_on_ready<F: Future>(fut: F) -> F::Output {
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut pinned = core::pin::pin!(fut);
+        match pinned.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => out,
+            Poll::Pending => unreachable!("InMemoryTransport is always immediately ready"),
+        }
+    }
+
+    let transport = InMemoryTransport::from_handler(|q| {
+        let qv = MessageView::parse(q, ResourceLimits::DEFAULT).unwrap();
+        let qref = qv.questions().next().unwrap().to_owned_question();
+        let flags = HeaderFlags::response_from(qv.header().flags, ResponseCode::NOERROR);
+        let mut buf = vec![0u8; 512];
+        let mut b = MessageBuilder::new(
+            WireWriter::new(&mut buf, ResourceLimits::DEFAULT),
+            qv.header().id,
+            flags,
+            true,
+        )
+        .unwrap();
+        b.push_question(&qref).unwrap();
+        let len = b.finish().unwrap();
+        buf.truncate(len);
+        Ok(buf)
+    });
+
+    let pool = Arc::new(
+        BackendPool::new(vec![BackendConfig::new(
+            "primary",
+            "192.0.2.53:53".parse().unwrap(),
+            1,
+            TransportProtocol::Udp,
+        )])
+        .unwrap(),
+    );
+    let proxy = DnsProxy::new(ProxyConfig::default(), pool, transport);
+
+    let mut qbuf = [0u8; 128];
+    let mut qb = MessageBuilder::new(
+        WireWriter::new(&mut qbuf, ResourceLimits::DEFAULT),
+        0x3131,
+        HeaderFlags::query(true),
+        false,
+    )
+    .unwrap();
+    qb.push_question(&Question::new(
+        Name::from_presentation("proxy.example.my.").unwrap(),
+        RecordType::A,
+        RecordClass::IN,
+    ))
+    .unwrap();
+    let qlen = qb.finish().unwrap();
+
+    let reply = block_on_ready(proxy.forward(&qbuf[..qlen])).unwrap();
+    assert_eq!(reply.backend_id, "primary");
+    assert_eq!(proxy.active_in_flight(), 0);
+}

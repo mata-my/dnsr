@@ -20,6 +20,7 @@ cache = ["dep:dnsr-cache", "proto", "std"]
 policy = ["dep:dnsr-policy", "proto", "std"]
 resolver = ["dep:dnsr-resolver", "proto", "net", "cache", "std"]
 recursor = ["dep:dnsr-recursor", "proto", "net", "cache", "dnssec", "std"]
+proxy = ["dep:dnsr-proxy", "proto", "net", "std"]
 authoritative = ["dep:dnsr-authoritative", "proto", "zone", "std"]
 dnssec = ["dep:dnsr-dnssec", "proto", "std"]
 observe = ["dep:dnsr-observe", "proto", "std"]
@@ -44,6 +45,7 @@ dnsr-cache = { workspace = true, optional = true }
 dnsr-policy = { workspace = true, optional = true }
 dnsr-resolver = { workspace = true, optional = true }
 dnsr-recursor = { workspace = true, optional = true }
+dnsr-proxy = { workspace = true, optional = true }
 dnsr-authoritative = { workspace = true, optional = true }
 dnsr-dnssec = { workspace = true, optional = true }
 dnsr-observe = { workspace = true, optional = true }
