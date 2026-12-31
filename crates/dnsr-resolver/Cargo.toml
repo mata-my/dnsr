@@ -20,7 +20,7 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["sync", "rt", "macros"], optional = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "net"] }
 
 [lints]
 workspace = true

@@ -16,6 +16,7 @@ Usage:
   dnsr version [--json]
   dnsr query <NAME> --server <ADDR> [OPTIONS]
   dnsr query <NAME> @<ADDR> [OPTIONS]
+  dnsr resolve <NAME> --server <ADDR> [OPTIONS]
   dnsr zone <check|inspect|format|diff> ...
 
 Options:
@@ -45,11 +46,28 @@ Options:
   --json            Emit versioned JSON output (schema_version: 1)
   -h, --help        Show this help text";
 
+/// Usage text printed for `dnsr resolve --help`.
+pub const RESOLVE_USAGE_TEXT: &str = "\
+Usage:
+  dnsr resolve <NAME> --server <ADDR> [--server <ADDR2>...] [OPTIONS]
+  dnsr resolve <NAME> @<ADDR> [OPTIONS]
+
+Options:
+  --server <ADDR>, @<ADDR>  Upstream DNS server IP or IP:PORT (repeatable, required)
+  --port <PORT>             Default port for IP-only upstreams (default: 53)
+  --type <QTYPE>            Record type mnemonic or TYPE<N> (default: A)
+  --search <DOMAIN>         Search domain for relative names (repeatable)
+  --timeout <DUR>           Per-attempt timeout, e.g. 500ms or 5s (default: 5s)
+  --json                    Emit versioned JSON output (schema_version: 1)
+  -h, --help                Show this help text";
+
 /// Parsed CLI command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
     /// Print help text.
     Help,
+    /// Print `resolve` subcommand help text.
+    ResolveHelp,
     /// Print `zone` subcommand help text.
     ZoneHelp,
     /// Print version information.
@@ -59,8 +77,27 @@ pub enum CliCommand {
     },
     /// Execute a DNS query.
     Query(QueryArgs),
+    /// Execute a cached/failover DNS resolution via `EmbeddedResolver`.
+    Resolve(ResolveArgs),
     /// Execute a zone master file subcommand.
     Zone(ZoneCommand),
+}
+
+/// Validated arguments for `dnsr resolve`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolveArgs {
+    /// Input domain name (may be relative when `--search` is supplied).
+    pub input: String,
+    /// Ordered upstream server socket addresses.
+    pub servers: Vec<SocketAddr>,
+    /// Query record type.
+    pub qtype: RecordType,
+    /// Ordered search domains for POSIX `ndots` expansion.
+    pub search_domains: Vec<Name>,
+    /// Per-attempt upstream timeout.
+    pub timeout: Duration,
+    /// Emit JSON output when `true`.
+    pub json: bool,
 }
 
 /// Subcommands under `dnsr zone`.
@@ -142,7 +179,7 @@ where
     let mut iter = args.into_iter();
     let Some(first) = iter.next() else {
         return Err(String::from(
-            "missing command (expected `query`, `zone`, or `version`)",
+            "missing command (expected `query`, `resolve`, `zone`, or `version`)",
         ));
     };
 
@@ -150,11 +187,111 @@ where
         "-h" | "--help" => Ok(CliCommand::Help),
         "version" => parse_version_args(iter),
         "query" => parse_query_args(iter),
+        "resolve" => parse_resolve_args(iter),
         "zone" => parse_zone_args(iter),
         other => Err(format!(
-            "unknown command `{other}` (expected `query`, `zone`, or `version`)"
+            "unknown command `{other}` (expected `query`, `resolve`, `zone`, or `version`)"
         )),
     }
+}
+
+fn parse_resolve_args<I>(mut iter: I) -> Result<CliCommand, String>
+where
+    I: Iterator<Item = String>,
+{
+    enum ServerSpec {
+        Socket(SocketAddr),
+        Ip(IpAddr),
+    }
+
+    let mut input: Option<String> = None;
+    let mut specs: Vec<ServerSpec> = Vec::new();
+    let mut port: u16 = DEFAULT_PORT;
+    let mut qtype = RecordType::A;
+    let mut search_domains: Vec<Name> = Vec::new();
+    let mut timeout = DEFAULT_TIMEOUT;
+    let mut json = false;
+
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(CliCommand::ResolveHelp),
+            "--server" => {
+                let raw = next_value(&mut iter, "--server")?;
+                if let Ok(sock) = raw.parse::<SocketAddr>() {
+                    specs.push(ServerSpec::Socket(sock));
+                } else {
+                    specs.push(ServerSpec::Ip(parse_ip_addr(&raw)?));
+                }
+            }
+            "--port" => {
+                let raw = next_value(&mut iter, "--port")?;
+                let parsed: u16 = raw
+                    .parse()
+                    .map_err(|_| format!("invalid port `{raw}` (expected 1..=65535)"))?;
+                if parsed == 0 {
+                    return Err(String::from("invalid port `0` (expected 1..=65535)"));
+                }
+                port = parsed;
+            }
+            "--type" | "-t" => {
+                let raw = next_value(&mut iter, "--type")?;
+                qtype = parse_qtype(&raw)?;
+            }
+            "--search" => {
+                let raw = next_value(&mut iter, "--search")?;
+                let domain = Name::from_presentation(&raw)
+                    .map_err(|err| format!("invalid `--search` domain `{raw}`: {err}"))?;
+                search_domains.push(domain);
+            }
+            "--timeout" => {
+                let raw = next_value(&mut iter, "--timeout")?;
+                timeout = parse_timeout(&raw)?;
+            }
+            "--json" => json = true,
+            s if s.starts_with('@') => {
+                let raw = s.trim_start_matches('@');
+                if let Ok(sock) = raw.parse::<SocketAddr>() {
+                    specs.push(ServerSpec::Socket(sock));
+                } else {
+                    specs.push(ServerSpec::Ip(parse_ip_addr(raw)?));
+                }
+            }
+            s if s.starts_with('-') => {
+                return Err(format!("unknown flag `{s}` for `resolve`"));
+            }
+            positional => {
+                if input.is_some() {
+                    return Err(format!(
+                        "unexpected extra positional argument `{positional}`"
+                    ));
+                }
+                input = Some(String::from(positional));
+            }
+        }
+    }
+
+    let input = input.ok_or_else(|| String::from("missing domain name for `resolve`"))?;
+    if specs.is_empty() {
+        return Err(String::from(
+            "missing required `--server <ADDR>` (or `@<ADDR>`) for `resolve`",
+        ));
+    }
+    let servers = specs
+        .into_iter()
+        .map(|spec| match spec {
+            ServerSpec::Socket(sock) => sock,
+            ServerSpec::Ip(ip) => SocketAddr::new(ip, port),
+        })
+        .collect();
+
+    Ok(CliCommand::Resolve(ResolveArgs {
+        input,
+        servers,
+        qtype,
+        search_domains,
+        timeout,
+        json,
+    }))
 }
 
 fn parse_zone_args<I>(mut iter: I) -> Result<CliCommand, String>
@@ -719,5 +856,52 @@ mod tests {
             ]))
             .is_err()
         );
+    }
+
+    #[test]
+    fn parses_resolve_flags_multiple_servers_and_search_domains() {
+        assert_eq!(
+            parse_args(vec_args(&["resolve", "--help"])),
+            Ok(CliCommand::ResolveHelp)
+        );
+        let cmd = parse_args(vec_args(&[
+            "resolve",
+            "api",
+            "--server",
+            "127.0.0.1",
+            "--server",
+            "192.0.2.2:5354",
+            "--port",
+            "5353",
+            "--type",
+            "AAAA",
+            "--search",
+            "svc.example.my.",
+            "--timeout",
+            "250ms",
+            "--json",
+        ]))
+        .unwrap();
+        let CliCommand::Resolve(args) = cmd else {
+            panic!("expected resolve command");
+        };
+        assert_eq!(args.input, "api");
+        assert_eq!(
+            args.servers,
+            vec![
+                "127.0.0.1:5353".parse().unwrap(),
+                "192.0.2.2:5354".parse().unwrap(),
+            ]
+        );
+        assert_eq!(args.qtype, RecordType::AAAA);
+        assert_eq!(
+            args.search_domains,
+            vec![Name::from_presentation("svc.example.my.").unwrap()]
+        );
+        assert_eq!(args.timeout, Duration::from_millis(250));
+        assert!(args.json);
+
+        assert!(parse_args(vec_args(&["resolve", "example.my."])).is_err());
+        assert!(parse_args(vec_args(&["resolve", "--server", "127.0.0.1"])).is_err());
     }
 }

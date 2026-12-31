@@ -296,7 +296,7 @@ fn format_edns_option(option: EdnsOptionRef<'_>) -> String {
     }
 }
 
-fn format_rdata(rdata: RDataRef<'_>) -> String {
+pub(crate) fn format_rdata(rdata: RDataRef<'_>) -> String {
     match rdata {
         RDataRef::A(ip) => ip.to_string(),
         RDataRef::AAAA(ip) => ip.to_string(),

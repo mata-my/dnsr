@@ -53,9 +53,9 @@ notes = "TSIG (RFC 8945), AXFR (RFC 5936), condensed IXFR (RFC 1995) with AXFR f
 id = "resolver"
 name = "Embedded Resolver & Forwarder"
 crate = "dnsr-resolver"
-version = ""
-readiness = "R0"
-notes = "Planned for Phase 6 (v0.6): embedded resolution, cache, profile isolation, DoT/DoH/DoQ."
+version = "0.1.0"
+readiness = "R2"
+notes = "Profile-isolated dnsr-cache (positive, RFC 2308 negative, RFC 9520 failure, RFC 8767 serve-stale), EmbeddedResolver with upstream failover, POSIX ndots search domains, Tokio in-flight coalescing, dnsr resolve CLI, and loopback integration suites pass. R3 requires independent interop."
 
 [[component]]
 id = "policy"

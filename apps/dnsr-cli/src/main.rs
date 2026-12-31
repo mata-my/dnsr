@@ -2,13 +2,15 @@
 
 mod args;
 mod format;
+mod resolve_cmd;
 mod run;
 mod zone_cmd;
 
 use std::process::ExitCode;
 
-use args::{CliCommand, USAGE_TEXT, ZONE_USAGE_TEXT, parse_args};
+use args::{CliCommand, RESOLVE_USAGE_TEXT, USAGE_TEXT, ZONE_USAGE_TEXT, parse_args};
 use format::{format_version_human, format_version_json};
+use resolve_cmd::execute_resolve;
 use run::{EXIT_DNS_OR_TRANSPORT_ERROR, EXIT_OK, EXIT_USAGE_ERROR, execute_query};
 use zone_cmd::execute_zone;
 
@@ -25,6 +27,10 @@ async fn main() -> ExitCode {
     match command {
         CliCommand::Help => {
             println!("{USAGE_TEXT}");
+            ExitCode::from(EXIT_OK)
+        }
+        CliCommand::ResolveHelp => {
+            println!("{RESOLVE_USAGE_TEXT}");
             ExitCode::from(EXIT_OK)
         }
         CliCommand::ZoneHelp => {
@@ -49,6 +55,16 @@ async fn main() -> ExitCode {
             }
         }
         CliCommand::Query(query_args) => match execute_query(&query_args).await {
+            Ok(outcome) => {
+                println!("{}", outcome.output);
+                ExitCode::from(outcome.exit_code)
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::from(EXIT_DNS_OR_TRANSPORT_ERROR)
+            }
+        },
+        CliCommand::Resolve(resolve_args) => match execute_resolve(&resolve_args).await {
             Ok(outcome) => {
                 println!("{}", outcome.output);
                 ExitCode::from(outcome.exit_code)
