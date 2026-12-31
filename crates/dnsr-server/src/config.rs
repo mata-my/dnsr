@@ -128,7 +128,30 @@ pub enum ZoneOwnership {
     Secondary,
 }
 
-/// Policy governing SOA serial checks on zone reload and rollback.
+/// Policy governing SOA serial validation during config/zone reloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReloadSerialPolicy {
+    /// Accept any valid zone document regardless of SOA serial ordering.
+    #[default]
+    AcceptDocument,
+    /// Reject modified zones whose SOA serial is not strictly greater per RFC 1982.
+    MonotonicEnforce,
+}
+
+/// Policy governing SOA serial numbers when rolling back to a previous snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RollbackSerialPolicy {
+    /// Preserve the restored snapshot's original SOA serial number.
+    #[default]
+    Preserve,
+    /// Auto-bump any zone whose restored SOA serial is not strictly greater than the currently
+    /// active serial (per RFC 1982).
+    AutoBump,
+}
+
+/// Legacy combined SOA serial policy kept for backward-compatible TOML configs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SerialPolicy {
@@ -171,9 +194,15 @@ pub struct ServerFileConfig {
     /// Optional directory where accepted RFC 2136 dynamic primary zone state is persisted durably.
     #[serde(default)]
     pub dynamic_state_dir: Option<PathBuf>,
-    /// SOA serial policy applied during reloads and rollbacks.
+    /// Legacy combined SOA serial policy (derives defaults when explicit policies are omitted).
     #[serde(default)]
     pub serial_policy: SerialPolicy,
+    /// Optional explicit SOA serial policy applied during reloads (overrides `serial_policy`).
+    #[serde(default)]
+    pub reload_serial_policy: Option<ReloadSerialPolicy>,
+    /// Optional explicit SOA serial policy applied during rollbacks (overrides `serial_policy`).
+    #[serde(default)]
+    pub rollback_serial_policy: Option<RollbackSerialPolicy>,
     /// Optional transport and response security controls (`[security]`).
     #[serde(default)]
     pub security: SecurityConfig,
@@ -970,8 +999,12 @@ pub struct ResolvedConfig {
     pub lkg_state_path: Option<PathBuf>,
     /// Optional resolved directory for durable dynamic primary zone persistence.
     pub dynamic_state_dir: Option<PathBuf>,
-    /// SOA serial policy applied during reloads and rollbacks.
+    /// Legacy combined SOA serial policy preserved for round-trip compatibility.
     pub serial_policy: SerialPolicy,
+    /// Effective SOA serial policy applied during config/zone reloads.
+    pub reload_serial_policy: ReloadSerialPolicy,
+    /// Effective SOA serial policy applied during rollbacks.
+    pub rollback_serial_policy: RollbackSerialPolicy,
     /// Validated transport and response security controls.
     pub security: ResolvedSecurityConfig,
     /// Validated server identity settings (`NSID` and `CH TXT` answers).
@@ -1099,6 +1132,8 @@ impl ResolvedConfig {
             lkg_state_path: self.lkg_state_path.clone(),
             dynamic_state_dir: self.dynamic_state_dir.clone(),
             serial_policy: self.serial_policy,
+            reload_serial_policy: Some(self.reload_serial_policy),
+            rollback_serial_policy: Some(self.rollback_serial_policy),
             security: SecurityConfig {
                 rrl: self.security.rrl,
                 cookies: self.security.cookies,
@@ -2142,6 +2177,21 @@ fn resolve_config(
         .dynamic_state_dir
         .map(|p| if p.is_absolute() { p } else { base_dir.join(p) });
 
+    let reload_serial_policy = raw.reload_serial_policy.unwrap_or(match raw.serial_policy {
+        SerialPolicy::MonotonicEnforce => ReloadSerialPolicy::MonotonicEnforce,
+        SerialPolicy::AcceptDocument | SerialPolicy::AutoBumpOnRollback => {
+            ReloadSerialPolicy::AcceptDocument
+        }
+    });
+    let rollback_serial_policy = raw
+        .rollback_serial_policy
+        .unwrap_or(match raw.serial_policy {
+            SerialPolicy::AutoBumpOnRollback => RollbackSerialPolicy::AutoBump,
+            SerialPolicy::AcceptDocument | SerialPolicy::MonotonicEnforce => {
+                RollbackSerialPolicy::Preserve
+            }
+        });
+
     Ok(ResolvedConfig {
         schema_version: raw.schema_version,
         listeners: raw.listeners,
@@ -2153,6 +2203,8 @@ fn resolve_config(
         lkg_state_path,
         dynamic_state_dir,
         serial_policy: raw.serial_policy,
+        reload_serial_policy,
+        rollback_serial_policy,
         security,
         identity: raw.identity,
         secondary_zones,
@@ -2210,6 +2262,8 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
         lkg_state_path: old_lkg_state_path,
         dynamic_state_dir: old_dynamic_state_dir,
         serial_policy: old_serial_policy,
+        reload_serial_policy: old_reload_serial_policy,
+        rollback_serial_policy: old_rollback_serial_policy,
         security: old_security,
         identity: old_identity,
         secondary_zones: old_secondary_zones,
@@ -2227,6 +2281,8 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
         lkg_state_path: new_lkg_state_path,
         dynamic_state_dir: new_dynamic_state_dir,
         serial_policy: new_serial_policy,
+        reload_serial_policy: new_reload_serial_policy,
+        rollback_serial_policy: new_rollback_serial_policy,
         security: new_security,
         identity: new_identity,
         secondary_zones: new_secondary_zones,
@@ -2327,7 +2383,9 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
     if old_dynamic_state_dir != new_dynamic_state_dir {
         restart_required_fields.push("dynamic_state_dir");
     }
-    let serial_policy_changed = old_serial_policy != new_serial_policy;
+    let serial_policy_changed = old_serial_policy != new_serial_policy
+        || old_reload_serial_policy != new_reload_serial_policy
+        || old_rollback_serial_policy != new_rollback_serial_policy;
     if old_security.rrl != new_security.rrl {
         restart_required_fields.push("security.rrl");
     }
@@ -2883,7 +2941,7 @@ fn compile_candidate_inner(
                     });
                 }
                 let serial = extract_soa_serial(&doc).unwrap_or(Serial::new(0));
-                if cfg.serial_policy == SerialPolicy::MonotonicEnforce
+                if cfg.reload_serial_policy == ReloadSerialPolicy::MonotonicEnforce
                     && let Some(prev_entry) = prev_zones.and_then(|map| map.get(&key))
                     && serial.rfc1982_cmp(prev_entry.generation.serial)
                         != Some(std::cmp::Ordering::Greater)

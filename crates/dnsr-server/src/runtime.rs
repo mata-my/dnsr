@@ -25,14 +25,14 @@ use dnsr_service::{
 };
 use dnsr_zone::{ZoneDocument, ZoneGeneration, ZoneLimits, format_zone, parse_zone};
 
-#[cfg(test)]
-use crate::config::compile_profiles;
 use crate::config::{
     CompilationSource, CompiledZoneState, ResolvedConfig, ResolvedSecondaryZoneConfig,
-    ResolverCacheMap, SerialPolicy, ValidatedDeployment, ZoneGenMap, ZoneStateMap,
+    ResolverCacheMap, RollbackSerialPolicy, ValidatedDeployment, ZoneGenMap, ZoneStateMap,
     build_resolvers_with_cache, compile_candidate, compile_candidate_from_source,
     compile_deployment, current_epoch_secs, diff_configs, normalize_bundle_key,
 };
+#[cfg(test)]
+use crate::config::{ReloadSerialPolicy, compile_profiles};
 use crate::doh::{BoundDohServer, DohListenerConfig, RunningDohServer};
 use crate::error::ServerError;
 use crate::http::{AdminHttpState, RunningAdminHttp};
@@ -1617,8 +1617,8 @@ impl DnsRuntime {
         };
 
         let now = current_epoch_secs();
-        let auto_bump = current.config.serial_policy == SerialPolicy::AutoBumpOnRollback
-            || prev.config.serial_policy == SerialPolicy::AutoBumpOnRollback;
+        let auto_bump = current.config.rollback_serial_policy == RollbackSerialPolicy::AutoBump
+            || prev.config.rollback_serial_policy == RollbackSerialPolicy::AutoBump;
 
         let restored = if auto_bump {
             let mut next_states = prev.zone_states.as_ref().clone();
@@ -3612,6 +3612,84 @@ file = \"example.zone\"
             lkg_cand.zone_generations.get(&k).unwrap().serial,
             Serial::new(12)
         );
+
+        rt.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn independent_reload_and_rollback_serial_policies_compose() {
+        let dir = TempDirGuard::create();
+        dir.write("example.zone", &zone_text(10, "192.0.2.10"));
+        let cfg_toml = "\
+schema_version = 1
+reload_serial_policy = \"monotonic_enforce\"
+rollback_serial_policy = \"auto_bump\"
+[listeners]
+udp = [\"127.0.0.1:0\"]
+[[views]]
+name = \"default\"
+default = true
+[[views.zones]]
+origin = \"example.my.\"
+file = \"example.zone\"
+";
+        let cfg = parse_config_str(cfg_toml, dir.path()).unwrap();
+        assert_eq!(
+            cfg.reload_serial_policy,
+            ReloadSerialPolicy::MonotonicEnforce
+        );
+        assert_eq!(cfg.rollback_serial_policy, RollbackSerialPolicy::AutoBump);
+        let rt = DnsRuntime::start(cfg.clone()).await.unwrap();
+
+        // 1. Modified content at unchanged serial 10 -> rejected.
+        dir.write("example.zone", &zone_text(10, "192.0.2.11"));
+        assert!(rt.reload_from_config(&cfg).is_err());
+
+        // 2. Modified content at advancing serial 11 -> accepted.
+        dir.write("example.zone", &zone_text(11, "192.0.2.11"));
+        rt.reload_from_config(&cfg).unwrap();
+
+        // 3. Rollback restores 192.0.2.10 with auto-bumped SOA serial 12.
+        let _ = rt.rollback().unwrap();
+        let mut ccfg = ClientConfig::new(rt.local_udp_addrs()[0]);
+        ccfg.mode = QueryMode::UdpOnly;
+        let client = Client::new(ccfg);
+        let soa_resp = client
+            .query(
+                &Name::from_presentation("example.my.").unwrap(),
+                RecordType::SOA,
+                RecordClass::IN,
+            )
+            .await
+            .unwrap();
+        let soa_view = MessageView::parse(&soa_resp.wire, ResourceLimits::DEFAULT).unwrap();
+        assert!(matches!(
+            soa_view.answers().next().unwrap().rdata(),
+            RDataRef::SOA(soa) if soa.serial() == Serial::new(12)
+        ));
+        let a_resp = client
+            .query(
+                &Name::from_presentation("www.example.my.").unwrap(),
+                RecordType::A,
+                RecordClass::IN,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            MessageView::parse(&a_resp.wire, ResourceLimits::DEFAULT)
+                .unwrap()
+                .answers()
+                .next()
+                .unwrap()
+                .rdata(),
+            RDataRef::A(Ipv4Addr::new(192, 0, 2, 10))
+        );
+
+        // 4. Reload with changed content at serial 12 (not > 12) -> rejected; 13 -> accepted.
+        dir.write("example.zone", &zone_text(12, "192.0.2.12"));
+        assert!(rt.reload_from_config(&cfg).is_err());
+        dir.write("example.zone", &zone_text(13, "192.0.2.13"));
+        rt.reload_from_config(&cfg).unwrap();
 
         rt.shutdown().await;
     }
