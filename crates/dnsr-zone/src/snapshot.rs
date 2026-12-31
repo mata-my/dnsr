@@ -1,9 +1,13 @@
 //! Immutable compiled zone snapshot with canonical lookup, RFC 4592 wildcards, and RFC 9471 glue.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
-use dnsr_proto::{MAX_NAME_LEN, Name, NameRef, RData, RecordClass, RecordType, ResourceRecord};
+use dnsr_proto::{
+    MAX_NAME_LEN, Name, NameRef, RData, RecordClass, RecordType, ResourceRecord, Serial,
+};
 
+use crate::error::ZoneError;
 use crate::generation::ZoneGeneration;
 use crate::rrset::{Rrset, TtlPolicy};
 
@@ -200,6 +204,53 @@ impl ZoneSnapshot {
     #[must_use]
     pub const fn soa(&self) -> &Rrset {
         &self.soa
+    }
+
+    /// Rebuilds this snapshot with the apex `SOA` serial replaced by `new_serial` and generation
+    /// metadata set to `new_generation`, preserving all other records and `NSEC` indices.
+    pub fn with_soa_serial(
+        &self,
+        new_serial: Serial,
+        new_generation: ZoneGeneration,
+    ) -> Result<Arc<Self>, ZoneError> {
+        let Some(RData::SOA(orig_soa)) = self.soa.rdata().first() else {
+            return Err(ZoneError::InvalidGeneration);
+        };
+        let mut updated_soa = orig_soa.clone();
+        updated_soa.serial = new_serial;
+        let new_soa_rrset = Rrset::new(ResourceRecord::new(
+            self.origin.clone(),
+            self.class,
+            self.soa.ttl(),
+            RData::SOA(updated_soa),
+        ));
+
+        let mut nodes = self.nodes.clone();
+        let mut updated_apex = false;
+        if let Ok(idx) =
+            nodes.binary_search_by(|node| node.owner.as_name_ref().cmp(&self.origin.as_name_ref()))
+            && let Some(apex_node) = nodes.get_mut(idx)
+            && let Some(rrset_slot) = apex_node
+                .rrsets
+                .iter_mut()
+                .find(|rs| rs.rtype() == RecordType::SOA && rs.rclass() == self.class)
+        {
+            *rrset_slot = new_soa_rrset.clone();
+            updated_apex = true;
+        }
+        if !updated_apex {
+            return Err(ZoneError::InvalidGeneration);
+        }
+
+        Ok(Arc::new(Self {
+            origin: self.origin.clone(),
+            class: self.class,
+            generation: new_generation,
+            soa: new_soa_rrset,
+            nodes,
+            nsec_indices: self.nsec_indices.clone(),
+            rrset_count: self.rrset_count,
+        }))
     }
 
     /// Returns the total number of nodes (including empty non-terminals).
@@ -693,5 +744,37 @@ a IN A 192.0.2.1
 
         // Exact existing NSEC owner is not strictly covered.
         assert!(snap.covering_nsec_with_sig(&n("h5000.big.my.")).is_none());
+    }
+
+    #[test]
+    fn with_soa_serial_updates_apex_soa_and_generation_preserving_records() {
+        let origin = n("example.my.");
+        let src = "\
+$TTL 300
+@ IN SOA ns1.example.my. hm.example.my. 10 3600 900 1209600 300
+@ IN NS ns1.example.my.
+www IN A 192.0.2.1
+";
+        let doc = parse_zone(src, &origin, RecordClass::IN, ZoneLimits::DEFAULT).unwrap();
+        let snap = compile_snapshot(
+            &doc,
+            ZoneGeneration::new(1, Serial::new(10), 1_700_000_000),
+            ZoneLimits::DEFAULT,
+        )
+        .unwrap();
+
+        let new_gen = ZoneGeneration::new(2, Serial::new(12), 1_700_000_100);
+        let bumped = snap.with_soa_serial(Serial::new(12), new_gen).unwrap();
+        assert_eq!(bumped.generation(), new_gen);
+        assert_eq!(bumped.rrset_count(), snap.rrset_count());
+        assert_eq!(bumped.node_count(), snap.node_count());
+        assert!(matches!(
+            bumped.soa().rdata().first(),
+            Some(RData::SOA(soa)) if soa.serial == Serial::new(12) && soa.refresh == 3600
+        ));
+        assert!(matches!(
+            bumped.lookup(&n("www.example.my."), RecordType::A),
+            LookupOutcome::Exact { .. }
+        ));
     }
 }

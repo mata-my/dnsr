@@ -16,18 +16,20 @@ use dnsr_observe::{
     BoundedEventQueue, EventLevel, MetricsRegistry, MetricsSnapshot, NoopObserver,
     OperationalEvent, QueryObservation, TransportKind, render_prometheus,
 };
-use dnsr_proto::RecordType;
+use dnsr_proto::{RData, RecordClass, RecordType, ResourceRecord, Serial};
 use dnsr_service::{
     AccessControl, AsyncQueryService, ClientProfile, DecisionLog, DnsPipeline, PipelineConfig,
     QueryContext,
 };
+use dnsr_zone::{ZoneDocument, ZoneGeneration, ZoneLimits, format_zone, parse_zone};
 
 #[cfg(test)]
 use crate::config::compile_profiles;
 use crate::config::{
-    ResolvedConfig, ResolverCacheMap, ValidatedDeployment, ZoneGenMap, ZoneStateMap,
-    build_resolvers_with_cache, compile_candidate, compile_deployment, current_epoch_secs,
-    diff_configs,
+    CompilationSource, CompiledZoneState, ResolvedConfig, ResolverCacheMap, SerialPolicy,
+    ValidatedDeployment, ZoneGenMap, ZoneStateMap, build_resolvers_with_cache, compile_candidate,
+    compile_candidate_from_source, compile_deployment, current_epoch_secs, diff_configs,
+    normalize_bundle_key,
 };
 use crate::error::ServerError;
 use crate::http::{AdminHttpState, RunningAdminHttp};
@@ -479,6 +481,44 @@ fn persist_lkg_snapshot(
     }
 }
 
+fn rewrite_zone_soa_serial(
+    content: &str,
+    origin: &dnsr_proto::Name,
+    class: RecordClass,
+    new_serial: Serial,
+) -> Result<String, ServerError> {
+    let limits = ZoneLimits::DEFAULT;
+    let doc = parse_zone(content, origin, class, limits).map_err(|err| ServerError::ZoneLoad {
+        path: std::path::PathBuf::from("<rollback>"),
+        message: err.to_string(),
+    })?;
+    let mut rebuilt = ZoneDocument::new(doc.origin().clone(), doc.class(), *doc.limits());
+    rebuilt.set_default_ttl(doc.default_ttl());
+    for rr in doc.records() {
+        let next_rr = if rr.name == *origin
+            && rr.rclass == class
+            && rr.rtype() == RecordType::SOA
+            && let RData::SOA(soa) = &rr.rdata
+        {
+            let mut updated = soa.clone();
+            updated.serial = new_serial;
+            ResourceRecord::new(rr.name.clone(), rr.rclass, rr.ttl, RData::SOA(updated))
+        } else {
+            rr.clone()
+        };
+        rebuilt
+            .push_record(next_rr)
+            .map_err(|err| ServerError::ZoneLoad {
+                path: std::path::PathBuf::from("<rollback>"),
+                message: err.to_string(),
+            })?;
+    }
+    format_zone(&rebuilt).map_err(|err| ServerError::ZoneLoad {
+        path: std::path::PathBuf::from("<rollback>"),
+        message: err.to_string(),
+    })
+}
+
 impl DnsRuntime {
     /// Validates `cfg` and every configured zone, binds listeners, and spawns listener tasks.
     pub async fn start(cfg: ResolvedConfig) -> Result<Self, ServerError> {
@@ -835,20 +875,134 @@ impl DnsRuntime {
         let now = current_epoch_secs();
         let zone_count = prev.zone_generations.len();
         let next_pub_rev = current.publication_revision.saturating_add(1);
-        let restored = Arc::new(ServingSnapshot {
-            revision: next_pub_rev,
-            publication_revision: next_pub_rev,
-            content_revision: prev.content_revision,
-            published_at_epoch_secs: now,
-            config: Arc::clone(&prev.config),
-            router: Arc::clone(&prev.router),
-            zone_generations: Arc::clone(&prev.zone_generations),
-            zone_states: Arc::clone(&prev.zone_states),
-            pipeline: prev.pipeline.clone(),
-            resolver_caches: prev.resolver_caches.clone(),
-            inlined_zones: Arc::clone(&prev.inlined_zones),
-            inlined_rpz: Arc::clone(&prev.inlined_rpz),
-        });
+        let auto_bump = current.config.serial_policy == SerialPolicy::AutoBumpOnRollback
+            || prev.config.serial_policy == SerialPolicy::AutoBumpOnRollback;
+
+        let restored = if auto_bump {
+            let mut next_states = prev.zone_states.as_ref().clone();
+            let mut next_gens = prev.zone_generations.as_ref().clone();
+            let mut next_inlined_zones = prev.inlined_zones.as_ref().clone();
+            let mut bumped_any = false;
+
+            for view_cfg in &prev.config.views {
+                for zone_entry in &view_cfg.zones {
+                    let key = (
+                        view_cfg.name.clone(),
+                        zone_entry.origin.clone(),
+                        zone_entry.class,
+                    );
+                    let Some(active_entry) = current.zone_states.get(&key) else {
+                        continue;
+                    };
+                    let Some(prev_entry) = prev.zone_states.get(&key) else {
+                        continue;
+                    };
+                    if prev_entry
+                        .generation
+                        .serial
+                        .rfc1982_cmp(active_entry.generation.serial)
+                        == Some(std::cmp::Ordering::Greater)
+                    {
+                        continue;
+                    }
+                    let bumped_serial =
+                        Serial::new(active_entry.generation.serial.to_u32().wrapping_add(1));
+                    let bumped_gen = ZoneGeneration::new(
+                        active_entry.generation.id.saturating_add(1),
+                        bumped_serial,
+                        now,
+                    );
+                    let bumped_snap = prev_entry
+                        .snapshot
+                        .with_soa_serial(bumped_serial, bumped_gen)
+                        .map_err(|err| ServerError::ZoneLoad {
+                            path: zone_entry.file.clone(),
+                            message: err.to_string(),
+                        })?;
+                    let bumped_text = rewrite_zone_soa_serial(
+                        &prev_entry.content,
+                        &zone_entry.origin,
+                        zone_entry.class,
+                        bumped_serial,
+                    )?;
+                    let bundle_key = normalize_bundle_key(&zone_entry.file);
+                    next_inlined_zones.insert(bundle_key, bumped_text.clone());
+                    next_gens.insert(key.clone(), bumped_gen);
+                    next_states.insert(
+                        key,
+                        CompiledZoneState {
+                            content: Arc::<str>::from(bumped_text),
+                            generation: bumped_gen,
+                            snapshot: bumped_snap,
+                        },
+                    );
+                    bumped_any = true;
+                }
+            }
+
+            if bumped_any {
+                let candidate = compile_candidate_from_source(
+                    &prev.config,
+                    Some(&next_states),
+                    now,
+                    CompilationSource::Embedded {
+                        zones: &next_inlined_zones,
+                        rpz: prev.inlined_rpz.as_ref(),
+                    },
+                )?;
+                let (pipeline, next_caches) = build_pipeline(
+                    &prev.config,
+                    Arc::clone(&candidate.router),
+                    candidate.profiles,
+                    Arc::clone(&self.decision_log),
+                    &prev.resolver_caches,
+                )?;
+                Arc::new(ServingSnapshot {
+                    revision: next_pub_rev,
+                    publication_revision: next_pub_rev,
+                    content_revision: prev.content_revision,
+                    published_at_epoch_secs: now,
+                    config: Arc::clone(&prev.config),
+                    router: candidate.router,
+                    zone_generations: Arc::new(next_gens),
+                    zone_states: Arc::new(next_states),
+                    pipeline,
+                    resolver_caches: next_caches,
+                    inlined_zones: Arc::new(next_inlined_zones),
+                    inlined_rpz: Arc::clone(&prev.inlined_rpz),
+                })
+            } else {
+                Arc::new(ServingSnapshot {
+                    revision: next_pub_rev,
+                    publication_revision: next_pub_rev,
+                    content_revision: prev.content_revision,
+                    published_at_epoch_secs: now,
+                    config: Arc::clone(&prev.config),
+                    router: Arc::clone(&prev.router),
+                    zone_generations: Arc::clone(&prev.zone_generations),
+                    zone_states: Arc::clone(&prev.zone_states),
+                    pipeline: prev.pipeline.clone(),
+                    resolver_caches: prev.resolver_caches.clone(),
+                    inlined_zones: Arc::clone(&prev.inlined_zones),
+                    inlined_rpz: Arc::clone(&prev.inlined_rpz),
+                })
+            }
+        } else {
+            Arc::new(ServingSnapshot {
+                revision: next_pub_rev,
+                publication_revision: next_pub_rev,
+                content_revision: prev.content_revision,
+                published_at_epoch_secs: now,
+                config: Arc::clone(&prev.config),
+                router: Arc::clone(&prev.router),
+                zone_generations: Arc::clone(&prev.zone_generations),
+                zone_states: Arc::clone(&prev.zone_states),
+                pipeline: prev.pipeline.clone(),
+                resolver_caches: prev.resolver_caches.clone(),
+                inlined_zones: Arc::clone(&prev.inlined_zones),
+                inlined_rpz: Arc::clone(&prev.inlined_rpz),
+            })
+        };
         {
             let mut guard = self.snapshot.write().unwrap_or_else(|err| err.into_inner());
             *guard = Arc::clone(&restored);
@@ -2463,5 +2617,131 @@ file = \"live.zone\"
         assert_ne!(rt2.runtime_epoch_id(), epoch1);
         assert_eq!(rt2.metrics().lkg_persist_success_total, 1);
         rt2.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn serial_policy_monotonic_enforce_and_wraparound() {
+        let dir = TempDirGuard::create();
+        dir.write("example.zone", &zone_text(10, "192.0.2.10"));
+        let cfg_toml = "\
+schema_version = 1
+serial_policy = \"monotonic_enforce\"
+[listeners]
+udp = [\"127.0.0.1:0\"]
+[[views]]
+name = \"default\"
+default = true
+[[views.zones]]
+origin = \"example.my.\"
+file = \"example.zone\"
+";
+        let cfg = parse_config_str(cfg_toml, dir.path()).unwrap();
+        let rt = DnsRuntime::start(cfg.clone()).await.unwrap();
+
+        // Same serial (10 -> 10) on modified content is rejected.
+        dir.write("example.zone", &zone_text(10, "192.0.2.11"));
+        assert!(matches!(
+            rt.reload_from_config(&cfg),
+            Err(ServerError::ConfigValidation(msg)) if msg.contains("SOA serial")
+        ));
+
+        // Lower serial (10 -> 9) is rejected.
+        dir.write("example.zone", &zone_text(9, "192.0.2.12"));
+        assert!(matches!(
+            rt.reload_from_config(&cfg),
+            Err(ServerError::ConfigValidation(msg)) if msg.contains("SOA serial")
+        ));
+
+        // Higher serial (10 -> 11) is accepted.
+        dir.write("example.zone", &zone_text(11, "192.0.2.13"));
+        rt.reload_from_config(&cfg).unwrap();
+        rt.shutdown().await;
+
+        // RFC 1982 wraparound: u32::MAX -> 0 is strictly greater and accepted.
+        dir.write("example.zone", &zone_text(u32::MAX, "192.0.2.14"));
+        let rt_wrap = DnsRuntime::start(cfg.clone()).await.unwrap();
+        dir.write("example.zone", &zone_text(0, "192.0.2.15"));
+        rt_wrap.reload_from_config(&cfg).unwrap();
+        rt_wrap.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn serial_policy_auto_bump_on_rollback_updates_live_and_lkg_bundle() {
+        let dir = TempDirGuard::create();
+        let lkg_path = dir.path.join("lkg.toml");
+        dir.write("example.zone", &zone_text(10, "192.0.2.10"));
+        let cfg_toml = "\
+schema_version = 1
+serial_policy = \"auto_bump_on_rollback\"
+lkg_state_path = \"lkg.toml\"
+[listeners]
+udp = [\"127.0.0.1:0\"]
+[[views]]
+name = \"default\"
+default = true
+[[views.zones]]
+origin = \"example.my.\"
+file = \"example.zone\"
+";
+        let cfg = parse_config_str(cfg_toml, dir.path()).unwrap();
+        let rt = DnsRuntime::start(cfg.clone()).await.unwrap();
+
+        // Reload to serial 11 / IP 192.0.2.20.
+        dir.write("example.zone", &zone_text(11, "192.0.2.20"));
+        rt.reload_from_config(&cfg).unwrap();
+
+        // Rollback restores v1 record content (192.0.2.10) with SOA serial auto-bumped to 12.
+        let _ = rt.rollback().unwrap();
+
+        let mut ccfg = ClientConfig::new(rt.local_udp_addrs()[0]);
+        ccfg.mode = QueryMode::UdpOnly;
+        let client = Client::new(ccfg);
+
+        let a_resp = client
+            .query(
+                &Name::from_presentation("www.example.my.").unwrap(),
+                RecordType::A,
+                RecordClass::IN,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            MessageView::parse(&a_resp.wire, ResourceLimits::DEFAULT)
+                .unwrap()
+                .answers()
+                .next()
+                .unwrap()
+                .rdata(),
+            RDataRef::A(Ipv4Addr::new(192, 0, 2, 10))
+        );
+
+        let soa_resp = client
+            .query(
+                &Name::from_presentation("example.my.").unwrap(),
+                RecordType::SOA,
+                RecordClass::IN,
+            )
+            .await
+            .unwrap();
+        let soa_view = MessageView::parse(&soa_resp.wire, ResourceLimits::DEFAULT).unwrap();
+        assert!(matches!(
+            soa_view.answers().next().unwrap().rdata(),
+            RDataRef::SOA(soa) if soa.serial() == Serial::new(12)
+        ));
+
+        // Persisted LKG bundle also carries bumped serial 12.
+        let bundle = crate::recovery::read_lkg_bundle(&lkg_path).unwrap();
+        let (_, lkg_cand) = crate::recovery::compile_lkg_bundle(&bundle, None, 200).unwrap();
+        let k = (
+            String::from("default"),
+            Name::from_presentation("example.my.").unwrap(),
+            RecordClass::IN,
+        );
+        assert_eq!(
+            lkg_cand.zone_generations.get(&k).unwrap().serial,
+            Serial::new(12)
+        );
+
+        rt.shutdown().await;
     }
 }

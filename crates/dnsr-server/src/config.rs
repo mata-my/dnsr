@@ -104,6 +104,20 @@ const fn default_cache_max_entries() -> usize {
     10_000
 }
 
+/// Policy governing SOA serial checks on zone reload and rollback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SerialPolicy {
+    /// Accept any valid zone document regardless of SOA serial ordering.
+    #[default]
+    AcceptDocument,
+    /// Reject modified zones whose SOA serial is not strictly greater per RFC 1982.
+    MonotonicEnforce,
+    /// On rollback, auto-bump any zone whose restored SOA serial is not strictly greater
+    /// than the currently active serial (per RFC 1982).
+    AutoBumpOnRollback,
+}
+
 /// Raw versioned TOML configuration schema for `dnsrd`.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -130,6 +144,9 @@ pub struct ServerFileConfig {
     /// Optional path where the runtime atomically persists the last-known-good config snapshot.
     #[serde(default)]
     pub lkg_state_path: Option<PathBuf>,
+    /// SOA serial policy applied during reloads and rollbacks.
+    #[serde(default)]
+    pub serial_policy: SerialPolicy,
 }
 
 /// Serde representation of the unmatched client disposition in TOML configuration.
@@ -484,6 +501,8 @@ pub struct ResolvedConfig {
     pub access_control: ResolvedAccessControl,
     /// Optional resolved path for atomic last-known-good configuration persistence.
     pub lkg_state_path: Option<PathBuf>,
+    /// SOA serial policy applied during reloads and rollbacks.
+    pub serial_policy: SerialPolicy,
 }
 
 impl ResolvedConfig {
@@ -552,6 +571,7 @@ impl ResolvedConfig {
                 default_profile: self.access_control.default_profile.clone(),
             },
             lkg_state_path: self.lkg_state_path.clone(),
+            serial_policy: self.serial_policy,
         };
         toml::to_string_pretty(&raw)
             .map_err(|err| ServerError::ConfigValidation(format!("failed to serialize LKG: {err}")))
@@ -615,6 +635,8 @@ pub struct ConfigDiff {
     pub access_control_changed: bool,
     /// `true` when `lkg_state_path` changed (hot-reloadable).
     pub lkg_state_path_changed: bool,
+    /// `true` when `serial_policy` changed (hot-reloadable).
+    pub serial_policy_changed: bool,
     /// Exact field names requiring a full restart before taking effect.
     pub restart_required_fields: Vec<&'static str>,
     /// View names added in the new configuration.
@@ -640,6 +662,7 @@ impl ConfigDiff {
             && !self.profiles_changed
             && !self.access_control_changed
             && !self.lkg_state_path_changed
+            && !self.serial_policy_changed
             && self.restart_required_fields.is_empty()
             && self.views_added.is_empty()
             && self.views_removed.is_empty()
@@ -1102,6 +1125,7 @@ fn resolve_config(raw: ServerFileConfig, base_dir: &Path) -> Result<ResolvedConf
         profiles: resolved_profiles,
         access_control,
         lkg_state_path,
+        serial_policy: raw.serial_policy,
     })
 }
 
@@ -1152,6 +1176,7 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
         profiles: old_profiles,
         access_control: old_access_control,
         lkg_state_path: old_lkg_state_path,
+        serial_policy: old_serial_policy,
     } = old;
     let ResolvedConfig {
         schema_version: new_schema_version,
@@ -1162,6 +1187,7 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
         profiles: new_profiles,
         access_control: new_access_control,
         lkg_state_path: new_lkg_state_path,
+        serial_policy: new_serial_policy,
     } = new;
 
     let ListenersConfig {
@@ -1231,6 +1257,7 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
     let profiles_changed = old_profiles != new_profiles;
     let access_control_changed = old_access_control != new_access_control;
     let lkg_state_path_changed = old_lkg_state_path != new_lkg_state_path;
+    let serial_policy_changed = old_serial_policy != new_serial_policy;
 
     let max_in_flight_changed = old_max_in_flight != new_max_in_flight;
     if max_in_flight_changed {
@@ -1332,6 +1359,7 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
         profiles_changed,
         access_control_changed,
         lkg_state_path_changed,
+        serial_policy_changed,
         restart_required_fields,
         views_added,
         views_removed,
@@ -1755,6 +1783,19 @@ fn compile_candidate_inner(
                     });
                 }
                 let serial = extract_soa_serial(&doc).unwrap_or(Serial::new(0));
+                if cfg.serial_policy == SerialPolicy::MonotonicEnforce
+                    && let Some(prev_entry) = prev_zones.and_then(|map| map.get(&key))
+                    && serial.rfc1982_cmp(prev_entry.generation.serial)
+                        != Some(std::cmp::Ordering::Greater)
+                {
+                    return Err(ServerError::ConfigValidation(format!(
+                        "view `{}` zone `{}` SOA serial {} is not strictly greater than previous serial {} (RFC 1982)",
+                        view_cfg.name,
+                        zone_entry.origin,
+                        serial.to_u32(),
+                        prev_entry.generation.serial.to_u32(),
+                    )));
+                }
                 let next_id = prev_zones
                     .and_then(|map| map.get(&key))
                     .map(|entry| entry.generation.id.saturating_add(1))

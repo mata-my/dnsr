@@ -14,13 +14,13 @@ pub use config::{
     AccessControlConfig, CONFIG_SCHEMA_VERSION, CompilationSource, CompiledCandidate,
     CompiledZoneState, ConditionalForwardConfig, ConfigDiff, ForwardingConfig, ListenersConfig,
     MAX_CONFIG_FILE_BYTES, ObservabilityConfig, ProfileConfig, ReloadClass, ResolvedAccessControl,
-    ResolvedConfig, ResolvedProfileConfig, ResolvedViewConfig, ResolvedZoneEntry, ServerFileConfig,
-    TomlClientRedaction, TomlDecisionLogMode, TomlUnmatchedClientPolicy, UpstreamGroupConfig,
-    ValidatedDeployment, ViewConfig, ZoneEntry, ZoneGenMap, ZoneStateMap, compile_candidate,
-    compile_candidate_from_source, compile_candidate_with_inlined, compile_deployment,
-    diff_configs, dry_run_validate, dry_run_validate_with_history, dry_run_validate_with_state,
-    load_config, load_config_with_lkg_fallback, load_config_with_token_override,
-    normalize_bundle_key, parse_config_str, write_lkg_atomic,
+    ResolvedConfig, ResolvedProfileConfig, ResolvedViewConfig, ResolvedZoneEntry, SerialPolicy,
+    ServerFileConfig, TomlClientRedaction, TomlDecisionLogMode, TomlUnmatchedClientPolicy,
+    UpstreamGroupConfig, ValidatedDeployment, ViewConfig, ZoneEntry, ZoneGenMap, ZoneStateMap,
+    compile_candidate, compile_candidate_from_source, compile_candidate_with_inlined,
+    compile_deployment, diff_configs, dry_run_validate, dry_run_validate_with_history,
+    dry_run_validate_with_state, load_config, load_config_with_lkg_fallback,
+    load_config_with_token_override, normalize_bundle_key, parse_config_str, write_lkg_atomic,
 };
 pub use error::ServerError;
 pub use recovery::{
