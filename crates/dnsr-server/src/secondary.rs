@@ -38,7 +38,7 @@ const DEFAULT_AXFR_TIMEOUT: Duration = Duration::from_secs(10);
 const POLL_TICK: Duration = Duration::from_millis(200);
 const NOTIFY_CHANNEL_CAP: usize = 64;
 
-/// Handle to the running [`SecondaryScheduler`] task and inbound `NOTIFY` wakeup channel.
+/// Handle to the running secondary scheduler task and inbound `NOTIFY` wakeup channel.
 #[derive(Debug)]
 pub struct SecondaryRuntimeHandle {
     notify_tx: mpsc::Sender<Name>,
@@ -58,7 +58,7 @@ impl SecondaryRuntimeHandle {
     }
 }
 
-/// Shared mutable publication context passed from [`crate::DnsRuntime`] to [`SecondaryScheduler`].
+/// Shared mutable publication context passed from [`crate::DnsRuntime`] to [`spawn_secondary_scheduler`].
 pub struct SecondaryContext {
     pub(crate) zones: Arc<[ResolvedSecondaryZoneConfig]>,
     pub(crate) snapshot: Arc<RwLock<Arc<ServingSnapshot>>>,

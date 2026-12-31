@@ -25,7 +25,7 @@ impl TempDirGuard {
         let base = std::env::var_os("TMPDIR")
             .map(PathBuf::from)
             .filter(|p| p.is_dir())
-            .unwrap_or_else(|| PathBuf::from("/mnt/tmp"));
+            .unwrap_or_else(std::env::temp_dir);
         let dir = base.join(format!(
             "dnsr-sec-e2e-{tag}-{}-{}",
             std::process::id(),

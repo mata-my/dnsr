@@ -200,7 +200,7 @@ impl<'a> MessageBuilder<'a> {
     }
 
     /// Attempts to append an entire borrowed Answer RRset atomically (RFC 2181 section 9) without
-    /// cloning [`Name`] or [`ResourceRecord`] values.
+    /// cloning [`crate::Name`] or [`ResourceRecord`] values.
     ///
     /// If any record triggers [`EncodeError::BufferTooSmall`], the entire RRset is rolled back
     /// (both wire position and compression table), `TC = 1` is set, and `Ok(false)` is returned.
