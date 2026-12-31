@@ -55,7 +55,7 @@ name = "Embedded Resolver & Forwarder"
 crate = "dnsr-resolver"
 version = "0.1.0"
 readiness = "R2"
-notes = "Profile-isolated dnsr-cache (sharded with global entry/memory caps, positive, RFC 2308 negative, RFC 9520 failure, RFC 8767 serve-stale), EmbeddedResolver preserving QCLASS/RD/CD/DO/AD/authority/additionals with SERVFAIL/REFUSED failover, shared-cache reuse across reloads, POSIX ndots search domains, Tokio in-flight coalescing, dnsr resolve CLI, and loopback integration suites pass. R3 requires independent interop."
+notes = "Profile-isolated dnsr-cache (sharded with global entry/memory caps, positive with authority/additionals sections, RFC 2308 negative, RFC 9520 failure, RFC 8767 serve-stale), EmbeddedResolver preserving QCLASS/RD/CD/DO/authority/additionals with AD provenance contract (AD=1 on cache hit only for CachedValidation::Secure), SERVFAIL/REFUSED failover, shared-cache reuse across reloads, POSIX ndots search domains, Tokio in-flight coalescing, 9-scenario cold/warm cache consistency matrix, dnsr resolve CLI, and loopback integration suites pass. R3 requires independent interop."
 
 [[component]]
 id = "policy"
@@ -63,7 +63,7 @@ name = "Protective Policy"
 crate = "dnsr-policy"
 version = "0.1.0"
 readiness = "R2"
-notes = "O(1) exact and O(label_count) suffix PolicySnapshot compiler, client-CIDR/qtype scoping, RPZ trigger parser with RFC 8914 EDE codes (emitted only when client advertised EDNS), AtomicPolicy reload, frozen DnsPipeline integration with privacy-aware DecisionLog and client IP/qname redaction, dnsr policy CLI, and policy_bench pass automated suites. R3 requires independent interop."
+notes = "O(1) exact and O(label_count) suffix PolicySnapshot compiler, client-CIDR/qtype scoping, RPZ trigger parser with opaque rule IDs and RFC 8914 EDE codes (emitted only when client advertised EDNS), AtomicPolicy reload, frozen DnsPipeline integration with deterministic admission matrix, structured reason codes, and zero-leak DecisionLog redaction (client IP/qname/rule ID), dnsr policy CLI, and policy_bench pass automated suites. R3 requires independent interop."
 
 [[component]]
 id = "dnssec-recursor"
@@ -87,7 +87,7 @@ name = "Observability"
 crate = "dnsr-observe"
 version = "0.1.0"
 readiness = "R2"
-notes = "Lock-free MetricsRegistry, bounded operational event queue with real Unix-epoch timestamps, Prometheus text exposition renderer, and live HTTP /metrics endpoint pass automated unit and E2E tests."
+notes = "Lock-free MetricsRegistry, bounded operational event queue with real Unix-epoch timestamps, Prometheus text exposition renderer, structured zero-leak decision log redaction verified across JSON and HTTP payloads, and live HTTP /metrics endpoint pass automated unit and E2E tests."
 
 [[component]]
 id = "server-daemon"
@@ -95,7 +95,7 @@ name = "Server Runtime & Daemon"
 crate = "dnsrd"
 version = "0.1.0"
 readiness = "R2"
-notes = "Versioned TOML config, atomic ServingSnapshot with distinct publication/content revisions, unchanged zone snapshot reuse, CAS reload, rollback, strict ConfigDiff rejecting restart-required edits including pipeline_mode, client admission control, named upstream groups with longest-suffix conditional forwarding, per-group warm cache preservation, atomic last-known-good persistence and recovery, opt-in authenticated HTTP endpoints (/metrics, /readyz, /healthz, redacted /diagnostics/decisions), streaming TCP AXFR serving, enterprise E2E, and live SIGHUP/SIGTERM daemon E2E tests pass."
+notes = "Versioned TOML config, single canonical compile_candidate path with inlined zone/RPZ overrides, atomic ServingSnapshot with distinct publication/content revisions, unchanged zone snapshot reuse, CAS reload, rollback, strict ConfigDiff rejecting restart-required edits including pipeline_mode, deterministic client admission matrix, named upstream groups with explicit resolver_group/cache_partition separation and conditional rule specificity override, fail-closed missing-group SERVFAIL, per-group warm cache preservation, secret-free self-contained LkgBundle recovery wired into dnsrd (--lkg-path/DNSR_LKG_PATH/DNSR_ADMIN_AUTH_TOKEN), opt-in authenticated HTTP endpoints (/metrics, /readyz, /healthz, redacted /diagnostics/decisions), streaming TCP AXFR serving, enterprise and two-node E2E tests, live SIGHUP/SIGTERM/LKG subprocess daemon tests, and validated examples/university/ deployment config pass."
 
 [[component]]
 id = "axp"

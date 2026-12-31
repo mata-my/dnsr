@@ -13,9 +13,9 @@ dnsr is organized into ten strict acyclic layers (L0 through L9) plus cross-cutt
 | L4 | `dnsr-dnssec` | DNSSEC validation, signed-zone preservation, trust anchors, TSIG, signing provider traits |
 | L5 | `dnsr-cache`, `dnsr-policy` | Positive/negative/failure caching, request coalescing, RPZ and view policies |
 | L6 | `dnsr-resolver`, `dnsr-authoritative`, `dnsr-recursor`, `dnsr-proxy` | Independently compilable DNS engines |
-| L7 | `dnsr-service` | Canonical request validation, frozen sync/async pipelines, client admission control, named upstream groups, conditional suffix forwarding, and privacy-aware decision logs |
-| L8 | `dnsr-server`, `dnsr-observe` | Versioned config, atomic snapshots with publication/content revisions, unchanged zone reuse, cache-preserving reload, rollback, last-known-good persistence, authenticated HTTP endpoints (`/metrics`, `/readyz`, `/healthz`, `/diagnostics/decisions`), and lock-free metrics |
-| L9 | `dnsr`, `dnsr-cli`, `dnsrd`, `dnsr-axp` | Public facade, operator CLI, standalone daemon, shared admin operations |
+| L7 | `dnsr-service` | Canonical request validation, frozen sync/async pipelines, deterministic client admission regardless of profile count, explicit `resolver_group` vs `cache_partition` separation, conditional forwarding specificity override, and privacy-redacted structured decision logs |
+| L8 | `dnsr-server`, `dnsr-observe` | Versioned config, single canonical candidate compiler with inlined overrides, atomic snapshots with publication/content revisions, unchanged zone reuse, cache-preserving reload, rollback, secret-free self-contained `LkgBundle` recovery, authenticated HTTP endpoints (`/metrics`, `/readyz`, `/healthz`, `/diagnostics/decisions`), and lock-free metrics |
+| L9 | `dnsr`, `dnsr-cli`, `dnsrd`, `dnsr-axp` | Public facade, operator CLI, standalone daemon (`--lkg-path`, `DNSR_LKG_PATH`, `DNSR_ADMIN_AUTH_TOKEN`), shared admin operations, and tested campus deployment example |
 | Cross-cutting | `dnsr-testkit`, `dnsr-conformance`, `dnsr-bench`, `dnsr-xtask` | Deterministic simulation, RFC verification, benchmarks, workspace governance |
 
 ## Core design principles

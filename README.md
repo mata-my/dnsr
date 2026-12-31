@@ -13,7 +13,7 @@ Maintained under the **Malaysia AI Technical Alliance (MATA)** and licensed unde
 
 - **Authoritative DNS:** RFC 1034/1035 query engine with isolated client views, RFC 4035 NSEC and RRSIG negative proofs for DNSSEC OK requests, and streaming RFC 5936 AXFR, condensed RFC 1995 IXFR, RFC 1996 NOTIFY, and RFC 8945 TSIG transfers.
 - **Protective forwarding and policy:** Multi-group upstream forwarding with server-failure failover, RFC 8767 serve-stale answers, longest-suffix conditional routing, client admission control, RPZ triggers, block/allowlist precedence, and RFC 8914 extended error codes.
-- **Safe operations:** Atomic configuration reloads with cache reuse across compatible changes, unchanged zone snapshot reuse, compare-and-swap reload protection, rollback to the prior revision, and persistent last-known-good configuration recovery.
+- **Safe operations:** Atomic configuration reloads with cache reuse across compatible changes, unchanged zone snapshot reuse, compare-and-swap reload protection, rollback to the prior revision, and secret-free self-contained last-known-good bundle recovery (`--lkg-path`).
 - **Diagnostics and metrics:** Opt-in operational HTTP endpoints (`/metrics`, `/readyz`, `/healthz`, and redacted `/diagnostics/decisions`) with Bearer token protection required on non-loopback bindings and zero impact on query handling when disabled.
 - **Portable core:** `dnsr-proto` compiles with `no_std` and `alloc` without async runtimes, sockets, or filesystem dependencies.
 
@@ -154,8 +154,11 @@ cargo run -p dnsr-cli -- zone --help
 cargo run -p dnsr-cli -- policy --help
 cargo run -p dnsr-cli -- resolve --help
 cargo run -p dnsrd -- --check --config /path/to/dnsrd.toml
-cargo run -p dnsrd -- --config /path/to/dnsrd.toml
+DNSR_ADMIN_AUTH_TOKEN="replace-with-random-token" \
+  cargo run -p dnsrd -- --config /path/to/dnsrd.toml --lkg-path /var/lib/dnsr/dnsrd-lkg.toml
 ```
+
+Start from the tested campus deployment starter in [examples/university/README.md](examples/university/README.md) (local zone, named upstream groups, split-horizon conditional forwarding, separated client cache partitions, RPZ rules, and automatic last-known-good recovery).
 
 ## Contributing
 
