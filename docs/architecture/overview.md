@@ -11,11 +11,11 @@ dnsr is organized into ten strict acyclic layers (L0 through L9) plus cross-cutt
 | L2 | `dnsr-net` | UDP, TCP, dual-protocol, and in-memory transports, pooling, deadlines, cancellation, and shared sync/async server loops |
 | L3 | `dnsr-zone` | Zone parsing, semantic checks, hierarchy indexing, immutable snapshots, journals |
 | L4 | `dnsr-dnssec` | DNSSEC validation, signed-zone preservation, trust anchors, TSIG, signing provider traits |
-| L5 | `dnsr-cache`, `dnsr-policy` | Positive/negative/failure caching, request coalescing, RPZ and view policies |
+| L5 | `dnsr-cache`, `dnsr-policy` | Sharded caching with per-record mixed-TTL expiry and serve-stale, request coalescing, RPZ and view policies |
 | L6 | `dnsr-resolver`, `dnsr-authoritative`, `dnsr-recursor`, `dnsr-proxy` | Independently compilable DNS engines |
 | L7 | `dnsr-service` | Canonical request validation, frozen sync/async pipelines, deterministic client admission regardless of profile count, explicit `resolver_group` vs `cache_partition` separation, conditional forwarding specificity override, and privacy-redacted structured decision logs |
-| L8 | `dnsr-server`, `dnsr-observe` | Versioned config, single canonical candidate compiler with inlined overrides, atomic snapshots with publication/content revisions, unchanged zone reuse, cache-preserving reload, rollback, secret-free self-contained `LkgBundle` recovery, authenticated HTTP endpoints (`/metrics`, `/readyz`, `/healthz`, `/diagnostics/decisions`), and lock-free metrics |
-| L9 | `dnsr`, `dnsr-cli`, `dnsrd`, `dnsr-axp` | Public facade, operator CLI, standalone daemon (`--lkg-path`, `DNSR_LKG_PATH`, `DNSR_ADMIN_AUTH_TOKEN`), shared admin operations, and tested campus deployment example |
+| L8 | `dnsr-server`, `dnsr-observe` | Versioned config, single canonical candidate compiler with strict `CompilationSource` isolation, `ValidatedDeployment`, atomic snapshots with unique `runtime_epoch_id` and preserved recovery revisions, `SerialPolicy` enforcement and rollback auto-bump, secret-free self-contained `LkgBundle` durability/recovery, authenticated HTTP endpoints (`/metrics`, `/readyz`, `/healthz`, `/diagnostics/decisions`), and lock-free metrics including `dnsr_lkg_persist_total` |
+| L9 | `dnsr`, `dnsr-cli`, `dnsrd`, `dnsr-axp` | Public facade, operator CLI, standalone daemon (`--lkg-path` > `DNSR_LKG_PATH` > config precedence, `DNSR_ADMIN_AUTH_TOKEN`), shared admin operations, and tested enterprise deployment example |
 | Cross-cutting | `dnsr-testkit`, `dnsr-conformance`, `dnsr-bench`, `dnsr-xtask` | Deterministic simulation, RFC verification, benchmarks, workspace governance |
 
 ## Core design principles

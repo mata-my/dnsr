@@ -1,4 +1,4 @@
-; Sample student-network Response Policy Zone (RPZ) rules.
+; Sample Response Policy Zone (RPZ) rules for the restricted client profile.
 ; Relative trigger names are evaluated under the rpz.local. origin.
 blocked.example CNAME .
 ads.example CNAME .

@@ -55,7 +55,7 @@ name = "Embedded Resolver & Forwarder"
 crate = "dnsr-resolver"
 version = "0.1.0"
 readiness = "R2"
-notes = "Profile-isolated dnsr-cache (sharded with global entry/memory caps, positive with authority/additionals sections, RFC 2308 negative, RFC 9520 failure, RFC 8767 serve-stale), EmbeddedResolver preserving QCLASS/RD/CD/DO/authority/additionals with AD provenance contract (AD=1 on cache hit only for CachedValidation::Secure), SERVFAIL/REFUSED failover, shared-cache reuse across reloads, POSIX ndots search domains, Tokio in-flight coalescing, 9-scenario cold/warm cache consistency matrix, dnsr resolve CLI, and loopback integration suites pass. R3 requires independent interop."
+notes = "Profile-isolated dnsr-cache (sharded with global entry/memory caps, per-record mixed-TTL positive authority/additionals sections excluding zero-TTL supporting records, RFC 2308 negative, RFC 9520 failure, RFC 8767 serve-stale omitting expired supporting records), EmbeddedResolver preserving QCLASS/RD/CD/DO/authority/additionals with AD provenance contract (AD=1 on cache hit only for CachedValidation::Secure), SERVFAIL/REFUSED failover, shared-cache reuse across reloads, POSIX ndots search domains, Tokio in-flight coalescing, 9-scenario cold/warm cache consistency matrix, mixed-TTL tests, dnsr resolve CLI, and loopback integration suites pass. R3 requires independent interop."
 
 [[component]]
 id = "policy"
@@ -87,7 +87,7 @@ name = "Observability"
 crate = "dnsr-observe"
 version = "0.1.0"
 readiness = "R2"
-notes = "Lock-free MetricsRegistry, bounded operational event queue with real Unix-epoch timestamps, Prometheus text exposition renderer, structured zero-leak decision log redaction verified across JSON and HTTP payloads, and live HTTP /metrics endpoint pass automated unit and E2E tests."
+notes = "Lock-free MetricsRegistry (including dnsr_lkg_persist_total), bounded operational event queue with real Unix-epoch timestamps, Prometheus text exposition renderer, structured zero-leak decision log redaction verified across JSON and HTTP payloads, and live HTTP /metrics endpoint pass automated unit and E2E tests."
 
 [[component]]
 id = "server-daemon"
@@ -95,7 +95,7 @@ name = "Server Runtime & Daemon"
 crate = "dnsrd"
 version = "0.1.0"
 readiness = "R2"
-notes = "Versioned TOML config, single canonical compile_candidate path with inlined zone/RPZ overrides, atomic ServingSnapshot with distinct publication/content revisions, unchanged zone snapshot reuse, CAS reload, rollback, strict ConfigDiff rejecting restart-required edits including pipeline_mode, deterministic client admission matrix, named upstream groups with explicit resolver_group/cache_partition separation and conditional rule specificity override, fail-closed missing-group SERVFAIL, per-group warm cache preservation, secret-free self-contained LkgBundle recovery wired into dnsrd (--lkg-path/DNSR_LKG_PATH/DNSR_ADMIN_AUTH_TOKEN), opt-in authenticated HTTP endpoints (/metrics, /readyz, /healthz, redacted /diagnostics/decisions), streaming TCP AXFR serving, enterprise and two-node E2E tests, live SIGHUP/SIGTERM/LKG subprocess daemon tests, and validated examples/university/ deployment config pass."
+notes = "Versioned TOML config, single canonical compile_candidate path with strict CompilationSource::Embedded isolation and normalized bundle keys, ValidatedDeployment, atomic ServingSnapshot with unique runtime_epoch_id and preserved recovery revisions, unchanged zone snapshot reuse, SerialPolicy (AcceptDocument/MonotonicEnforce/AutoBumpOnRollback), CAS reload, rollback, strict ConfigDiff rejecting restart-required edits including pipeline_mode, deterministic client admission matrix, named upstream groups with explicit resolver_group/cache_partition separation and conditional rule specificity override, fail-closed missing-group SERVFAIL, per-group warm cache preservation, symmetric-limit fsynced secret-free LkgBundle recovery wired into dnsrd (--lkg-path > DNSR_LKG_PATH > config precedence, DNSR_ADMIN_AUTH_TOKEN), opt-in authenticated HTTP endpoints (/metrics, /readyz, /healthz with epoch/recovery fields, redacted /diagnostics/decisions), streaming TCP AXFR serving, enterprise and two-node E2E tests, two-process automatic client failover E2E test, server_bench baseline, and validated examples/enterprise/ deployment config pass."
 
 [[component]]
 id = "axp"

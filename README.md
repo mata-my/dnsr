@@ -4,111 +4,87 @@
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Rust MSRV](https://img.shields.io/badge/MSRV-1.95-orange.svg)](Cargo.toml)
 
-dnsr is a modular DNS infrastructure framework written in Rust.
-It provides reusable protocol libraries, embedded resolution, authoritative and recursive servers, protective DNS filtering, traffic proxying, operational endpoints, and deterministic testing tools.
+dnsr is a modular DNS framework and server daemon written in Rust.
+Run it as a standalone authoritative and protective forwarding server, or embed its protocol, zone, cache, policy, and resolver libraries directly into your own software.
 
-Maintained under the **Malaysia AI Technical Alliance (MATA)** and licensed under **Apache-2.0**.
+Licensed under Apache-2.0 and maintained under the Malaysia AI Technical Alliance (MATA).
 
-## Highlights
+## What you can build
 
-- **Authoritative DNS:** RFC 1034/1035 query engine with isolated client views, RFC 4035 NSEC and RRSIG negative proofs for DNSSEC OK requests, and streaming RFC 5936 AXFR, condensed RFC 1995 IXFR, RFC 1996 NOTIFY, and RFC 8945 TSIG transfers.
-- **Protective forwarding and policy:** Multi-group upstream forwarding with server-failure failover, RFC 8767 serve-stale answers, longest-suffix conditional routing, client admission control, RPZ triggers, block/allowlist precedence, and RFC 8914 extended error codes.
-- **Safe operations:** Atomic configuration reloads with cache reuse across compatible changes, unchanged zone snapshot reuse, compare-and-swap reload protection, rollback to the prior revision, and secret-free self-contained last-known-good bundle recovery (`--lkg-path`).
-- **Diagnostics and metrics:** Opt-in operational HTTP endpoints (`/metrics`, `/readyz`, `/healthz`, and redacted `/diagnostics/decisions`) with Bearer token protection required on non-loopback bindings and zero impact on query handling when disabled.
-- **Portable core:** `dnsr-proto` compiles with `no_std` and `alloc` without async runtimes, sockets, or filesystem dependencies.
+- **Authoritative DNS:** Isolated client views, RFC 4035 NSEC and RRSIG negative proofs, streaming AXFR and IXFR zone transfers, NOTIFY, TSIG authentication, and SOA serial-aware reloads and rollbacks.
+- **Protective forwarding:** Named upstream groups with failover and RFC 8767 serve-stale answers, split-horizon conditional forwarding, deterministic client admission control, RPZ filtering, allowlist exceptions, and RFC 8914 extended error codes.
+- **Safe operations:** Atomic hot reloads with unchanged zone reuse, compare-and-swap protection, instant rollback, and secret-free self-contained last-known-good bundles (`--lkg-path`) that recover automatically if primary configs, zones, or RPZ files break.
+- **Privacy-aware observability:** Opt-in HTTP endpoints (`/metrics`, `/readyz`, `/healthz`, and `/diagnostics/decisions`) with environment-injected Bearer authentication (`DNSR_ADMIN_AUTH_TOKEN`), opaque rule IDs, and default IPv4 `/24`, IPv6 `/48`, and query-name redaction.
+- **Portable core:** The protocol library builds with `no_std` and `alloc` with zero async runtime, socket, or filesystem dependencies.
 
-## Architecture
-
-dnsr is organized into strict acyclic layers with runtime-independent protocol types and immutable serving snapshots.
+## Request flow
 
 ```mermaid
-flowchart BT
-    Proto["Protocol types & wire codecs"] --> Net["Transport & exchange"]
-    Proto --> Zone["Zones & snapshots"]
-    Proto --> Dnssec["DNSSEC & TSIG"]
-    Proto --> Cache["Cache & policy"]
-    Net --> Engines["DNS engines"]
-    Zone --> Engines
-    Dnssec --> Engines
-    Cache --> Engines
-    Engines --> Service["Service pipelines"]
-    Service --> Runtime["Runtime & observability"]
-    Runtime --> Apps["Applications & facade"]
+flowchart LR
+    Client["DNS Client (UDP / TCP)"] --> Validate["Request Validation"]
+    Validate --> Admit["Profile & Admission Control"]
+    Admit --> Policy["RPZ & Policy Engine"]
+    Policy -->|Allow| Split{"Specific Rule or Local Zone?"}
+    Policy -->|Block / Redirect| Reply["Response + Optional EDE"]
+    Split -->|Local Zone| Auth["Authoritative Views"]
+    Split -->|Conditional / External| Fwd["Upstream Groups & Cache"]
+    Auth --> Reply
+    Fwd --> Reply
+    Reply --> Obs["Redacted Decisions & Metrics"]
 ```
 
-Read [docs/architecture/overview.md](docs/architecture/overview.md), [docs/architecture/dependency-rules.md](docs/architecture/dependency-rules.md), and [docs/adr/README.md](docs/adr/README.md) for the full design.
+Explore [docs/architecture/overview.md](docs/architecture/overview.md), [docs/architecture/dependency-rules.md](docs/architecture/dependency-rules.md), and [docs/adr/README.md](docs/adr/README.md) for layering and design decisions.
 
-## Workspace packages (21)
-
-| Package | Role |
-|---|---|
-| `dnsr-proto` | Core DNS names, labels, TTLs, RFC 1982 serials, wire codecs, EDNS(0), and record data (`no_std` + `alloc`) |
-| `dnsr-net` | Transport contracts, RFC 7766 TCP framing and pipelining, dual-protocol UDP/TCP transport, and shared sync/async server loops |
-| `dnsr-zone` | Master file parser and writer, validator, canonical snapshots, diffs, and hash-indexed zone catalog |
-| `dnsr-dnssec` | RFC 4034/4035 validation (`ring`), trust anchors with DS matching, and RFC 8945 TSIG |
-| `dnsr-cache` | Sharded positive, RFC 2308 negative, RFC 9520 failure, and RFC 8767 serve-stale caches with global caps and validation metadata |
-| `dnsr-policy` | Exact, suffix, and CIDR policy compiler, RPZ parser, RFC 8914 extended errors, and atomic reload |
-| `dnsr-resolver` | Embedded forwarding resolver preserving query class and DNSSEC flags, with failover, search domains, coalescing, and shared-cache reuse |
-| `dnsr-authoritative` | Authoritative query engine, views, RFC 4035 negative proofs, streaming AXFR/IXFR/NOTIFY, and server handle |
-| `dnsr-recursor` | Experimental iterative recursor with RFC 9156 query-name minimisation, UDP-to-TCP fallback, and validation-aware caching |
-| `dnsr-proxy` | Backend pools, health checks, half-open cooldown recovery, admission quotas, failover, and graceful draining |
-| `dnsr-service` | Canonical request validation, frozen sync/async service pipelines, conditional forwarding, admission control, and privacy-aware decision logs |
-| `dnsr-observe` | Lock-free metrics registry, bounded operational events, and Prometheus text exposition |
-| `dnsr-server` | Versioned TOML configuration, atomic reloads, rollback, last-known-good persistence, named upstream groups, and opt-in HTTP endpoints |
-| `dnsr-axp` | Experimental administrative command contracts, role-based access control, and redacted diagnostics |
-| `dnsr` | Feature-gated public library facade |
-| `dnsr-cli` | `dnsr` command-line tool (`query`, `zone`, `policy`, `resolve`, `version`) |
-| `dnsrd` | Standalone DNS server daemon with hot reloads (`SIGHUP`) and graceful shutdown (`SIGTERM`) |
-| `dnsr-testkit` | Deterministic virtual clock, PRNG, event recorder, and resource budget helpers |
-| `dnsr-conformance` | RFC registry, obligation ledger, strict JSON evidence validator, and scoreboard generator |
-| `dnsr-bench` | Benchmark binaries (`proto_bench`, `proto_compare_bench`, `zone_bench`, `auth_bench`, `policy_bench`) |
-| `dnsr-xtask` | Governance automation (`check-deps`, `check-ledger`, `check-evidence`, `scoreboard`, `verify`) |
-
-## Project status
-
-Published status, conformance, and benchmark tables reflect recorded evidence only. Unmeasured workloads stay blank (—).
-
-### Component status
-
-Source of truth: [coverage/capabilities/readiness.toml](coverage/capabilities/readiness.toml).
-
-| Component | Version | Status | Notes |
-|---|---:|---|---|
-| Protocol types | 0.1.0 | Wire-verified | Differential interop against Hickory Proto 0.24.4 |
-| Wire codecs | 0.1.0 | Wire-verified | Bidirectional wire interop against Hickory Proto 0.24.4 |
-| Transport and client | 0.1.0 | In progress | Loopback UDP, TCP, and dual-protocol tests pass; external server interop pending |
-| Zone infrastructure | 0.1.0 | In progress | Automated tests pass; BIND/Knot/NSD interop pending |
-| Authoritative server | 0.1.0 | Wire-verified | Live BIND `dig` interop verified, including RFC 4035 NSEC and RRSIG negative proofs |
-| Secondary and transfers | 0.1.0 | In progress | Streaming AXFR, IXFR, NOTIFY, and TSIG loopback tests pass; external server interop pending |
-| Embedded resolver | 0.1.0 | In progress | Failover, query-flag preservation, and cache-reuse tests pass; external interop pending |
-| Protective policy | 0.1.0 | In progress | Automated tests, RPZ parsing, and benchmarks pass; external interop pending |
-| DNSSEC and recursion | 0.1.0 | Experimental | Simulated-hierarchy and loopback fallback tests pass; Unbound/PowerDNS interop pending |
-| Traffic proxy | 0.1.0 | In progress | Health recovery, admission, and failover tests pass; external interop pending |
-| Observability | 0.1.0 | In progress | Lock-free metrics, bounded events, Prometheus export, and HTTP `/metrics` pass |
-| Server runtime and daemon | 0.1.0 | In progress | Forwarding groups, admission control, rollback, last-known-good recovery, and daemon tests pass |
-| Admin contracts | 0.1.0 | Early | Command contracts and role checks only; no live external provider wired |
-
-### RFC conformance ledger
-
-Source of truth: [coverage/rfc/registry.toml](coverage/rfc/registry.toml) and [coverage/rfc/obligations.toml](coverage/rfc/obligations.toml).
-
-Current recorded ledger: **10 verified** and **15 tested** out of **25 tracked obligations** across **35 registered RFCs**.
-These counts measure only the recorded obligations in `obligations.toml`, not complete RFC suite compliance.
-
-Run governance checks and generate the live scoreboard locally:
+## Quick start
 
 ```bash
-cargo xtask check-deps
-cargo xtask check-ledger
-cargo xtask check-evidence
-cargo xtask scoreboard
+git clone https://github.com/mata-my/dnsr.git
+cd dnsr
+
+# Validate the starter enterprise config, zone, and RPZ rules
+cargo run -p dnsrd -- --check --config examples/enterprise/dnsrd.toml
+
+# Run dnsrd with an external recovery bundle and environment-supplied auth token
+DNSR_ADMIN_AUTH_TOKEN="replace-with-random-token" \
+  cargo run -p dnsrd -- --config examples/enterprise/dnsrd.toml --lkg-path /var/lib/dnsr/dnsrd-lkg.toml
+
+# Query the running server with dnsr CLI or dig
+cargo run -p dnsr-cli -- query www.corp.example. --server 127.0.0.1 --port 5353 --type A
+dig @127.0.0.1 -p 5353 www.corp.example A
+```
+
+See [examples/enterprise/README.md](examples/enterprise/README.md) for the complete starter guide, including health checks, authenticated Prometheus metrics, and zero-downtime `SIGHUP` reloads.
+
+## Run tests and governance checks
+
+```bash
+cargo check -p dnsr-proto --no-default-features --locked
+cargo nextest run --workspace --all-targets --all-features --locked
+cargo nextest run -p dnsr-authoritative --features server --test dig_interop --run-ignored all --locked
+cargo test --workspace --doc --locked
 cargo xtask verify
 ```
 
-### Comparative benchmarks
+## Benchmarks
 
-Recorded evidence covers wire and protocol microbenchmarks against Hickory Proto 0.24.4 ([coverage/evidence/r4-proto-vs-hickory.json](coverage/evidence/r4-proto-vs-hickory.json), commit `0802ff2`, 50,000 iterations per sample, 5,000 warm-up iterations, 5 alternating A/B repetitions, pre-timing equivalence checked).
-Full-server competitor measurements remain unrecorded (—). See [benchmarks/README.md](benchmarks/README.md).
+Recorded measurements reflect real local runs with zero fabricated entries. Unmeasured competitor workloads stay blank (—).
+
+### Full-server loopback and scaling baseline
+
+Evidence: [coverage/evidence/r4-server-baseline.json](coverage/evidence/r4-server-baseline.json) (commit `b78558d`). Reproduce with `cargo run --release -p dnsr-bench --bin server_bench`.
+
+| Workload | Median latency | p95 latency | Throughput |
+|---|---:|---:|---:|
+| Authoritative UDP loopback (1,000-record zone) | 47.5 us | 66.4 us | 10,756 QPS |
+| Authoritative TCP loopback (1,000-record zone) | 52.2 us | 1,995.2 us | 4,223 QPS |
+| Protective RPZ block hit (10,000 rules, UDP) | 44.1 us | 60.3 us | 19,243 QPS |
+| Warm cached forwarded hit (UDP) | 45.0 us | 67.0 us | 5,993 QPS |
+| Sharded cache hit scaling (1 / 4 / 8 threads) | — | — | 1.57M / 2.84M (1.81x) / 2.82M (1.80x) ops/s |
+| Policy evaluation (100,000 rules, 93.7 ms compile) | 383.2 ns | — | 2.61M QPS |
+
+### Wire codec comparison vs Hickory Proto 0.24.4
+
+Evidence: [coverage/evidence/r4-proto-vs-hickory.json](coverage/evidence/r4-proto-vs-hickory.json) (50,000 iterations per sample, 5,000 warm-up iterations, 5 alternating A/B repetitions, pre-timing equivalence checked).
 
 | Workload | Comparison | dnsr median | Hickory Proto median | Ratio |
 |---|---|---:|---:|---:|
@@ -122,49 +98,24 @@ Full-server competitor measurements remain unrecorded (—). See [benchmarks/REA
 | Compressed response decode (owned) | Owned vs owned | 640.0 ns | 593.8 ns | 0.93x |
 | Compressed multi-record encode | Caller buffer vs alloc | 535.1 ns | 632.2 ns | 1.18x |
 
-Full-server competitor matrix (unmeasured entries stay blank):
+See [benchmarks/README.md](benchmarks/README.md) for methodology. Full-server competitor comparisons against BIND, Knot, Unbound, and PowerDNS remain unrecorded.
 
-| Workload | dnsr | BIND | Knot | Unbound | PowerDNS | Hickory | Ratio |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| Wire decode (owned) | 640.0 ns | — | — | — | — | 593.8 ns | 0.93x |
-| Wire encode | 535.1 ns | — | — | — | — | 632.2 ns | 1.18x |
-| Authoritative UDP | — | — | — | — | — | — | — |
-| Authoritative TCP | — | — | — | — | — | — | — |
-| Cached resolution | — | — | — | — | — | — | — |
-| Zone compilation | — | — | — | — | — | — | — |
-| Zone memory | — | — | — | — | — | — | — |
-| Reload latency | — | — | — | — | — | — | — |
+## Project status
 
-## Quick start
+Status source of truth: [coverage/capabilities/readiness.toml](coverage/capabilities/readiness.toml). Conformance ledger: [coverage/rfc/obligations.toml](coverage/rfc/obligations.toml) (10 verified and 15 tested out of 25 tracked obligations across 35 registered RFCs).
 
-```bash
-git clone https://github.com/mata-my/dnsr.git
-cd dnsr
+| Area | Status | Notes |
+|---|---|---|
+| Protocol types and wire codecs | Wire-verified | Bidirectional interop verified against Hickory Proto 0.24.4 |
+| Authoritative server | Wire-verified | Live BIND `dig` interop verified, including NSEC and RRSIG negative proofs |
+| Transport, zones, cache, policy, resolver, proxy | In progress | Unit, loopback, and scaling suites pass; external server interop pending |
+| Server runtime, daemon, and observability | In progress | Hot reload, rollback, recovery, two-process failover, and HTTP endpoints pass |
+| Recursive resolver and DNSSEC validation | Experimental | Simulated-hierarchy and TCP fallback tests pass; external interop pending |
+| Admin contracts | Early | Shared command contracts and role checks; no external provider wired |
 
-cargo check -p dnsr-proto --no-default-features --locked
-cargo nextest run --workspace --all-targets --all-features --locked
-cargo nextest run -p dnsr-authoritative --features server --test dig_interop --run-ignored all --locked
-cargo test --workspace --doc --locked
-cargo xtask verify
+## More docs
 
-# CLI and daemon entry points
-cargo run -p dnsr-cli -- --help
-cargo run -p dnsr-cli -- query example.com --server 127.0.0.1 --port 5353 --type A
-cargo run -p dnsr-cli -- zone --help
-cargo run -p dnsr-cli -- policy --help
-cargo run -p dnsr-cli -- resolve --help
-cargo run -p dnsrd -- --check --config /path/to/dnsrd.toml
-DNSR_ADMIN_AUTH_TOKEN="replace-with-random-token" \
-  cargo run -p dnsrd -- --config /path/to/dnsrd.toml --lkg-path /var/lib/dnsr/dnsrd-lkg.toml
-```
-
-Start from the tested campus deployment starter in [examples/university/README.md](examples/university/README.md) (local zone, named upstream groups, split-horizon conditional forwarding, separated client cache partitions, RPZ rules, and automatic last-known-good recovery).
-
-## Contributing
-
-Read [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) before opening a pull request.
-Report security vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
-
-## License
-
-Licensed under the Apache License, Version 2.0 ([LICENSE](LICENSE) or <https://www.apache.org/licenses/LICENSE-2.0>).
+- [CHANGELOG.md](CHANGELOG.md) — upcoming release highlights
+- [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) — contribution and engineering guidelines
+- [SECURITY.md](SECURITY.md) — private vulnerability reporting
+- [LICENSE](LICENSE) — Apache License, Version 2.0

@@ -1,14 +1,14 @@
-$ORIGIN campus.edu.my.
+$ORIGIN corp.example.
 $TTL 300
-@       IN SOA  ns1.campus.edu.my. hostmaster.campus.edu.my. (
+@       IN SOA  ns1.corp.example. hostmaster.corp.example. (
                 2026123101 ; serial
                 3600       ; refresh
                 900        ; retry
                 1209600    ; expire
                 300 )      ; minimum
-@       IN NS   ns1.campus.edu.my.
-@       IN NS   ns2.campus.edu.my.
-@       IN MX   10 mail.campus.edu.my.
+@       IN NS   ns1.corp.example.
+@       IN NS   ns2.corp.example.
+@       IN MX   10 mail.corp.example.
 @       IN TXT  "v=spf1 mx -all"
 ns1     IN A    10.1.0.10
 ns2     IN A    10.1.0.11

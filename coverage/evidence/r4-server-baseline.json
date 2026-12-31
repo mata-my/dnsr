@@ -1,0 +1,64 @@
+{
+  "schema_version": 1,
+  "kind": "server_baseline_benchmark",
+  "commit": "b78558d",
+  "reproduction_command": "cargo run --release -p dnsr-bench --bin server_bench",
+  "smoke": false,
+  "authoritative_udp_loopback": {
+    "queries": 1000,
+    "median_us": 47.502,
+    "p95_us": 66.391,
+    "p99_us": 2808.687,
+    "qps": 10756.371361785119
+  },
+  "authoritative_tcp_loopback": {
+    "queries": 1000,
+    "median_us": 52.189,
+    "p95_us": 1995.226,
+    "p99_us": 2002.779,
+    "qps": 4222.769645187946
+  },
+  "protective_forwarding_loopback": {
+    "rpz_rules": 10000,
+    "blocked_rpz_hit": {
+      "queries": 1000,
+      "median_us": 44.137,
+      "p95_us": 60.291,
+      "p99_us": 94.193,
+      "qps": 19242.562701409497
+    },
+    "warm_cached_forward_hit": {
+      "queries": 1000,
+      "median_us": 45.008,
+      "p95_us": 67.001,
+      "p99_us": 4002.141,
+      "qps": 5993.005036437531
+    }
+  },
+  "cache_multicore_scaling": [
+    {
+      "threads": 1,
+      "ops_total": 50000,
+      "ops_per_sec": 1568021.5920336475,
+      "scaling_vs_1t": 1.0
+    },
+    {
+      "threads": 4,
+      "ops_total": 200000,
+      "ops_per_sec": 2844875.267297368,
+      "scaling_vs_1t": 1.8143087325779128
+    },
+    {
+      "threads": 8,
+      "ops_total": 400000,
+      "ops_per_sec": 2822933.2215527054,
+      "scaling_vs_1t": 1.8003152736509827
+    }
+  ],
+  "policy_large_scale": {
+    "rule_count": 100000,
+    "compile_ms": 93.69194999999999,
+    "median_ns_per_query": 383.22768,
+    "qps": 2609414.8522883314
+  }
+}

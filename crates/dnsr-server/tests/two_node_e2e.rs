@@ -1,5 +1,5 @@
 //! Two-node institutional deployment acceptance test and continuous validation of
-//! `examples/university/dnsrd.toml`.
+//! `examples/enterprise/dnsrd.toml`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
@@ -419,9 +419,9 @@ async fn two_node_institutional_deployment_failover_reload_rollback_and_survivab
 }
 
 #[test]
-fn university_example_config_compiles_cleanly() {
+fn enterprise_example_config_compiles_cleanly() {
     let cfg_path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/university/dnsrd.toml");
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/enterprise/dnsrd.toml");
     let cfg = load_config(&cfg_path).unwrap();
     let candidate = compile_candidate(&cfg, None, 1_700_000_000).unwrap();
     assert_eq!(candidate.zone_generations.len(), 1);
