@@ -15,7 +15,7 @@ tokio = ["dep:tokio"]
 [dependencies]
 dnsr-proto = { workspace = true, features = ["std"] }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["net", "time", "io-util", "sync", "rt"], optional = true }
+tokio = { workspace = true, features = ["net", "time", "io-util", "sync", "rt", "macros"], optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
