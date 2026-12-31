@@ -3,11 +3,13 @@
 //! explainable decisions, and poison-safe atomic policy generation reload.
 
 pub mod error;
+pub mod rpz;
 pub mod snapshot;
 pub mod store;
 pub mod types;
 
 pub use error::PolicyError;
+pub use rpz::{DEFAULT_RPZ_MAX_FILE_BYTES, DEFAULT_RPZ_MAX_RULES, RpzLimits, parse_rpz};
 pub use snapshot::PolicySnapshot;
 pub use store::AtomicPolicy;
 pub use types::{ClientCidr, DomainMatch, PolicyAction, PolicyDecision, PolicyQuery, PolicyRule};

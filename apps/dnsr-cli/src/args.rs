@@ -17,6 +17,7 @@ Usage:
   dnsr query <NAME> --server <ADDR> [OPTIONS]
   dnsr query <NAME> @<ADDR> [OPTIONS]
   dnsr resolve <NAME> --server <ADDR> [OPTIONS]
+  dnsr policy <check|explain> ...
   dnsr zone <check|inspect|format|diff> ...
 
 Options:
@@ -61,11 +62,27 @@ Options:
   --json                    Emit versioned JSON output (schema_version: 1)
   -h, --help                Show this help text";
 
+/// Usage text printed for `dnsr policy --help`.
+pub const POLICY_USAGE_TEXT: &str = "\
+Usage:
+  dnsr policy check <RPZ_FILE> --origin <NAME> [--json]
+  dnsr policy explain <RPZ_FILE> --origin <NAME> --qname <NAME> [--type <QTYPE>] [--client <IP>] [--json]
+
+Options:
+  --origin <NAME>   RPZ zone apex origin domain name (required)
+  --qname <NAME>    Query domain name for `explain` (required)
+  --type <QTYPE>    Record type mnemonic or TYPE<N> (default: A)
+  --client <IP>     Client IP address for CIDR scoping (default: 127.0.0.1)
+  --json            Emit versioned JSON output (schema_version: 1)
+  -h, --help        Show this help text";
+
 /// Parsed CLI command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
     /// Print help text.
     Help,
+    /// Print `policy` subcommand help text.
+    PolicyHelp,
     /// Print `resolve` subcommand help text.
     ResolveHelp,
     /// Print `zone` subcommand help text.
@@ -77,10 +94,49 @@ pub enum CliCommand {
     },
     /// Execute a DNS query.
     Query(QueryArgs),
+    /// Execute an RPZ policy subcommand.
+    Policy(PolicyCommand),
     /// Execute a cached/failover DNS resolution via `EmbeddedResolver`.
     Resolve(ResolveArgs),
     /// Execute a zone master file subcommand.
     Zone(ZoneCommand),
+}
+
+/// Subcommands under `dnsr policy`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PolicyCommand {
+    /// Parse and compile an RPZ file, reporting rule count and errors.
+    Check(PolicyCheckArgs),
+    /// Evaluate a single query against an RPZ file and explain the decision.
+    Explain(PolicyExplainArgs),
+}
+
+/// Validated arguments for `dnsr policy check`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyCheckArgs {
+    /// Input RPZ file path.
+    pub file: PathBuf,
+    /// RPZ zone apex origin name.
+    pub origin: Name,
+    /// Emit JSON output when `true`.
+    pub json: bool,
+}
+
+/// Validated arguments for `dnsr policy explain`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyExplainArgs {
+    /// Input RPZ file path.
+    pub file: PathBuf,
+    /// RPZ zone apex origin name.
+    pub origin: Name,
+    /// Query domain name to evaluate.
+    pub qname: Name,
+    /// Query record type.
+    pub qtype: RecordType,
+    /// Client IP address evaluated against CIDR scopes.
+    pub client_ip: IpAddr,
+    /// Emit JSON output when `true`.
+    pub json: bool,
 }
 
 /// Validated arguments for `dnsr resolve`.
@@ -179,7 +235,7 @@ where
     let mut iter = args.into_iter();
     let Some(first) = iter.next() else {
         return Err(String::from(
-            "missing command (expected `query`, `resolve`, `zone`, or `version`)",
+            "missing command (expected `query`, `resolve`, `policy`, `zone`, or `version`)",
         ));
     };
 
@@ -187,12 +243,138 @@ where
         "-h" | "--help" => Ok(CliCommand::Help),
         "version" => parse_version_args(iter),
         "query" => parse_query_args(iter),
+        "policy" => parse_policy_args(iter),
         "resolve" => parse_resolve_args(iter),
         "zone" => parse_zone_args(iter),
         other => Err(format!(
-            "unknown command `{other}` (expected `query`, `resolve`, `zone`, or `version`)"
+            "unknown command `{other}` (expected `query`, `resolve`, `policy`, `zone`, or `version`)"
         )),
     }
+}
+
+fn parse_policy_args<I>(mut iter: I) -> Result<CliCommand, String>
+where
+    I: Iterator<Item = String>,
+{
+    let Some(sub) = iter.next() else {
+        return Err(String::from(
+            "missing `policy` subcommand (expected `check` or `explain`)",
+        ));
+    };
+    match sub.as_str() {
+        "-h" | "--help" => Ok(CliCommand::PolicyHelp),
+        "check" => {
+            parse_policy_check_args(iter).map(|a| CliCommand::Policy(PolicyCommand::Check(a)))
+        }
+        "explain" => {
+            parse_policy_explain_args(iter).map(|a| CliCommand::Policy(PolicyCommand::Explain(a)))
+        }
+        other => Err(format!(
+            "unknown `policy` subcommand `{other}` (expected `check` or `explain`)"
+        )),
+    }
+}
+
+fn parse_policy_check_args<I>(mut iter: I) -> Result<PolicyCheckArgs, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut file: Option<PathBuf> = None;
+    let mut origin: Option<Name> = None;
+    let mut json = false;
+
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--origin" => {
+                let raw = next_value(&mut iter, "--origin")?;
+                origin = Some(
+                    Name::from_presentation(&raw)
+                        .map_err(|err| format!("invalid `--origin` name `{raw}`: {err}"))?,
+                );
+            }
+            "--json" => json = true,
+            s if s.starts_with('-') => {
+                return Err(format!("unknown flag `{s}` for `policy check`"));
+            }
+            positional => {
+                if file.is_some() {
+                    return Err(format!(
+                        "unexpected extra positional argument `{positional}`"
+                    ));
+                }
+                file = Some(PathBuf::from(positional));
+            }
+        }
+    }
+
+    let file = file.ok_or_else(|| String::from("missing RPZ file path"))?;
+    let origin = origin.ok_or_else(|| String::from("missing required `--origin <NAME>`"))?;
+    Ok(PolicyCheckArgs { file, origin, json })
+}
+
+fn parse_policy_explain_args<I>(mut iter: I) -> Result<PolicyExplainArgs, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut file: Option<PathBuf> = None;
+    let mut origin: Option<Name> = None;
+    let mut qname: Option<Name> = None;
+    let mut qtype = RecordType::A;
+    let mut client_ip = IpAddr::from(std::net::Ipv4Addr::LOCALHOST);
+    let mut json = false;
+
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--origin" => {
+                let raw = next_value(&mut iter, "--origin")?;
+                origin = Some(
+                    Name::from_presentation(&raw)
+                        .map_err(|err| format!("invalid `--origin` name `{raw}`: {err}"))?,
+                );
+            }
+            "--qname" => {
+                let raw = next_value(&mut iter, "--qname")?;
+                qname = Some(
+                    Name::from_presentation(&raw)
+                        .map_err(|err| format!("invalid `--qname` name `{raw}`: {err}"))?,
+                );
+            }
+            "--type" | "-t" => {
+                let raw = next_value(&mut iter, "--type")?;
+                qtype = parse_qtype(&raw)?;
+            }
+            "--client" => {
+                let raw = next_value(&mut iter, "--client")?;
+                client_ip = raw
+                    .parse::<IpAddr>()
+                    .map_err(|_| format!("invalid `--client` IP address `{raw}`"))?;
+            }
+            "--json" => json = true,
+            s if s.starts_with('-') => {
+                return Err(format!("unknown flag `{s}` for `policy explain`"));
+            }
+            positional => {
+                if file.is_some() {
+                    return Err(format!(
+                        "unexpected extra positional argument `{positional}`"
+                    ));
+                }
+                file = Some(PathBuf::from(positional));
+            }
+        }
+    }
+
+    let file = file.ok_or_else(|| String::from("missing RPZ file path"))?;
+    let origin = origin.ok_or_else(|| String::from("missing required `--origin <NAME>`"))?;
+    let qname = qname.ok_or_else(|| String::from("missing required `--qname <NAME>`"))?;
+    Ok(PolicyExplainArgs {
+        file,
+        origin,
+        qname,
+        qtype,
+        client_ip,
+        json,
+    })
 }
 
 fn parse_resolve_args<I>(mut iter: I) -> Result<CliCommand, String>
@@ -903,5 +1085,61 @@ mod tests {
 
         assert!(parse_args(vec_args(&["resolve", "example.my."])).is_err());
         assert!(parse_args(vec_args(&["resolve", "--server", "127.0.0.1"])).is_err());
+    }
+
+    #[test]
+    fn parses_policy_subcommands_and_rejects_missing_flags() {
+        assert_eq!(
+            parse_args(vec_args(&["policy", "--help"])),
+            Ok(CliCommand::PolicyHelp)
+        );
+        assert!(matches!(
+            parse_args(vec_args(&[
+                "policy",
+                "check",
+                "rules.rpz",
+                "--origin",
+                "rpz.example.my.",
+                "--json",
+            ])),
+            Ok(CliCommand::Policy(PolicyCommand::Check(PolicyCheckArgs {
+                json: true,
+                ..
+            })))
+        ));
+        assert!(matches!(
+            parse_args(vec_args(&[
+                "policy",
+                "explain",
+                "rules.rpz",
+                "--origin",
+                "rpz.example.my.",
+                "--qname",
+                "bad.example.",
+                "--type",
+                "AAAA",
+                "--client",
+                "10.0.0.1",
+                "--json",
+            ])),
+            Ok(CliCommand::Policy(PolicyCommand::Explain(
+                PolicyExplainArgs {
+                    qtype: RecordType::AAAA,
+                    json: true,
+                    ..
+                }
+            )))
+        ));
+        assert!(parse_args(vec_args(&["policy", "check", "rules.rpz"])).is_err());
+        assert!(
+            parse_args(vec_args(&[
+                "policy",
+                "explain",
+                "rules.rpz",
+                "--origin",
+                "rpz.example.my.",
+            ]))
+            .is_err()
+        );
     }
 }

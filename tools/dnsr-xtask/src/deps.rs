@@ -192,6 +192,7 @@ fn policy_for(crate_name: &str) -> Option<CratePolicy> {
                 "dnsr-net",
                 "dnsr-zone",
                 "dnsr-dnssec",
+                "dnsr-policy",
                 "dnsr-authoritative",
                 "dnsr-testkit",
             ],

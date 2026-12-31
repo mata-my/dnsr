@@ -62,7 +62,7 @@ flowchart BT
 | `dnsrd` | Composition root (`dnsr-server`, `dnsr-axp`, `dnsr-service`) | Business-specific external logic |
 | `dnsr-testkit` | `dnsr-proto` (and engines as needed behind features) | External network clients, production daemon lifecycle |
 | `dnsr-conformance` | `dnsr-proto`, `dnsr-testkit` | Production daemon lifecycle |
-| `dnsr-bench` | `dnsr-proto`, `dnsr-net`, `dnsr-zone`, `dnsr-dnssec`, `dnsr-authoritative`, `dnsr-testkit` | Production daemon lifecycle |
+| `dnsr-bench` | `dnsr-proto`, `dnsr-net`, `dnsr-zone`, `dnsr-dnssec`, `dnsr-policy`, `dnsr-authoritative`, `dnsr-testkit` | Production daemon lifecycle |
 
 ## Rules for changes
 

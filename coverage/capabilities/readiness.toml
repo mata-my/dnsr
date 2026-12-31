@@ -61,9 +61,9 @@ notes = "Profile-isolated dnsr-cache (positive, RFC 2308 negative, RFC 9520 fail
 id = "policy"
 name = "Protective Policy"
 crate = "dnsr-policy"
-version = ""
-readiness = "R0"
-notes = "Planned for Phase 7 (v0.7): RPZ, domain/suffix matching, atomic policy generations."
+version = "0.1.0"
+readiness = "R2"
+notes = "O(1) exact and O(label_count) suffix PolicySnapshot compiler, client-CIDR/qtype scoping, RPZ trigger parser with RFC 8914 EDE codes, AtomicPolicy reload, dnsr policy CLI, and policy_bench pass automated suites. R3 requires independent interop."
 
 [[component]]
 id = "dnssec-recursor"
