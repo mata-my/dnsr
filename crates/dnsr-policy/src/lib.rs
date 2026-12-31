@@ -1,0 +1,13 @@
+//! Runtime-independent protective DNS policy engine (`L5`) with `O(1)` exact matching,
+//! `O(label_count)` suffix matching, client-CIDR/qtype scoping, RFC 8914 Extended DNS Errors,
+//! explainable decisions, and poison-safe atomic policy generation reload.
+
+pub mod error;
+pub mod snapshot;
+pub mod store;
+pub mod types;
+
+pub use error::PolicyError;
+pub use snapshot::PolicySnapshot;
+pub use store::AtomicPolicy;
+pub use types::{ClientCidr, DomainMatch, PolicyAction, PolicyDecision, PolicyQuery, PolicyRule};

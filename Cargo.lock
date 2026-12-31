@@ -62,6 +62,7 @@ dependencies = [
  "dnsr-dnssec",
  "dnsr-net",
  "dnsr-observe",
+ "dnsr-policy",
  "dnsr-proto",
  "dnsr-resolver",
  "dnsr-server",
@@ -145,6 +146,13 @@ dependencies = [
  "dnsr-proto",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "dnsr-policy"
+version = "0.1.0"
+dependencies = [
+ "dnsr-proto",
 ]
 
 [[package]]

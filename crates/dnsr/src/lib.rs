@@ -28,6 +28,9 @@ pub use dnsr_zone as zone;
 #[cfg(feature = "cache")]
 pub use dnsr_cache as cache;
 
+#[cfg(feature = "policy")]
+pub use dnsr_policy as policy;
+
 #[cfg(feature = "resolver")]
 pub use dnsr_resolver as resolver;
 

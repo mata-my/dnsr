@@ -1,0 +1,15 @@
+[package]
+name = "dnsr-policy"
+description = "Runtime-independent protective DNS policy compiler, exact/suffix/CIDR matcher, explainable decisions, and atomic reload."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+dnsr-proto = { workspace = true, features = ["std"] }
+
+[lints]
+workspace = true

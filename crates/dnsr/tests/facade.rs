@@ -403,3 +403,35 @@ fn facade_resolver_runs_deterministically() {
     let out2 = block_on_ready(resolver.resolve("default", &name, RecordType::A)).unwrap();
     assert!(out2.from_cache);
 }
+
+#[cfg(feature = "policy")]
+#[test]
+fn facade_policy_matches_suffix_and_propagates_ede() {
+    use dnsr::policy::{DomainMatch, PolicyAction, PolicyQuery, PolicyRule, PolicySnapshot};
+    use dnsr::proto::ExtendedDnsErrorCode;
+
+    let snap = PolicySnapshot::compile(
+        1,
+        vec![PolicyRule {
+            id: String::from("filter-ads"),
+            priority: 10,
+            is_exception: false,
+            domain: Some(DomainMatch::Suffix(
+                Name::from_presentation("ads.example.my.").unwrap(),
+            )),
+            client_cidr: None,
+            qtype: None,
+            action: PolicyAction::NxDomain,
+            ede: Some(ExtendedDnsErrorCode::FILTERED),
+            tags: vec![String::from("ads")],
+        }],
+    );
+    let decision = snap.evaluate(&PolicyQuery {
+        client_ip: "192.0.2.1".parse().unwrap(),
+        qname: Name::from_presentation("tracker.ads.example.my.").unwrap(),
+        qtype: RecordType::A,
+    });
+    assert_eq!(decision.action, PolicyAction::NxDomain);
+    assert_eq!(decision.ede, Some(ExtendedDnsErrorCode::FILTERED));
+    assert_eq!(decision.matched_rule_id.as_deref(), Some("filter-ads"));
+}
