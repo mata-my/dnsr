@@ -26,11 +26,13 @@ cargo run --release -p dnsr-bench --bin dnsr_loadgen -- \
   --target 127.0.0.1:5353 --protocol udp --clients 16 --queries 20000 --warmup 1000 --json
 ```
 
-Run the comparative harness across `dnsrd` and any available reference servers (`named`, `knotd`, `nsd`, `unbound`):
+Run the comparative harness across `dnsrd` and any available reference servers (`named`, `knotd`, `nsd`, `unbound`) using `dnsperf` (with `dnsr_loadgen` fallback):
 
 ```bash
-bash benchmarks/compare_servers.sh
+bash benchmarks/compare_servers.sh --out compare-servers.json
 ```
+
+On hosts where Ubuntu AppArmor restricts `named` or `unbound` from reading `/tmp` or `/mnt/tmp`, pass sanctioned temp directories via `BIND_WORKDIR` and `UNBOUND_WORKDIR` (for example under `/var/cache/bind/` and `/var/lib/unbound/`) and remove them on exit.
 
 Run the wire-codec comparison against Hickory Proto:
 

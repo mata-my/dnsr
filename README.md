@@ -85,6 +85,25 @@ Evidence: [coverage/evidence/r4-server-baseline.json](coverage/evidence/r4-serve
 
 Multi-worker UDP loopback (16 clients, 10,000 queries, 0.0% loss) measured 111,071 QPS at 1 worker, 142,753 QPS (329.7 us p99) at 4 workers, and 106,506 QPS at 8 workers.
 
+### Server comparison (`dnsperf`)
+
+Evidence: [coverage/evidence/r4-server-vs-competitors.json](coverage/evidence/r4-server-vs-competitors.json) (commit `8bc0c01`, dnsperf 2.14.0, 4 workers per server, 3 alternating repetitions, 1,000-record zone, 0.00% packet loss on every server and workload). Reproduce with [benchmarks/compare_servers.sh](benchmarks/compare_servers.sh).
+
+| Workload | Server | Median QPS | Avg latency | Peak RSS |
+|---|---|---:|---:|---:|
+| Authoritative UDP | dnsrd | 123,730 | 629.0 us | 5.9 MiB |
+| Authoritative UDP | BIND 9.18.39 | 130,791 | 596.0 us | 39.6 MiB |
+| Authoritative UDP | Knot DNS 3.3.4 | 179,588 | 377.0 us | 9.5 MiB |
+| Authoritative UDP | NSD 4.8.0 | 138,738 | 489.0 us | 265.6 MiB |
+| Authoritative TCP | dnsrd | 43,844 | 2,143.0 us | 7.1 MiB |
+| Authoritative TCP | BIND 9.18.39 | 29,745 | 2,983.0 us | 43.7 MiB |
+| Authoritative TCP | Knot DNS 3.3.4 | 46,453 | 1,516.0 us | 9.5 MiB |
+| Authoritative TCP | NSD 4.8.0 | 29,407 | 2,977.0 us | 265.9 MiB |
+| Warm-cache forwarding UDP | dnsrd | 167,146 | 440.0 us | 10.5 MiB |
+| Warm-cache forwarding UDP | Unbound 1.19.2 | 203,314 | 358.0 us | 31.6 MiB |
+
+On authoritative TCP, dnsrd leads BIND 9 and NSD while trailing Knot DNS by 5.6%. On authoritative UDP and warm-cache forwarding UDP, dnsrd uses the lowest peak RSS across tested servers while trailing Knot DNS and Unbound on median throughput.
+
 ### Wire codec comparison vs Hickory Proto 0.24.4
 
 Evidence: [coverage/evidence/r4-proto-vs-hickory.json](coverage/evidence/r4-proto-vs-hickory.json) (50,000 iterations per sample, 5,000 warm-up iterations, 5 alternating A/B repetitions, pre-timing equivalence checked).
@@ -101,7 +120,7 @@ Evidence: [coverage/evidence/r4-proto-vs-hickory.json](coverage/evidence/r4-prot
 | Compressed response decode (owned) | Owned vs owned | 640.0 ns | 593.8 ns | 0.93x |
 | Compressed multi-record encode | Caller buffer vs alloc | 535.1 ns | 632.2 ns | 1.18x |
 
-See [benchmarks/README.md](benchmarks/README.md) for methodology. Run reproducible external server comparisons against BIND 9, Knot DNS, NSD, and Unbound with [benchmarks/compare_servers.sh](benchmarks/compare_servers.sh) and `dnsr_loadgen`. Full-server competitor results remain unrecorded.
+See [benchmarks/README.md](benchmarks/README.md) for methodology. Run reproducible external server comparisons against BIND 9, Knot DNS, NSD, and Unbound with [benchmarks/compare_servers.sh](benchmarks/compare_servers.sh) and `dnsr_loadgen`.
 
 ## Project status
 

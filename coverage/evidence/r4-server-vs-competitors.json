@@ -1,0 +1,532 @@
+{
+  "schema_version": 1,
+  "kind": "server_comparison_benchmark",
+  "commit": "8bc0c01",
+  "timestamp_utc": "2026-12-31T20:44:53Z",
+  "reproduction_command": "benchmarks/compare_servers.sh",
+  "load_generator": "dnsperf",
+  "config": {
+    "workers": 4,
+    "repetitions": 3,
+    "udp_duration_s": 5,
+    "udp_clients": 16,
+    "udp_threads": 4,
+    "tcp_duration_s": 3,
+    "tcp_clients": 8,
+    "tcp_threads": 2,
+    "warmup_duration_s": 2,
+    "zone_records": 1000
+  },
+  "host": {
+    "cpu_model": "AMD EPYC 9V45 96-Core Processor",
+    "vcpus": 16,
+    "kernel": "Linux 7.0.0-1020-azure",
+    "arch": "x86_64"
+  },
+  "versions": {
+    "dnsrd": "dnsrd 0.1.0",
+    "named": "BIND 9.18.39-0ubuntu0.24.04.9-Ubuntu (Extended Support Version) <id:>",
+    "knotd": "knotd (Knot DNS), version 3.3.4",
+    "nsd": "NSD version 4.8.0",
+    "unbound": "Version 1.19.2",
+    "dnsperf": "dnsperf 2.14.0"
+  },
+  "workloads": {
+    "authoritative_udp": [
+      {
+        "server": "dnsrd",
+        "version": "dnsrd 0.1.0",
+        "available": true,
+        "port": 15351,
+        "workers": 4,
+        "median_qps": 123730.425636,
+        "median_avg_latency_us": 629.0,
+        "median_completed": 619091,
+        "median_lost": 0,
+        "median_loss_pct": 0.0,
+        "median_noerror": 619091,
+        "peak_rss_kib": 6040,
+        "runs": [
+          {
+            "qps": 82875.383579,
+            "avg_latency_us": 887.0,
+            "sent": 414724,
+            "completed": 414724,
+            "lost": 0,
+            "loss_pct": 0.0,
+            "noerror": 414724,
+            "elapsed_s": 5.004188,
+            "rep": 1
+          },
+          {
+            "qps": 123730.425636,
+            "avg_latency_us": 629.0,
+            "sent": 619091,
+            "completed": 619091,
+            "lost": 0,
+            "loss_pct": 0.0,
+            "noerror": 619091,
+            "elapsed_s": 5.003547,
+            "rep": 2
+          },
+          {
+            "qps": 128273.207985,
+            "avg_latency_us": 577.0,
+            "sent": 641629,
+            "completed": 641629,
+            "lost": 0,
+            "loss_pct": 0.0,
+            "noerror": 641629,
+            "elapsed_s": 5.00205,
+            "rep": 3
+          }
+        ]
+      },
+      {
+        "server": "named",
+        "version": "BIND 9.18.39-0ubuntu0.24.04.9-Ubuntu (Extended Support Version) <id:>",
+        "available": true,
+        "port": 15352,
+        "workers": 4,
+        "median_qps": 130791.318488,
+        "median_avg_latency_us": 596.0,
+        "median_completed": 654138,
+        "median_lost": 0,
+        "median_loss_pct": 0.0,
+        "median_noerror": 654138,
+        "peak_rss_kib": 40572,
+        "runs": [
+          {
+            "qps": 131679.830797,
+            "avg_latency_us": 559.0,
+            "sent": 658576,
+            "completed": 658576,
+            "lost": 0,
+            "loss_pct": 0.0,
+            "noerror": 658576,
+            "elapsed_s": 5.001343,
+            "rep": 1
+          },
+          {
+            "qps": 130791.318488,
+            "avg_latency_us": 596.0,
+            "sent": 654138,
+            "completed": 654138,
+            "lost": 0,
+            "loss_pct": 0.0,
+            "noerror": 654138,
+            "elapsed_s": 5.001387,
+            "rep": 2
+          },
+          {
+            "qps": 127471.832617,
+            "avg_latency_us": 681.0,
+            "sent": 637441,
+            "completed": 637441,
+            "lost": 0,
+            "loss_pct": 0.0,
+            "noerror": 637441,
+            "elapsed_s": 5.000642,
+            "rep": 3
+          }
+        ]
+      },
+      {
+        "server": "knotd",
+        "version": "knotd (Knot DNS), version 3.3.4",
+        "available": true,
+        "port": 15353,
+        "workers": 4,
+        "median_qps": 179588.371585,
+        "median_avg_latency_us": 377.0,
+        "median_completed": 898194,
+        "median_lost": 0,
+        "median_loss_pct": 0.0,
+        "median_noerror": 898194,
+        "peak_rss_kib": 9732,
+        "runs": [
+          {
+            "qps": 179588.371585,
+            "avg_latency_us": 374.0,
+            "sent": 898194,
+            "completed": 898194,
+            "lost": 0,
+            "loss_pct": 0.0,
+            "noerror": 898194,
+            "elapsed_s": 5.001404,
+            "rep": 1
+          },
+          {
+            "qps": 169126.839038,
+            "avg_latency_us": 381.0,
+            "sent": 846778,
+            "completed": 846778,
+            "lost": 0,
+            "loss_pct": 0.0,
+            "noerror": 846778,
+            "elapsed_s": 5.006763,
+            "rep": 2
+          },
+          {
+            "qps": 196352.668393,
+            "avg_latency_us": 377.0,
+            "sent": 982417,
+            "completed": 982417,
+            "lost": 0,
+            "loss_pct": 0.0,
+            "noerror": 982417,
+            "elapsed_s": 5.003329,
+            "rep": 3
+          }
+        ]
+      },
+      {
+        "server": "nsd",
+        "version": "NSD version 4.8.0",
+        "available": true,
+        "port": 15354,
+        "workers": 4,
+        "median_qps": 138738.170662,
+        "median_avg_latency_us": 488.99999999999994,
+        "median_completed": 695269,
+        "median_lost": 0,
+        "median_loss_pct": 0.0,
+        "median_noerror": 695269,
+        "peak_rss_kib": 271976,
+        "runs": [
+          {
+            "qps": 128895.192634,
+            "avg_latency_us": 598.0,
+            "sent": 644502,
+            "completed": 644502,
+            "lost": 0,
+            "loss_pct": 0.0,
+            "noerror": 644502,
+            "elapsed_s": 5.000202,
+            "rep": 1
+          },
+          {
+            "qps": 138738.170662,
+            "avg_latency_us": 488.99999999999994,
+            "sent": 695269,
+            "completed": 695269,
+            "lost": 0,
+            "loss_pct": 0.0,
+            "noerror": 695269,
+            "elapsed_s": 5.011375,
+            "rep": 2
+          },
+          {
+            "qps": 176368.673112,
+            "avg_latency_us": 396.0,
+            "sent": 881967,
+            "completed": 881967,
+            "lost": 0,
+            "loss_pct": 0.0,
+            "noerror": 881967,
+            "elapsed_s": 5.000701,
+            "rep": 3
+          }
+        ]
+      }
+    ],
+    "authoritative_tcp": [
+      {
+        "server": "dnsrd",
+        "version": "dnsrd 0.1.0",
+        "available": true,
+        "port": 15351,
+        "workers": 4,
+        "median_qps": 43843.836063,
+        "median_avg_latency_us": 2143.0,
+        "median_completed": 131992,
+        "median_lost": 0,
+        "median_loss_pct": 0.0,
+        "median_noerror": 131992,
+        "peak_rss_kib": 7284,
+        "runs": [
+          {
+            "qps": 43843.836063,
+            "avg_latency_us": 2143.0,
+            "sent": 131992,
+            "completed": 131992,
+            "lost": 0,
+            "loss_pct": 0.0,
+            "noerror": 131992,
+            "elapsed_s": 3.010503,
+            "rep": 1
+          },
+          {
+            "qps": 27752.0571,
+            "avg_latency_us": 3210.0,
+            "sent": 83441,
+            "completed": 83441,
+            "lost": 0,
+            "loss_pct": 0.0,
+            "noerror": 83441,
+            "elapsed_s": 3.00666,
+            "rep": 2
+          },
+          {
+            "qps": 48665.917446,
+            "avg_latency_us": 1934.0,
+            "sent": 146193,
+            "completed": 146193,
+            "lost": 0,
+            "loss_pct": 0.0,
+            "noerror": 146193,
+            "elapsed_s": 3.004012,
+            "rep": 3
+          }
+        ]
+      },
+      {
+        "server": "named",
+        "version": "BIND 9.18.39-0ubuntu0.24.04.9-Ubuntu (Extended Support Version) <id:>",
+        "available": true,
+        "port": 15352,
+        "workers": 4,
+        "median_qps": 29744.74664,
+        "median_avg_latency_us": 2983.0,
+        "median_completed": 90713,
+        "median_lost": 0,
+        "median_loss_pct": 0.0,
+        "median_noerror": 90713,
+        "peak_rss_kib": 44760,
+        "runs": [
+          {
+            "qps": 25259.993148,
+            "avg_latency_us": 3544.0,
+            "sent": 76977,
+            "completed": 76977,
+            "lost": 0,
+            "loss_pct": 0.0,
+            "noerror": 76977,
+            "elapsed_s": 3.047388,
+            "rep": 1
+          },
+          {
+            "qps": 29744.74664,
+            "avg_latency_us": 2983.0,
+            "sent": 90713,
+            "completed": 90713,
+            "lost": 0,
+            "loss_pct": 0.0,
+            "noerror": 90713,
+            "elapsed_s": 3.049715,
+            "rep": 2
+          },
+          {
+            "qps": 92501.279264,
+            "avg_latency_us": 695.0,
+            "sent": 281279,
+            "completed": 281279,
+            "lost": 0,
+            "loss_pct": 0.0,
+            "noerror": 281279,
+            "elapsed_s": 3.040812,
+            "rep": 3
+          }
+        ]
+      },
+      {
+        "server": "knotd",
+        "version": "knotd (Knot DNS), version 3.3.4",
+        "available": true,
+        "port": 15353,
+        "workers": 4,
+        "median_qps": 46452.818093,
+        "median_avg_latency_us": 1516.0,
+        "median_completed": 141444,
+        "median_lost": 0,
+        "median_loss_pct": 0.0,
+        "median_noerror": 141444,
+        "peak_rss_kib": 9744,
+        "runs": [
+          {
+            "qps": 40081.920405,
+            "avg_latency_us": 1899.0,
+            "sent": 121987,
+            "completed": 121987,
+            "lost": 0,
+            "loss_pct": 0.0,
+            "noerror": 121987,
+            "elapsed_s": 3.043442,
+            "rep": 1
+          },
+          {
+            "qps": 57704.783748,
+            "avg_latency_us": 1243.0,
+            "sent": 176115,
+            "completed": 176115,
+            "lost": 0,
+            "loss_pct": 0.0,
+            "noerror": 176115,
+            "elapsed_s": 3.052,
+            "rep": 2
+          },
+          {
+            "qps": 46452.818093,
+            "avg_latency_us": 1516.0,
+            "sent": 141444,
+            "completed": 141444,
+            "lost": 0,
+            "loss_pct": 0.0,
+            "noerror": 141444,
+            "elapsed_s": 3.044896,
+            "rep": 3
+          }
+        ]
+      },
+      {
+        "server": "nsd",
+        "version": "NSD version 4.8.0",
+        "available": true,
+        "port": 15354,
+        "workers": 4,
+        "median_qps": 29406.967652,
+        "median_avg_latency_us": 2977.0,
+        "median_completed": 89429,
+        "median_lost": 0,
+        "median_loss_pct": 0.0,
+        "median_noerror": 89429,
+        "peak_rss_kib": 272320,
+        "runs": [
+          {
+            "qps": 37781.627179,
+            "avg_latency_us": 2138.0,
+            "sent": 114922,
+            "completed": 114922,
+            "lost": 0,
+            "loss_pct": 0.0,
+            "noerror": 114922,
+            "elapsed_s": 3.041743,
+            "rep": 1
+          },
+          {
+            "qps": 23553.323139,
+            "avg_latency_us": 3855.0,
+            "sent": 71594,
+            "completed": 71594,
+            "lost": 0,
+            "loss_pct": 0.0,
+            "noerror": 71594,
+            "elapsed_s": 3.039656,
+            "rep": 2
+          },
+          {
+            "qps": 29406.967652,
+            "avg_latency_us": 2977.0,
+            "sent": 89429,
+            "completed": 89429,
+            "lost": 0,
+            "loss_pct": 0.0,
+            "noerror": 89429,
+            "elapsed_s": 3.041082,
+            "rep": 3
+          }
+        ]
+      }
+    ],
+    "forwarding_warm_cache_udp": [
+      {
+        "server": "dnsrd",
+        "version": "dnsrd 0.1.0",
+        "available": true,
+        "port": 15356,
+        "workers": 4,
+        "median_qps": 167145.779877,
+        "median_avg_latency_us": 440.0,
+        "median_completed": 835764,
+        "median_lost": 0,
+        "median_loss_pct": 0.0,
+        "median_noerror": 835764,
+        "peak_rss_kib": 10796,
+        "runs": [
+          {
+            "qps": 169248.191992,
+            "avg_latency_us": 427.0,
+            "sent": 846331,
+            "completed": 846331,
+            "lost": 0,
+            "loss_pct": 0.0,
+            "noerror": 846331,
+            "elapsed_s": 5.000532,
+            "rep": 1
+          },
+          {
+            "qps": 167145.779877,
+            "avg_latency_us": 445.0,
+            "sent": 835764,
+            "completed": 835764,
+            "lost": 0,
+            "loss_pct": 0.0,
+            "noerror": 835764,
+            "elapsed_s": 5.00021,
+            "rep": 2
+          },
+          {
+            "qps": 166599.570384,
+            "avg_latency_us": 440.0,
+            "sent": 833044,
+            "completed": 833044,
+            "lost": 0,
+            "loss_pct": 0.0,
+            "noerror": 833044,
+            "elapsed_s": 5.000277,
+            "rep": 3
+          }
+        ]
+      },
+      {
+        "server": "unbound",
+        "version": "Version 1.19.2",
+        "available": true,
+        "port": 15357,
+        "workers": 4,
+        "median_qps": 203313.99861,
+        "median_avg_latency_us": 358.0,
+        "median_completed": 1017233,
+        "median_lost": 0,
+        "median_loss_pct": 0.0,
+        "median_noerror": 1017233,
+        "peak_rss_kib": 32320,
+        "runs": [
+          {
+            "qps": 203313.99861,
+            "avg_latency_us": 358.0,
+            "sent": 1017233,
+            "completed": 1017233,
+            "lost": 0,
+            "loss_pct": 0.0,
+            "noerror": 1017233,
+            "elapsed_s": 5.003261,
+            "rep": 1
+          },
+          {
+            "qps": 195564.378315,
+            "avg_latency_us": 373.0,
+            "sent": 978452,
+            "completed": 978452,
+            "lost": 0,
+            "loss_pct": 0.0,
+            "noerror": 978452,
+            "elapsed_s": 5.003222,
+            "rep": 2
+          },
+          {
+            "qps": 204098.974956,
+            "avg_latency_us": 358.0,
+            "sent": 1021248,
+            "completed": 1021248,
+            "lost": 0,
+            "loss_pct": 0.0,
+            "noerror": 1021248,
+            "elapsed_s": 5.00369,
+            "rep": 3
+          }
+        ]
+      }
+    ]
+  }
+}
