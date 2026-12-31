@@ -1,6 +1,8 @@
 //! Core runtime-independent DNS query service traits and metadata types.
 
+use std::future::Future;
 use std::net::IpAddr;
+use std::pin::Pin;
 
 use dnsr_observe::TransportKind;
 use dnsr_proto::{EncodeError, RecordType, ResponseCode};
@@ -54,4 +56,22 @@ pub trait QueryService: Send + Sync {
         out_buf: &mut [u8],
         elapsed_us: u64,
     ) -> Result<Option<ServiceResponse>, EncodeError>;
+}
+
+/// Boxed future type returned by [`AsyncQueryService::handle_async`].
+pub type ServiceFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Async runtime-independent DNS query handler supporting forwarding and policy pipelines.
+pub trait AsyncQueryService: Send + Sync {
+    /// Processes `query_wire` under `ctx`, writing the wire response into `out_buf`.
+    ///
+    /// Returns `Ok(None)` when a runt query is silently dropped. `elapsed_us` is caller-supplied
+    /// so execution remains deterministic and free of internal clock assumptions.
+    fn handle_async<'a>(
+        &'a self,
+        ctx: &'a QueryContext,
+        query_wire: &'a [u8],
+        out_buf: &'a mut [u8],
+        elapsed_us: u64,
+    ) -> ServiceFuture<'a, Result<Option<ServiceResponse>, EncodeError>>;
 }

@@ -271,9 +271,13 @@ name = "dnsr-service"
 version = "0.1.0"
 dependencies = [
  "dnsr-authoritative",
+ "dnsr-net",
  "dnsr-observe",
+ "dnsr-policy",
  "dnsr-proto",
+ "dnsr-resolver",
  "dnsr-zone",
+ "tokio",
 ]
 
 [[package]]

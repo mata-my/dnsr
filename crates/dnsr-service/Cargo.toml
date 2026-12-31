@@ -11,12 +11,21 @@ repository.workspace = true
 [features]
 default = ["authoritative"]
 authoritative = ["dep:dnsr-authoritative", "dep:dnsr-zone"]
+policy = ["dep:dnsr-policy"]
+resolver = ["dep:dnsr-resolver", "dep:dnsr-net"]
+pipeline = ["authoritative", "policy", "resolver"]
 
 [dependencies]
 dnsr-proto = { workspace = true, features = ["std"] }
 dnsr-observe = { workspace = true }
 dnsr-authoritative = { workspace = true, optional = true }
 dnsr-zone = { workspace = true, optional = true }
+dnsr-policy = { workspace = true, optional = true }
+dnsr-resolver = { workspace = true, optional = true }
+dnsr-net = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "net"] }
 
 [lints]
 workspace = true

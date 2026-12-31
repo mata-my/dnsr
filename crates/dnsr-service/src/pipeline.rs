@@ -1,0 +1,1366 @@
+//! Composed L7 async DNS query pipeline uniting client profiles, protective policy/RPZ,
+//! authoritative zones, forwarding resolution, [`DecisionLog`], and [`Observer`] telemetry.
+
+use std::net::IpAddr;
+use std::sync::{Arc, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use dnsr_authoritative::ViewRouter;
+use dnsr_net::DnsTransport;
+use dnsr_observe::{Observer, QueryObservation, TransportKind};
+use dnsr_policy::{ClientCidr, PolicyAction, PolicyDecision, PolicyQuery, PolicySnapshot};
+use dnsr_proto::{
+    DEFAULT_EDNS_UDP_PAYLOAD_SIZE, EdnsOption, EncodeError, ExtendedDnsError, ExtendedDnsErrorCode,
+    HEADER_LEN, HeaderFlags, MessageBuilder, MessageView, OptRecord, OptRecordRef, Question,
+    RecordType, ResourceLimits, ResourceRecord, ResponseCode, Ttl, WireWriter,
+};
+use dnsr_resolver::{EmbeddedResolver, ResolveStatus};
+
+use crate::decisions::{DecisionLog, DecisionRecord};
+use crate::service::{AsyncQueryService, QueryContext, ServiceFuture, ServiceResponse};
+
+const MIN_UDP_PAYLOAD_SIZE: u16 = 512;
+const REDIRECT_TTL_SECS: u32 = 60;
+const BASE_OPT_WIRE_LEN: usize = 11;
+const EDE_OPTION_HEADER_LEN: usize = 6; // 2-byte option code + 2-byte length + 2-byte info-code
+const MAX_EDE_TEXT_BYTES: usize = 64;
+
+/// CIDR-scoped client profile selecting a protective policy snapshot and optional resolver profile.
+#[derive(Debug, Clone)]
+pub struct ClientProfile {
+    /// Human-readable profile name recorded in [`DecisionRecord`].
+    pub name: String,
+    /// Client CIDR prefixes matching this profile (strict address-family matching).
+    pub networks: Vec<ClientCidr>,
+    /// Optional per-profile protective policy overriding the pipeline default policy.
+    pub policy: Option<Arc<PolicySnapshot>>,
+    /// Optional upstream resolver profile isolating cache entries for this client group.
+    pub resolver_profile: Option<String>,
+}
+
+impl ClientProfile {
+    /// Returns `true` when `client_ip` matches any CIDR prefix in this profile.
+    #[must_use]
+    pub fn matches(&self, client_ip: IpAddr) -> bool {
+        self.networks.iter().any(|cidr| cidr.contains(client_ip))
+    }
+}
+
+/// Configuration knobs controlling [`DnsPipeline`] defaults and bounds.
+#[derive(Debug, Clone)]
+pub struct PipelineConfig {
+    /// Default upstream resolver profile used when no matching [`ClientProfile`] specifies one.
+    pub default_resolver_profile: String,
+    /// Maximum EDNS(0) UDP payload size advertised by this pipeline.
+    pub max_udp_payload_size: u16,
+    /// Capacity of the bounded [`DecisionLog`] ring buffer.
+    pub decision_log_capacity: usize,
+}
+
+impl Default for PipelineConfig {
+    fn default() -> Self {
+        Self {
+            default_resolver_profile: String::from("default"),
+            max_udp_payload_size: DEFAULT_EDNS_UDP_PAYLOAD_SIZE,
+            decision_log_capacity: 256,
+        }
+    }
+}
+
+/// Composed L7 async DNS query pipeline supporting protective policy/RPZ, authoritative zones,
+/// forwarding resolution with caching and serve-stale, structured decision logs, and telemetry.
+pub struct DnsPipeline<U, T> {
+    profiles: RwLock<Arc<Vec<ClientProfile>>>,
+    default_policy: RwLock<Option<Arc<PolicySnapshot>>>,
+    router: Arc<RwLock<Arc<ViewRouter>>>,
+    resolver: Option<Arc<EmbeddedResolver<U, T>>>,
+    observer: Arc<dyn Observer>,
+    decisions: Arc<DecisionLog>,
+    default_resolver_profile: String,
+    max_udp_payload_size: u16,
+}
+
+struct DecisionMeta<'a> {
+    profile: &'a str,
+    qname: String,
+    action: &'static str,
+    matched_rule_id: Option<String>,
+    ede_code: Option<u16>,
+    served_stale: bool,
+    reason: String,
+}
+
+impl<U, T> DnsPipeline<U, T>
+where
+    U: DnsTransport + 'static,
+    T: DnsTransport + 'static,
+{
+    /// Constructs a new `DnsPipeline` from a [`ViewRouter`], optional [`EmbeddedResolver`],
+    /// optional default [`PolicySnapshot`], ordered [`ClientProfile`]s, and an [`Observer`].
+    #[must_use]
+    pub fn new(
+        config: PipelineConfig,
+        router: ViewRouter,
+        resolver: Option<Arc<EmbeddedResolver<U, T>>>,
+        default_policy: Option<Arc<PolicySnapshot>>,
+        profiles: Vec<ClientProfile>,
+        observer: Arc<dyn Observer>,
+    ) -> Self {
+        let decisions = Arc::new(DecisionLog::new(config.decision_log_capacity));
+        Self {
+            profiles: RwLock::new(Arc::new(profiles)),
+            default_policy: RwLock::new(default_policy),
+            router: Arc::new(RwLock::new(Arc::new(router))),
+            resolver,
+            observer,
+            decisions,
+            default_resolver_profile: config.default_resolver_profile,
+            max_udp_payload_size: config.max_udp_payload_size.max(MIN_UDP_PAYLOAD_SIZE),
+        }
+    }
+
+    /// Returns a cloned handle to the currently active [`ViewRouter`].
+    #[must_use]
+    pub fn router(&self) -> Arc<ViewRouter> {
+        self.router
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+    }
+
+    /// Atomically replaces the active [`ViewRouter`].
+    pub fn reload_router(&self, next: ViewRouter) {
+        let mut guard = self.router.write().unwrap_or_else(|err| err.into_inner());
+        *guard = Arc::new(next);
+    }
+
+    /// Atomically replaces the default [`PolicySnapshot`].
+    pub fn reload_default_policy(&self, next: Option<Arc<PolicySnapshot>>) {
+        let mut guard = self
+            .default_policy
+            .write()
+            .unwrap_or_else(|err| err.into_inner());
+        *guard = next;
+    }
+
+    /// Atomically replaces the ordered [`ClientProfile`] list.
+    pub fn reload_profiles(&self, next: Vec<ClientProfile>) {
+        let mut guard = self.profiles.write().unwrap_or_else(|err| err.into_inner());
+        *guard = Arc::new(next);
+    }
+
+    /// Returns a reference to the bounded [`DecisionLog`].
+    #[must_use]
+    pub const fn decisions(&self) -> &Arc<DecisionLog> {
+        &self.decisions
+    }
+
+    /// Returns a reference to the attached [`Observer`].
+    #[must_use]
+    pub const fn observer(&self) -> &Arc<dyn Observer> {
+        &self.observer
+    }
+
+    fn select_profile(&self, client_ip: IpAddr) -> Option<ClientProfile> {
+        let profiles = self
+            .profiles
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone();
+        profiles.iter().find(|p| p.matches(client_ip)).cloned()
+    }
+
+    fn active_default_policy(&self) -> Option<Arc<PolicySnapshot>> {
+        self.default_policy
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+    }
+
+    fn record_and_observe(
+        &self,
+        ctx: &QueryContext,
+        elapsed_us: u64,
+        resp: ServiceResponse,
+        meta: DecisionMeta<'_>,
+    ) {
+        let ts = if ctx.received_at_us > 0 {
+            ctx.received_at_us / 1_000_000
+        } else {
+            current_epoch_secs()
+        };
+        self.decisions.record(DecisionRecord {
+            timestamp_epoch_secs: ts,
+            client_ip: ctx.client_ip,
+            profile: meta.profile.to_owned(),
+            qname: meta.qname,
+            qtype: resp.qtype,
+            action: meta.action,
+            matched_rule_id: meta.matched_rule_id,
+            ede_code: meta.ede_code,
+            rcode: resp.rcode,
+            served_stale: meta.served_stale,
+            reason: meta.reason,
+        });
+        self.observer.on_query(&QueryObservation {
+            transport: ctx.transport,
+            qtype: resp.qtype,
+            rcode: resp.rcode,
+            truncated: resp.truncated,
+            latency_us: elapsed_us,
+            response_bytes: resp.bytes_written,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute(
+        &self,
+        ctx: &QueryContext,
+        query_wire: &[u8],
+        out_buf: &mut [u8],
+        elapsed_us: u64,
+    ) -> Result<Option<ServiceResponse>, EncodeError> {
+        if query_wire.len() < HEADER_LEN {
+            return Ok(None);
+        }
+
+        let is_tcp = ctx.transport == TransportKind::Tcp;
+        let view = match MessageView::parse(query_wire, ResourceLimits::DEFAULT) {
+            Ok(v) => v,
+            Err(_) => {
+                let id = read_u16_be(query_wire, 0).unwrap_or(0);
+                let qflags = HeaderFlags::from_u16(read_u16_be(query_wire, 2).unwrap_or(0));
+                let resp = encode_error_only(out_buf, id, qflags, ResponseCode::FORMERR, None)?;
+                self.record_and_observe(
+                    ctx,
+                    elapsed_us,
+                    resp,
+                    DecisionMeta {
+                        profile: "default",
+                        qname: String::new(),
+                        action: "local_error",
+                        matched_rule_id: None,
+                        ede_code: None,
+                        served_stale: false,
+                        reason: String::from("malformed DNS query"),
+                    },
+                );
+                return Ok(Some(resp));
+            }
+        };
+
+        let header = view.header();
+        let id = header.id;
+        let qflags = header.flags;
+        let client_edns = view.edns();
+        let budget = effective_payload_budget(
+            is_tcp,
+            client_edns,
+            self.max_udp_payload_size,
+            out_buf.len(),
+        );
+
+        let Some(qref) = view.questions().next() else {
+            let resp = encode_error_only(out_buf, id, qflags, ResponseCode::FORMERR, None)?;
+            self.record_and_observe(
+                ctx,
+                elapsed_us,
+                resp,
+                DecisionMeta {
+                    profile: "default",
+                    qname: String::new(),
+                    action: "local_error",
+                    matched_rule_id: None,
+                    ede_code: None,
+                    served_stale: false,
+                    reason: String::from("query missing question section"),
+                },
+            );
+            return Ok(Some(resp));
+        };
+
+        let qname = qref.qname().to_owned_name();
+        let qname_str = qname.to_string();
+        let qtype = qref.qtype();
+        let qclass = qref.qclass();
+        let question = Question::new(qname.clone(), qtype, qclass);
+
+        let matched_profile = self.select_profile(ctx.client_ip);
+        let profile_name = matched_profile
+            .as_ref()
+            .map_or("default", |p| p.name.as_str());
+        let policy = matched_profile
+            .as_ref()
+            .and_then(|p| p.policy.clone())
+            .or_else(|| self.active_default_policy());
+        let mut target_resolver_profile = matched_profile
+            .as_ref()
+            .and_then(|p| p.resolver_profile.as_deref())
+            .unwrap_or(&self.default_resolver_profile)
+            .to_owned();
+
+        let mut policy_decision: Option<PolicyDecision> = None;
+        let mut force_forward = false;
+
+        if let Some(snapshot) = policy {
+            let decision = snapshot.evaluate(&PolicyQuery {
+                client_ip: ctx.client_ip,
+                qname: qname.clone(),
+                qtype,
+            });
+            match &decision.action {
+                PolicyAction::Allow | PolicyAction::Observe | PolicyAction::Tag(_) => {
+                    policy_decision = Some(decision);
+                }
+                PolicyAction::Forward(profile) => {
+                    target_resolver_profile.clone_from(profile);
+                    force_forward = true;
+                    policy_decision = Some(decision);
+                }
+                PolicyAction::Refuse => {
+                    let resp = encode_policy_response(
+                        out_buf,
+                        budget,
+                        id,
+                        qflags,
+                        &question,
+                        ResponseCode::REFUSED,
+                        &[],
+                        client_edns.is_some(),
+                        self.max_udp_payload_size,
+                        decision.ede,
+                        &decision.reason,
+                    )?;
+                    self.record_and_observe(
+                        ctx,
+                        elapsed_us,
+                        resp,
+                        DecisionMeta {
+                            profile: profile_name,
+                            qname: qname_str,
+                            action: "refuse",
+                            matched_rule_id: decision.matched_rule_id,
+                            ede_code: decision.ede.map(ExtendedDnsErrorCode::to_u16),
+                            served_stale: false,
+                            reason: decision.reason,
+                        },
+                    );
+                    return Ok(Some(resp));
+                }
+                PolicyAction::NxDomain => {
+                    let resp = encode_policy_response(
+                        out_buf,
+                        budget,
+                        id,
+                        qflags,
+                        &question,
+                        ResponseCode::NXDOMAIN,
+                        &[],
+                        client_edns.is_some(),
+                        self.max_udp_payload_size,
+                        decision.ede,
+                        &decision.reason,
+                    )?;
+                    self.record_and_observe(
+                        ctx,
+                        elapsed_us,
+                        resp,
+                        DecisionMeta {
+                            profile: profile_name,
+                            qname: qname_str,
+                            action: "nxdomain",
+                            matched_rule_id: decision.matched_rule_id,
+                            ede_code: decision.ede.map(ExtendedDnsErrorCode::to_u16),
+                            served_stale: false,
+                            reason: decision.reason,
+                        },
+                    );
+                    return Ok(Some(resp));
+                }
+                PolicyAction::NoData => {
+                    let resp = encode_policy_response(
+                        out_buf,
+                        budget,
+                        id,
+                        qflags,
+                        &question,
+                        ResponseCode::NOERROR,
+                        &[],
+                        client_edns.is_some(),
+                        self.max_udp_payload_size,
+                        decision.ede,
+                        &decision.reason,
+                    )?;
+                    self.record_and_observe(
+                        ctx,
+                        elapsed_us,
+                        resp,
+                        DecisionMeta {
+                            profile: profile_name,
+                            qname: qname_str,
+                            action: "nodata",
+                            matched_rule_id: decision.matched_rule_id,
+                            ede_code: decision.ede.map(ExtendedDnsErrorCode::to_u16),
+                            served_stale: false,
+                            reason: decision.reason,
+                        },
+                    );
+                    return Ok(Some(resp));
+                }
+                PolicyAction::Redirect(rdatas) => {
+                    let answers: Vec<ResourceRecord> = rdatas
+                        .iter()
+                        .cloned()
+                        .map(|rdata| {
+                            ResourceRecord::new(
+                                qname.clone(),
+                                qclass,
+                                Ttl::from_wire(REDIRECT_TTL_SECS),
+                                rdata,
+                            )
+                        })
+                        .collect();
+                    let resp = encode_policy_response(
+                        out_buf,
+                        budget,
+                        id,
+                        qflags,
+                        &question,
+                        ResponseCode::NOERROR,
+                        &answers,
+                        client_edns.is_some(),
+                        self.max_udp_payload_size,
+                        decision.ede,
+                        &decision.reason,
+                    )?;
+                    self.record_and_observe(
+                        ctx,
+                        elapsed_us,
+                        resp,
+                        DecisionMeta {
+                            profile: profile_name,
+                            qname: qname_str,
+                            action: "redirect",
+                            matched_rule_id: decision.matched_rule_id,
+                            ede_code: decision.ede.map(ExtendedDnsErrorCode::to_u16),
+                            served_stale: false,
+                            reason: decision.reason,
+                        },
+                    );
+                    return Ok(Some(resp));
+                }
+            }
+        }
+
+        // Local authoritative zone resolution (unless a policy explicitly forced forwarding).
+        if !force_forward {
+            let active_router = self.router();
+            if active_router.has_authoritative_zone(ctx.client_ip, &qname, qclass)
+                && let Some(meta) = active_router.handle_query_for_with_meta(
+                    ctx.client_ip,
+                    query_wire,
+                    out_buf,
+                    is_tcp,
+                )?
+            {
+                let resp = ServiceResponse {
+                    bytes_written: meta.len,
+                    rcode: meta.rcode,
+                    truncated: meta.truncated,
+                    qtype: meta.qtype,
+                };
+                let (rule_id, reason) = policy_decision.map_or_else(
+                    || (None, String::from("matched local authoritative zone")),
+                    |d| {
+                        (
+                            d.matched_rule_id,
+                            format!("{} (authoritative zone)", d.reason),
+                        )
+                    },
+                );
+                self.record_and_observe(
+                    ctx,
+                    elapsed_us,
+                    resp,
+                    DecisionMeta {
+                        profile: profile_name,
+                        qname: qname_str,
+                        action: "authoritative",
+                        matched_rule_id: rule_id,
+                        ede_code: None,
+                        served_stale: false,
+                        reason,
+                    },
+                );
+                return Ok(Some(resp));
+            }
+        }
+
+        // Forwarding resolution path for non-local domains or explicit Forward policy actions.
+        let Some(ref resolver) = self.resolver else {
+            let resp = encode_error_only(out_buf, id, qflags, ResponseCode::REFUSED, Some(qtype))?;
+            self.record_and_observe(
+                ctx,
+                elapsed_us,
+                resp,
+                DecisionMeta {
+                    profile: profile_name,
+                    qname: qname_str,
+                    action: "refuse",
+                    matched_rule_id: policy_decision.and_then(|d| d.matched_rule_id),
+                    ede_code: None,
+                    served_stale: false,
+                    reason: String::from("no forwarding resolver configured"),
+                },
+            );
+            return Ok(Some(resp));
+        };
+
+        let (rule_id, policy_reason) = policy_decision.map_or_else(
+            || (None, String::from("forwarded upstream")),
+            |d| (d.matched_rule_id, d.reason),
+        );
+
+        match resolver
+            .resolve(&target_resolver_profile, &qname, qtype)
+            .await
+        {
+            Ok(outcome) => {
+                let rcode = match outcome.status {
+                    ResolveStatus::Answer | ResolveStatus::NoData => ResponseCode::NOERROR,
+                    ResolveStatus::NxDomain => ResponseCode::NXDOMAIN,
+                    ResolveStatus::ServFail => ResponseCode::SERVFAIL,
+                    ResolveStatus::Refused => ResponseCode::REFUSED,
+                };
+                let (ede_code, ede_text) = if outcome.is_stale {
+                    (
+                        Some(ExtendedDnsErrorCode::STALE_ANSWER),
+                        "stale cache entry",
+                    )
+                } else {
+                    (None, "")
+                };
+                let (opt, opt_reserve) = build_opt_and_reserve(
+                    client_edns.is_some(),
+                    self.max_udp_payload_size,
+                    ede_code,
+                    ede_text,
+                );
+                let resp = encode_response_with_sections(
+                    out_buf,
+                    budget,
+                    id,
+                    qflags,
+                    &question,
+                    rcode,
+                    false,
+                    true,
+                    &outcome.records,
+                    &outcome.authority,
+                    opt.as_ref(),
+                    opt_reserve,
+                )?;
+                let reason = if outcome.is_stale {
+                    format!("served stale from cache ({policy_reason})")
+                } else if outcome.from_cache {
+                    format!("served from cache ({policy_reason})")
+                } else {
+                    policy_reason
+                };
+                self.record_and_observe(
+                    ctx,
+                    elapsed_us,
+                    resp,
+                    DecisionMeta {
+                        profile: profile_name,
+                        qname: qname_str,
+                        action: "forward",
+                        matched_rule_id: rule_id,
+                        ede_code: ede_code.map(ExtendedDnsErrorCode::to_u16),
+                        served_stale: outcome.is_stale,
+                        reason,
+                    },
+                );
+                Ok(Some(resp))
+            }
+            Err(err) => {
+                let resp =
+                    encode_error_only(out_buf, id, qflags, ResponseCode::SERVFAIL, Some(qtype))?;
+                self.record_and_observe(
+                    ctx,
+                    elapsed_us,
+                    resp,
+                    DecisionMeta {
+                        profile: profile_name,
+                        qname: qname_str,
+                        action: "forward",
+                        matched_rule_id: rule_id,
+                        ede_code: None,
+                        served_stale: false,
+                        reason: format!("upstream resolution error: {err}"),
+                    },
+                );
+                Ok(Some(resp))
+            }
+        }
+    }
+}
+
+impl<U, T> AsyncQueryService for DnsPipeline<U, T>
+where
+    U: DnsTransport + 'static,
+    T: DnsTransport + 'static,
+{
+    fn handle_async<'a>(
+        &'a self,
+        ctx: &'a QueryContext,
+        query_wire: &'a [u8],
+        out_buf: &'a mut [u8],
+        elapsed_us: u64,
+    ) -> ServiceFuture<'a, Result<Option<ServiceResponse>, EncodeError>> {
+        Box::pin(self.execute(ctx, query_wire, out_buf, elapsed_us))
+    }
+}
+
+fn current_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn read_u16_be(buf: &[u8], offset: usize) -> Option<u16> {
+    let hi = *buf.get(offset)?;
+    let lo = *buf.get(offset.checked_add(1)?)?;
+    Some(u16::from_be_bytes([hi, lo]))
+}
+
+fn effective_payload_budget(
+    is_tcp: bool,
+    client_edns: Option<OptRecordRef<'_>>,
+    server_max: u16,
+    buf_len: usize,
+) -> usize {
+    if is_tcp {
+        buf_len.min(usize::from(u16::MAX))
+    } else if let Some(opt) = client_edns {
+        usize::from(
+            opt.udp_payload_size()
+                .clamp(MIN_UDP_PAYLOAD_SIZE, server_max),
+        )
+        .min(buf_len)
+    } else {
+        usize::from(MIN_UDP_PAYLOAD_SIZE).min(buf_len)
+    }
+}
+
+fn clamp_utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.get(..end).unwrap_or("")
+}
+
+fn build_opt_and_reserve(
+    emit_opt: bool,
+    udp_payload_size: u16,
+    ede_code: Option<ExtendedDnsErrorCode>,
+    ede_text: &str,
+) -> (Option<OptRecord>, usize) {
+    if !emit_opt {
+        return (None, 0);
+    }
+    let mut opt = OptRecord::new(udp_payload_size);
+    let mut reserve = BASE_OPT_WIRE_LEN;
+    if let Some(code) = ede_code {
+        let clamped = clamp_utf8_prefix(ede_text, MAX_EDE_TEXT_BYTES);
+        opt.push_option(EdnsOption::ExtendedDnsError(ExtendedDnsError::new(
+            code,
+            Box::from(clamped.as_bytes()),
+        )));
+        reserve = reserve
+            .saturating_add(EDE_OPTION_HEADER_LEN)
+            .saturating_add(clamped.len());
+    }
+    (Some(opt), reserve)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_policy_response(
+    out_buf: &mut [u8],
+    budget: usize,
+    id: u16,
+    qflags: HeaderFlags,
+    question: &Question,
+    rcode: ResponseCode,
+    answers: &[ResourceRecord],
+    client_has_edns: bool,
+    server_max_udp: u16,
+    ede_code: Option<ExtendedDnsErrorCode>,
+    reason: &str,
+) -> Result<ServiceResponse, EncodeError> {
+    let (opt, opt_reserve) =
+        build_opt_and_reserve(client_has_edns, server_max_udp, ede_code, reason);
+    encode_response_with_sections(
+        out_buf,
+        budget,
+        id,
+        qflags,
+        question,
+        rcode,
+        false,
+        true,
+        answers,
+        &[],
+        opt.as_ref(),
+        opt_reserve,
+    )
+}
+
+fn encode_error_only(
+    out_buf: &mut [u8],
+    id: u16,
+    qflags: HeaderFlags,
+    rcode: ResponseCode,
+    qtype: Option<RecordType>,
+) -> Result<ServiceResponse, EncodeError> {
+    let mut flags = HeaderFlags::response_from(qflags, rcode);
+    flags.set_authoritative(false);
+    flags.set_recursion_available(true);
+    let builder = MessageBuilder::new(
+        WireWriter::new(out_buf, ResourceLimits::DEFAULT),
+        id,
+        flags,
+        false,
+    )?;
+    let bytes_written = builder.finish()?;
+    Ok(ServiceResponse {
+        bytes_written,
+        rcode,
+        truncated: false,
+        qtype,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_response_with_sections(
+    out_buf: &mut [u8],
+    budget: usize,
+    id: u16,
+    qflags: HeaderFlags,
+    question: &Question,
+    rcode: ResponseCode,
+    authoritative: bool,
+    recursion_available: bool,
+    answers: &[ResourceRecord],
+    authority: &[ResourceRecord],
+    opt: Option<&OptRecord>,
+    opt_reserve: usize,
+) -> Result<ServiceResponse, EncodeError> {
+    let available = out_buf.len();
+    let max_msg = budget.min(available);
+    let body_cap = if opt.is_some() {
+        max_msg.saturating_sub(opt_reserve)
+    } else {
+        max_msg
+    };
+    let mut flags = HeaderFlags::response_from(qflags, rcode);
+    flags.set_authoritative(authoritative);
+    flags.set_recursion_available(recursion_available);
+
+    let (body_len, truncated) = {
+        let body_slice = out_buf
+            .get_mut(..body_cap)
+            .ok_or(EncodeError::BufferTooSmall {
+                required: body_cap,
+                available,
+            })?;
+        let mut builder = MessageBuilder::new(
+            WireWriter::new(body_slice, ResourceLimits::DEFAULT),
+            id,
+            flags,
+            true,
+        )?;
+        builder.push_question(question)?;
+        let mut tc = false;
+        for rr in answers {
+            if !builder.try_push_answer(rr)? {
+                tc = true;
+                break;
+            }
+        }
+        if !tc {
+            for rr in authority {
+                if !builder.try_push_authority(rr)? {
+                    tc = true;
+                    break;
+                }
+            }
+        }
+        let len = builder.finish()?;
+        (len, tc)
+    };
+
+    let bytes_written = if let Some(opt_rec) = opt {
+        let tail = out_buf
+            .get_mut(body_len..max_msg)
+            .ok_or(EncodeError::BufferTooSmall {
+                required: max_msg,
+                available,
+            })?;
+        let mut tw = WireWriter::new(tail, ResourceLimits::DEFAULT);
+        opt_rec.encode(&mut tw)?;
+        let opt_len = tw.position();
+        let ar_slice = out_buf.get_mut(10..12).ok_or(EncodeError::BufferTooSmall {
+            required: HEADER_LEN,
+            available,
+        })?;
+        let (hi, lo) = match ar_slice {
+            [a, b] => (*a, *b),
+            _ => {
+                return Err(EncodeError::BufferTooSmall {
+                    required: HEADER_LEN,
+                    available,
+                });
+            }
+        };
+        let next_ar = u16::from_be_bytes([hi, lo])
+            .checked_add(1)
+            .ok_or(EncodeError::ResourceLimitExceeded { limit: "arcount" })?;
+        ar_slice.copy_from_slice(&next_ar.to_be_bytes());
+        body_len.saturating_add(opt_len)
+    } else {
+        body_len
+    };
+
+    Ok(ServiceResponse {
+        bytes_written,
+        rcode,
+        truncated,
+        qtype: Some(question.qtype),
+    })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+mod tests {
+    use std::net::{Ipv4Addr, SocketAddr};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use dnsr_authoritative::{AuthoritativeConfig, AuthoritativeEngine};
+    use dnsr_observe::{MetricsObserver, MetricsRegistry};
+    use dnsr_policy::{DomainMatch, PolicyRule};
+    use dnsr_proto::{EdnsOptionRef, Name, RData, RDataRef, RecordClass};
+    use dnsr_resolver::ResolverConfig;
+    use dnsr_zone::{ZoneCatalog, ZoneGeneration, ZoneLimits, compile_snapshot, parse_zone};
+    use tokio::net::UdpSocket;
+
+    use super::*;
+
+    fn make_local_router() -> ViewRouter {
+        let origin = Name::from_presentation("local.test.").unwrap();
+        let src = "\
+$TTL 300
+@ IN SOA ns1.local.test. hm.local.test. 1 3600 900 1209600 300
+@ IN NS ns1.local.test.
+app IN A 192.0.2.50
+";
+        let doc = parse_zone(src, &origin, RecordClass::IN, ZoneLimits::DEFAULT).unwrap();
+        let snap = compile_snapshot(
+            &doc,
+            ZoneGeneration::new(1, dnsr_proto::Serial::new(1), 1_700_000_000),
+            ZoneLimits::DEFAULT,
+        )
+        .unwrap();
+        let cat = ZoneCatalog::new();
+        cat.insert_or_publish(snap).unwrap();
+        ViewRouter::single(AuthoritativeEngine::new(
+            cat,
+            AuthoritativeConfig::default(),
+        ))
+    }
+
+    fn build_query(qname: &str, qtype: RecordType, edns_size: Option<u16>) -> Vec<u8> {
+        let mut buf = vec![0u8; 512];
+        let mut b = MessageBuilder::new(
+            WireWriter::new(&mut buf, ResourceLimits::DEFAULT),
+            0x1234,
+            HeaderFlags::query(true),
+            false,
+        )
+        .unwrap();
+        b.push_question(&Question::new(
+            Name::from_presentation(qname).unwrap(),
+            qtype,
+            RecordClass::IN,
+        ))
+        .unwrap();
+        if let Some(sz) = edns_size {
+            b.set_edns(&OptRecord::new(sz)).unwrap();
+        }
+        let len = b.finish().unwrap();
+        buf.truncate(len);
+        buf
+    }
+
+    async fn spawn_mock_upstream(
+        answer_ip: Ipv4Addr,
+        ttl_secs: u32,
+        fail_mode: Arc<AtomicBool>,
+        hits: Arc<AtomicUsize>,
+        many_records: usize,
+    ) -> SocketAddr {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            let mut out = [0u8; 4096];
+            loop {
+                let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                hits.fetch_add(1, Ordering::Relaxed);
+                let Ok(view) = MessageView::parse(&buf[..n], ResourceLimits::DEFAULT) else {
+                    continue;
+                };
+                let Some(q) = view.questions().next() else {
+                    continue;
+                };
+                let qowned = Question::new(q.qname().to_owned_name(), q.qtype(), q.qclass());
+                if fail_mode.load(Ordering::Relaxed) {
+                    let mut b = MessageBuilder::new(
+                        WireWriter::new(&mut out, ResourceLimits::DEFAULT),
+                        view.header().id,
+                        HeaderFlags::response_from(view.header().flags, ResponseCode::SERVFAIL),
+                        true,
+                    )
+                    .unwrap();
+                    b.push_question(&qowned).unwrap();
+                    let len = b.finish().unwrap();
+                    let _ = sock.send_to(&out[..len], peer).await;
+                    continue;
+                }
+                let mut b = MessageBuilder::new(
+                    WireWriter::new(&mut out, ResourceLimits::DEFAULT),
+                    view.header().id,
+                    HeaderFlags::response_from(view.header().flags, ResponseCode::NOERROR),
+                    true,
+                )
+                .unwrap();
+                b.push_question(&qowned).unwrap();
+                let count = many_records.max(1);
+                for i in 0..count {
+                    let octets = answer_ip.octets();
+                    let ip = Ipv4Addr::new(
+                        octets[0],
+                        octets[1],
+                        octets[2],
+                        octets[3].wrapping_add(i as u8),
+                    );
+                    let rr = ResourceRecord::new(
+                        qowned.qname.clone(),
+                        RecordClass::IN,
+                        Ttl::from_wire(ttl_secs),
+                        RData::A(ip),
+                    );
+                    let _ = b.try_push_answer(&rr).unwrap();
+                }
+                let len = b.finish().unwrap();
+                let _ = sock.send_to(&out[..len], peer).await;
+            }
+        });
+        addr
+    }
+
+    fn extract_ede_code(view: &MessageView<'_>) -> Option<ExtendedDnsErrorCode> {
+        let opt = view.edns()?;
+        for o in opt.options() {
+            if let EdnsOptionRef::ExtendedDnsError(ede) = o {
+                return Some(ede.info_code());
+            }
+        }
+        None
+    }
+
+    #[tokio::test]
+    async fn pipeline_routes_local_zone_and_forwards_external_domain() {
+        let fail_mode = Arc::new(AtomicBool::new(false));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let upstream = spawn_mock_upstream(
+            Ipv4Addr::new(203, 0, 113, 7),
+            60,
+            fail_mode,
+            Arc::clone(&hits),
+            1,
+        )
+        .await;
+
+        let mut rcfg = ResolverConfig::new(vec![upstream]);
+        rcfg.max_udp_retries = 0;
+        let resolver = Arc::new(EmbeddedResolver::new(rcfg).unwrap());
+        let metrics = Arc::new(MetricsRegistry::new());
+        let pipeline = DnsPipeline::new(
+            PipelineConfig::default(),
+            make_local_router(),
+            Some(resolver),
+            None,
+            Vec::new(),
+            Arc::new(MetricsObserver::new(Arc::clone(&metrics))),
+        );
+
+        let ctx = QueryContext::new(
+            "10.0.0.5".parse().unwrap(),
+            TransportKind::Udp,
+            1_700_000_000_000_000,
+        );
+        let mut out = [0u8; 4096];
+
+        // Local zone answered authoritatively without hitting upstream.
+        let q_local = build_query("app.local.test.", RecordType::A, Some(1232));
+        let r_local = pipeline
+            .handle_async(&ctx, &q_local, &mut out, 10)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r_local.rcode, ResponseCode::NOERROR);
+        let v_local =
+            MessageView::parse(&out[..r_local.bytes_written], ResourceLimits::DEFAULT).unwrap();
+        assert!(v_local.header().flags.is_authoritative());
+        assert_eq!(
+            v_local.answers().next().unwrap().rdata(),
+            RDataRef::A(Ipv4Addr::new(192, 0, 2, 50))
+        );
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+
+        // External domain forwarded upstream with AA=0, RA=1.
+        let q_ext = build_query("www.external.test.", RecordType::A, Some(1232));
+        let r_ext = pipeline
+            .handle_async(&ctx, &q_ext, &mut out, 20)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r_ext.rcode, ResponseCode::NOERROR);
+        let v_ext =
+            MessageView::parse(&out[..r_ext.bytes_written], ResourceLimits::DEFAULT).unwrap();
+        assert!(!v_ext.header().flags.is_authoritative());
+        assert!(v_ext.header().flags.recursion_available());
+        assert_eq!(
+            v_ext.answers().next().unwrap().rdata(),
+            RDataRef::A(Ipv4Addr::new(203, 0, 113, 7))
+        );
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        let decisions = pipeline.decisions().snapshot();
+        assert_eq!(decisions.len(), 2);
+        assert_eq!(decisions[0].action, "authoritative");
+        assert_eq!(decisions[1].action, "forward");
+        assert_eq!(metrics.snapshot().queries_total, 2);
+    }
+
+    #[tokio::test]
+    async fn pipeline_enforces_student_block_staff_allow_redirect_refuse_and_exceptions() {
+        let upstream = spawn_mock_upstream(
+            Ipv4Addr::new(203, 0, 113, 42),
+            60,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(0)),
+            1,
+        )
+        .await;
+        let resolver =
+            Arc::new(EmbeddedResolver::new(ResolverConfig::new(vec![upstream])).unwrap());
+
+        let student_policy = PolicySnapshot::compile(
+            1,
+            vec![
+                PolicyRule {
+                    id: String::from("block-social"),
+                    priority: 10,
+                    is_exception: false,
+                    domain: Some(DomainMatch::Suffix(
+                        Name::from_presentation("social.test.").unwrap(),
+                    )),
+                    client_cidr: None,
+                    qtype: None,
+                    action: PolicyAction::NxDomain,
+                    ede: Some(ExtendedDnsErrorCode::BLOCKED),
+                    tags: vec![String::from("safety")],
+                },
+                PolicyRule {
+                    id: String::from("allow-edu-social"),
+                    priority: 10,
+                    is_exception: true,
+                    domain: Some(DomainMatch::Exact(
+                        Name::from_presentation("edu.social.test.").unwrap(),
+                    )),
+                    client_cidr: None,
+                    qtype: None,
+                    action: PolicyAction::Allow,
+                    ede: None,
+                    tags: Vec::new(),
+                },
+                PolicyRule {
+                    id: String::from("redirect-portal"),
+                    priority: 10,
+                    is_exception: false,
+                    domain: Some(DomainMatch::Exact(
+                        Name::from_presentation("portal.test.").unwrap(),
+                    )),
+                    client_cidr: None,
+                    qtype: Some(RecordType::A),
+                    action: PolicyAction::Redirect(vec![RData::A(Ipv4Addr::new(10, 99, 0, 1))]),
+                    ede: Some(ExtendedDnsErrorCode::FORGED_ANSWER),
+                    tags: Vec::new(),
+                },
+                PolicyRule {
+                    id: String::from("refuse-bad"),
+                    priority: 10,
+                    is_exception: false,
+                    domain: Some(DomainMatch::Exact(
+                        Name::from_presentation("bad.test.").unwrap(),
+                    )),
+                    client_cidr: None,
+                    qtype: None,
+                    action: PolicyAction::Refuse,
+                    ede: Some(ExtendedDnsErrorCode::PROHIBITED),
+                    tags: Vec::new(),
+                },
+            ],
+        );
+
+        let profiles = vec![
+            ClientProfile {
+                name: String::from("student"),
+                networks: vec!["10.10.0.0/16".parse().unwrap()],
+                policy: Some(student_policy),
+                resolver_profile: Some(String::from("student")),
+            },
+            ClientProfile {
+                name: String::from("staff"),
+                networks: vec!["10.20.0.0/16".parse().unwrap()],
+                policy: None,
+                resolver_profile: Some(String::from("staff")),
+            },
+        ];
+
+        let pipeline = DnsPipeline::new(
+            PipelineConfig::default(),
+            make_local_router(),
+            Some(resolver),
+            None,
+            profiles,
+            Arc::new(MetricsObserver::new(Arc::new(MetricsRegistry::new()))),
+        );
+
+        let student_ctx = QueryContext::new(
+            "10.10.1.2".parse().unwrap(),
+            TransportKind::Udp,
+            1_700_000_000_000_000,
+        );
+        let staff_ctx = QueryContext::new(
+            "10.20.1.2".parse().unwrap(),
+            TransportKind::Udp,
+            1_700_000_000_000_000,
+        );
+        let mut out = [0u8; 4096];
+
+        // Student blocked -> NXDOMAIN + EDE(BLOCKED).
+        let q_soc = build_query("chat.social.test.", RecordType::A, Some(1232));
+        let r_blk = pipeline
+            .handle_async(&student_ctx, &q_soc, &mut out, 5)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r_blk.rcode, ResponseCode::NXDOMAIN);
+        let v_blk =
+            MessageView::parse(&out[..r_blk.bytes_written], ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(
+            extract_ede_code(&v_blk),
+            Some(ExtendedDnsErrorCode::BLOCKED)
+        );
+
+        // Staff allowed -> forwarded.
+        let r_staff = pipeline
+            .handle_async(&staff_ctx, &q_soc, &mut out, 5)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r_staff.rcode, ResponseCode::NOERROR);
+        let v_staff =
+            MessageView::parse(&out[..r_staff.bytes_written], ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(
+            v_staff.answers().next().unwrap().rdata(),
+            RDataRef::A(Ipv4Addr::new(203, 0, 113, 42))
+        );
+
+        // Exception rule allows edu.social.test. even for student.
+        let q_exc = build_query("edu.social.test.", RecordType::A, Some(1232));
+        let r_exc = pipeline
+            .handle_async(&student_ctx, &q_exc, &mut out, 5)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r_exc.rcode, ResponseCode::NOERROR);
+
+        // Redirect rule synthesizes walled-garden A record + EDE(FORGED_ANSWER).
+        let q_red = build_query("portal.test.", RecordType::A, Some(1232));
+        let r_red = pipeline
+            .handle_async(&student_ctx, &q_red, &mut out, 5)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r_red.rcode, ResponseCode::NOERROR);
+        let v_red =
+            MessageView::parse(&out[..r_red.bytes_written], ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(
+            v_red.answers().next().unwrap().rdata(),
+            RDataRef::A(Ipv4Addr::new(10, 99, 0, 1))
+        );
+        assert_eq!(
+            extract_ede_code(&v_red),
+            Some(ExtendedDnsErrorCode::FORGED_ANSWER)
+        );
+
+        // Refuse rule returns REFUSED + EDE(PROHIBITED).
+        let q_ref = build_query("bad.test.", RecordType::A, Some(1232));
+        let r_ref = pipeline
+            .handle_async(&student_ctx, &q_ref, &mut out, 5)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r_ref.rcode, ResponseCode::REFUSED);
+        let v_ref =
+            MessageView::parse(&out[..r_ref.bytes_written], ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(
+            extract_ede_code(&v_ref),
+            Some(ExtendedDnsErrorCode::PROHIBITED)
+        );
+
+        // Non-EDNS blocked query must not receive an unsolicited OPT record (RFC 6891 §6.1.1 / §7),
+        // while DecisionRecord still retains ede_code for diagnostics.
+        let q_no_edns = build_query("chat.social.test.", RecordType::A, None);
+        let r_no_edns = pipeline
+            .handle_async(&student_ctx, &q_no_edns, &mut out, 5)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r_no_edns.rcode, ResponseCode::NXDOMAIN);
+        let v_no_edns =
+            MessageView::parse(&out[..r_no_edns.bytes_written], ResourceLimits::DEFAULT).unwrap();
+        assert!(v_no_edns.edns().is_none());
+
+        let recs = pipeline.decisions().snapshot();
+        assert_eq!(recs.len(), 6);
+        assert_eq!(recs[0].matched_rule_id.as_deref(), Some("block-social"));
+        assert_eq!(
+            recs[0].ede_code,
+            Some(ExtendedDnsErrorCode::BLOCKED.to_u16())
+        );
+        assert_eq!(recs[1].profile, "staff");
+        assert_eq!(recs[2].matched_rule_id.as_deref(), Some("allow-edu-social"));
+        assert_eq!(
+            recs[5].ede_code,
+            Some(ExtendedDnsErrorCode::BLOCKED.to_u16())
+        );
+    }
+
+    #[tokio::test]
+    async fn pipeline_serves_stale_with_ede_on_upstream_outage_and_truncates_udp() {
+        let fail_mode = Arc::new(AtomicBool::new(false));
+        let upstream = spawn_mock_upstream(
+            Ipv4Addr::new(198, 51, 100, 1),
+            1,
+            Arc::clone(&fail_mode),
+            Arc::new(AtomicUsize::new(0)),
+            1,
+        )
+        .await;
+
+        let mut rcfg = ResolverConfig::new(vec![upstream]);
+        rcfg.allow_stale_on_error = true;
+        rcfg.max_udp_retries = 0;
+        rcfg.failover_on_servfail = true;
+        rcfg.cache_config.max_stale_secs = 60;
+        rcfg.cache_config.stale_ttl_secs = 30;
+        let resolver = Arc::new(EmbeddedResolver::new(rcfg).unwrap());
+        let pipeline = DnsPipeline::new(
+            PipelineConfig::default(),
+            make_local_router(),
+            Some(resolver),
+            None,
+            Vec::new(),
+            Arc::new(MetricsObserver::new(Arc::new(MetricsRegistry::new()))),
+        );
+
+        let ctx = QueryContext::new(
+            "10.0.0.9".parse().unwrap(),
+            TransportKind::Udp,
+            1_700_000_000_000_000,
+        );
+        let q = build_query("stale.test.", RecordType::A, Some(1232));
+        let mut out = [0u8; 4096];
+
+        // Prime cache with TTL=1s.
+        let r1 = pipeline
+            .handle_async(&ctx, &q, &mut out, 5)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r1.rcode, ResponseCode::NOERROR);
+
+        // Upstream starts returning SERVFAIL and cached TTL expires.
+        fail_mode.store(true, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(1150)).await;
+
+        let r2 = pipeline
+            .handle_async(&ctx, &q, &mut out, 5)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r2.rcode, ResponseCode::NOERROR);
+        let v2 = MessageView::parse(&out[..r2.bytes_written], ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(
+            v2.answers().next().unwrap().rdata(),
+            RDataRef::A(Ipv4Addr::new(198, 51, 100, 1))
+        );
+        assert_eq!(
+            extract_ede_code(&v2),
+            Some(ExtendedDnsErrorCode::STALE_ANSWER)
+        );
+        let recs = pipeline.decisions().snapshot();
+        assert!(recs.last().unwrap().served_stale);
+
+        // Verify UDP 512-byte payload budget triggers TC=1 cleanly on large answer.
+        let big_upstream = spawn_mock_upstream(
+            Ipv4Addr::new(198, 51, 100, 1),
+            60,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(0)),
+            40,
+        )
+        .await;
+        let big_pipeline = DnsPipeline::new(
+            PipelineConfig::default(),
+            make_local_router(),
+            Some(Arc::new(
+                EmbeddedResolver::new(ResolverConfig::new(vec![big_upstream])).unwrap(),
+            )),
+            None,
+            Vec::new(),
+            Arc::new(MetricsObserver::new(Arc::new(MetricsRegistry::new()))),
+        );
+        let q_big = build_query("many.test.", RecordType::A, Some(512));
+        let r_big = big_pipeline
+            .handle_async(&ctx, &q_big, &mut out, 5)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(r_big.truncated);
+        assert!(r_big.bytes_written <= 512);
+    }
+}

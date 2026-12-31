@@ -4,7 +4,7 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
-use dnsr_proto::{EncodeError, ResourceLimits};
+use dnsr_proto::{EncodeError, Name, RecordClass, ResourceLimits};
 
 use crate::config::DEFAULT_UDP_PAYLOAD_SIZE;
 use crate::engine::{AuthoritativeEngine, QueryResponseMeta, write_refused_query_with_meta};
@@ -258,6 +258,23 @@ impl ViewRouter {
             .iter()
             .find(|view| view.matches(client_ip))
             .or(self.default_view.as_ref())
+    }
+
+    /// Returns `true` when the view selected for `client_ip` owns an authoritative zone covering
+    /// `(qname, qclass)`.
+    #[must_use]
+    pub fn has_authoritative_zone(
+        &self,
+        client_ip: IpAddr,
+        qname: &Name,
+        qclass: RecordClass,
+    ) -> bool {
+        self.select(client_ip).is_some_and(|view| {
+            view.engine()
+                .catalog()
+                .find_zone_for_class(qname, qclass)
+                .is_some()
+        })
     }
 
     /// Dispatches `query_wire` to the isolated view matching `client_ip`.
