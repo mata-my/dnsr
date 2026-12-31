@@ -1,8 +1,8 @@
 //! Versioned TOML server configuration, semantic diffing, and dry-run zone validation.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -18,13 +18,14 @@ use dnsr_policy::{
 use dnsr_proto::{ExtendedDnsErrorCode, Name, RData, RecordClass, RecordType, Serial};
 use dnsr_resolver::{EmbeddedResolver, ResolverConfig};
 use dnsr_service::{
-    ClientProfile, ClientRedaction, DecisionLogConfig, DecisionLogMode, UnmatchedClientPolicy,
+    ClientProfile, ClientRedaction, ConditionalForwardRule, DecisionLogConfig, DecisionLogMode,
+    UnmatchedClientPolicy,
 };
 use dnsr_zone::{
     ZoneCatalog, ZoneDocument, ZoneGeneration, ZoneLimits, ZoneSnapshot, compile_snapshot,
     parse_record_class, parse_zone, validate_zone,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::ServerError;
 
@@ -59,7 +60,7 @@ const fn default_decision_sample_rate() -> u32 {
 }
 
 /// Serde representation of [`DecisionLogMode`] in TOML configuration.
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TomlDecisionLogMode {
     /// Disable decision recording and counters.
@@ -75,7 +76,7 @@ pub enum TomlDecisionLogMode {
 }
 
 /// Serde representation of [`ClientRedaction`] in TOML configuration.
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum TomlClientRedaction {
     /// Retain raw client IP addresses.
@@ -104,7 +105,7 @@ const fn default_cache_max_entries() -> usize {
 }
 
 /// Raw versioned TOML configuration schema for `dnsrd`.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ServerFileConfig {
     /// Configuration schema version (must equal [`CONFIG_SCHEMA_VERSION`]).
@@ -126,10 +127,13 @@ pub struct ServerFileConfig {
     /// Explicit client admission rules (`[access_control]`).
     #[serde(default)]
     pub access_control: AccessControlConfig,
+    /// Optional path where the runtime atomically persists the last-known-good config snapshot.
+    #[serde(default)]
+    pub lkg_state_path: Option<PathBuf>,
 }
 
 /// Serde representation of the unmatched client disposition in TOML configuration.
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum TomlUnmatchedClientPolicy {
     /// Refuse all queries from unmatched clients (`REFUSED`).
@@ -142,7 +146,7 @@ pub enum TomlUnmatchedClientPolicy {
 }
 
 /// Explicit client admission control configuration (`[access_control]`).
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, Default)]
 #[serde(deny_unknown_fields)]
 pub struct AccessControlConfig {
     /// Optional CIDRs permitted to query local authoritative zones (`empty` = allow all).
@@ -173,7 +177,7 @@ pub struct ResolvedAccessControl {
 }
 
 /// Listener bind addresses and bounded concurrency parameters.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ListenersConfig {
     /// UDP bind socket addresses.
@@ -200,11 +204,44 @@ pub struct ListenersConfig {
     pub tcp_read_timeout_ms: u64,
 }
 
+/// Named upstream forwarding group inheriting unset defaults from `[forwarding]`.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct UpstreamGroupConfig {
+    /// Ordered list of upstream DNS server addresses tried during failover.
+    pub upstreams: Vec<SocketAddr>,
+    /// Optional per-attempt upstream timeout override in milliseconds.
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    /// Optional override for retrying remaining upstreams on `SERVFAIL`.
+    #[serde(default)]
+    pub failover_on_servfail: Option<bool>,
+    /// Optional override for RFC 8767 serve-stale answers.
+    #[serde(default)]
+    pub serve_stale: Option<bool>,
+    /// Optional override for serve-stale grace window in seconds.
+    #[serde(default)]
+    pub serve_stale_max_secs: Option<u32>,
+    /// Optional override for positive RRset cache capacity.
+    #[serde(default)]
+    pub cache_max_entries: Option<usize>,
+}
+
+/// Conditional suffix-based forwarding rule routing matching domains to a named upstream group.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ConditionalForwardConfig {
+    /// Domain suffix (matched inclusively via subdomain check).
+    pub suffix: String,
+    /// Target upstream group name defined in `[forwarding.groups]`.
+    pub group: String,
+}
+
 /// Upstream forwarding resolver configuration for non-authoritative DNS queries.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ForwardingConfig {
-    /// Ordered list of upstream DNS server addresses tried during failover.
+    /// Ordered list of default upstream DNS server addresses tried during failover.
     #[serde(default)]
     pub upstreams: Vec<SocketAddr>,
     /// Per-attempt upstream timeout in milliseconds.
@@ -222,10 +259,16 @@ pub struct ForwardingConfig {
     /// Maximum cached positive RRset entries.
     #[serde(default = "default_cache_max_entries")]
     pub cache_max_entries: usize,
+    /// Named upstream resolver groups inheriting unset defaults from `[forwarding]`.
+    #[serde(default)]
+    pub groups: BTreeMap<String, UpstreamGroupConfig>,
+    /// Conditional suffix-based forwarding rules selecting named groups.
+    #[serde(default)]
+    pub rules: Vec<ConditionalForwardConfig>,
 }
 
 /// Declarative CIDR-scoped protective policy profile in TOML configuration.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ProfileConfig {
     /// Unique profile identifier.
@@ -265,7 +308,7 @@ pub struct ResolvedProfileConfig {
 }
 
 /// One DNS view declaration in the TOML configuration.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ViewConfig {
     /// Unique view identifier.
@@ -282,7 +325,7 @@ pub struct ViewConfig {
 }
 
 /// One authoritative zone file declaration inside a [`ViewConfig`].
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ZoneEntry {
     /// Zone apex origin name.
@@ -295,7 +338,7 @@ pub struct ZoneEntry {
 }
 
 /// Optional observability configuration (disabled by default per invariant #29).
-#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ObservabilityConfig {
     /// Enables lock-free metrics collection when `true`.
@@ -428,9 +471,78 @@ pub struct ResolvedConfig {
     pub profiles: Vec<ResolvedProfileConfig>,
     /// Validated client admission rules.
     pub access_control: ResolvedAccessControl,
+    /// Optional resolved path for atomic last-known-good configuration persistence.
+    pub lkg_state_path: Option<PathBuf>,
 }
 
 impl ResolvedConfig {
+    /// Serializes this validated configuration back into reloadable versioned TOML.
+    pub fn to_toml_string(&self) -> Result<String, ServerError> {
+        let views = self
+            .views
+            .iter()
+            .map(|v| ViewConfig {
+                name: v.name.clone(),
+                match_clients: v.match_clients.iter().map(ToString::to_string).collect(),
+                default: v.is_default,
+                zones: v
+                    .zones
+                    .iter()
+                    .map(|z| ZoneEntry {
+                        origin: z.origin.to_string(),
+                        file: z.file.clone(),
+                        class: Some(z.class.to_string()),
+                    })
+                    .collect(),
+            })
+            .collect();
+        let profiles = self
+            .profiles
+            .iter()
+            .map(|p| ProfileConfig {
+                name: p.name.clone(),
+                networks: p.networks.iter().map(ToString::to_string).collect(),
+                rpz_file: p.rpz_file.clone(),
+                blocked_domains: p.blocked_domains.iter().map(ToString::to_string).collect(),
+                allowed_domains: p.allowed_domains.iter().map(ToString::to_string).collect(),
+                resolver_profile: p.resolver_profile.clone(),
+            })
+            .collect();
+        let unmatched_client_policy = Some(match self.access_control.unmatched_client_policy {
+            UnmatchedClientPolicy::Refuse => TomlUnmatchedClientPolicy::Refuse,
+            UnmatchedClientPolicy::AuthoritativeOnly => {
+                TomlUnmatchedClientPolicy::AuthoritativeOnly
+            }
+            UnmatchedClientPolicy::AllowForwarding => TomlUnmatchedClientPolicy::AllowForwarding,
+        });
+        let raw = ServerFileConfig {
+            schema_version: self.schema_version,
+            listeners: self.listeners.clone(),
+            views,
+            observability: self.observability.clone(),
+            forwarding: self.forwarding.clone(),
+            profiles,
+            access_control: AccessControlConfig {
+                permitted_authoritative_clients: self
+                    .access_control
+                    .permitted_authoritative_clients
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
+                permitted_recursive_clients: self
+                    .access_control
+                    .permitted_recursive_clients
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
+                unmatched_client_policy,
+                default_profile: self.access_control.default_profile.clone(),
+            },
+            lkg_state_path: self.lkg_state_path.clone(),
+        };
+        toml::to_string_pretty(&raw)
+            .map_err(|err| ServerError::ConfigValidation(format!("failed to serialize LKG: {err}")))
+    }
     /// Returns the configured TCP idle timeout as a [`Duration`].
     #[must_use]
     pub const fn tcp_idle_timeout(&self) -> Duration {
@@ -488,6 +600,8 @@ pub struct ConfigDiff {
     pub profiles_changed: bool,
     /// `true` when client admission rules changed (hot-reloadable).
     pub access_control_changed: bool,
+    /// `true` when `lkg_state_path` changed (hot-reloadable).
+    pub lkg_state_path_changed: bool,
     /// Exact field names requiring a full restart before taking effect.
     pub restart_required_fields: Vec<&'static str>,
     /// View names added in the new configuration.
@@ -512,6 +626,7 @@ impl ConfigDiff {
             && !self.forwarding_changed
             && !self.profiles_changed
             && !self.access_control_changed
+            && !self.lkg_state_path_changed
             && self.restart_required_fields.is_empty()
             && self.views_added.is_empty()
             && self.views_removed.is_empty()
@@ -543,6 +658,48 @@ impl ConfigDiff {
             ReloadClass::HotReload
         }
     }
+}
+
+/// Loads `primary_path`, falling back to `lkg_path` if loading or validating `primary_path`
+/// fails. Returns `(config, used_lkg)`.
+pub fn load_config_with_lkg_fallback(
+    primary_path: &Path,
+    lkg_path: &Path,
+) -> Result<(ResolvedConfig, bool), ServerError> {
+    match load_config(primary_path) {
+        Ok(cfg) => Ok((cfg, false)),
+        Err(primary_err) => match load_config(lkg_path) {
+            Ok(lkg_cfg) => Ok((lkg_cfg, true)),
+            Err(_) => Err(primary_err),
+        },
+    }
+}
+
+/// Atomically persists `cfg` to `path` via sibling temp file, `sync_all`, and rename.
+pub fn write_lkg_atomic(path: &Path, cfg: &ResolvedConfig) -> Result<(), ServerError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let body = cfg.to_toml_string()?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("dnsrd-lkg.toml");
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
+    let write_res = (|| -> Result<(), std::io::Error> {
+        let mut file = File::create(&tmp_path)?;
+        file.write_all(body.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp_path, path)
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(ServerError::Io(err));
+    }
+    Ok(())
 }
 
 /// Loads, bounds-checks, parses, and validates a TOML configuration file from disk.
@@ -663,9 +820,9 @@ fn resolve_config(raw: ServerFileConfig, base_dir: &Path) -> Result<ResolvedConf
     }
 
     if let Some(ref fwd) = raw.forwarding {
-        if fwd.upstreams.is_empty() {
+        if fwd.upstreams.is_empty() && fwd.groups.is_empty() {
             return Err(ServerError::ConfigValidation(String::from(
-                "forwarding.upstreams must not be empty",
+                "forwarding requires non-empty `upstreams` or at least one entry in `groups`",
             )));
         }
         if fwd.timeout_ms == 0 {
@@ -677,6 +834,42 @@ fn resolve_config(raw: ServerFileConfig, base_dir: &Path) -> Result<ResolvedConf
             return Err(ServerError::ConfigValidation(String::from(
                 "forwarding.cache_max_entries must be greater than zero",
             )));
+        }
+        for (gname, gcfg) in &fwd.groups {
+            if gname.trim().is_empty() {
+                return Err(ServerError::ConfigValidation(String::from(
+                    "forwarding.groups key must not be empty",
+                )));
+            }
+            if gcfg.upstreams.is_empty() {
+                return Err(ServerError::ConfigValidation(format!(
+                    "forwarding.groups.{gname}.upstreams must not be empty"
+                )));
+            }
+            if gcfg.timeout_ms == Some(0) {
+                return Err(ServerError::ConfigValidation(format!(
+                    "forwarding.groups.{gname}.timeout_ms must be greater than zero"
+                )));
+            }
+            if gcfg.cache_max_entries == Some(0) {
+                return Err(ServerError::ConfigValidation(format!(
+                    "forwarding.groups.{gname}.cache_max_entries must be greater than zero"
+                )));
+            }
+        }
+        for rule in &fwd.rules {
+            let _ = Name::from_presentation(&rule.suffix).map_err(|err| {
+                ServerError::ConfigValidation(format!(
+                    "forwarding.rules suffix `{}` is invalid: {err}",
+                    rule.suffix
+                ))
+            })?;
+            if !fwd.groups.contains_key(&rule.group) {
+                return Err(ServerError::ConfigValidation(format!(
+                    "forwarding.rules references unknown upstream group `{}`",
+                    rule.group
+                )));
+            }
         }
     }
 
@@ -819,6 +1012,10 @@ fn resolve_config(raw: ServerFileConfig, base_dir: &Path) -> Result<ResolvedConf
         )));
     }
 
+    let lkg_state_path = raw
+        .lkg_state_path
+        .map(|p| if p.is_absolute() { p } else { base_dir.join(p) });
+
     Ok(ResolvedConfig {
         schema_version: raw.schema_version,
         listeners: raw.listeners,
@@ -827,6 +1024,7 @@ fn resolve_config(raw: ServerFileConfig, base_dir: &Path) -> Result<ResolvedConf
         forwarding: raw.forwarding,
         profiles: resolved_profiles,
         access_control,
+        lkg_state_path,
     })
 }
 
@@ -876,6 +1074,7 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
         forwarding: old_forwarding,
         profiles: old_profiles,
         access_control: old_access_control,
+        lkg_state_path: old_lkg_state_path,
     } = old;
     let ResolvedConfig {
         schema_version: new_schema_version,
@@ -885,6 +1084,7 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
         forwarding: new_forwarding,
         profiles: new_profiles,
         access_control: new_access_control,
+        lkg_state_path: new_lkg_state_path,
     } = new;
 
     let ListenersConfig {
@@ -953,6 +1153,7 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
     let forwarding_changed = old_forwarding != new_forwarding;
     let profiles_changed = old_profiles != new_profiles;
     let access_control_changed = old_access_control != new_access_control;
+    let lkg_state_path_changed = old_lkg_state_path != new_lkg_state_path;
 
     let max_in_flight_changed = old_max_in_flight != new_max_in_flight;
     if max_in_flight_changed {
@@ -1053,6 +1254,7 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
         forwarding_changed,
         profiles_changed,
         access_control_changed,
+        lkg_state_path_changed,
         restart_required_fields,
         views_added,
         views_removed,
@@ -1371,43 +1573,113 @@ pub(crate) fn compile_profiles(
     Ok(compiled)
 }
 
-/// Builds an [`EmbeddedResolver`] when `cfg.forwarding` is configured, reusing `cached` when its
-/// [`ForwardingCacheKey`] matches.
-#[allow(clippy::type_complexity)]
-pub(crate) fn build_resolver_with_cache(
+/// Per-group warm cache map keyed by group name (`""` denotes the default resolver).
+pub(crate) type ResolverCacheMap = BTreeMap<String, (ForwardingCacheKey, Arc<DnsCache>)>;
+
+const DEFAULT_RESOLVER_CACHE_KEY: &str = "";
+
+type BuiltResolvers = (
+    Option<Arc<EmbeddedResolver<UdpTransport, TcpTransport>>>,
+    HashMap<String, Arc<EmbeddedResolver<UdpTransport, TcpTransport>>>,
+    Vec<ConditionalForwardRule>,
+    ResolverCacheMap,
+);
+
+/// Builds the default resolver, all named upstream resolver groups, and conditional suffix rules
+/// while preserving warm [`DnsCache`] instances for every group whose [`ForwardingCacheKey`]
+/// still matches.
+pub(crate) fn build_resolvers_with_cache(
     cfg: &ResolvedConfig,
-    cached: Option<&(ForwardingCacheKey, Arc<DnsCache>)>,
-) -> Result<
-    (
-        Option<Arc<EmbeddedResolver<UdpTransport, TcpTransport>>>,
-        Option<(ForwardingCacheKey, Arc<DnsCache>)>,
-    ),
-    ServerError,
-> {
+    prev_caches: &ResolverCacheMap,
+) -> Result<BuiltResolvers, ServerError> {
     let Some(ref fwd) = cfg.forwarding else {
-        return Ok((None, None));
+        return Ok((None, HashMap::new(), Vec::new(), BTreeMap::new()));
     };
-    let key = ForwardingCacheKey::from_config(fwd);
-    let mut rcfg = ResolverConfig::new(fwd.upstreams.clone());
-    rcfg.timeout = Duration::from_millis(fwd.timeout_ms);
-    rcfg.failover_on_servfail = fwd.failover_on_servfail;
-    rcfg.allow_stale_on_error = fwd.serve_stale;
-    rcfg.cache_config.max_positive_entries = fwd.cache_max_entries;
-    rcfg.cache_config.max_stale_secs = if fwd.serve_stale {
-        fwd.serve_stale_max_secs
+
+    let mut next_caches = ResolverCacheMap::new();
+    let default_resolver = if !fwd.upstreams.is_empty() {
+        let key = ForwardingCacheKey::from_config(fwd);
+        let mut rcfg = ResolverConfig::new(fwd.upstreams.clone());
+        rcfg.timeout = Duration::from_millis(fwd.timeout_ms);
+        rcfg.failover_on_servfail = fwd.failover_on_servfail;
+        rcfg.allow_stale_on_error = fwd.serve_stale;
+        rcfg.cache_config.max_positive_entries = fwd.cache_max_entries;
+        rcfg.cache_config.max_stale_secs = if fwd.serve_stale {
+            fwd.serve_stale_max_secs
+        } else {
+            0
+        };
+        let cache = match prev_caches.get(DEFAULT_RESOLVER_CACHE_KEY) {
+            Some((existing_key, existing_cache)) if *existing_key == key => {
+                Arc::clone(existing_cache)
+            }
+            _ => Arc::new(DnsCache::new(
+                rcfg.cache_config,
+                Arc::new(MonotonicSystemClock::new()),
+            )),
+        };
+        let resolver = EmbeddedResolver::new_with_shared_cache(rcfg, Arc::clone(&cache))
+            .map_err(|err| ServerError::ConfigValidation(err.to_string()))?;
+        next_caches.insert(String::from(DEFAULT_RESOLVER_CACHE_KEY), (key, cache));
+        Some(Arc::new(resolver))
     } else {
-        0
+        None
     };
-    let cache = match cached {
-        Some((existing_key, existing_cache)) if *existing_key == key => Arc::clone(existing_cache),
-        _ => Arc::new(DnsCache::new(
-            rcfg.cache_config,
-            Arc::new(MonotonicSystemClock::new()),
-        )),
-    };
-    let resolver = EmbeddedResolver::new_with_shared_cache(rcfg, Arc::clone(&cache))
-        .map_err(|err| ServerError::ConfigValidation(err.to_string()))?;
-    Ok((Some(Arc::new(resolver)), Some((key, cache))))
+
+    let mut named_resolvers = HashMap::with_capacity(fwd.groups.len());
+    for (gname, gcfg) in &fwd.groups {
+        let timeout_ms = gcfg.timeout_ms.unwrap_or(fwd.timeout_ms);
+        let failover_on_servfail = gcfg
+            .failover_on_servfail
+            .unwrap_or(fwd.failover_on_servfail);
+        let serve_stale = gcfg.serve_stale.unwrap_or(fwd.serve_stale);
+        let serve_stale_max_secs = gcfg
+            .serve_stale_max_secs
+            .unwrap_or(fwd.serve_stale_max_secs);
+        let cache_max_entries = gcfg.cache_max_entries.unwrap_or(fwd.cache_max_entries);
+        let key = ForwardingCacheKey {
+            upstreams: gcfg.upstreams.clone(),
+            cache_max_entries,
+            serve_stale,
+            serve_stale_max_secs: if serve_stale { serve_stale_max_secs } else { 0 },
+        };
+        let mut rcfg = ResolverConfig::new(gcfg.upstreams.clone());
+        rcfg.timeout = Duration::from_millis(timeout_ms);
+        rcfg.failover_on_servfail = failover_on_servfail;
+        rcfg.allow_stale_on_error = serve_stale;
+        rcfg.cache_config.max_positive_entries = cache_max_entries;
+        rcfg.cache_config.max_stale_secs = key.serve_stale_max_secs;
+        let cache = match prev_caches.get(gname) {
+            Some((existing_key, existing_cache)) if *existing_key == key => {
+                Arc::clone(existing_cache)
+            }
+            _ => Arc::new(DnsCache::new(
+                rcfg.cache_config,
+                Arc::new(MonotonicSystemClock::new()),
+            )),
+        };
+        let resolver = EmbeddedResolver::new_with_shared_cache(rcfg, Arc::clone(&cache))
+            .map_err(|err| ServerError::ConfigValidation(err.to_string()))?;
+        named_resolvers.insert(gname.clone(), Arc::new(resolver));
+        next_caches.insert(gname.clone(), (key, cache));
+    }
+
+    let mut conditional_rules = Vec::with_capacity(fwd.rules.len());
+    for rule in &fwd.rules {
+        let suffix = Name::from_presentation(&rule.suffix)
+            .map_err(|err| ServerError::ConfigValidation(err.to_string()))?;
+        conditional_rules.push(ConditionalForwardRule {
+            suffix,
+            group: rule.group.clone(),
+        });
+    }
+
+    Ok((
+        default_resolver,
+        named_resolvers,
+        conditional_rules,
+        next_caches,
+    ))
 }
 
 /// Loads, parses, validates, and compiles every configured zone into a candidate [`ViewRouter`].

@@ -10,13 +10,14 @@ mod http;
 pub mod runtime;
 
 pub use config::{
-    AccessControlConfig, CONFIG_SCHEMA_VERSION, CompiledZoneState, ConfigDiff, ForwardingConfig,
-    ListenersConfig, MAX_CONFIG_FILE_BYTES, ObservabilityConfig, ProfileConfig, ReloadClass,
-    ResolvedAccessControl, ResolvedConfig, ResolvedProfileConfig, ResolvedViewConfig,
-    ResolvedZoneEntry, ServerFileConfig, TomlClientRedaction, TomlDecisionLogMode,
-    TomlUnmatchedClientPolicy, ViewConfig, ZoneEntry, ZoneGenMap, ZoneStateMap, diff_configs,
-    dry_run_validate, dry_run_validate_with_history, dry_run_validate_with_state, load_config,
-    parse_config_str,
+    AccessControlConfig, CONFIG_SCHEMA_VERSION, CompiledZoneState, ConditionalForwardConfig,
+    ConfigDiff, ForwardingConfig, ListenersConfig, MAX_CONFIG_FILE_BYTES, ObservabilityConfig,
+    ProfileConfig, ReloadClass, ResolvedAccessControl, ResolvedConfig, ResolvedProfileConfig,
+    ResolvedViewConfig, ResolvedZoneEntry, ServerFileConfig, TomlClientRedaction,
+    TomlDecisionLogMode, TomlUnmatchedClientPolicy, UpstreamGroupConfig, ViewConfig, ZoneEntry,
+    ZoneGenMap, ZoneStateMap, diff_configs, dry_run_validate, dry_run_validate_with_history,
+    dry_run_validate_with_state, load_config, load_config_with_lkg_fallback, parse_config_str,
+    write_lkg_atomic,
 };
 pub use error::ServerError;
 pub use runtime::{DnsRuntime, ReadinessState, ServingSnapshot};

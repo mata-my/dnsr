@@ -1,6 +1,7 @@
 //! Composed L7 async DNS query pipeline uniting client profiles, protective policy/RPZ,
 //! authoritative zones, forwarding resolution, [`DecisionLog`], and [`Observer`] telemetry.
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -107,6 +108,15 @@ impl Default for PipelineConfig {
     }
 }
 
+/// Suffix-based conditional forwarding rule routing matching domains to a named resolver group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConditionalForwardRule {
+    /// Domain suffix matched via [`Name::is_subdomain_of`].
+    pub suffix: Name,
+    /// Target named upstream resolver group.
+    pub group: String,
+}
+
 /// Frozen immutable L7 async DNS query pipeline uniting client admission, protective policy/RPZ,
 /// authoritative zones, forwarding resolution with caching and serve-stale, structured decision
 /// logs, and telemetry.
@@ -119,6 +129,8 @@ pub struct DnsPipeline<U, T> {
     access_control: AccessControl,
     router: Arc<ViewRouter>,
     resolver: Option<Arc<EmbeddedResolver<U, T>>>,
+    named_resolvers: Arc<HashMap<String, Arc<EmbeddedResolver<U, T>>>>,
+    conditional_rules: Arc<[ConditionalForwardRule]>,
     observer: Arc<dyn Observer>,
     decisions: Arc<DecisionLog>,
     default_resolver_profile: String,
@@ -174,12 +186,43 @@ where
         observer: Arc<dyn Observer>,
         decisions: Arc<DecisionLog>,
     ) -> Self {
+        Self::with_named_resolvers(
+            config,
+            router,
+            resolver,
+            HashMap::new(),
+            Vec::new(),
+            default_policy,
+            profiles,
+            observer,
+            decisions,
+        )
+    }
+
+    /// Constructs a frozen `DnsPipeline` with named upstream resolver groups and conditional
+    /// suffix forwarding rules (sorted longest-suffix first for deterministic matching).
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_named_resolvers(
+        config: PipelineConfig,
+        router: Arc<ViewRouter>,
+        resolver: Option<Arc<EmbeddedResolver<U, T>>>,
+        named_resolvers: HashMap<String, Arc<EmbeddedResolver<U, T>>>,
+        mut conditional_rules: Vec<ConditionalForwardRule>,
+        default_policy: Option<Arc<PolicySnapshot>>,
+        profiles: Vec<ClientProfile>,
+        observer: Arc<dyn Observer>,
+        decisions: Arc<DecisionLog>,
+    ) -> Self {
+        conditional_rules.sort_by_key(|rule| std::cmp::Reverse(rule.suffix.label_count()));
         Self {
             profiles: Arc::from(profiles),
             default_policy,
             access_control: config.access_control,
             router,
             resolver,
+            named_resolvers: Arc::new(named_resolvers),
+            conditional_rules: Arc::from(conditional_rules),
             observer,
             decisions,
             default_resolver_profile: config.default_resolver_profile,
@@ -647,8 +690,33 @@ where
             return Ok(Some(resp));
         }
 
-        // Forwarding resolution path for non-local domains or explicit Forward policy actions.
-        let Some(ref resolver) = self.resolver else {
+        // Forwarding resolution path:
+        // 1. Explicit PolicyAction::Forward(group)
+        // 2. Longest-suffix matching ConditionalForwardRule
+        // 3. Matched ClientProfile::resolver_profile
+        // 4. Default resolver with "default" profile
+        let selected_resolver: Option<(&EmbeddedResolver<U, T>, String)> = if force_forward {
+            self.named_resolvers
+                .get(&target_resolver_profile)
+                .or(self.resolver.as_ref())
+                .map(|r| (r.as_ref(), target_resolver_profile.clone()))
+        } else if let Some(rule) = self
+            .conditional_rules
+            .iter()
+            .find(|r| qname.is_subdomain_of(&r.suffix))
+        {
+            self.named_resolvers
+                .get(&rule.group)
+                .or(self.resolver.as_ref())
+                .map(|r| (r.as_ref(), rule.group.clone()))
+        } else {
+            self.named_resolvers
+                .get(&target_resolver_profile)
+                .or(self.resolver.as_ref())
+                .map(|r| (r.as_ref(), target_resolver_profile.clone()))
+        };
+
+        let Some((resolver, selected_group)) = selected_resolver else {
             let resp = encode_error_only(out_buf, id, qflags, ResponseCode::REFUSED, Some(qtype))?;
             self.record_and_observe(
                 ctx,
@@ -672,7 +740,7 @@ where
             .and_then(|d| d.matched_rule_id.clone());
 
         let req = ResolveRequest {
-            profile: &target_resolver_profile,
+            profile: &selected_group,
             qname: &qname,
             qtype,
             qclass,
@@ -732,8 +800,10 @@ where
                         served_stale: outcome.is_stale,
                     },
                     || {
-                        let base = policy_decision
-                            .map_or_else(|| String::from("forwarded upstream"), |d| d.reason);
+                        let base = policy_decision.map_or_else(
+                            || format!("forwarded via group `{selected_group}`"),
+                            |d| format!("{} (group `{selected_group}`)", d.reason),
+                        );
                         if outcome.is_stale {
                             format!("served stale from cache ({base})")
                         } else if outcome.from_cache {

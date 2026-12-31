@@ -339,3 +339,200 @@ async fn enterprise_forwarding_policy_reload_and_http_endpoints_e2e() {
     // 6. Clean shutdown.
     runtime.shutdown().await;
 }
+
+#[tokio::test]
+async fn enterprise_named_upstream_groups_conditional_rules_and_lkg_recovery_e2e() {
+    let dir = TempDirGuard::create();
+    dir.write("campus.zone", &campus_zone(1, false));
+    let lkg_path = dir.path.join("state/dnsrd-lkg.toml");
+
+    // Two distinct upstream groups: campus_external -> 203.0.113.10, internal_ad -> 10.90.0.5.
+    let ext_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let ext_addr = ext_sock.local_addr().unwrap();
+    let ext_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ext_done_task = Arc::clone(&ext_done);
+    let ext_task = tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        let mut out = [0u8; 2048];
+        let (n, peer) = ext_sock.recv_from(&mut buf).await.unwrap();
+        let view = MessageView::parse(&buf[..n], ResourceLimits::DEFAULT).unwrap();
+        let q = view.questions().next().unwrap().to_owned_question();
+        let mut b = MessageBuilder::new(
+            WireWriter::new(&mut out, ResourceLimits::DEFAULT),
+            view.header().id,
+            HeaderFlags::response_from(view.header().flags, ResponseCode::NOERROR),
+            true,
+        )
+        .unwrap();
+        b.push_question(&q).unwrap();
+        let _ = b
+            .try_push_answer(&ResourceRecord::new(
+                q.qname,
+                RecordClass::IN,
+                Ttl::from_wire(300),
+                RData::A(Ipv4Addr::new(203, 0, 113, 10)),
+            ))
+            .unwrap();
+        let len = b.finish().unwrap();
+        ext_sock.send_to(&out[..len], peer).await.unwrap();
+        ext_done_task.store(true, Ordering::Release);
+    });
+
+    let ad_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let ad_addr = ad_sock.local_addr().unwrap();
+    let ad_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ad_done_task = Arc::clone(&ad_done);
+    let ad_task = tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        let mut out = [0u8; 2048];
+        let (n, peer) = ad_sock.recv_from(&mut buf).await.unwrap();
+        let view = MessageView::parse(&buf[..n], ResourceLimits::DEFAULT).unwrap();
+        let q = view.questions().next().unwrap().to_owned_question();
+        let mut b = MessageBuilder::new(
+            WireWriter::new(&mut out, ResourceLimits::DEFAULT),
+            view.header().id,
+            HeaderFlags::response_from(view.header().flags, ResponseCode::NOERROR),
+            true,
+        )
+        .unwrap();
+        b.push_question(&q).unwrap();
+        let _ = b
+            .try_push_answer(&ResourceRecord::new(
+                q.qname,
+                RecordClass::IN,
+                Ttl::from_wire(300),
+                RData::A(Ipv4Addr::new(10, 90, 0, 5)),
+            ))
+            .unwrap();
+        let len = b.finish().unwrap();
+        ad_sock.send_to(&out[..len], peer).await.unwrap();
+        ad_done_task.store(true, Ordering::Release);
+    });
+
+    let cfg_v1 = format!(
+        "schema_version = 1\n\
+         lkg_state_path = \"{}\"\n\
+         [listeners]\n\
+         udp = [\"127.0.0.1:0\"]\n\
+         [forwarding]\n\
+         timeout_ms = 500\n\
+         [forwarding.groups.campus_external]\n\
+         upstreams = [\"{ext_addr}\"]\n\
+         [forwarding.groups.internal_ad]\n\
+         upstreams = [\"{ad_addr}\"]\n\
+         [[forwarding.rules]]\n\
+         suffix = \"ad.corp.test.\"\n\
+         group = \"internal_ad\"\n\
+         [[profiles]]\n\
+         name = \"campus\"\n\
+         resolver_profile = \"campus_external\"\n\
+         blocked_domains = [\"deny1.test.\"]\n",
+        lkg_path.to_string_lossy().replace('\\', "/")
+    );
+    let cfg_path = dir.write("dnsrd.toml", &cfg_v1);
+    let resolved_v1 = load_config(&cfg_path).unwrap();
+    let rt = DnsRuntime::start(resolved_v1).await.unwrap();
+    assert!(lkg_path.exists());
+
+    let udp_addr = rt.local_udp_addrs()[0];
+    let mut ccfg = ClientConfig::new(udp_addr);
+    ccfg.mode = QueryMode::UdpOnly;
+    let client = Client::new(ccfg);
+
+    // Query default external group and conditional internal_ad suffix group.
+    let ext_r1 = client
+        .query(
+            &Name::from_presentation("news.external.test.").unwrap(),
+            RecordType::A,
+            RecordClass::IN,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        MessageView::parse(&ext_r1.wire, ResourceLimits::DEFAULT)
+            .unwrap()
+            .answers()
+            .next()
+            .unwrap()
+            .rdata(),
+        RDataRef::A(Ipv4Addr::new(203, 0, 113, 10))
+    );
+
+    let ad_r1 = client
+        .query(
+            &Name::from_presentation("dc1.ad.corp.test.").unwrap(),
+            RecordType::A,
+            RecordClass::IN,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        MessageView::parse(&ad_r1.wire, ResourceLimits::DEFAULT)
+            .unwrap()
+            .answers()
+            .next()
+            .unwrap()
+            .rdata(),
+        RDataRef::A(Ipv4Addr::new(10, 90, 0, 5))
+    );
+
+    ext_task.await.unwrap();
+    ad_task.await.unwrap();
+    assert!(ext_done.load(Ordering::Acquire));
+    assert!(ad_done.load(Ordering::Acquire));
+
+    // Policy-only hot reload persists updated LKG and preserves warm caches for BOTH groups!
+    let cfg_v2 = cfg_v1.replace("deny1.test.", "deny2.test.");
+    dir.write("dnsrd.toml", &cfg_v2);
+    let resolved_v2 = load_config(&cfg_path).unwrap();
+    rt.reload_from_config(&resolved_v2).unwrap();
+    assert_eq!(rt.publication_revision(), 2);
+
+    let ext_r2 = client
+        .query(
+            &Name::from_presentation("news.external.test.").unwrap(),
+            RecordType::A,
+            RecordClass::IN,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        MessageView::parse(&ext_r2.wire, ResourceLimits::DEFAULT)
+            .unwrap()
+            .answers()
+            .next()
+            .unwrap()
+            .rdata(),
+        RDataRef::A(Ipv4Addr::new(203, 0, 113, 10))
+    );
+
+    let ad_r2 = client
+        .query(
+            &Name::from_presentation("dc1.ad.corp.test.").unwrap(),
+            RecordType::A,
+            RecordClass::IN,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        MessageView::parse(&ad_r2.wire, ResourceLimits::DEFAULT)
+            .unwrap()
+            .answers()
+            .next()
+            .unwrap()
+            .rdata(),
+        RDataRef::A(Ipv4Addr::new(10, 90, 0, 5))
+    );
+
+    // Corrupt primary config file -> load_config_with_lkg_fallback recovers cleanly from LKG!
+    dir.write("dnsrd.toml", "schema_version = 999\nbroken = [");
+    let (recovered, used_lkg) =
+        dnsr_server::load_config_with_lkg_fallback(&cfg_path, &lkg_path).unwrap();
+    assert!(used_lkg);
+    assert_eq!(
+        recovered.profiles[0].blocked_domains,
+        vec![Name::from_presentation("deny2.test.").unwrap()]
+    );
+
+    rt.shutdown().await;
+}
