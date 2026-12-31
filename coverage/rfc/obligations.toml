@@ -166,11 +166,11 @@ rfc = 4592
 section = "2.2"
 role = "zone"
 level = "required"
-status = "planned"
+status = "tested"
 summary = "Apply RFC 4592 wildcard synthesis and empty non-terminal suppression semantics."
-implementation = []
-positive_tests = []
-negative_tests = []
+implementation = ["crates/dnsr-zone/src/snapshot.rs", "crates/dnsr-zone/src/builder.rs"]
+positive_tests = ["dnsr_zone::builder::tests::rfc4592_wildcard_ent_literal_and_cname_semantics"]
+negative_tests = ["dnsr_zone::builder::tests::rfc4592_wildcard_ent_literal_and_cname_semantics"]
 interop_tests = []
 evidence = []
 
@@ -181,11 +181,26 @@ rfc = 9471
 section = "3"
 role = "zone"
 level = "required"
-status = "planned"
+status = "tested"
 summary = "Include required in-domain and sibling glue records in delegation referrals."
-implementation = []
-positive_tests = []
-negative_tests = []
+implementation = ["crates/dnsr-zone/src/snapshot.rs", "crates/dnsr-zone/src/builder.rs"]
+positive_tests = ["dnsr_zone::builder::tests::rfc9471_glue_ds_at_cut_occlusion_and_dname_semantics"]
+negative_tests = ["dnsr_zone::builder::tests::rfc9471_glue_ds_at_cut_occlusion_and_dname_semantics"]
+interop_tests = []
+evidence = []
+
+[[obligation]]
+id = "DNSR-ZONE-003"
+category = "zone"
+rfc = 1035
+section = "5"
+role = "zone"
+level = "required"
+status = "tested"
+summary = "Parse and canonically format RFC 1035 master files with lossless round-trip and RFC 2181 section 5.2 RRset TTL normalization."
+implementation = ["crates/dnsr-zone/src/parser.rs", "crates/dnsr-zone/src/writer.rs", "crates/dnsr-zone/src/rrset.rs"]
+positive_tests = ["dnsr_zone::writer::tests::full_zone_parses_and_round_trips_losslessly", "dnsr_zone::document::tests::rrset_dedup_case_folding_and_ttl_policies"]
+negative_tests = ["dnsr_zone::writer::tests::parser_rejects_syntax_policy_and_limit_errors", "dnsr_zone::writer::tests::format_record_propagates_encode_error_and_emits_valid_svcb_generic"]
 interop_tests = []
 evidence = []
 

@@ -29,9 +29,9 @@ notes = "Deterministic InMemoryTransport, RFC 7766 pooled/pipelined TCP, RFC 971
 id = "zone"
 name = "Zone Infrastructure"
 crate = "dnsr-zone"
-version = ""
-readiness = "R0"
-notes = "Planned for Phase 3 (v0.3): zone parser, validator, indexed immutable snapshots."
+version = "0.1.0"
+readiness = "R2"
+notes = "RFC 1035 master file parser/writer, text codecs, semantic validator, canonical ZoneSnapshot (RFC 4592 wildcards, RFC 9471 glue), ZoneDiff, AtomicZone, ZoneCatalog, and dnsr-cli zone subcommands pass automated suites. R3 requires independent interop against BIND/Knot/NSD."
 
 [[component]]
 id = "authoritative"

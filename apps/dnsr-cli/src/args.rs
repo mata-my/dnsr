@@ -1,6 +1,7 @@
 //! Zero-dependency command-line argument parser for `dnsr`.
 
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use dnsr::net::{DEFAULT_TIMEOUT, DEFAULT_UDP_PAYLOAD_SIZE, QueryMode};
@@ -15,6 +16,7 @@ Usage:
   dnsr version [--json]
   dnsr query <NAME> --server <ADDR> [OPTIONS]
   dnsr query <NAME> @<ADDR> [OPTIONS]
+  dnsr zone <check|inspect|format|diff> ...
 
 Options:
   --server <ADDR>, @<ADDR>  Target DNS server IP address (required)
@@ -29,11 +31,27 @@ Options:
   --json                    Emit versioned JSON output (schema_version: 1)
   -h, --help                Show this help text";
 
+/// Usage text printed for `dnsr zone --help`.
+pub const ZONE_USAGE_TEXT: &str = "\
+Usage:
+  dnsr zone check <FILE> --origin <NAME> [--class <CLASS>] [--json]
+  dnsr zone inspect <FILE> --origin <NAME> [--class <CLASS>] [--json]
+  dnsr zone format <FILE> --origin <NAME> [--class <CLASS>]
+  dnsr zone diff <OLD> <NEW> --origin <NAME> [--class <CLASS>] [--json]
+
+Options:
+  --origin <NAME>   Zone apex origin domain name (required)
+  --class <CLASS>   Record class mnemonic or CLASS<N> (default: IN)
+  --json            Emit versioned JSON output (schema_version: 1)
+  -h, --help        Show this help text";
+
 /// Parsed CLI command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
     /// Print help text.
     Help,
+    /// Print `zone` subcommand help text.
+    ZoneHelp,
     /// Print version information.
     Version {
         /// Emit JSON output when `true`.
@@ -41,6 +59,56 @@ pub enum CliCommand {
     },
     /// Execute a DNS query.
     Query(QueryArgs),
+    /// Execute a zone master file subcommand.
+    Zone(ZoneCommand),
+}
+
+/// Subcommands under `dnsr zone`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ZoneCommand {
+    /// Parse and semantically validate a master file.
+    Check(ZoneFileArgs),
+    /// Parse, validate, and summarize a compiled snapshot.
+    Inspect(ZoneFileArgs),
+    /// Parse and canonically reformat a master file to stdout.
+    Format {
+        /// Input master file path.
+        file: PathBuf,
+        /// Zone apex origin domain name.
+        origin: Name,
+        /// Zone record class.
+        class: RecordClass,
+    },
+    /// Diff two master files by compiling both into snapshots.
+    Diff(ZoneDiffArgs),
+}
+
+/// Arguments for single-file `dnsr zone check|inspect`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZoneFileArgs {
+    /// Input master file path.
+    pub file: PathBuf,
+    /// Zone apex origin domain name.
+    pub origin: Name,
+    /// Zone record class.
+    pub class: RecordClass,
+    /// Emit JSON output when `true`.
+    pub json: bool,
+}
+
+/// Arguments for `dnsr zone diff`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZoneDiffArgs {
+    /// Baseline master file path.
+    pub old_file: PathBuf,
+    /// Updated master file path.
+    pub new_file: PathBuf,
+    /// Zone apex origin domain name.
+    pub origin: Name,
+    /// Zone record class.
+    pub class: RecordClass,
+    /// Emit JSON output when `true`.
+    pub json: bool,
 }
 
 /// Validated arguments for `dnsr query`.
@@ -74,7 +142,7 @@ where
     let mut iter = args.into_iter();
     let Some(first) = iter.next() else {
         return Err(String::from(
-            "missing command (expected `query` or `version`)",
+            "missing command (expected `query`, `zone`, or `version`)",
         ));
     };
 
@@ -82,10 +150,143 @@ where
         "-h" | "--help" => Ok(CliCommand::Help),
         "version" => parse_version_args(iter),
         "query" => parse_query_args(iter),
+        "zone" => parse_zone_args(iter),
         other => Err(format!(
-            "unknown command `{other}` (expected `query` or `version`)"
+            "unknown command `{other}` (expected `query`, `zone`, or `version`)"
         )),
     }
+}
+
+fn parse_zone_args<I>(mut iter: I) -> Result<CliCommand, String>
+where
+    I: Iterator<Item = String>,
+{
+    let Some(sub) = iter.next() else {
+        return Err(String::from(
+            "missing `zone` subcommand (expected `check`, `inspect`, `format`, or `diff`)",
+        ));
+    };
+    match sub.as_str() {
+        "-h" | "--help" => Ok(CliCommand::ZoneHelp),
+        "check" => {
+            parse_zone_file_args(iter, false).map(|a| CliCommand::Zone(ZoneCommand::Check(a)))
+        }
+        "inspect" => {
+            parse_zone_file_args(iter, false).map(|a| CliCommand::Zone(ZoneCommand::Inspect(a)))
+        }
+        "format" => {
+            let parsed = parse_zone_file_args(iter, true)?;
+            Ok(CliCommand::Zone(ZoneCommand::Format {
+                file: parsed.file,
+                origin: parsed.origin,
+                class: parsed.class,
+            }))
+        }
+        "diff" => parse_zone_diff_args(iter).map(|a| CliCommand::Zone(ZoneCommand::Diff(a))),
+        other => Err(format!(
+            "unknown `zone` subcommand `{other}` (expected `check`, `inspect`, `format`, or `diff`)"
+        )),
+    }
+}
+
+fn parse_zone_file_args<I>(mut iter: I, forbid_json: bool) -> Result<ZoneFileArgs, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut file: Option<PathBuf> = None;
+    let mut origin: Option<Name> = None;
+    let mut class = RecordClass::IN;
+    let mut json = false;
+
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--origin" => {
+                let raw = next_value(&mut iter, "--origin")?;
+                origin = Some(
+                    Name::from_presentation(&raw)
+                        .map_err(|err| format!("invalid `--origin` name `{raw}`: {err}"))?,
+                );
+            }
+            "--class" | "-c" => {
+                let raw = next_value(&mut iter, "--class")?;
+                class = parse_qclass(&raw)?;
+            }
+            "--json" if !forbid_json => json = true,
+            s if s.starts_with('-') => {
+                return Err(format!("unknown flag `{s}` for `zone` subcommand"));
+            }
+            positional => {
+                if file.is_some() {
+                    return Err(format!(
+                        "unexpected extra positional argument `{positional}`"
+                    ));
+                }
+                file = Some(PathBuf::from(positional));
+            }
+        }
+    }
+
+    let file = file.ok_or_else(|| String::from("missing zone file path"))?;
+    let origin = origin.ok_or_else(|| String::from("missing required `--origin <NAME>`"))?;
+    Ok(ZoneFileArgs {
+        file,
+        origin,
+        class,
+        json,
+    })
+}
+
+fn parse_zone_diff_args<I>(mut iter: I) -> Result<ZoneDiffArgs, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut old_file: Option<PathBuf> = None;
+    let mut new_file: Option<PathBuf> = None;
+    let mut origin: Option<Name> = None;
+    let mut class = RecordClass::IN;
+    let mut json = false;
+
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--origin" => {
+                let raw = next_value(&mut iter, "--origin")?;
+                origin = Some(
+                    Name::from_presentation(&raw)
+                        .map_err(|err| format!("invalid `--origin` name `{raw}`: {err}"))?,
+                );
+            }
+            "--class" | "-c" => {
+                let raw = next_value(&mut iter, "--class")?;
+                class = parse_qclass(&raw)?;
+            }
+            "--json" => json = true,
+            s if s.starts_with('-') => {
+                return Err(format!("unknown flag `{s}` for `zone diff`"));
+            }
+            positional => {
+                if old_file.is_none() {
+                    old_file = Some(PathBuf::from(positional));
+                } else if new_file.is_none() {
+                    new_file = Some(PathBuf::from(positional));
+                } else {
+                    return Err(format!(
+                        "unexpected extra positional argument `{positional}`"
+                    ));
+                }
+            }
+        }
+    }
+
+    let old_file = old_file.ok_or_else(|| String::from("missing <OLD> zone file path"))?;
+    let new_file = new_file.ok_or_else(|| String::from("missing <NEW> zone file path"))?;
+    let origin = origin.ok_or_else(|| String::from("missing required `--origin <NAME>`"))?;
+    Ok(ZoneDiffArgs {
+        old_file,
+        new_file,
+        origin,
+        class,
+        json,
+    })
 }
 
 fn parse_version_args<I>(iter: I) -> Result<CliCommand, String>
@@ -431,6 +632,90 @@ mod tests {
                 "1.1.1.1",
                 "--type",
                 "BOGUS",
+            ]))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parses_zone_subcommands_and_rejects_missing_origin() {
+        assert_eq!(
+            parse_args(vec_args(&["zone", "--help"])),
+            Ok(CliCommand::ZoneHelp)
+        );
+        assert!(matches!(
+            parse_args(vec_args(&[
+                "zone",
+                "check",
+                "example.zone",
+                "--origin",
+                "example.my.",
+                "--json",
+            ])),
+            Ok(CliCommand::Zone(ZoneCommand::Check(ZoneFileArgs {
+                json: true,
+                ..
+            })))
+        ));
+        assert!(matches!(
+            parse_args(vec_args(&[
+                "zone",
+                "inspect",
+                "example.zone",
+                "--origin",
+                "example.my.",
+                "--class",
+                "CH",
+            ])),
+            Ok(CliCommand::Zone(ZoneCommand::Inspect(ZoneFileArgs {
+                class: RecordClass::CH,
+                ..
+            })))
+        ));
+        assert!(matches!(
+            parse_args(vec_args(&[
+                "zone",
+                "format",
+                "example.zone",
+                "--origin",
+                "example.my.",
+            ])),
+            Ok(CliCommand::Zone(ZoneCommand::Format { .. }))
+        ));
+        assert!(matches!(
+            parse_args(vec_args(&[
+                "zone",
+                "diff",
+                "old.zone",
+                "new.zone",
+                "--origin",
+                "example.my.",
+                "--json",
+            ])),
+            Ok(CliCommand::Zone(ZoneCommand::Diff(ZoneDiffArgs {
+                json: true,
+                ..
+            })))
+        ));
+        assert!(parse_args(vec_args(&["zone", "check", "example.zone"])).is_err());
+        assert!(
+            parse_args(vec_args(&[
+                "zone",
+                "format",
+                "example.zone",
+                "--origin",
+                "example.my.",
+                "--json",
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_args(vec_args(&[
+                "zone",
+                "diff",
+                "only-one.zone",
+                "--origin",
+                "example.my.",
             ]))
             .is_err()
         );

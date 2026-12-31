@@ -28,6 +28,7 @@ name = "dnsr-bench"
 version = "0.1.0"
 dependencies = [
  "dnsr-proto",
+ "dnsr-zone",
  "serde",
  "serde_json",
 ]

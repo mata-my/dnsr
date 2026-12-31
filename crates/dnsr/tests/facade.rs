@@ -111,18 +111,36 @@ fn facade_net_client_runs_via_in_memory_transport() {
 
 #[cfg(feature = "zone")]
 #[test]
-fn facade_zone_document_builds_rrsets() {
-    use dnsr::zone::{TtlPolicy, ZoneDocument, ZoneLimits};
+fn facade_zone_end_to_end_parse_validate_compile_lookup_format() {
+    use dnsr::zone::{
+        LookupOutcome, ZoneGeneration, ZoneLimits, compile_snapshot, format_zone, parse_zone,
+        validate_zone,
+    };
 
     let origin = Name::from_presentation("example.my.").unwrap();
-    let mut doc = ZoneDocument::new(origin.clone(), RecordClass::IN, ZoneLimits::DEFAULT);
-    doc.push_record(ResourceRecord::new(
-        origin,
-        RecordClass::IN,
-        Ttl::from_wire(300),
-        RData::A(Ipv4Addr::new(192, 0, 2, 1)),
-    ))
-    .unwrap();
-    let rrsets = doc.build_rrsets(TtlPolicy::NormalizeLowest).unwrap();
-    assert_eq!(rrsets.len(), 1);
+    let src = "\
+$ORIGIN example.my.
+$TTL 300
+@ IN SOA ns1.example.my. hostmaster.example.my. 2026123101 3600 900 1209600 300
+@ IN NS ns1.example.my.
+ns1 IN A 192.0.2.1
+*.wild IN TXT \"synthesized\"
+";
+    let doc = parse_zone(src, &origin, RecordClass::IN, ZoneLimits::DEFAULT).unwrap();
+    let validation = validate_zone(&doc, ZoneLimits::DEFAULT);
+    assert!(validation.is_valid());
+
+    let gen0 = ZoneGeneration::new(0, dnsr::proto::Serial::new(2026123101), 1_700_000_000);
+    let snap = compile_snapshot(&doc, gen0, ZoneLimits::DEFAULT).unwrap();
+    assert!(matches!(
+        snap.lookup(
+            &Name::from_presentation("a.wild.example.my.").unwrap(),
+            RecordType::TXT
+        ),
+        LookupOutcome::Wildcard { .. }
+    ));
+
+    let formatted = format_zone(&doc).unwrap();
+    let reparsed = parse_zone(&formatted, &origin, RecordClass::IN, ZoneLimits::DEFAULT).unwrap();
+    assert_eq!(reparsed, doc);
 }
