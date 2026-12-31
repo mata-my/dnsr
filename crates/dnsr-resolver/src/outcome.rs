@@ -28,6 +28,10 @@ pub struct ResolveOutcome {
     pub records: Vec<ResourceRecord>,
     /// Authority resource records (such as negative-cache `SOA` records).
     pub authority: Vec<ResourceRecord>,
+    /// Additional non-`OPT` resource records returned by the upstream server.
+    pub additionals: Vec<ResourceRecord>,
+    /// `true` when the upstream response set the Authentic Data (`AD`) header flag.
+    pub authentic_data: bool,
     /// `true` when answered from [`dnsr_cache::DnsCache`].
     pub from_cache: bool,
     /// `true` when served past expiration under RFC 8767 serve-stale.

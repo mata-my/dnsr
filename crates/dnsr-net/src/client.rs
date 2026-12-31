@@ -47,6 +47,8 @@ pub struct ClientConfig {
     pub dnssec_ok: bool,
     /// Sets the DNS header Recursion Desired (`RD`) flag (default: `true`).
     pub recursion_desired: bool,
+    /// Sets the DNS header Checking Disabled (`CD`) flag (default: `false`).
+    pub checking_disabled: bool,
     /// Transport and protocol decode limits.
     pub limits: TransportLimits,
 }
@@ -63,6 +65,7 @@ impl ClientConfig {
             edns_udp_payload_size: Some(DEFAULT_UDP_PAYLOAD_SIZE),
             dnssec_ok: false,
             recursion_desired: true,
+            checking_disabled: false,
             limits: TransportLimits::DEFAULT,
         }
     }
@@ -275,10 +278,12 @@ fn build_query(
     qclass: RecordClass,
 ) -> Result<Vec<u8>, TransportError> {
     let mut buf = vec![0u8; usize::from(config.limits.max_udp_payload).max(512)];
+    let mut flags = HeaderFlags::query(config.recursion_desired);
+    flags.set_checking_disabled(config.checking_disabled);
     let mut builder = MessageBuilder::new(
         WireWriter::new(&mut buf, config.limits.decode_limits),
         id,
-        HeaderFlags::query(config.recursion_desired),
+        flags,
         false,
     )?;
     builder.push_question(&Question::new(name.clone(), qtype, qclass))?;

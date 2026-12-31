@@ -69,6 +69,47 @@ impl Drop for CoalesceGuard {
     }
 }
 
+/// Forwarding resolution request parameters preserving wire header and EDNS(0) flags.
+#[derive(Debug, Clone, Copy)]
+pub struct ResolveRequest<'a> {
+    /// Cache isolation profile namespace.
+    pub profile: &'a str,
+    /// Queried domain name (`QNAME`).
+    pub qname: &'a Name,
+    /// Queried record type (`QTYPE`).
+    pub qtype: RecordType,
+    /// Queried record class (`QCLASS`).
+    pub qclass: RecordClass,
+    /// Recursion Desired (`RD`) flag from the client query.
+    pub recursion_desired: bool,
+    /// Checking Disabled (`CD`) flag from the client query.
+    pub checking_disabled: bool,
+    /// EDNS(0) DNSSEC OK (`DO`) flag from the client query.
+    pub dnssec_ok: bool,
+    /// Optional EDNS(0) UDP payload size advertised by the client.
+    pub udp_payload_size: Option<u16>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ResolveWireOptions {
+    recursion_desired: bool,
+    checking_disabled: bool,
+    dnssec_ok: bool,
+    udp_payload_size: Option<u16>,
+}
+
+fn cache_partition(profile: &str, checking_disabled: bool, isolate_dnssec_ok: bool) -> String {
+    if !checking_disabled && !isolate_dnssec_ok {
+        profile.to_owned()
+    } else {
+        format!(
+            "{profile}\0cd={}\0do={}",
+            u8::from(checking_disabled),
+            u8::from(isolate_dnssec_ok)
+        )
+    }
+}
+
 /// Embedded DNS resolver composing profile-isolated [`DnsCache`], upstream failover, POSIX
 /// `ndots` search-domain expansion, and optional Tokio in-flight request coalescing.
 pub struct EmbeddedResolver<U, T> {
@@ -141,19 +182,73 @@ where
         name: &Name,
         qtype: RecordType,
     ) -> Result<ResolveOutcome, ResolverError> {
+        let req = ResolveRequest {
+            profile,
+            qname: name,
+            qtype,
+            qclass: RecordClass::IN,
+            recursion_desired: true,
+            checking_disabled: false,
+            dnssec_ok: self.config.dnssec_ok,
+            udp_payload_size: self.config.edns_udp_payload_size,
+        };
+        self.resolve_request(&req).await
+    }
+
+    /// Resolves a full [`ResolveRequest`] while honoring `QCLASS`, `RD`, `CD`, `DO`, and EDNS
+    /// payload size.
+    ///
+    /// Isolates cache partitions when `checking_disabled` is set or when `dnssec_ok` differs from
+    /// the resolver default. When `recursion_desired` is `false`, serves fresh cache hits only and
+    /// returns [`ResolveStatus::Refused`] without contacting upstreams on a miss.
+    pub async fn resolve_request(
+        &self,
+        req: &ResolveRequest<'_>,
+    ) -> Result<ResolveOutcome, ResolverError> {
         let started = Instant::now();
-        let key = CacheKey::new(profile, name.clone(), qtype, RecordClass::IN);
+        let isolate_do = req.dnssec_ok && !self.config.dnssec_ok;
+        let partition = cache_partition(req.profile, req.checking_disabled, isolate_do);
+        let key = CacheKey::new(partition, req.qname.clone(), req.qtype, req.qclass);
 
         if let Some(hit) = self.check_fresh_cache(&key, started) {
             return Ok(hit);
         }
 
-        #[cfg(feature = "tokio")]
-        if self.config.coalesce_in_flight {
-            return self.resolve_coalesced(key, started).await;
+        if !req.recursion_desired {
+            return Ok(ResolveOutcome {
+                status: ResolveStatus::Refused,
+                records: Vec::new(),
+                authority: Vec::new(),
+                additionals: Vec::new(),
+                authentic_data: false,
+                from_cache: false,
+                is_stale: false,
+                coalesced: false,
+                trace: ResolutionTrace {
+                    profile: key.partition,
+                    qname: key.qname,
+                    qtype: key.qtype,
+                    cache_status: CacheTraceStatus::Miss,
+                    upstreams_tried: Vec::new(),
+                    coalesced: false,
+                    elapsed_us: elapsed_us(started),
+                },
+            });
         }
 
-        self.resolve_uncached(&key, started).await
+        let wire_opts = ResolveWireOptions {
+            recursion_desired: req.recursion_desired,
+            checking_disabled: req.checking_disabled,
+            dnssec_ok: req.dnssec_ok || self.config.dnssec_ok,
+            udp_payload_size: req.udp_payload_size,
+        };
+
+        #[cfg(feature = "tokio")]
+        if self.config.coalesce_in_flight {
+            return self.resolve_coalesced(key, wire_opts, started).await;
+        }
+
+        self.resolve_uncached(&key, wire_opts, started).await
     }
 
     /// Resolves both `A` and `AAAA` records for `name` within `profile`, returning collected IP
@@ -265,6 +360,8 @@ where
                 status: ResolveStatus::Answer,
                 records: hit.records,
                 authority: Vec::new(),
+                additionals: Vec::new(),
+                authentic_data: false,
                 from_cache: true,
                 is_stale: false,
                 coalesced: false,
@@ -288,6 +385,8 @@ where
                     status,
                     records: Vec::new(),
                     authority,
+                    additionals: Vec::new(),
+                    authentic_data: false,
                     from_cache: true,
                     is_stale: false,
                     coalesced: false,
@@ -306,6 +405,8 @@ where
                 status: ResolveStatus::ServFail,
                 records: Vec::new(),
                 authority: Vec::new(),
+                additionals: Vec::new(),
+                authentic_data: false,
                 from_cache: true,
                 is_stale: false,
                 coalesced: false,
@@ -337,6 +438,8 @@ where
                 status: ResolveStatus::Answer,
                 records: hit.records,
                 authority: Vec::new(),
+                additionals: Vec::new(),
+                authentic_data: false,
                 from_cache: true,
                 is_stale: true,
                 coalesced: false,
@@ -359,6 +462,8 @@ where
                     status,
                     records: Vec::new(),
                     authority: hit.soa.into_iter().collect(),
+                    additionals: Vec::new(),
+                    authentic_data: false,
                     from_cache: true,
                     is_stale: true,
                     coalesced: false,
@@ -381,6 +486,7 @@ where
     async fn resolve_coalesced(
         &self,
         key: CacheKey,
+        wire_opts: ResolveWireOptions,
         started: Instant,
     ) -> Result<ResolveOutcome, ResolverError> {
         enum Role {
@@ -405,7 +511,7 @@ where
 
         match role {
             Role::Leader(coalesce_guard) => {
-                let result = self.resolve_uncached(&key, started).await;
+                let result = self.resolve_uncached(&key, wire_opts, started).await;
                 let broadcast = match &result {
                     Ok(outcome) => Ok(outcome.clone()),
                     Err(err) => Err(err.to_string()),
@@ -427,7 +533,7 @@ where
                 }
                 if rx.changed().await.is_err() {
                     // Leader dropped before completing; execute independently to avoid stalling.
-                    return self.resolve_uncached(&key, started).await;
+                    return self.resolve_uncached(&key, wire_opts, started).await;
                 }
             },
         }
@@ -436,6 +542,7 @@ where
     async fn resolve_uncached(
         &self,
         key: &CacheKey,
+        wire_opts: ResolveWireOptions,
         started: Instant,
     ) -> Result<ResolveOutcome, ResolverError> {
         let mut upstreams_tried = Vec::with_capacity(self.config.upstreams.len());
@@ -448,9 +555,17 @@ where
             client_cfg.mode = QueryMode::UdpWithTcpFallback;
             client_cfg.timeout = self.config.timeout;
             client_cfg.max_udp_retries = self.config.max_udp_retries;
-            client_cfg.edns_udp_payload_size = self.config.edns_udp_payload_size;
-            client_cfg.dnssec_ok = self.config.dnssec_ok;
-            client_cfg.recursion_desired = true;
+            client_cfg.edns_udp_payload_size = wire_opts
+                .udp_payload_size
+                .or(self.config.edns_udp_payload_size)
+                .or_else(|| {
+                    wire_opts
+                        .dnssec_ok
+                        .then_some(dnsr_net::DEFAULT_UDP_PAYLOAD_SIZE)
+                });
+            client_cfg.dnssec_ok = wire_opts.dnssec_ok;
+            client_cfg.recursion_desired = wire_opts.recursion_desired;
+            client_cfg.checking_disabled = wire_opts.checking_disabled;
 
             let client = Client::with_transports(
                 client_cfg,
@@ -468,10 +583,13 @@ where
 
             let view = MessageView::parse(&resp.wire, ResourceLimits::DEFAULT)?;
             let rcode = view.header().flags.rcode();
+            let authentic_data = view.header().flags.authentic_data();
             let answers: Vec<ResourceRecord> =
                 view.answers().map(|rr| rr.to_owned_record()).collect();
             let authority: Vec<ResourceRecord> =
                 view.authorities().map(|rr| rr.to_owned_record()).collect();
+            let additionals: Vec<ResourceRecord> =
+                view.additionals().map(|rr| rr.to_owned_record()).collect();
 
             let status = match rcode {
                 ResponseCode::NOERROR if !answers.is_empty() => {
@@ -533,6 +651,8 @@ where
                 status,
                 records: answers,
                 authority,
+                additionals,
+                authentic_data,
                 from_cache: false,
                 is_stale: false,
                 coalesced: false,
@@ -564,6 +684,8 @@ where
                 status: final_status,
                 records: Vec::new(),
                 authority: Vec::new(),
+                additionals: Vec::new(),
+                authentic_data: false,
                 from_cache: false,
                 is_stale: false,
                 coalesced: false,
@@ -1189,5 +1311,111 @@ mod tests {
         let out = waiter.await.unwrap().unwrap();
         assert_eq!(out.status, ResolveStatus::Answer);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn resolve_request_preserves_qclass_cd_do_ad_sections_and_rd0_cache_only() {
+        let upstream: SocketAddr = "192.0.2.53:53".parse().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+
+        let transport = InMemoryTransport::from_handler(move |q| {
+            calls_ref.fetch_add(1, Ordering::Relaxed);
+            let qv = MessageView::parse(q, ResourceLimits::DEFAULT).unwrap();
+            let qref = qv.questions().next().unwrap();
+            let qowned = qref.to_owned_question();
+            assert_eq!(qowned.qclass, RecordClass::CH);
+            assert!(qv.header().flags.checking_disabled());
+            assert!(qv.edns().unwrap().dnssec_ok());
+
+            let mut flags = HeaderFlags::response_from(qv.header().flags, ResponseCode::NOERROR);
+            flags.set_authentic_data(true);
+            let mut buf = vec![0u8; 512];
+            let mut b = MessageBuilder::new(
+                WireWriter::new(&mut buf, ResourceLimits::DEFAULT),
+                qv.header().id,
+                flags,
+                true,
+            )
+            .unwrap();
+            b.push_question(&qowned).unwrap();
+            let _ = b
+                .try_push_answer(&ResourceRecord::new(
+                    qowned.qname.clone(),
+                    RecordClass::CH,
+                    Ttl::from_wire(60),
+                    RData::TXT(dnsr_proto::Txt::from_wire(&[2, b'v', b'1']).unwrap()),
+                ))
+                .unwrap();
+            let _ = b
+                .try_push_authority(&soa_rr("example.my.", 60, 60))
+                .unwrap();
+            let _ = b
+                .try_push_additional(&a_rr("glue.example.my.", Ipv4Addr::new(192, 0, 2, 99), 60))
+                .unwrap();
+            let len = b.finish().unwrap();
+            buf.truncate(len);
+            Ok(buf)
+        });
+
+        let clock = Arc::new(ManualClock::new(10));
+        let resolver = EmbeddedResolver::with_transports(
+            ResolverConfig::new(vec![upstream]),
+            transport.clone(),
+            transport,
+            clock,
+        )
+        .unwrap();
+
+        let qname = Name::from_presentation("version.bind.").unwrap();
+
+        // RD=0 cache miss must NOT contact upstream.
+        let miss = block_on_ready(resolver.resolve_request(&ResolveRequest {
+            profile: "default",
+            qname: &qname,
+            qtype: RecordType::TXT,
+            qclass: RecordClass::CH,
+            recursion_desired: false,
+            checking_disabled: true,
+            dnssec_ok: true,
+            udp_payload_size: Some(1232),
+        }))
+        .unwrap();
+        assert_eq!(miss.status, ResolveStatus::Refused);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+        // RD=1 query propagates CH/CD/DO and preserves AD, authority, and non-OPT additionals.
+        let hit = block_on_ready(resolver.resolve_request(&ResolveRequest {
+            profile: "default",
+            qname: &qname,
+            qtype: RecordType::TXT,
+            qclass: RecordClass::CH,
+            recursion_desired: true,
+            checking_disabled: true,
+            dnssec_ok: true,
+            udp_payload_size: Some(1232),
+        }))
+        .unwrap();
+        assert_eq!(hit.status, ResolveStatus::Answer);
+        assert!(hit.authentic_data);
+        assert_eq!(hit.authority.len(), 1);
+        assert_eq!(hit.additionals.len(), 1);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        // RD=0 subsequent query hits isolated CD=1/DO=1 cache without contacting upstream.
+        let cached = block_on_ready(resolver.resolve_request(&ResolveRequest {
+            profile: "default",
+            qname: &qname,
+            qtype: RecordType::TXT,
+            qclass: RecordClass::CH,
+            recursion_desired: false,
+            checking_disabled: true,
+            dnssec_ok: true,
+            udp_payload_size: Some(1232),
+        }))
+        .unwrap();
+        assert_eq!(cached.status, ResolveStatus::Answer);
+        assert!(cached.from_cache);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 }

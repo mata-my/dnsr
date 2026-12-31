@@ -11,13 +11,14 @@ use dnsr_observe::{Observer, QueryObservation, TransportKind};
 use dnsr_policy::{ClientCidr, PolicyAction, PolicyDecision, PolicyQuery, PolicySnapshot};
 use dnsr_proto::{
     DEFAULT_EDNS_UDP_PAYLOAD_SIZE, EdnsOption, EncodeError, ExtendedDnsError, ExtendedDnsErrorCode,
-    HEADER_LEN, HeaderFlags, MessageBuilder, MessageView, OptRecord, OptRecordRef, Question,
-    RecordType, ResourceLimits, ResourceRecord, ResponseCode, Ttl, WireWriter,
+    HEADER_LEN, HeaderFlags, MessageBuilder, OptRecord, Question, RecordType, ResourceLimits,
+    ResourceRecord, ResponseCode, Ttl, WireWriter,
 };
-use dnsr_resolver::{EmbeddedResolver, ResolveStatus};
+use dnsr_resolver::{EmbeddedResolver, ResolveRequest, ResolveStatus};
 
 use crate::decisions::{DecisionLog, DecisionRecord};
 use crate::service::{AsyncQueryService, QueryContext, ServiceFuture, ServiceResponse};
+use crate::validated::{QueryValidationError, ValidatedQuery};
 
 const MIN_UDP_PAYLOAD_SIZE: u16 = 512;
 const REDIRECT_TTL_SECS: u32 = 60;
@@ -243,17 +244,12 @@ where
         out_buf: &mut [u8],
         elapsed_us: u64,
     ) -> Result<Option<ServiceResponse>, EncodeError> {
-        if query_wire.len() < HEADER_LEN {
-            return Ok(None);
-        }
-
         let is_tcp = ctx.transport == TransportKind::Tcp;
-        let view = match MessageView::parse(query_wire, ResourceLimits::DEFAULT) {
-            Ok(v) => v,
-            Err(_) => {
-                let id = read_u16_be(query_wire, 0).unwrap_or(0);
-                let qflags = HeaderFlags::from_u16(read_u16_be(query_wire, 2).unwrap_or(0));
-                let resp = encode_error_only(out_buf, id, qflags, ResponseCode::FORMERR, None)?;
+        let vq = match ValidatedQuery::parse(query_wire) {
+            Ok(Some(v)) => v,
+            Ok(None) | Err(QueryValidationError::DropResponsePacket) => return Ok(None),
+            Err(QueryValidationError::FormErr { id, flags }) => {
+                let resp = encode_error_only(out_buf, id, flags, ResponseCode::FORMERR, None)?;
                 self.record_and_observe(
                     ctx,
                     elapsed_us,
@@ -270,42 +266,58 @@ where
                 );
                 return Ok(Some(resp));
             }
+            Err(QueryValidationError::NotImp { id, flags }) => {
+                let resp = encode_error_only(out_buf, id, flags, ResponseCode::NOTIMP, None)?;
+                self.record_and_observe(
+                    ctx,
+                    elapsed_us,
+                    resp,
+                    DecisionMeta {
+                        profile: "default",
+                        qname: String::new(),
+                        action: "local_error",
+                        matched_rule_id: None,
+                        ede_code: None,
+                        served_stale: false,
+                        reason: String::from("unsupported DNS opcode"),
+                    },
+                );
+                return Ok(Some(resp));
+            }
+            Err(QueryValidationError::BadVers { id, flags }) => {
+                let resp = encode_badvers(out_buf, id, flags, self.max_udp_payload_size)?;
+                self.record_and_observe(
+                    ctx,
+                    elapsed_us,
+                    resp,
+                    DecisionMeta {
+                        profile: "default",
+                        qname: String::new(),
+                        action: "local_error",
+                        matched_rule_id: None,
+                        ede_code: None,
+                        served_stale: false,
+                        reason: String::from("unsupported EDNS version"),
+                    },
+                );
+                return Ok(Some(resp));
+            }
         };
 
-        let header = view.header();
-        let id = header.id;
-        let qflags = header.flags;
-        let client_edns = view.edns();
+        let id = vq.id;
+        let qflags = vq.qflags;
+        let client_has_edns = vq.client_edns_udp_size.is_some();
         let budget = effective_payload_budget(
             is_tcp,
-            client_edns,
+            vq.client_edns_udp_size,
             self.max_udp_payload_size,
             out_buf.len(),
         );
 
-        let Some(qref) = view.questions().next() else {
-            let resp = encode_error_only(out_buf, id, qflags, ResponseCode::FORMERR, None)?;
-            self.record_and_observe(
-                ctx,
-                elapsed_us,
-                resp,
-                DecisionMeta {
-                    profile: "default",
-                    qname: String::new(),
-                    action: "local_error",
-                    matched_rule_id: None,
-                    ede_code: None,
-                    served_stale: false,
-                    reason: String::from("query missing question section"),
-                },
-            );
-            return Ok(Some(resp));
-        };
-
-        let qname = qref.qname().to_owned_name();
+        let qname = vq.qname;
         let qname_str = qname.to_string();
-        let qtype = qref.qtype();
-        let qclass = qref.qclass();
+        let qtype = vq.qtype;
+        let qclass = vq.qclass;
         let question = Question::new(qname.clone(), qtype, qclass);
 
         let matched_profile = self.select_profile(ctx.client_ip);
@@ -349,7 +361,7 @@ where
                         &question,
                         ResponseCode::REFUSED,
                         &[],
-                        client_edns.is_some(),
+                        client_has_edns,
                         self.max_udp_payload_size,
                         decision.ede,
                         &decision.reason,
@@ -379,7 +391,7 @@ where
                         &question,
                         ResponseCode::NXDOMAIN,
                         &[],
-                        client_edns.is_some(),
+                        client_has_edns,
                         self.max_udp_payload_size,
                         decision.ede,
                         &decision.reason,
@@ -409,7 +421,7 @@ where
                         &question,
                         ResponseCode::NOERROR,
                         &[],
-                        client_edns.is_some(),
+                        client_has_edns,
                         self.max_udp_payload_size,
                         decision.ede,
                         &decision.reason,
@@ -451,7 +463,7 @@ where
                         &question,
                         ResponseCode::NOERROR,
                         &answers,
-                        client_edns.is_some(),
+                        client_has_edns,
                         self.max_udp_payload_size,
                         decision.ede,
                         &decision.reason,
@@ -544,10 +556,17 @@ where
             |d| (d.matched_rule_id, d.reason),
         );
 
-        match resolver
-            .resolve(&target_resolver_profile, &qname, qtype)
-            .await
-        {
+        let req = ResolveRequest {
+            profile: &target_resolver_profile,
+            qname: &qname,
+            qtype,
+            qclass,
+            recursion_desired: vq.rd,
+            checking_disabled: vq.cd,
+            dnssec_ok: vq.do_bit,
+            udp_payload_size: vq.client_edns_udp_size,
+        };
+        match resolver.resolve_request(&req).await {
             Ok(outcome) => {
                 let rcode = match outcome.status {
                     ResolveStatus::Answer | ResolveStatus::NoData => ResponseCode::NOERROR,
@@ -564,7 +583,7 @@ where
                     (None, "")
                 };
                 let (opt, opt_reserve) = build_opt_and_reserve(
-                    client_edns.is_some(),
+                    client_has_edns,
                     self.max_udp_payload_size,
                     ede_code,
                     ede_text,
@@ -578,8 +597,10 @@ where
                     rcode,
                     false,
                     true,
+                    outcome.authentic_data,
                     &outcome.records,
                     &outcome.authority,
+                    &outcome.additionals,
                     opt.as_ref(),
                     opt_reserve,
                 )?;
@@ -652,26 +673,16 @@ fn current_epoch_secs() -> u64 {
         .as_secs()
 }
 
-fn read_u16_be(buf: &[u8], offset: usize) -> Option<u16> {
-    let hi = *buf.get(offset)?;
-    let lo = *buf.get(offset.checked_add(1)?)?;
-    Some(u16::from_be_bytes([hi, lo]))
-}
-
 fn effective_payload_budget(
     is_tcp: bool,
-    client_edns: Option<OptRecordRef<'_>>,
+    client_edns_udp_size: Option<u16>,
     server_max: u16,
     buf_len: usize,
 ) -> usize {
     if is_tcp {
         buf_len.min(usize::from(u16::MAX))
-    } else if let Some(opt) = client_edns {
-        usize::from(
-            opt.udp_payload_size()
-                .clamp(MIN_UDP_PAYLOAD_SIZE, server_max),
-        )
-        .min(buf_len)
+    } else if let Some(size) = client_edns_udp_size {
+        usize::from(size.clamp(MIN_UDP_PAYLOAD_SIZE, server_max)).min(buf_len)
     } else {
         usize::from(MIN_UDP_PAYLOAD_SIZE).min(buf_len)
     }
@@ -737,11 +748,41 @@ fn encode_policy_response(
         rcode,
         false,
         true,
+        false,
         answers,
+        &[],
         &[],
         opt.as_ref(),
         opt_reserve,
     )
+}
+
+fn encode_badvers(
+    out_buf: &mut [u8],
+    id: u16,
+    qflags: HeaderFlags,
+    server_max_udp: u16,
+) -> Result<ServiceResponse, EncodeError> {
+    let mut flags = HeaderFlags::response_from(qflags, ResponseCode::NOERROR);
+    flags.set_authoritative(false);
+    flags.set_recursion_available(true);
+    let mut builder = MessageBuilder::new(
+        WireWriter::new(out_buf, ResourceLimits::DEFAULT),
+        id,
+        flags,
+        false,
+    )?;
+    let opt = OptRecord::new(server_max_udp)
+        .with_version(0)
+        .with_extended_rcode(ResponseCode::BADVERS.extended_part());
+    builder.set_edns(&opt)?;
+    let bytes_written = builder.finish()?;
+    Ok(ServiceResponse {
+        bytes_written,
+        rcode: ResponseCode::BADVERS,
+        truncated: false,
+        qtype: None,
+    })
 }
 
 fn encode_error_only(
@@ -779,8 +820,10 @@ fn encode_response_with_sections(
     rcode: ResponseCode,
     authoritative: bool,
     recursion_available: bool,
+    authentic_data: bool,
     answers: &[ResourceRecord],
     authority: &[ResourceRecord],
+    additionals: &[ResourceRecord],
     opt: Option<&OptRecord>,
     opt_reserve: usize,
 ) -> Result<ServiceResponse, EncodeError> {
@@ -794,6 +837,7 @@ fn encode_response_with_sections(
     let mut flags = HeaderFlags::response_from(qflags, rcode);
     flags.set_authoritative(authoritative);
     flags.set_recursion_available(recursion_available);
+    flags.set_authentic_data(authentic_data);
 
     let (body_len, truncated) = {
         let body_slice = out_buf
@@ -819,6 +863,14 @@ fn encode_response_with_sections(
         if !tc {
             for rr in authority {
                 if !builder.try_push_authority(rr)? {
+                    tc = true;
+                    break;
+                }
+            }
+        }
+        if !tc {
+            for rr in additionals {
+                if !builder.try_push_additional(rr)? {
                     tc = true;
                     break;
                 }
@@ -878,7 +930,9 @@ mod tests {
     use dnsr_authoritative::{AuthoritativeConfig, AuthoritativeEngine};
     use dnsr_observe::{MetricsObserver, MetricsRegistry};
     use dnsr_policy::{DomainMatch, PolicyRule};
-    use dnsr_proto::{EdnsOptionRef, Name, RData, RDataRef, RecordClass};
+    use dnsr_proto::{
+        EdnsOptionRef, MessageView, Name, OperationCode, RData, RDataRef, RecordClass,
+    };
     use dnsr_resolver::ResolverConfig;
     use dnsr_zone::{ZoneCatalog, ZoneGeneration, ZoneLimits, compile_snapshot, parse_zone};
     use tokio::net::UdpSocket;
@@ -1385,5 +1439,141 @@ app IN A 192.0.2.50
             .unwrap();
         assert!(r_big.truncated);
         assert!(r_big.bytes_written <= 512);
+    }
+
+    #[tokio::test]
+    async fn pipeline_validates_query_invariants_and_drops_response_packets() {
+        let pipeline = DnsPipeline::<dnsr_net::UdpTransport, dnsr_net::TcpTransport>::new(
+            PipelineConfig::default(),
+            make_local_router(),
+            None,
+            None,
+            Vec::new(),
+            Arc::new(MetricsObserver::new(Arc::new(MetricsRegistry::new()))),
+        );
+        let ctx = QueryContext::new(
+            "10.0.0.1".parse().unwrap(),
+            TransportKind::Udp,
+            1_700_000_000_000_000,
+        );
+        let mut out = [0u8; 4096];
+
+        // 1. QR=1 packet dropped silently (Ok(None)).
+        let mut qr1_flags = HeaderFlags::query(true);
+        qr1_flags.set_response(true);
+        let mut qr1_buf = vec![0u8; 512];
+        let mut b = MessageBuilder::new(
+            WireWriter::new(&mut qr1_buf, ResourceLimits::DEFAULT),
+            0x0101,
+            qr1_flags,
+            false,
+        )
+        .unwrap();
+        b.push_question(&Question::new(
+            Name::from_presentation("app.local.test.").unwrap(),
+            RecordType::A,
+            RecordClass::IN,
+        ))
+        .unwrap();
+        let len = b.finish().unwrap();
+        assert_eq!(
+            pipeline
+                .handle_async(&ctx, &qr1_buf[..len], &mut out, 1)
+                .await
+                .unwrap(),
+            None
+        );
+
+        // 2. Non-QUERY opcode -> NOTIMP.
+        let mut ni_flags = HeaderFlags::query(false);
+        ni_flags.set_opcode(OperationCode::IQUERY);
+        let mut ni_buf = vec![0u8; 512];
+        let mut b = MessageBuilder::new(
+            WireWriter::new(&mut ni_buf, ResourceLimits::DEFAULT),
+            0x0202,
+            ni_flags,
+            false,
+        )
+        .unwrap();
+        b.push_question(&Question::new(
+            Name::from_presentation("app.local.test.").unwrap(),
+            RecordType::A,
+            RecordClass::IN,
+        ))
+        .unwrap();
+        let len = b.finish().unwrap();
+        let r_ni = pipeline
+            .handle_async(&ctx, &ni_buf[..len], &mut out, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r_ni.rcode, ResponseCode::NOTIMP);
+
+        // 3. QDCOUNT == 0 -> FORMERR.
+        let mut q0_buf = vec![0u8; 512];
+        let b = MessageBuilder::new(
+            WireWriter::new(&mut q0_buf, ResourceLimits::DEFAULT),
+            0x0303,
+            HeaderFlags::query(true),
+            false,
+        )
+        .unwrap();
+        let len = b.finish().unwrap();
+        let r_q0 = pipeline
+            .handle_async(&ctx, &q0_buf[..len], &mut out, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r_q0.rcode, ResponseCode::FORMERR);
+
+        // 4. QDCOUNT == 2 -> FORMERR.
+        let mut q2_buf = vec![0u8; 512];
+        let mut b = MessageBuilder::new(
+            WireWriter::new(&mut q2_buf, ResourceLimits::DEFAULT),
+            0x0404,
+            HeaderFlags::query(true),
+            false,
+        )
+        .unwrap();
+        let q = Question::new(
+            Name::from_presentation("app.local.test.").unwrap(),
+            RecordType::A,
+            RecordClass::IN,
+        );
+        b.push_question(&q).unwrap();
+        b.push_question(&q).unwrap();
+        let len = b.finish().unwrap();
+        let r_q2 = pipeline
+            .handle_async(&ctx, &q2_buf[..len], &mut out, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r_q2.rcode, ResponseCode::FORMERR);
+
+        // 5. EDNS version 1 -> BADVERS with EDNS version 0 OPT record.
+        let mut bv_buf = vec![0u8; 512];
+        let mut b = MessageBuilder::new(
+            WireWriter::new(&mut bv_buf, ResourceLimits::DEFAULT),
+            0x0505,
+            HeaderFlags::query(true),
+            false,
+        )
+        .unwrap();
+        b.push_question(&q).unwrap();
+        b.set_edns(&OptRecord::new(1232).with_version(1)).unwrap();
+        let len = b.finish().unwrap();
+        let r_bv = pipeline
+            .handle_async(&ctx, &bv_buf[..len], &mut out, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r_bv.rcode, ResponseCode::BADVERS);
+        let v_bv = MessageView::parse(&out[..r_bv.bytes_written], ResourceLimits::DEFAULT).unwrap();
+        let opt = v_bv.edns().unwrap();
+        assert_eq!(opt.version(), 0);
+        assert_eq!(
+            v_bv.header().extended_rcode(opt.extended_rcode()),
+            ResponseCode::BADVERS
+        );
     }
 }

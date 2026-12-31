@@ -32,6 +32,7 @@ pub async fn execute_query(args: &QueryArgs) -> Result<QueryOutcome, String> {
         edns_udp_payload_size: args.edns_udp_payload_size,
         dnssec_ok: args.dnssec_ok,
         recursion_desired: true,
+        checking_disabled: false,
         limits: TransportLimits::DEFAULT,
     };
     let client = Client::new(config);

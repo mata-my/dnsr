@@ -13,5 +13,5 @@ pub use config::{
 };
 pub use error::ResolverError;
 pub use outcome::{ResolveOutcome, ResolveStatus};
-pub use resolver::EmbeddedResolver;
+pub use resolver::{EmbeddedResolver, ResolveRequest};
 pub use trace::{CacheTraceStatus, ResolutionTrace};
