@@ -30,3 +30,6 @@ pub use dnsr_authoritative as authoritative;
 
 #[cfg(feature = "observe")]
 pub use dnsr_observe as observe;
+
+#[cfg(feature = "service")]
+pub use dnsr_service as service;

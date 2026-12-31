@@ -107,6 +107,8 @@ fn policy_for(crate_name: &str) -> Option<CratePolicy> {
         "dnsr-service" => Some(CratePolicy {
             allowed_internal: &[
                 "dnsr-proto",
+                "dnsr-net",
+                "dnsr-zone",
                 "dnsr-policy",
                 "dnsr-observe",
                 "dnsr-resolver",

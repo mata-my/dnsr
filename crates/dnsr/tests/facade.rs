@@ -224,3 +224,39 @@ fn facade_observe_records_metrics_and_renders_prometheus() {
     let prom = render_prometheus(&snap);
     assert!(prom.contains("dnsr_queries_total 1\n"));
 }
+
+#[cfg(feature = "service")]
+#[test]
+fn facade_service_contract_runs_runtime_independently() {
+    use dnsr::observe::TransportKind;
+    use dnsr::proto::EncodeError;
+    use dnsr::service::{QueryContext, QueryService, ServiceResponse};
+
+    struct StubService;
+
+    impl QueryService for StubService {
+        fn handle(
+            &self,
+            _ctx: &QueryContext,
+            query_wire: &[u8],
+            out_buf: &mut [u8],
+            _elapsed_us: u64,
+        ) -> Result<Option<ServiceResponse>, EncodeError> {
+            let len = query_wire.len().min(out_buf.len());
+            out_buf[..len].copy_from_slice(&query_wire[..len]);
+            Ok(Some(ServiceResponse {
+                bytes_written: len,
+                rcode: ResponseCode::NOERROR,
+                truncated: false,
+                qtype: Some(RecordType::A),
+            }))
+        }
+    }
+
+    let svc = StubService;
+    let ctx = QueryContext::new("127.0.0.1".parse().unwrap(), TransportKind::InMemory, 100);
+    let mut out = [0u8; 64];
+    let resp = svc.handle(&ctx, &[0u8; 12], &mut out, 10).unwrap().unwrap();
+    assert_eq!(resp.bytes_written, 12);
+    assert_eq!(resp.rcode, ResponseCode::NOERROR);
+}

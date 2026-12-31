@@ -1,0 +1,22 @@
+[package]
+name = "dnsr-service"
+description = "Runtime-independent DNS query service composition layer for dnsr."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[features]
+default = ["authoritative"]
+authoritative = ["dep:dnsr-authoritative", "dep:dnsr-zone"]
+
+[dependencies]
+dnsr-proto = { workspace = true, features = ["std"] }
+dnsr-observe = { workspace = true }
+dnsr-authoritative = { workspace = true, default-features = false, optional = true }
+dnsr-zone = { workspace = true, optional = true }
+
+[lints]
+workspace = true
