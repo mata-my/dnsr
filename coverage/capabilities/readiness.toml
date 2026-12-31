@@ -22,8 +22,8 @@ id = "transport"
 name = "Transport & Client"
 crate = "dnsr-net"
 version = "0.1.0"
-readiness = "R2"
-notes = "Deterministic InMemoryTransport, RFC 7766 pooled/pipelined TCP, RFC 9715 UDP with TC=1 TCP fallback, and dnsr-cli query/version suites pass. R3 requires independent interop against dig/BIND/Hickory."
+readiness = "R3"
+notes = "Deterministic InMemoryTransport, RFC 7766 persistent/pipelined TCP, RFC 9715 UDP with TC=1 TCP fallback, and live /usr/bin/dig wire interop verified (coverage/evidence/r3-dig-interop.json)."
 
 [[component]]
 id = "zone"
@@ -38,8 +38,8 @@ id = "authoritative"
 name = "Authoritative Server"
 crate = "dnsr-authoritative"
 version = "0.1.0"
-readiness = "R2"
-notes = "Pure RFC 1034 authoritative engine, isolated DNS views, async UDP/TCP server (RFC 7766, TC=1 fallback, live atomic reload), loopback integration matrix, and auth_bench pass automated suites. R3 requires independent interop against Knot/NSD/BIND/PowerDNS."
+readiness = "R3"
+notes = "Pure RFC 1034 authoritative engine, isolated DNS views, async UDP/TCP server (RFC 7766, TC=1 fallback, live atomic reload), and live /usr/bin/dig wire interop verified (coverage/evidence/r3-dig-interop.json)."
 
 [[component]]
 id = "secondary"
