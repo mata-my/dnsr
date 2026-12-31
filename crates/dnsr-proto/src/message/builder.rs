@@ -3,12 +3,16 @@
 //! Enforces strict RFC 1035 section ordering (`Questions -> Answers -> Authorities -> Additionals
 //! -> Edns`), record limits, and RFC 2181 section 9 RRset-atomic truncation (`TC = 1`).
 
+use crate::codes::{RecordClass, RecordType};
 use crate::edns::opt::OptRecord;
 use crate::error::{DecodeError, EncodeError};
 use crate::header::{HEADER_LEN, Header, HeaderFlags};
 use crate::limits::ResourceLimits;
+use crate::name::NameRef;
 use crate::question::Question;
+use crate::rdata::RData;
 use crate::record::ResourceRecord;
+use crate::ttl::Ttl;
 use crate::wire::compression::CompressionTable;
 use crate::wire::encode::WireWriter;
 
@@ -99,16 +103,195 @@ impl<'a> MessageBuilder<'a> {
     ///
     /// Returns [`EncodeError::InvalidSectionOrder`] if any later section has already begun.
     pub fn push_question(&mut self, question: &Question) -> Result<(), EncodeError> {
+        self.push_question_ref(
+            question.qname.as_name_ref(),
+            question.qtype,
+            question.qclass,
+        )
+    }
+
+    /// Appends a borrowed Question section entry without requiring an owned [`Question`].
+    ///
+    /// Returns [`EncodeError::InvalidSectionOrder`] if any later section has already begun.
+    /// On error, writer position and compression table state are rolled back atomically.
+    pub fn push_question_ref(
+        &mut self,
+        qname: NameRef<'_>,
+        qtype: RecordType,
+        qclass: RecordClass,
+    ) -> Result<(), EncodeError> {
         if self.section != Section::Questions {
             return Err(EncodeError::InvalidSectionOrder);
         }
         let next_qd = self.checked_inc_section(self.qdcount)?;
-        match self.table.as_mut() {
-            Some(tbl) => question.encode_compressed(&mut self.writer, tbl)?,
-            None => question.encode_uncompressed(&mut self.writer)?,
+        let start_pos = self.writer.position();
+        let worst_case_len = qname.wire_len().saturating_add(4);
+        let backup = if self.table.is_some() && self.writer.remaining() < worst_case_len {
+            self.table.clone()
+        } else {
+            None
+        };
+
+        let result = (|| {
+            match self.table.as_mut() {
+                Some(tbl) => self.writer.write_name_compressed(qname, tbl)?,
+                None => self.writer.write_name_uncompressed(qname)?,
+            }
+            self.writer.write_u16_be(qtype.to_u16())?;
+            self.writer.write_u16_be(qclass.to_u16())
+        })();
+        if result.is_err() {
+            self.writer.truncate(start_pos);
+            if let Some(prev) = backup {
+                self.table = Some(prev);
+            }
+            return result;
         }
         self.qdcount = next_qd;
         Ok(())
+    }
+
+    /// Appends a borrowed Answer record, returning [`EncodeError::BufferTooSmall`] without
+    /// setting `TC` if the buffer lacks capacity.
+    pub fn push_answer_ref(
+        &mut self,
+        name: NameRef<'_>,
+        rclass: RecordClass,
+        ttl: Ttl,
+        rdata: &RData,
+    ) -> Result<(), EncodeError> {
+        if self.section > Section::Answers {
+            return Err(EncodeError::InvalidSectionOrder);
+        }
+        let next_count = self.checked_inc_section(self.ancount)?;
+        self.check_total_rrs(1)?;
+        self.section = Section::Answers;
+        let start_pos = self.writer.position();
+        let backup = self.backup_table_for_ref(name, rdata);
+        let res = encode_record_ref(
+            &mut self.writer,
+            self.table.as_mut(),
+            name,
+            rclass,
+            ttl,
+            rdata,
+        );
+        if res.is_err() {
+            self.writer.truncate(start_pos);
+            if let Some(prev) = backup {
+                self.table = Some(prev);
+            }
+            return res;
+        }
+        self.ancount = next_count;
+        Ok(())
+    }
+
+    /// Attempts to append one borrowed Answer record atomically, setting `TC = 1` and rolling back
+    /// on [`EncodeError::BufferTooSmall`].
+    pub fn try_push_answer_ref(
+        &mut self,
+        name: NameRef<'_>,
+        rclass: RecordClass,
+        ttl: Ttl,
+        rdata: &RData,
+    ) -> Result<bool, EncodeError> {
+        self.try_push_answer_rrset_ref(name, rclass, ttl, core::slice::from_ref(rdata))
+    }
+
+    /// Attempts to append an entire borrowed Answer RRset atomically (RFC 2181 section 9) without
+    /// cloning [`Name`] or [`ResourceRecord`] values.
+    ///
+    /// If any record triggers [`EncodeError::BufferTooSmall`], the entire RRset is rolled back
+    /// (both wire position and compression table), `TC = 1` is set, and `Ok(false)` is returned.
+    pub fn try_push_answer_rrset_ref(
+        &mut self,
+        name: NameRef<'_>,
+        rclass: RecordClass,
+        ttl: Ttl,
+        rdatas: &[RData],
+    ) -> Result<bool, EncodeError> {
+        if self.section > Section::Answers {
+            return Err(EncodeError::InvalidSectionOrder);
+        }
+        if rdatas.is_empty() {
+            self.section = Section::Answers;
+            return Ok(true);
+        }
+
+        let add_u16 =
+            u16::try_from(rdatas.len()).map_err(|_| EncodeError::ResourceLimitExceeded {
+                limit: "max_section_records",
+            })?;
+        let next_count =
+            self.ancount
+                .checked_add(add_u16)
+                .ok_or(EncodeError::ResourceLimitExceeded {
+                    limit: "max_section_records",
+                })?;
+        if let Err(DecodeError::ResourceLimitExceeded { limit }) = self
+            .writer
+            .limits()
+            .check_section_records(usize::from(next_count))
+        {
+            return Err(EncodeError::ResourceLimitExceeded { limit });
+        }
+        self.check_total_rrs(rdatas.len())?;
+
+        self.section = Section::Answers;
+        let saved_pos = self.writer.position();
+        let saved_table = if rdatas.len() == 1 {
+            rdatas
+                .first()
+                .and_then(|rd| self.backup_table_for_ref(name, rd))
+        } else {
+            self.table.clone()
+        };
+
+        for rdata in rdatas {
+            match encode_record_ref(
+                &mut self.writer,
+                self.table.as_mut(),
+                name,
+                rclass,
+                ttl,
+                rdata,
+            ) {
+                Ok(()) => {}
+                Err(EncodeError::BufferTooSmall { .. }) => {
+                    self.writer.truncate(saved_pos);
+                    if let Some(backup) = saved_table {
+                        self.table = Some(backup);
+                    }
+                    self.flags.set_truncated(true);
+                    return Ok(false);
+                }
+                Err(err) => {
+                    self.writer.truncate(saved_pos);
+                    if let Some(backup) = saved_table {
+                        self.table = Some(backup);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        self.ancount = next_count;
+        Ok(true)
+    }
+
+    fn backup_table_for_ref(&self, name: NameRef<'_>, rdata: &RData) -> Option<CompressionTable> {
+        let tbl = self.table.as_ref()?;
+        let can_skip = rdata
+            .worst_case_wire_len()
+            .and_then(|rdlen| {
+                if rdlen > usize::from(u16::MAX) {
+                    return None;
+                }
+                name.wire_len().checked_add(10)?.checked_add(rdlen)
+            })
+            .is_some_and(|w| self.writer.remaining() >= w);
+        if can_skip { None } else { Some(tbl.clone()) }
     }
 
     /// Attempts to append one Answer record, setting `TC = 1` and rolling back on
@@ -319,4 +502,39 @@ impl<'a> MessageBuilder<'a> {
         }
         Ok(())
     }
+}
+
+fn encode_record_ref(
+    writer: &mut WireWriter<'_>,
+    table: Option<&mut CompressionTable>,
+    name: NameRef<'_>,
+    rclass: RecordClass,
+    ttl: Ttl,
+    rdata: &RData,
+) -> Result<(), EncodeError> {
+    let rdlen = match table {
+        Some(tbl) => {
+            writer.write_name_compressed(name, tbl)?;
+            writer.write_u16_be(rdata.rdata_type().to_u16())?;
+            writer.write_u16_be(rclass.to_u16())?;
+            writer.write_u32_be(ttl.as_seconds())?;
+            let rdlen_offset = writer.position();
+            writer.write_u16_be(0)?;
+            let len = rdata.encode_compressed(writer, tbl)?;
+            let len_u16 = u16::try_from(len).map_err(|_| EncodeError::RDataTooLong { len })?;
+            return writer.write_u16_be_at(rdlen_offset, len_u16);
+        }
+        None => {
+            writer.write_name_uncompressed(name)?;
+            writer.write_u16_be(rdata.rdata_type().to_u16())?;
+            writer.write_u16_be(rclass.to_u16())?;
+            writer.write_u32_be(ttl.as_seconds())?;
+            let rdlen_offset = writer.position();
+            writer.write_u16_be(0)?;
+            let len = rdata.encode_uncompressed(writer)?;
+            (rdlen_offset, len)
+        }
+    };
+    let len_u16 = u16::try_from(rdlen.1).map_err(|_| EncodeError::RDataTooLong { len: rdlen.1 })?;
+    writer.write_u16_be_at(rdlen.0, len_u16)
 }

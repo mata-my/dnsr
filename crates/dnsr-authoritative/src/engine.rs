@@ -1,9 +1,9 @@
 //! Pure RFC 1034 section 4.3.2 authoritative DNS query processor.
 
 use dnsr_proto::{
-    EncodeError, HEADER_LEN, HeaderFlags, MAX_NAME_LEN, MessageBuilder, MessageView, Name,
-    OperationCode, OptRecord, Question, RData, RecordType, ResourceLimits, ResourceRecord,
-    ResponseCode, WireWriter,
+    EncodeError, HEADER_LEN, HeaderFlags, MAX_NAME_LEN, MessageBuilder, MessageView, Name, NameRef,
+    OperationCode, OptRecord, Question, RData, RecordClass, RecordType, ResourceLimits,
+    ResourceRecord, ResponseCode, WireWriter,
 };
 use dnsr_zone::{LookupOutcome, Rrset, ZoneCatalog};
 
@@ -171,9 +171,11 @@ impl AuthoritativeEngine {
                 response_opt.as_ref(),
             );
         };
-        let question = qref.to_owned_question();
+        let qtype = qref.qtype();
+        let qclass = qref.qclass();
 
-        if !is_tcp && matches!(question.qtype, RecordType::AXFR | RecordType::IXFR) {
+        if !is_tcp && matches!(qtype, RecordType::AXFR | RecordType::IXFR) {
+            let question = qref.to_owned_question();
             return write_simple_error_with_opt(
                 effective_buf,
                 qheader.id,
@@ -184,6 +186,45 @@ impl AuthoritativeEngine {
             );
         }
 
+        // Zero-allocation borrowed fast path for direct exact-hit responses without DNSSEC OK
+        // or additional-section glue synthesis.
+        if !dnssec_ok
+            && !matches!(
+                qtype,
+                RecordType::NS
+                    | RecordType::MX
+                    | RecordType::SRV
+                    | RecordType::CNAME
+                    | RecordType::DNAME
+                    | RecordType::ANY
+                    | RecordType::AXFR
+                    | RecordType::IXFR
+            )
+        {
+            let mut qname_stack = [0u8; MAX_NAME_LEN];
+            if let Ok(qname_len) = qref.qname().write_uncompressed(&mut qname_stack)
+                && let Some(qname_bytes) = qname_stack.get(..qname_len)
+                && let Ok(qname_ref) = NameRef::from_wire_uncompressed(qname_bytes)
+                && let Some(snap) = self.catalog.find_zone_ref_for_class(qname_ref, qclass)
+                && let Some(rrset) = snap.lookup_exact_borrowed(qname_ref, qtype)
+            {
+                let mut rflags = HeaderFlags::response_from(qflags, ResponseCode::NOERROR);
+                rflags.set_authoritative(true);
+                rflags.set_recursion_available(false);
+                return write_exact_borrowed_response(
+                    effective_buf,
+                    qheader.id,
+                    rflags,
+                    qname_ref,
+                    qtype,
+                    qclass,
+                    rrset,
+                    response_opt.as_ref(),
+                );
+            }
+        }
+
+        let question = qref.to_owned_question();
         let assembled = self.resolve_authoritative(&question, dnssec_ok);
         let mut rflags = HeaderFlags::response_from(qflags, assembled.rcode);
         rflags.set_authoritative(assembled.authoritative);
@@ -749,33 +790,7 @@ fn write_response(
         (len, truncated)
     };
 
-    let total_len = if let Some(opt_rec) = opt {
-        let tail = out_buf
-            .get_mut(body_len..)
-            .ok_or(EncodeError::BufferTooSmall {
-                required: EDNS_OPT_WIRE_LEN,
-                available: 0,
-            })?;
-        let mut opt_writer = WireWriter::new(tail, ResourceLimits::DEFAULT);
-        opt_rec.encode(&mut opt_writer)?;
-        let opt_len = opt_writer.position();
-        let existing_ar = read_u16_be(out_buf, 10).unwrap_or(0);
-        let new_ar = existing_ar
-            .checked_add(1)
-            .ok_or(EncodeError::ResourceLimitExceeded {
-                limit: "max_section_records",
-            })?;
-        let [ar_hi, ar_lo] = new_ar.to_be_bytes();
-        if let Some(slot) = out_buf.get_mut(10) {
-            *slot = ar_hi;
-        }
-        if let Some(slot) = out_buf.get_mut(11) {
-            *slot = ar_lo;
-        }
-        body_len.saturating_add(opt_len)
-    } else {
-        body_len
-    };
+    let total_len = append_opt_trailer(out_buf, body_len, opt)?;
 
     Ok(QueryResponseMeta {
         len: total_len,
@@ -783,6 +798,93 @@ fn write_response(
         qtype: question.map(|q| q.qtype),
         truncated,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_exact_borrowed_response(
+    out_buf: &mut [u8],
+    id: u16,
+    flags: HeaderFlags,
+    qname: NameRef<'_>,
+    qtype: RecordType,
+    qclass: RecordClass,
+    rrset: &Rrset,
+    opt: Option<&OptRecord>,
+) -> Result<QueryResponseMeta, EncodeError> {
+    let body_cap = if opt.is_some() {
+        if out_buf.len() < EDNS_OPT_WIRE_LEN {
+            return Err(EncodeError::BufferTooSmall {
+                required: EDNS_OPT_WIRE_LEN,
+                available: out_buf.len(),
+            });
+        }
+        out_buf.len().saturating_sub(EDNS_OPT_WIRE_LEN)
+    } else {
+        out_buf.len()
+    };
+
+    let (body_len, truncated) = {
+        let available = out_buf.len();
+        let body_slice = out_buf
+            .get_mut(..body_cap)
+            .ok_or(EncodeError::BufferTooSmall {
+                required: body_cap,
+                available,
+            })?;
+        let writer = WireWriter::new(body_slice, ResourceLimits::DEFAULT);
+        let mut builder = MessageBuilder::new(writer, id, flags, true)?;
+        builder.push_question_ref(qname, qtype, qclass)?;
+        let truncated = !builder.try_push_answer_rrset_ref(
+            rrset.owner().as_name_ref(),
+            rrset.rclass(),
+            rrset.ttl(),
+            rrset.rdata(),
+        )?;
+        let len = builder.finish()?;
+        (len, truncated)
+    };
+
+    let total_len = append_opt_trailer(out_buf, body_len, opt)?;
+
+    Ok(QueryResponseMeta {
+        len: total_len,
+        rcode: flags.rcode(),
+        qtype: Some(qtype),
+        truncated,
+    })
+}
+
+fn append_opt_trailer(
+    out_buf: &mut [u8],
+    body_len: usize,
+    opt: Option<&OptRecord>,
+) -> Result<usize, EncodeError> {
+    let Some(opt_rec) = opt else {
+        return Ok(body_len);
+    };
+    let tail = out_buf
+        .get_mut(body_len..)
+        .ok_or(EncodeError::BufferTooSmall {
+            required: EDNS_OPT_WIRE_LEN,
+            available: 0,
+        })?;
+    let mut opt_writer = WireWriter::new(tail, ResourceLimits::DEFAULT);
+    opt_rec.encode(&mut opt_writer)?;
+    let opt_len = opt_writer.position();
+    let existing_ar = read_u16_be(out_buf, 10).unwrap_or(0);
+    let new_ar = existing_ar
+        .checked_add(1)
+        .ok_or(EncodeError::ResourceLimitExceeded {
+            limit: "max_section_records",
+        })?;
+    let [ar_hi, ar_lo] = new_ar.to_be_bytes();
+    if let Some(slot) = out_buf.get_mut(10) {
+        *slot = ar_hi;
+    }
+    if let Some(slot) = out_buf.get_mut(11) {
+        *slot = ar_lo;
+    }
+    Ok(body_len.saturating_add(opt_len))
 }
 
 #[cfg(test)]
@@ -1300,5 +1402,149 @@ sub.dest IN A 192.0.2.31
         assert_eq!(count_types(&v_ud, RecordType::DS), 0);
         assert_eq!(count_types(&v_ud, RecordType::NSEC), 1);
         assert_eq!(count_types(&v_ud, RecordType::RRSIG), 1);
+    }
+
+    #[test]
+    fn borrowed_fast_path_matches_full_path_byte_for_byte_and_respects_dname_and_delegation() {
+        let origin = Name::from_presentation("equiv.test.").unwrap();
+        let mut src = String::from(
+            "$ORIGIN equiv.test.\n\
+             $TTL 300\n\
+             @ IN SOA ns1.equiv.test. hm.equiv.test. 42 3600 900 1209600 300\n\
+             @ IN NS ns1.equiv.test.\n\
+             ns1 IN A 192.0.2.1\n\
+             www IN A 192.0.2.10\n\
+             www IN AAAA 2001:db8::10\n\
+             info IN TXT \"hello world\"\n\
+             caa IN CAA 0 issue \"ca.example\"\n\
+             sub IN NS ns1.sub.equiv.test.\n\
+             ns1.sub IN A 192.0.2.200\n\
+             hidden.sub IN A 192.0.2.201\n\
+             alias IN DNAME target.example.\n",
+        );
+        // Large A RRset triggering UDP TC=1 truncation (exceeds 512 bytes).
+        for i in 0..40u8 {
+            src.push_str(&format!("big IN A 198.51.100.{i}\n"));
+        }
+        let doc = parse_zone(&src, &origin, RecordClass::IN, ZoneLimits::DEFAULT).unwrap();
+        let snap = compile_snapshot(
+            &doc,
+            ZoneGeneration::new(1, Serial::new(42), 1_700_000_000),
+            ZoneLimits::DEFAULT,
+        )
+        .unwrap();
+        let catalog = ZoneCatalog::new();
+        catalog.insert_or_publish(snap.clone()).unwrap();
+        let engine = AuthoritativeEngine::new(catalog, AuthoritativeConfig::default());
+
+        let run_full_path = |qwire: &[u8], is_tcp: bool| -> Vec<u8> {
+            let view = MessageView::parse(qwire, ResourceLimits::DEFAULT).unwrap();
+            let server_udp = engine.config().clamped_udp_payload_size();
+            let mut scratch = [0u8; 4096];
+            let (opt, udp_cap, dnssec_ok) =
+                match negotiate_edns(&view, &mut scratch, server_udp).unwrap() {
+                    EdnsDecision::Ready {
+                        response_opt,
+                        udp_cap,
+                        dnssec_ok,
+                    } => (response_opt, udp_cap, dnssec_ok),
+                    EdnsDecision::BadVers(_) => return Vec::new(),
+                };
+            let cap = if is_tcp {
+                scratch.len()
+            } else {
+                scratch.len().min(udp_cap)
+            };
+            let question = view.questions().next().unwrap().to_owned_question();
+            let assembled = engine.resolve_authoritative(&question, dnssec_ok);
+            let mut flags = HeaderFlags::response_from(view.header().flags, assembled.rcode);
+            flags.set_authoritative(assembled.authoritative);
+            flags.set_recursion_available(false);
+            let meta = write_response(
+                &mut scratch[..cap],
+                view.header().id,
+                flags,
+                Some(&question),
+                &assembled.answers,
+                &assembled.authorities,
+                &assembled.additionals,
+                opt.as_ref(),
+            )
+            .unwrap();
+            scratch[..meta.len].to_vec()
+        };
+
+        let cases = [
+            ("www.equiv.test.", RecordType::A),
+            ("WwW.EqUiV.TeSt.", RecordType::A),
+            ("www.equiv.test.", RecordType::AAAA),
+            ("info.equiv.test.", RecordType::TXT),
+            ("equiv.test.", RecordType::SOA),
+            ("caa.equiv.test.", RecordType::CAA),
+            ("big.equiv.test.", RecordType::A),
+        ];
+        for (name, rtype) in cases {
+            for is_tcp in [false, true] {
+                for opt in [None, Some(OptRecord::new(1232))] {
+                    let q = build_query(name, rtype, OperationCode::QUERY, opt);
+                    let fast = query_and_parse(&engine, &q, is_tcp);
+                    let full = run_full_path(&q, is_tcp);
+                    assert_eq!(fast, full, "mismatch for {name} {rtype} tcp={is_tcp}");
+                }
+            }
+        }
+
+        // DNAME ancestor above qname MUST NOT hit fast path.
+        assert!(
+            snap.lookup_exact_borrowed(
+                Name::from_presentation("under.alias.equiv.test.")
+                    .unwrap()
+                    .as_name_ref(),
+                RecordType::A
+            )
+            .is_none()
+        );
+        let q_dname = build_query(
+            "under.alias.equiv.test.",
+            RecordType::A,
+            OperationCode::QUERY,
+            None,
+        );
+        let r_dname = query_and_parse(&engine, &q_dname, false);
+        let v_dname = MessageView::parse(&r_dname, ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(
+            v_dname
+                .answers()
+                .filter(|r| r.rtype() == RecordType::DNAME)
+                .count(),
+            1
+        );
+
+        // Delegation NS cut above qname MUST NOT hit fast path.
+        assert!(
+            snap.lookup_exact_borrowed(
+                Name::from_presentation("hidden.sub.equiv.test.")
+                    .unwrap()
+                    .as_name_ref(),
+                RecordType::A
+            )
+            .is_none()
+        );
+        let q_del = build_query(
+            "hidden.sub.equiv.test.",
+            RecordType::A,
+            OperationCode::QUERY,
+            None,
+        );
+        let r_del = query_and_parse(&engine, &q_del, false);
+        let v_del = MessageView::parse(&r_del, ResourceLimits::DEFAULT).unwrap();
+        assert!(!v_del.header().flags.is_authoritative());
+        assert_eq!(
+            v_del
+                .authorities()
+                .filter(|r| r.rtype() == RecordType::NS)
+                .count(),
+            1
+        );
     }
 }

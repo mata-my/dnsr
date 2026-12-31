@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
-use dnsr_proto::{MAX_NAME_LEN, Name, RecordClass};
+use dnsr_proto::{MAX_NAME_LEN, Name, NameRef, RecordClass};
 
 use crate::error::ZoneError;
 use crate::generation::ZoneGeneration;
@@ -145,18 +145,33 @@ impl ZoneCatalog {
         qname: &Name,
         class: RecordClass,
     ) -> Option<Arc<ZoneSnapshot>> {
-        self.find_ancestor(qname, Some(class))
+        self.find_ancestor_ref(qname.as_name_ref(), Some(class))
+    }
+
+    /// Returns the active snapshot with the longest matching apex for borrowed `(qname, class)`
+    /// using zero heap allocations.
+    #[must_use]
+    pub fn find_zone_ref_for_class(
+        &self,
+        qname: NameRef<'_>,
+        class: RecordClass,
+    ) -> Option<Arc<ZoneSnapshot>> {
+        self.find_ancestor_ref(qname, Some(class))
     }
 
     /// Returns the active snapshot with the longest matching apex for `qname` regardless of class.
     #[must_use]
     pub fn find_zone(&self, qname: &Name) -> Option<Arc<ZoneSnapshot>> {
-        self.find_ancestor(qname, None)
+        self.find_ancestor_ref(qname.as_name_ref(), None)
     }
 
-    fn find_ancestor(&self, qname: &Name, class: Option<RecordClass>) -> Option<Arc<ZoneSnapshot>> {
+    fn find_ancestor_ref(
+        &self,
+        qname: NameRef<'_>,
+        class: Option<RecordClass>,
+    ) -> Option<Arc<ZoneSnapshot>> {
         let mut buf = [0u8; MAX_NAME_LEN];
-        let total_len = lowercase_wire_into(qname, &mut buf);
+        let total_len = lowercase_wire_ref_into(qname, &mut buf);
         let inner = self.inner.read().unwrap_or_else(|err| err.into_inner());
 
         let mut offset = 0usize;
@@ -217,6 +232,10 @@ impl ZoneCatalog {
 
 /// Copies `name`'s uncompressed wire bytes into `buf` with every label ASCII-lowercased.
 fn lowercase_wire_into(name: &Name, buf: &mut [u8; MAX_NAME_LEN]) -> usize {
+    lowercase_wire_ref_into(name.as_name_ref(), buf)
+}
+
+fn lowercase_wire_ref_into(name: NameRef<'_>, buf: &mut [u8; MAX_NAME_LEN]) -> usize {
     let raw = name.as_wire();
     let len = raw.len().min(MAX_NAME_LEN);
     let mut pos = 0usize;

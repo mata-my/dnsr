@@ -277,6 +277,54 @@ impl ZoneSnapshot {
         self.find_node_ref(owner.as_name_ref())
     }
 
+    /// Zero-allocation exact-hit lookup for borrowed `qname`.
+    ///
+    /// Returns `Some(rrset)` only when `qname` lies inside the zone, no strict ancestor of `qname`
+    /// is a delegation cut or `DNAME` owner (RFC 6672), `qname` itself is not a delegation cut
+    /// (unless `qtype == RecordType::DS`), and the exact node owns `qtype` directly (no `CNAME`
+    /// substitution).
+    #[must_use]
+    pub fn lookup_exact_borrowed(&self, qname: NameRef<'_>, qtype: RecordType) -> Option<&Rrset> {
+        let origin_ref = self.origin.as_name_ref();
+        if !qname.is_subdomain_of(origin_ref) {
+            return None;
+        }
+
+        // Check strict ancestors to never bypass a delegation cut or RFC 6672 DNAME above qname.
+        if qname != origin_ref {
+            let mut cursor = qname.parent();
+            while let Some(anc) = cursor {
+                if let Some(node) = self.find_node_ref(anc) {
+                    if anc != origin_ref && node.is_delegation {
+                        return None;
+                    }
+                    if node.rrset(RecordType::DNAME).is_some() {
+                        return None;
+                    }
+                }
+                if anc == origin_ref {
+                    break;
+                }
+                cursor = anc.parent();
+            }
+        }
+
+        let node = self.find_node_ref(qname)?;
+        if node.is_empty_non_terminal {
+            return None;
+        }
+        if qname != origin_ref && node.is_delegation && qtype != RecordType::DS {
+            return None;
+        }
+        if qtype != RecordType::CNAME
+            && qtype != RecordType::RRSIG
+            && node.rrset(RecordType::CNAME).is_some()
+        {
+            return None;
+        }
+        node.rrset(qtype)
+    }
+
     fn find_node_ref(&self, owner: NameRef<'_>) -> Option<&ZoneNode> {
         let idx = self
             .nodes
