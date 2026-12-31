@@ -4,7 +4,9 @@ use crate::error::{DecodeError, EncodeError};
 use crate::label::LabelRef;
 use crate::limits::ResourceLimits;
 use crate::name::{MAX_LABEL_COUNT, MAX_NAME_LEN, NameRef};
-use crate::wire::compression::{CompressedNameRef, CompressionTable};
+use crate::wire::compression::{
+    CompressedNameRef, CompressionTable, MAX_COMPRESSION_OFFSET, hash_and_count,
+};
 
 /// Zero-allocation writer over a caller-provided mutable DNS wire buffer.
 ///
@@ -205,15 +207,45 @@ impl<'a> WireWriter<'a> {
     ) -> Result<(), EncodeError> {
         self.check_name_limits(name)?;
 
+        if name.is_root() {
+            return self.write_u8(0);
+        }
+
         let start_pos = self.pos;
         let lookup_hop_budget = self.limits.max_compression_hops.checked_sub(1);
-        let mut pending: [Option<(usize, NameRef<'_>)>; MAX_LABEL_COUNT] = [None; MAX_LABEL_COUNT];
+        let table_empty = table.is_empty();
+        // Fast path: check full-name hit before zero-initializing `pending`.
+        let first_hash_count = if !table_empty && let Some(remaining_hops) = lookup_hop_budget {
+            let hc = hash_and_count(name);
+            if let Some((hash, label_count)) = hc
+                && let Some(target_offset) = table.lookup_hashed(
+                    self.buf.get(..start_pos).unwrap_or(&[]),
+                    start_pos,
+                    name,
+                    hash,
+                    label_count,
+                    remaining_hops,
+                )
+            {
+                return self.write_u16_be(0xC000u16 | target_offset);
+            }
+            hc
+        } else {
+            None
+        };
+
+        // Monotonic writer offsets for a strict prefix of `name`'s suffixes (254 bytes).
+        let mut pending: [u16; MAX_LABEL_COUNT] = [0u16; MAX_LABEL_COUNT];
         let mut pending_len = 0usize;
         let mut suffix = name;
+        let mut first_label_iter = true;
 
         let result: Result<(), EncodeError> = (|| {
             while !suffix.is_root() {
-                if let Some(remaining_hops) = lookup_hop_budget
+                if first_label_iter {
+                    first_label_iter = false;
+                } else if !table_empty
+                    && let Some(remaining_hops) = lookup_hop_budget
                     && let Some(target_offset) = table.lookup(
                         self.buf.get(..start_pos).unwrap_or(&[]),
                         start_pos,
@@ -228,8 +260,11 @@ impl<'a> WireWriter<'a> {
                 let Some(first_label) = suffix.labels().next() else {
                     break;
                 };
-                if let Some(slot) = pending.get_mut(pending_len) {
-                    *slot = Some((self.pos, suffix));
+                if self.pos <= MAX_COMPRESSION_OFFSET
+                    && let (Some(slot), Ok(writer_off)) =
+                        (pending.get_mut(pending_len), u16::try_from(self.pos))
+                {
+                    *slot = writer_off;
                     pending_len = pending_len.saturating_add(1);
                 }
                 self.write_u8(first_label.len() as u8)?;
@@ -248,8 +283,25 @@ impl<'a> WireWriter<'a> {
             return result;
         }
 
-        for entry in pending.iter().take(pending_len).flatten() {
-            table.record(entry.0, entry.1);
+        let mut rec_suffix = name;
+        let mut start_idx = 0usize;
+        if let Some((hash, label_count)) = first_hash_count
+            && let Some(&first_off) = pending.first()
+            && pending_len > 0
+        {
+            table.record_hashed(usize::from(first_off), hash, label_count);
+            start_idx = 1;
+            match rec_suffix.parent() {
+                Some(parent) => rec_suffix = parent,
+                None => return Ok(()),
+            }
+        }
+        for &writer_off in pending.iter().take(pending_len).skip(start_idx) {
+            table.record(usize::from(writer_off), rec_suffix);
+            match rec_suffix.parent() {
+                Some(parent) => rec_suffix = parent,
+                None => break,
+            }
         }
         Ok(())
     }
@@ -323,11 +375,14 @@ impl<'a> WireWriter<'a> {
         {
             return Err(EncodeError::ResourceLimitExceeded { limit });
         }
-        for label in labels {
-            if let Err(DecodeError::ResourceLimitExceeded { limit }) =
-                self.limits.check_label_len(label.len())
-            {
-                return Err(EncodeError::ResourceLimitExceeded { limit });
+        // Validated `NameRef` and `CompressedNameRef` guarantee every label <= `MAX_LABEL_LEN`.
+        if self.limits.max_label_bytes < crate::label::MAX_LABEL_LEN {
+            for label in labels {
+                if let Err(DecodeError::ResourceLimitExceeded { limit }) =
+                    self.limits.check_label_len(label.len())
+                {
+                    return Err(EncodeError::ResourceLimitExceeded { limit });
+                }
             }
         }
         Ok(())
@@ -341,7 +396,6 @@ mod tests {
 
     use super::*;
     use crate::name::Name;
-    use crate::wire::compression::MAX_COMPRESSION_OFFSET;
     use crate::wire::cursor::WireCursor;
 
     #[test]

@@ -200,6 +200,17 @@ impl ResourceRecord {
         self.encode_inner(writer, None, EncodeMode::Canonical)
     }
 
+    /// Returns an O(1) upper bound on encoded wire length for common record types, or `None` when
+    /// fallback backup cloning should be used.
+    #[must_use]
+    pub(crate) fn worst_case_wire_len(&self) -> Option<usize> {
+        let rdata_len = self.rdata.worst_case_wire_len()?;
+        if rdata_len > usize::from(u16::MAX) {
+            return None;
+        }
+        self.name.wire_len().checked_add(10)?.checked_add(rdata_len)
+    }
+
     fn encode_inner(
         &self,
         writer: &mut WireWriter<'_>,
@@ -207,7 +218,16 @@ impl ResourceRecord {
         mode: EncodeMode,
     ) -> Result<(), EncodeError> {
         let start_pos = writer.position();
-        let table_backup = table.as_ref().map(|t| (**t).clone());
+        let needs_backup = match (mode, self.worst_case_wire_len()) {
+            (EncodeMode::Compressed, Some(len)) => writer.remaining() < len,
+            (EncodeMode::Compressed, None) => true,
+            _ => false,
+        };
+        let table_backup = if needs_backup {
+            table.as_ref().map(|t| (**t).clone())
+        } else {
+            None
+        };
 
         let result: Result<(), EncodeError> = (|| {
             match (mode, table.as_deref_mut()) {

@@ -541,6 +541,27 @@ impl RData {
         })
     }
 
+    /// Returns an O(1) upper bound on encoded wire length for common record types, allowing
+    /// callers to skip cloning [`CompressionTable`] when remaining buffer capacity is sufficient.
+    #[must_use]
+    pub(crate) fn worst_case_wire_len(&self) -> Option<usize> {
+        match self {
+            Self::A(_) => Some(4),
+            Self::AAAA(_) => Some(16),
+            Self::NS(n) | Self::CNAME(n) | Self::PTR(n) | Self::DNAME(n) => Some(n.wire_len()),
+            Self::MX(mx) => mx.exchange.wire_len().checked_add(2),
+            Self::SOA(soa) => soa
+                .mname
+                .wire_len()
+                .checked_add(soa.rname.wire_len())
+                .and_then(|v| v.checked_add(20)),
+            Self::SRV(srv) => srv.target.wire_len().checked_add(6),
+            Self::TXT(txt) => Some(txt.as_wire().len()),
+            Self::Unknown(u) => Some(u.as_bytes().len()),
+            _ => None,
+        }
+    }
+
     /// Encodes this RDATA using RFC 1035 section 4.1.4 compression only for well-known RFC 1035
     /// types (`NS`, `CNAME`, `PTR`, `SOA`, `MX`). DNSSEC, P1, and `Unknown` payloads are never
     /// compressed (RFC 3597 section 4).
@@ -552,7 +573,11 @@ impl RData {
         let worst_case = match self {
             Self::NS(n) | Self::CNAME(n) | Self::PTR(n) => Some(n.wire_len()),
             Self::MX(mx) => Some(mx.exchange.wire_len().saturating_add(2)),
-            Self::SOA(_) => None,
+            Self::SOA(soa) => soa
+                .mname
+                .wire_len()
+                .checked_add(soa.rname.wire_len())
+                .and_then(|v| v.checked_add(20)),
             Self::A(_)
             | Self::AAAA(_)
             | Self::TXT(_)

@@ -587,6 +587,7 @@ impl CompressionEntry {
 #[derive(Debug, Clone)]
 pub struct CompressionTable {
     entries: [CompressionEntry; TABLE_CAPACITY],
+    count: u16,
 }
 
 impl CompressionTable {
@@ -595,12 +596,20 @@ impl CompressionTable {
     pub const fn new() -> Self {
         Self {
             entries: [CompressionEntry::EMPTY; TABLE_CAPACITY],
+            count: 0,
         }
+    }
+
+    /// Returns `true` when zero suffix offsets have been recorded.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.count == 0
     }
 
     /// Clears all recorded suffix offsets.
     pub fn clear(&mut self) {
         self.entries = [CompressionEntry::EMPTY; TABLE_CAPACITY];
+        self.count = 0;
     }
 
     /// Looks up a previously written occurrence of `suffix` inside `buf[..current_pos]`.
@@ -615,11 +624,27 @@ impl CompressionTable {
         suffix: NameRef<'_>,
         max_hops: usize,
     ) -> Option<u16> {
-        if suffix.is_root() {
+        if self.count == 0 || suffix.is_root() {
             return None;
         }
-        let label_count = u8::try_from(suffix.label_count()).ok()?;
-        let hash = hash_name_lowercase(suffix);
+        let (hash, label_count) = hash_and_count(suffix)?;
+        self.lookup_hashed(buf, current_pos, suffix, hash, label_count, max_hops)
+    }
+
+    /// Looks up a previously written occurrence of `suffix` using a precomputed `(hash, label_count)`.
+    #[must_use]
+    pub(crate) fn lookup_hashed(
+        &self,
+        buf: &[u8],
+        current_pos: usize,
+        suffix: NameRef<'_>,
+        hash: u32,
+        label_count: u8,
+        max_hops: usize,
+    ) -> Option<u16> {
+        if self.count == 0 || label_count == 0 {
+            return None;
+        }
         let mask = TABLE_CAPACITY - 1;
         let base = (hash as usize) & mask;
 
@@ -651,13 +676,20 @@ impl CompressionTable {
         if suffix.is_root() || offset > MAX_COMPRESSION_OFFSET {
             return;
         }
+        let Some((hash, label_count)) = hash_and_count(suffix) else {
+            return;
+        };
+        self.record_hashed(offset, hash, label_count);
+    }
+
+    /// Records the wire `offset` using a precomputed `(hash, label_count)`.
+    pub(crate) fn record_hashed(&mut self, offset: usize, hash: u32, label_count: u8) {
+        if label_count == 0 || offset > MAX_COMPRESSION_OFFSET {
+            return;
+        }
         let Ok(offset_u16) = u16::try_from(offset) else {
             return;
         };
-        let Ok(label_count) = u8::try_from(suffix.label_count()) else {
-            return;
-        };
-        let hash = hash_name_lowercase(suffix);
         let mask = TABLE_CAPACITY - 1;
         let base = (hash as usize) & mask;
 
@@ -673,6 +705,7 @@ impl CompressionTable {
                     label_count,
                     occupied: true,
                 };
+                self.count = self.count.saturating_add(1);
                 return;
             }
             if slot.offset == offset_u16 {
@@ -688,10 +721,12 @@ impl Default for CompressionTable {
     }
 }
 
-/// Computes an FNV-1a 32-bit hash over a domain name using ASCII-lowercased labels.
-fn hash_name_lowercase(name: NameRef<'_>) -> u32 {
+/// Computes an FNV-1a 32-bit hash (ASCII-lowercased) and non-root label count in a single pass.
+pub(crate) fn hash_and_count(name: NameRef<'_>) -> Option<(u32, u8)> {
     let mut hash: u32 = 0x811c_9dc5;
+    let mut count = 0usize;
     for label in name.labels() {
+        count = count.saturating_add(1);
         hash ^= u32::from(label.len() as u8);
         hash = hash.wrapping_mul(0x0100_0193);
         for &byte in label.as_bytes() {
@@ -699,7 +734,8 @@ fn hash_name_lowercase(name: NameRef<'_>) -> u32 {
             hash = hash.wrapping_mul(0x0100_0193);
         }
     }
-    hash
+    let count_u8 = u8::try_from(count).ok()?;
+    Some((hash, count_u8))
 }
 
 /// Verifies that the wire name starting at `candidate` in `buf[..current_pos]` matches `target`

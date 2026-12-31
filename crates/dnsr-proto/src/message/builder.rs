@@ -239,7 +239,16 @@ impl<'a> MessageBuilder<'a> {
 
         self.section = target;
         let saved_pos = self.writer.position();
-        let saved_table = self.table.clone();
+        let can_skip_backup = records.len() == 1
+            && records
+                .first()
+                .and_then(ResourceRecord::worst_case_wire_len)
+                .is_some_and(|w| self.writer.remaining() >= w);
+        let saved_table = if can_skip_backup {
+            None
+        } else {
+            self.table.clone()
+        };
 
         for record in records {
             let res = match self.table.as_mut() {
@@ -250,13 +259,17 @@ impl<'a> MessageBuilder<'a> {
                 Ok(()) => {}
                 Err(EncodeError::BufferTooSmall { .. }) => {
                     self.writer.truncate(saved_pos);
-                    self.table = saved_table;
+                    if let Some(backup) = saved_table {
+                        self.table = Some(backup);
+                    }
                     self.flags.set_truncated(true);
                     return Ok(false);
                 }
                 Err(err) => {
                     self.writer.truncate(saved_pos);
-                    self.table = saved_table;
+                    if let Some(backup) = saved_table {
+                        self.table = Some(backup);
+                    }
                     return Err(err);
                 }
             }
