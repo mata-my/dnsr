@@ -465,8 +465,8 @@ where
         let policy = matched_profile
             .and_then(|p| p.policy.clone())
             .or_else(|| self.active_default_policy());
-        let cache_partition = matched_profile.map_or_else(
-            || self.default_resolver_profile.as_str(),
+        let cache_partition = matched_profile.map_or(
+            self.default_resolver_profile.as_str(),
             ClientProfile::effective_cache_partition,
         );
 

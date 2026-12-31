@@ -737,7 +737,7 @@ pub fn load_config_with_token_override(
     let text = read_bounded_utf8(path, MAX_CONFIG_FILE_BYTES).map_err(|msg| {
         ServerError::ConfigParse(format!("failed to read `{}`: {msg}", path.display()))
     })?;
-    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let base_dir = path.parent().unwrap_or(Path::new("."));
     parse_config_str_with_token_override(&text, base_dir, admin_auth_token_override)
 }
 
