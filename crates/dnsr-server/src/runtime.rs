@@ -1,11 +1,11 @@
-//! Async dual-stack UDP/TCP server runtime backed by [`AuthoritativeService`] and metrics.
+//! Async dual-stack UDP/TCP server runtime backed by atomic [`ServingSnapshot`] publication.
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
-use dnsr_authoritative::{AxfrServePolicy, handle_tcp_axfr_query};
+use dnsr_authoritative::{AxfrServePolicy, ViewRouter, handle_tcp_axfr_query};
 use dnsr_net::{
     BoundDnsServer, DEFAULT_UDP_BUF_BYTES, DnsServerHandler, RunningDnsServer,
     ServerListenerConfig, TcpQueryOutcome, TransportLimits,
@@ -15,10 +15,26 @@ use dnsr_observe::{
     QueryObservation, TransportKind, render_prometheus,
 };
 use dnsr_proto::{MessageView, RecordType, ResourceLimits, ResponseCode};
-use dnsr_service::{AuthoritativeService, QueryContext, QueryService};
 
-use crate::config::{ResolvedConfig, diff_configs, dry_run_validate};
+use crate::config::{
+    ResolvedConfig, ZoneGenMap, current_epoch_secs, diff_configs, dry_run_validate_with_history,
+};
 use crate::error::ServerError;
+
+/// Immutable serving state published atomically as one coherent runtime generation.
+#[derive(Debug, Clone)]
+pub struct ServingSnapshot {
+    /// Monotonically increasing runtime publication revision (starts at `1`).
+    pub revision: u64,
+    /// Publication timestamp in Unix epoch seconds.
+    pub published_at_epoch_secs: u64,
+    /// Validated configuration active for this revision.
+    pub config: Arc<ResolvedConfig>,
+    /// Compiled authoritative view router active for this revision.
+    pub router: Arc<ViewRouter>,
+    /// Per-zone generation metadata active for this revision.
+    pub zone_generations: Arc<ZoneGenMap>,
+}
 
 /// Lifecycle readiness state reported by [`DnsRuntime`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -46,31 +62,41 @@ impl ReadinessState {
 }
 
 struct RuntimeHandler {
-    service: Arc<AuthoritativeService>,
+    snapshot: Arc<RwLock<Arc<ServingSnapshot>>>,
     metrics: Arc<MetricsRegistry>,
     observability_enabled: bool,
     axfr_policy: Option<Arc<AxfrServePolicy>>,
 }
 
+impl RuntimeHandler {
+    fn current_snapshot(&self) -> Arc<ServingSnapshot> {
+        let guard = self.snapshot.read().unwrap_or_else(|err| err.into_inner());
+        Arc::clone(&guard)
+    }
+}
+
 impl DnsServerHandler for RuntimeHandler {
     fn handle_udp(&self, peer: SocketAddr, query: &[u8], resp_buf: &mut [u8]) -> Option<usize> {
-        let ctx = QueryContext::new(peer.ip(), TransportKind::Udp, 0);
+        let snap = self.current_snapshot();
         let started = Instant::now();
-        match self.service.handle(&ctx, query, resp_buf, 0) {
-            Ok(Some(resp)) => {
+        match snap
+            .router
+            .handle_query_for_with_meta(peer.ip(), query, resp_buf, false)
+        {
+            Ok(Some(meta)) => {
                 if self.observability_enabled {
                     let latency_us =
                         u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
                     self.metrics.record_query(&QueryObservation {
                         transport: TransportKind::Udp,
-                        qtype: resp.qtype,
-                        rcode: resp.rcode,
-                        truncated: resp.truncated,
+                        qtype: meta.qtype,
+                        rcode: meta.rcode,
+                        truncated: meta.truncated,
                         latency_us,
-                        response_bytes: resp.bytes_written,
+                        response_bytes: meta.len,
                     });
                 }
-                Some(resp.bytes_written)
+                Some(meta.len)
             }
             Ok(None) => None,
             Err(_) => {
@@ -81,14 +107,11 @@ impl DnsServerHandler for RuntimeHandler {
     }
 
     fn handle_tcp(&self, peer: SocketAddr, query: &[u8], resp_buf: &mut [u8]) -> TcpQueryOutcome {
+        let snap = self.current_snapshot();
         let started = Instant::now();
-        let active_router = self.service.router();
-        if let Some(frames) = handle_tcp_axfr_query(
-            &active_router,
-            self.axfr_policy.as_deref(),
-            peer.ip(),
-            query,
-        ) {
+        if let Some(frames) =
+            handle_tcp_axfr_query(&snap.router, self.axfr_policy.as_deref(), peer.ip(), query)
+        {
             if self.observability_enabled {
                 let latency_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
                 let total_bytes: usize = frames.iter().map(Vec::len).sum();
@@ -112,22 +135,24 @@ impl DnsServerHandler for RuntimeHandler {
             };
         }
 
-        let ctx = QueryContext::new(peer.ip(), TransportKind::Tcp, 0);
-        match self.service.handle(&ctx, query, resp_buf, 0) {
-            Ok(Some(r)) => {
+        match snap
+            .router
+            .handle_query_for_with_meta(peer.ip(), query, resp_buf, true)
+        {
+            Ok(Some(meta)) => {
                 if self.observability_enabled {
                     let latency_us =
                         u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
                     self.metrics.record_query(&QueryObservation {
                         transport: TransportKind::Tcp,
-                        qtype: r.qtype,
-                        rcode: r.rcode,
-                        truncated: r.truncated,
+                        qtype: meta.qtype,
+                        rcode: meta.rcode,
+                        truncated: meta.truncated,
                         latency_us,
-                        response_bytes: r.bytes_written,
+                        response_bytes: meta.len,
                     });
                 }
-                TcpQueryOutcome::Single(r.bytes_written)
+                TcpQueryOutcome::Single(meta.len)
             }
             Ok(None) => TcpQueryOutcome::Drop,
             Err(_) => {
@@ -146,10 +171,11 @@ impl DnsServerHandler for RuntimeHandler {
     }
 }
 
-/// Running DNS server runtime owning listeners, service composition, metrics, and events.
+/// Running DNS server runtime owning listeners, atomic serving snapshots, metrics, and events.
 pub struct DnsRuntime {
-    service: Arc<AuthoritativeService>,
-    active_config: RwLock<Arc<ResolvedConfig>>,
+    snapshot: Arc<RwLock<Arc<ServingSnapshot>>>,
+    previous_snapshot: Mutex<Option<Arc<ServingSnapshot>>>,
+    publish_lock: Mutex<()>,
     metrics: Arc<MetricsRegistry>,
     events: Arc<BoundedEventQueue>,
     readiness: Arc<AtomicU8>,
@@ -175,11 +201,10 @@ impl DnsRuntime {
             Arc::clone(&metrics),
         ));
 
-        let (router, zone_count) = dry_run_validate(&cfg)?;
+        let now = current_epoch_secs();
+        let (router, zone_generations) = dry_run_validate_with_history(&cfg, None, now)?;
+        let zone_count = zone_generations.len();
         let observability_enabled = cfg.observability.enabled;
-        // Metrics are recorded after `service.handle` returns so real elapsed latency is captured
-        // without double-counting inside `AuthoritativeService`.
-        let service = Arc::new(AuthoritativeService::with_noop_observer(router));
         metrics.set_active_zones(zone_count as u64);
 
         let listener_cfg = ServerListenerConfig {
@@ -192,8 +217,16 @@ impl DnsRuntime {
             transport_limits: TransportLimits::DEFAULT,
             udp_buf_bytes: DEFAULT_UDP_BUF_BYTES,
         };
+        let initial_snapshot = Arc::new(ServingSnapshot {
+            revision: 1,
+            published_at_epoch_secs: now,
+            config: Arc::new(cfg),
+            router: Arc::new(router),
+            zone_generations: Arc::new(zone_generations),
+        });
+        let snapshot = Arc::new(RwLock::new(initial_snapshot));
         let handler = Arc::new(RuntimeHandler {
-            service: Arc::clone(&service),
+            snapshot: Arc::clone(&snapshot),
             metrics: Arc::clone(&metrics),
             observability_enabled,
             axfr_policy: axfr_policy.map(Arc::new),
@@ -202,15 +235,16 @@ impl DnsRuntime {
 
         readiness.store(ReadinessState::Ready as u8, Ordering::Release);
         let _ = events.push(OperationalEvent {
-            timestamp_epoch_secs: 0,
+            timestamp_epoch_secs: now,
             level: EventLevel::Info,
             category: "runtime",
-            message: format!("started with {zone_count} zone(s)"),
+            message: format!("started with {zone_count} zone(s) at revision 1"),
         });
 
         Ok(Self {
-            service,
-            active_config: RwLock::new(Arc::new(cfg)),
+            snapshot,
+            previous_snapshot: Mutex::new(None),
+            publish_lock: Mutex::new(()),
             metrics,
             events,
             readiness,
@@ -218,32 +252,52 @@ impl DnsRuntime {
         })
     }
 
-    /// Returns the currently active [`ResolvedConfig`].
+    /// Returns a coherent handle to the currently active [`ServingSnapshot`].
     #[must_use]
-    pub fn active_config(&self) -> Arc<ResolvedConfig> {
-        let guard = self
-            .active_config
-            .read()
-            .unwrap_or_else(|err| err.into_inner());
+    pub fn active_snapshot(&self) -> Arc<ServingSnapshot> {
+        let guard = self.snapshot.read().unwrap_or_else(|err| err.into_inner());
         Arc::clone(&guard)
     }
 
-    /// Re-validates all zones from `cfg` before atomically swapping the active [`dnsr_authoritative::ViewRouter`].
+    /// Returns the currently active monotonic serving revision number.
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.active_snapshot().revision
+    }
+
+    /// Returns the currently active [`ResolvedConfig`].
+    #[must_use]
+    pub fn active_config(&self) -> Arc<ResolvedConfig> {
+        Arc::clone(&self.active_snapshot().config)
+    }
+
+    /// Re-validates all zones from `cfg` and atomically publishes a new [`ServingSnapshot`].
     ///
-    /// Rejects any change to startup-only fields (listeners, limits, timeouts, observability, or
-    /// schema version) with [`ServerError::RestartRequired`]. On any error, records the reload
-    /// failure, enqueues an error event, and preserves the prior active snapshot and config
-    /// completely untouched.
-    pub fn reload_from_config(&self, cfg: &ResolvedConfig) -> Result<(), ServerError> {
-        let current = self.active_config();
-        let diff = diff_configs(&current, cfg);
-        if diff.requires_restart() {
-            let err = ServerError::RestartRequired {
-                fields: diff.restart_required_fields().to_vec(),
+    /// When `expected_revision` is `Some(rev)` and does not match the active revision, returns
+    /// [`ServerError::RevisionConflict`] without modifying serving state. Rejects any change to
+    /// startup-only fields with [`ServerError::RestartRequired`]. On any error, records the reload
+    /// error, enqueues an error event, and preserves the active snapshot untouched.
+    pub fn reload_from_config_cas(
+        &self,
+        cfg: &ResolvedConfig,
+        expected_revision: Option<u64>,
+    ) -> Result<Arc<ServingSnapshot>, ServerError> {
+        let _publish_guard = self
+            .publish_lock
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let current = self.active_snapshot();
+
+        if let Some(expected) = expected_revision
+            && current.revision != expected
+        {
+            let err = ServerError::RevisionConflict {
+                expected,
+                actual: current.revision,
             };
             self.metrics.record_zone_reload(false);
             let _ = self.events.push(OperationalEvent {
-                timestamp_epoch_secs: 0,
+                timestamp_epoch_secs: current_epoch_secs(),
                 level: EventLevel::Error,
                 category: "reload",
                 message: format!("reload rejected: {err}"),
@@ -251,34 +305,125 @@ impl DnsRuntime {
             return Err(err);
         }
 
-        let (candidate, zone_count) = match dry_run_validate(cfg) {
-            Ok(res) => res,
-            Err(err) => {
-                self.metrics.record_zone_reload(false);
-                let _ = self.events.push(OperationalEvent {
-                    timestamp_epoch_secs: 0,
-                    level: EventLevel::Error,
-                    category: "reload",
-                    message: format!("reload rejected: {err}"),
-                });
-                return Err(err);
-            }
-        };
+        let diff = diff_configs(&current.config, cfg);
+        if diff.requires_restart() {
+            let err = ServerError::RestartRequired {
+                fields: diff.restart_required_fields().to_vec(),
+            };
+            self.metrics.record_zone_reload(false);
+            let _ = self.events.push(OperationalEvent {
+                timestamp_epoch_secs: current_epoch_secs(),
+                level: EventLevel::Error,
+                category: "reload",
+                message: format!("reload rejected: {err}"),
+            });
+            return Err(err);
+        }
 
-        self.service.reload_router(candidate);
+        let now = current_epoch_secs();
+        let (candidate, next_gens) =
+            match dry_run_validate_with_history(cfg, Some(&current.zone_generations), now) {
+                Ok(res) => res,
+                Err(err) => {
+                    self.metrics.record_zone_reload(false);
+                    let _ = self.events.push(OperationalEvent {
+                        timestamp_epoch_secs: now,
+                        level: EventLevel::Error,
+                        category: "reload",
+                        message: format!("reload rejected: {err}"),
+                    });
+                    return Err(err);
+                }
+            };
+
+        let zone_count = next_gens.len();
+        let next_snapshot = Arc::new(ServingSnapshot {
+            revision: current.revision.saturating_add(1),
+            published_at_epoch_secs: now,
+            config: Arc::new(cfg.clone()),
+            router: Arc::new(candidate),
+            zone_generations: Arc::new(next_gens),
+        });
+        {
+            let mut guard = self.snapshot.write().unwrap_or_else(|err| err.into_inner());
+            *guard = Arc::clone(&next_snapshot);
+        }
         *self
-            .active_config
-            .write()
-            .unwrap_or_else(|err| err.into_inner()) = Arc::new(cfg.clone());
+            .previous_snapshot
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = Some(current);
+
         self.metrics.set_active_zones(zone_count as u64);
         self.metrics.record_zone_reload(true);
         let _ = self.events.push(OperationalEvent {
-            timestamp_epoch_secs: 0,
+            timestamp_epoch_secs: now,
             level: EventLevel::Info,
             category: "reload",
-            message: format!("reloaded {zone_count} zone(s)"),
+            message: format!(
+                "reloaded {zone_count} zone(s) at revision {}",
+                next_snapshot.revision
+            ),
         });
-        Ok(())
+        Ok(next_snapshot)
+    }
+
+    /// Re-validates all zones from `cfg` before atomically swapping the active serving snapshot.
+    ///
+    /// Rejects any change to startup-only fields (listeners, limits, timeouts, observability, or
+    /// schema version) with [`ServerError::RestartRequired`]. On any error, records the reload
+    /// error, enqueues an error event, and preserves the prior active snapshot and config
+    /// completely untouched.
+    pub fn reload_from_config(&self, cfg: &ResolvedConfig) -> Result<(), ServerError> {
+        self.reload_from_config_cas(cfg, None).map(|_| ())
+    }
+
+    /// Restores the previously active config, router, and zone generations under a new monotonic
+    /// revision number while saving the current snapshot as the next rollback target.
+    pub fn rollback(&self) -> Result<Arc<ServingSnapshot>, ServerError> {
+        let _publish_guard = self
+            .publish_lock
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let current = self.active_snapshot();
+        let Some(prev) = self
+            .previous_snapshot
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take()
+        else {
+            return Err(ServerError::NoPreviousRevision);
+        };
+
+        let now = current_epoch_secs();
+        let zone_count = prev.zone_generations.len();
+        let restored = Arc::new(ServingSnapshot {
+            revision: current.revision.saturating_add(1),
+            published_at_epoch_secs: now,
+            config: Arc::clone(&prev.config),
+            router: Arc::clone(&prev.router),
+            zone_generations: Arc::clone(&prev.zone_generations),
+        });
+        {
+            let mut guard = self.snapshot.write().unwrap_or_else(|err| err.into_inner());
+            *guard = Arc::clone(&restored);
+        }
+        *self
+            .previous_snapshot
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = Some(current);
+
+        self.metrics.set_active_zones(zone_count as u64);
+        self.metrics.record_zone_reload(true);
+        let _ = self.events.push(OperationalEvent {
+            timestamp_epoch_secs: now,
+            level: EventLevel::Info,
+            category: "rollback",
+            message: format!(
+                "rolled back to revision {} (from zone state at revision {})",
+                restored.revision, prev.revision
+            ),
+        });
+        Ok(restored)
     }
 
     /// Returns the current [`ReadinessState`].
@@ -338,7 +483,8 @@ mod tests {
 
     use super::*;
     use crate::config::{
-        CONFIG_SCHEMA_VERSION, ReloadClass, diff_configs, load_config, parse_config_str,
+        CONFIG_SCHEMA_VERSION, ReloadClass, diff_configs, dry_run_validate, load_config,
+        parse_config_str,
     };
 
     static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
@@ -516,7 +662,7 @@ file = \"example.zone\"
             RDataRef::A(Ipv4Addr::new(192, 0, 2, 10))
         );
 
-        // Metrics wired through AuthoritativeService.
+        // Metrics recorded directly by RuntimeHandler.
         let snap = runtime.metrics();
         assert_eq!(snap.queries_total, 2);
         assert_eq!(snap.udp_queries, 1);
@@ -883,6 +1029,130 @@ file = \"example.zone\"
         );
 
         assert_eq!(runtime.metrics().queries_total, 3);
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn snapshot_revision_zone_generations_cas_rollback_and_event_timestamps() {
+        let dir = TempDirGuard::create();
+        dir.write("example.zone", &zone_text(10, "192.0.2.10"));
+        let cfg_text = "\
+schema_version = 1
+[listeners]
+udp = [\"127.0.0.1:0\"]
+[observability]
+enabled = true
+event_queue_capacity = 32
+[[views]]
+name = \"default\"
+default = true
+[[views.zones]]
+origin = \"example.my.\"
+file = \"example.zone\"
+";
+        let cfg_path = dir.write("dnsrd.toml", cfg_text);
+        let cfg = load_config(&cfg_path).unwrap();
+        let runtime = DnsRuntime::start(cfg.clone()).await.unwrap();
+
+        let zone_key = (
+            String::from("default"),
+            Name::from_presentation("example.my.").unwrap(),
+            RecordClass::IN,
+        );
+
+        // Initial snapshot starts at revision 1, zone generation 1, and non-zero epoch timestamp.
+        let s1 = runtime.active_snapshot();
+        assert_eq!(runtime.revision(), 1);
+        assert_eq!(s1.revision, 1);
+        assert!(s1.published_at_epoch_secs > 0);
+        let g1 = s1.zone_generations.get(&zone_key).copied().unwrap();
+        assert_eq!(g1.id, 1);
+        assert_eq!(g1.serial.to_u32(), 10);
+        assert!(g1.timestamp_epoch_secs > 0);
+
+        // Rollback before any reload fails cleanly with NoPreviousRevision.
+        assert!(matches!(
+            runtime.rollback(),
+            Err(ServerError::NoPreviousRevision)
+        ));
+
+        // CAS mismatch leaves active snapshot and revision untouched.
+        dir.write("example.zone", &zone_text(11, "192.0.2.11"));
+        assert!(matches!(
+            runtime.reload_from_config_cas(&cfg, Some(99)),
+            Err(ServerError::RevisionConflict {
+                expected: 99,
+                actual: 1
+            })
+        ));
+        assert_eq!(runtime.revision(), 1);
+        assert_eq!(
+            runtime
+                .active_snapshot()
+                .zone_generations
+                .get(&zone_key)
+                .unwrap()
+                .id,
+            1
+        );
+
+        // Matching CAS reload advances revision and zone generation atomically.
+        let s2 = runtime.reload_from_config_cas(&cfg, Some(1)).unwrap();
+        assert_eq!(s2.revision, 2);
+        assert_eq!(runtime.revision(), 2);
+        assert!(s2.published_at_epoch_secs >= s1.published_at_epoch_secs);
+        let g2 = s2.zone_generations.get(&zone_key).copied().unwrap();
+        assert_eq!(g2.id, 2);
+        assert_eq!(g2.serial.to_u32(), 11);
+        assert!(g2.timestamp_epoch_secs >= g1.timestamp_epoch_secs);
+
+        let udp_addr = runtime.local_udp_addrs()[0];
+        let mut ucfg = ClientConfig::new(udp_addr);
+        ucfg.mode = QueryMode::UdpOnly;
+        let uclient = Client::new(ucfg);
+
+        let r2 = uclient
+            .query(
+                &Name::from_presentation("www.example.my.").unwrap(),
+                RecordType::A,
+                RecordClass::IN,
+            )
+            .await
+            .unwrap();
+        let v2 = MessageView::parse(&r2.wire, ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(
+            v2.answers().next().unwrap().rdata(),
+            RDataRef::A(Ipv4Addr::new(192, 0, 2, 11))
+        );
+
+        // Rollback restores prior zone data and generation under a new monotonic revision.
+        let s3 = runtime.rollback().unwrap();
+        assert_eq!(s3.revision, 3);
+        assert_eq!(runtime.revision(), 3);
+        assert!(s3.published_at_epoch_secs >= s2.published_at_epoch_secs);
+        let g3 = s3.zone_generations.get(&zone_key).copied().unwrap();
+        assert_eq!(g3.id, 1);
+        assert_eq!(g3.serial.to_u32(), 10);
+
+        let r3 = uclient
+            .query(
+                &Name::from_presentation("www.example.my.").unwrap(),
+                RecordType::A,
+                RecordClass::IN,
+            )
+            .await
+            .unwrap();
+        let v3 = MessageView::parse(&r3.wire, ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(
+            v3.answers().next().unwrap().rdata(),
+            RDataRef::A(Ipv4Addr::new(192, 0, 2, 10))
+        );
+
+        // Every recorded operational event carries a real non-zero timestamp.
+        let events = runtime.events().drain();
+        assert!(events.len() >= 4);
+        assert!(events.iter().all(|ev| ev.timestamp_epoch_secs > 0));
+
         runtime.shutdown().await;
     }
 }

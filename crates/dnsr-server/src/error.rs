@@ -28,6 +28,19 @@ pub enum ServerError {
         /// Error explanation.
         message: String,
     },
+    /// Compare-and-swap reload rejected because the active revision did not match.
+    #[error(
+        "configuration reload conflict: expected revision {expected}, active revision is {actual}"
+    )]
+    RevisionConflict {
+        /// Revision expected by the caller.
+        expected: u64,
+        /// Revision currently active on the runtime.
+        actual: u64,
+    },
+    /// Rollback requested when no previous serving snapshot exists.
+    #[error("no previous serving snapshot available for rollback")]
+    NoPreviousRevision,
     /// Underlying filesystem or network I/O error.
     #[error("server I/O error: {0}")]
     Io(#[from] io::Error),

@@ -1,11 +1,11 @@
 //! Versioned TOML server configuration, semantic diffing, and dry-run zone validation.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dnsr_authoritative::{AuthoritativeConfig, AuthoritativeEngine, DnsView, IpNet, ViewRouter};
 use dnsr_proto::{Name, RData, RecordClass, RecordType, Serial};
@@ -519,15 +519,31 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
     }
 }
 
-/// Loads, parses, validates, and compiles every configured zone into a candidate [`ViewRouter`].
+/// Per-zone generation tracking map keyed by `(view_name, origin, class)`.
+pub type ZoneGenMap = HashMap<(String, Name, RecordClass), ZoneGeneration>;
+
+pub(crate) fn current_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// Loads, parses, validates, and compiles every configured zone into a candidate [`ViewRouter`]
+/// while maintaining monotonic per-zone [`ZoneGeneration`] identifiers.
 ///
-/// Performs no live state mutation so failed dry-run validation leaves active snapshots untouched.
-/// Returns `(router, total_zone_count)`.
-pub fn dry_run_validate(cfg: &ResolvedConfig) -> Result<(ViewRouter, usize), ServerError> {
+/// New zones start at generation `1` with `timestamp_epoch_secs = now_epoch_secs`. Zones present
+/// in `prev` advance to `prev.id.saturating_add(1)` with `timestamp_epoch_secs = now_epoch_secs`.
+/// Performs no live state mutation so failed validation leaves active snapshots untouched.
+pub fn dry_run_validate_with_history(
+    cfg: &ResolvedConfig,
+    prev: Option<&ZoneGenMap>,
+    now_epoch_secs: u64,
+) -> Result<(ViewRouter, ZoneGenMap), ServerError> {
     let limits = ZoneLimits::DEFAULT;
     let mut named_views: Vec<DnsView> = Vec::new();
     let mut default_view: Option<DnsView> = None;
-    let mut total_zones: usize = 0;
+    let mut next_gens: ZoneGenMap = HashMap::new();
 
     for view_cfg in &cfg.views {
         let catalog = ZoneCatalog::new();
@@ -557,18 +573,28 @@ pub fn dry_run_validate(cfg: &ResolvedConfig) -> Result<(ViewRouter, usize), Ser
                 });
             }
             let serial = extract_soa_serial(&doc).unwrap_or(Serial::new(0));
-            let snapshot = compile_snapshot(&doc, ZoneGeneration::new(0, serial, 0), limits)
-                .map_err(|err| ServerError::ZoneLoad {
+            let key = (
+                view_cfg.name.clone(),
+                zone_entry.origin.clone(),
+                zone_entry.class,
+            );
+            let next_id = prev
+                .and_then(|map| map.get(&key))
+                .map_or(1, |g| g.id.saturating_add(1));
+            let generation = ZoneGeneration::new(next_id, serial, now_epoch_secs);
+            let snapshot = compile_snapshot(&doc, generation, limits).map_err(|err| {
+                ServerError::ZoneLoad {
                     path: zone_entry.file.clone(),
                     message: err.to_string(),
-                })?;
+                }
+            })?;
             catalog
                 .insert_or_publish(snapshot)
                 .map_err(|err| ServerError::ZoneLoad {
                     path: zone_entry.file.clone(),
                     message: err.to_string(),
                 })?;
-            total_zones = total_zones.saturating_add(1);
+            next_gens.insert(key, generation);
         }
 
         let engine = AuthoritativeEngine::new(catalog, AuthoritativeConfig::default());
@@ -584,7 +610,16 @@ pub fn dry_run_validate(cfg: &ResolvedConfig) -> Result<(ViewRouter, usize), Ser
         }
     }
 
-    Ok((ViewRouter::new(named_views, default_view), total_zones))
+    Ok((ViewRouter::new(named_views, default_view), next_gens))
+}
+
+/// Loads, parses, validates, and compiles every configured zone into a candidate [`ViewRouter`].
+///
+/// Performs no live state mutation so failed dry-run validation leaves active snapshots untouched.
+/// Returns `(router, total_zone_count)`.
+pub fn dry_run_validate(cfg: &ResolvedConfig) -> Result<(ViewRouter, usize), ServerError> {
+    dry_run_validate_with_history(cfg, None, current_epoch_secs())
+        .map(|(router, gens)| (router, gens.len()))
 }
 
 fn read_bounded_utf8(path: &Path, max_bytes: usize) -> Result<String, String> {
