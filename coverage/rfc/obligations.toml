@@ -211,11 +211,26 @@ rfc = 1034
 section = "4.3.2"
 role = "authoritative"
 level = "required"
-status = "planned"
+status = "tested"
 summary = "Execute authoritative resolution algorithm without invoking recursion in authoritative-only mode."
-implementation = []
-positive_tests = []
-negative_tests = []
+implementation = ["crates/dnsr-authoritative/src/engine.rs", "crates/dnsr-authoritative/src/views.rs", "crates/dnsr-authoritative/src/server.rs"]
+positive_tests = ["dnsr_authoritative::engine::tests::exact_wildcard_ent_and_dnssec_do_bit", "dnsr_authoritative::engine::tests::delegation_glue_ds_at_cut_and_minimal_responses", "dnsr_authoritative::views::tests::split_horizon_views_isolate_zones_and_refuse_unmatched_clients", "server_integration::authoritative_loopback_matrix", "server_integration::atomic_reload_under_concurrent_queries"]
+negative_tests = ["dnsr_authoritative::engine::tests::errors_badvers_runt_drop_and_udp_truncation_keeps_opt", "dnsr_authoritative::engine::tests::cname_chaining_loop_external_and_dname_yxdomain", "server_integration::view_isolation_and_refusal_matrix"]
+interop_tests = []
+evidence = []
+
+[[obligation]]
+id = "DNSR-AUTH-002"
+category = "authoritative"
+rfc = 6672
+section = "2.2,3.2"
+role = "authoritative"
+level = "required"
+status = "tested"
+summary = "Synthesize CNAMEs for DNAME redirections with YXDOMAIN overflow protection and enforce RFC 6891 EDNS(0) version negotiation and BADVERS."
+implementation = ["crates/dnsr-authoritative/src/engine.rs"]
+positive_tests = ["dnsr_authoritative::engine::tests::cname_chaining_loop_external_and_dname_yxdomain", "server_integration::authoritative_loopback_matrix"]
+negative_tests = ["dnsr_authoritative::engine::tests::cname_chaining_loop_external_and_dname_yxdomain", "dnsr_authoritative::engine::tests::errors_badvers_runt_drop_and_udp_truncation_keeps_opt", "server_integration::authoritative_loopback_matrix"]
 interop_tests = []
 evidence = []
 

@@ -37,9 +37,9 @@ notes = "RFC 1035 master file parser/writer, text codecs, semantic validator, ca
 id = "authoritative"
 name = "Authoritative Server"
 crate = "dnsr-authoritative"
-version = ""
-readiness = "R0"
-notes = "Planned for Phase 4 (v0.4): multi-zone serving, wildcards, delegations, views."
+version = "0.1.0"
+readiness = "R2"
+notes = "Pure RFC 1034 authoritative engine, isolated DNS views, async UDP/TCP server (RFC 7766, TC=1 fallback, live atomic reload), loopback integration matrix, and auth_bench pass automated suites. R3 requires independent interop against Knot/NSD/BIND/PowerDNS."
 
 [[component]]
 id = "secondary"

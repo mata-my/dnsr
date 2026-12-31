@@ -176,7 +176,13 @@ fn policy_for(crate_name: &str) -> Option<CratePolicy> {
             forbidden_external_prefixes: &[],
         }),
         "dnsr-bench" => Some(CratePolicy {
-            allowed_internal: &["dnsr-proto", "dnsr-zone", "dnsr-testkit"],
+            allowed_internal: &[
+                "dnsr-proto",
+                "dnsr-net",
+                "dnsr-zone",
+                "dnsr-authoritative",
+                "dnsr-testkit",
+            ],
             forbidden_external_prefixes: &[],
         }),
         "dnsr-xtask" => Some(CratePolicy {

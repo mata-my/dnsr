@@ -92,6 +92,12 @@ title = "DNS Zone Transfer Protocol (AXFR)"
 roles = ["transfers", "authoritative"]
 
 [[rfc]]
+number = 6672
+family = "redirection"
+title = "DNAME Redirection in the DNS"
+roles = ["zone", "authoritative", "recursive"]
+
+[[rfc]]
 number = 6781
 family = "dnssec"
 title = "DNSSEC Operational Practices, Version 2"

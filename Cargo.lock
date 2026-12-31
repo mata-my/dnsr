@@ -38,6 +38,7 @@ dependencies = [
 name = "dnsr-bench"
 version = "0.1.0"
 dependencies = [
+ "dnsr-authoritative",
  "dnsr-proto",
  "dnsr-zone",
  "serde",
