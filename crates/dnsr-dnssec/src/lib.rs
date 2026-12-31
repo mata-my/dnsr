@@ -14,4 +14,7 @@ pub use trust::{
     verify_ds_matches_dnskey,
 };
 pub use tsig::{TsigAlgorithm, TsigKey, VerifiedTsig, sign_message, verify_message};
-pub use validate::{ValidationStatus, build_rrsig_signed_data, validate_rrset, verify_rrsig};
+pub use validate::{
+    MAX_SIG_VERIFICATIONS_PER_RRSET, ValidationStatus, build_rrsig_signed_data, validate_rrset,
+    verify_rrsig,
+};

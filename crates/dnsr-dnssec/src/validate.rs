@@ -19,6 +19,10 @@ use crate::trust::{
 /// Maximum single RDATA canonical buffer size (RFC 1035 section 4.1.3).
 const MAX_RDATA_WIRE_LEN: usize = u16::MAX as usize;
 
+/// Maximum number of cryptographic signature verifications attempted per RRset (bounds
+/// quadratic `RRSIG x DNSKEY` work against KeyTrap-style CPU exhaustion, CVE-2023-50387).
+pub const MAX_SIG_VERIFICATIONS_PER_RRSET: usize = 32;
+
 /// DNSSEC validation outcome per RFC 4035 section 5.
 ///
 /// Implementations must never silently downgrade [`Self::Bogus`] to [`Self::Insecure`].
@@ -49,7 +53,7 @@ pub fn build_rrsig_signed_data(
         ));
     }
 
-    let owner_wire = canonical_rrsig_owner(rrset_owner, rrsig.labels)?;
+    let owner_wire = canonical_rrsig_owner(rrset_owner, &rrsig.signer_name, rrsig.labels)?;
     let mut canonical_rdatas: Vec<Vec<u8>> = Vec::with_capacity(rdatas.len());
     let mut scratch = vec![0u8; MAX_RDATA_WIRE_LEN];
     for rdata in rdatas {
@@ -93,12 +97,30 @@ pub fn build_rrsig_signed_data(
     Ok(out)
 }
 
-fn canonical_rrsig_owner(rrset_owner: &Name, sig_labels: u8) -> Result<Vec<u8>, DnssecError> {
+fn canonical_rrsig_owner(
+    rrset_owner: &Name,
+    signer_name: &Name,
+    sig_labels: u8,
+) -> Result<Vec<u8>, DnssecError> {
+    if !rrset_owner
+        .as_name_ref()
+        .is_subdomain_of(signer_name.as_name_ref())
+    {
+        return Err(DnssecError::InvalidRrsig(
+            "RRSIG signer name does not cover owner",
+        ));
+    }
     let owner_label_count = rrset_owner.label_count();
+    let signer_label_count = signer_name.label_count();
     let expected = usize::from(sig_labels);
     if expected > owner_label_count {
         return Err(DnssecError::InvalidRrsig(
             "RRSIG labels exceed owner label count",
+        ));
+    }
+    if expected < signer_label_count {
+        return Err(DnssecError::InvalidRrsig(
+            "RRSIG labels below signer zone label count",
         ));
     }
     if expected == owner_label_count {
@@ -118,6 +140,14 @@ fn canonical_rrsig_owner(rrset_owner: &Name, sig_labels: u8) -> Result<Vec<u8>, 
         }
     }
     out.push(0);
+    // Defense-in-depth: synthesized wildcard owner must remain inside signer's zone.
+    if !dnsr_proto::NameRef::from_wire_uncompressed(&out)
+        .is_ok_and(|syn| syn.is_subdomain_of(signer_name.as_name_ref()))
+    {
+        return Err(DnssecError::InvalidRrsig(
+            "synthesized wildcard owner escapes signer zone",
+        ));
+    }
     Ok(out)
 }
 
@@ -131,6 +161,15 @@ pub fn verify_rrsig(
     rdatas: &[RData],
     now_epoch_secs: u32,
 ) -> ValidationStatus {
+    if !rrset_owner
+        .as_name_ref()
+        .is_subdomain_of(rrsig.signer_name.as_name_ref())
+    {
+        return ValidationStatus::Bogus("RRSIG signer name does not cover owner");
+    }
+    if usize::from(rrsig.labels) < rrsig.signer_name.label_count() {
+        return ValidationStatus::Bogus("RRSIG labels below signer zone label count");
+    }
     if !dnskey.is_dnssec_protocol() {
         return ValidationStatus::Bogus("DNSKEY protocol is not 3");
     }
@@ -345,6 +384,7 @@ pub fn validate_rrset(
 
     let mut saw_bogus: Option<&'static str> = None;
     let mut saw_indeterminate: Option<&'static str> = None;
+    let mut verifications: usize = 0;
 
     for rrsig in matching_sigs {
         if !owner
@@ -352,6 +392,10 @@ pub fn validate_rrset(
             .is_subdomain_of(rrsig.signer_name.as_name_ref())
         {
             saw_bogus = Some("RRSIG signer name does not cover owner");
+            continue;
+        }
+        if usize::from(rrsig.labels) < rrsig.signer_name.label_count() {
+            saw_bogus = Some("RRSIG labels below signer zone label count");
             continue;
         }
 
@@ -400,6 +444,10 @@ pub fn validate_rrset(
                     continue;
                 }
             }
+            if verifications >= MAX_SIG_VERIFICATIONS_PER_RRSET {
+                return ValidationStatus::Bogus("RRSIG verification budget exceeded");
+            }
+            verifications = verifications.saturating_add(1);
             match verify_rrsig(rrsig, dnskey, owner, class, rdatas, now_epoch_secs) {
                 ValidationStatus::Secure => return ValidationStatus::Secure,
                 ValidationStatus::Bogus(reason) => saw_bogus = Some(reason),
@@ -833,5 +881,211 @@ mod tests {
             ),
             ValidationStatus::Indeterminate(_)
         ));
+    }
+
+    #[test]
+    fn rejects_cross_zone_wildcard_rrsig_labels_below_signer_zone() {
+        let (dk, kp) = gen_p256();
+        let signer = name("attacker.test.");
+        let owner = name("www.attacker.test.");
+        let rdatas = vec![RData::A(Ipv4Addr::new(192, 0, 2, 66))];
+        let now = 1_700_000_500u32;
+
+        // Build a forged RFC 4034 signing input claiming parent wildcard `*.test.` (labels = 1)
+        // and sign it with the genuine `attacker.test.` private key.
+        let mut forged = Rrsig {
+            type_covered: RecordType::A,
+            algorithm: dk.algorithm,
+            labels: 1,
+            original_ttl: 300,
+            signature_expiration: now + 300,
+            signature_inception: now - 60,
+            key_tag: compute_key_tag(&dk),
+            signer_name: signer.clone(),
+            signature: Box::from(&[][..]),
+        };
+        assert!(build_rrsig_signed_data(&forged, &owner, RecordClass::IN, &rdatas).is_err());
+
+        let mut forged_msg = Vec::new();
+        forged_msg.extend_from_slice(&RecordType::A.to_u16().to_be_bytes());
+        forged_msg.push(forged.algorithm);
+        forged_msg.push(forged.labels);
+        forged_msg.extend_from_slice(&forged.original_ttl.to_be_bytes());
+        forged_msg.extend_from_slice(&forged.signature_expiration.to_be_bytes());
+        forged_msg.extend_from_slice(&forged.signature_inception.to_be_bytes());
+        forged_msg.extend_from_slice(&forged.key_tag.to_be_bytes());
+        forged_msg.extend_from_slice(&canonical_lowercase_wire(&signer));
+        let forged_owner = canonical_lowercase_wire(&name("*.test."));
+        forged_msg.extend_from_slice(&forged_owner);
+        forged_msg.extend_from_slice(&RecordType::A.to_u16().to_be_bytes());
+        forged_msg.extend_from_slice(&RecordClass::IN.to_u16().to_be_bytes());
+        forged_msg.extend_from_slice(&forged.original_ttl.to_be_bytes());
+        forged_msg.extend_from_slice(&4u16.to_be_bytes());
+        forged_msg.extend_from_slice(&[192, 0, 2, 66]);
+        let rng = SystemRandom::new();
+        forged.signature = Box::from(kp.sign(&rng, &forged_msg).unwrap().as_ref());
+
+        assert!(matches!(
+            verify_rrsig(&forged, &dk, &owner, RecordClass::IN, &rdatas, now),
+            ValidationStatus::Bogus(_)
+        ));
+        let mut anchors = TrustAnchorStore::new();
+        let digest = compute_ds_digest(&signer, &dk, DigestType::SHA256).unwrap();
+        let ds = Ds::new(
+            compute_key_tag(&dk),
+            dk.algorithm,
+            DigestType::SHA256.to_u8(),
+            digest.into(),
+        );
+        anchors.add(TrustAnchor::new(signer, ds));
+        assert!(matches!(
+            validate_rrset(
+                &owner,
+                RecordClass::IN,
+                RecordType::A,
+                &rdatas,
+                &[forged],
+                std::slice::from_ref(&dk),
+                &anchors,
+                now,
+            ),
+            ValidationStatus::Bogus(_)
+        ));
+    }
+
+    #[test]
+    fn accepts_legitimate_in_zone_and_root_wildcard_rrsigs() {
+        let (dk, kp) = gen_p256();
+        let signer = name("attacker.test.");
+        let owner = name("www.attacker.test.");
+        let rdatas = vec![RData::A(Ipv4Addr::new(192, 0, 2, 10))];
+        let now = 1_700_000_500u32;
+
+        let sig = sign_ecdsa(
+            &kp,
+            &dk,
+            &signer,
+            &owner,
+            RecordType::A,
+            2,
+            &rdatas,
+            now - 60,
+            now + 300,
+        );
+        let mut anchors = TrustAnchorStore::new();
+        let digest = compute_ds_digest(&signer, &dk, DigestType::SHA256).unwrap();
+        let ds = Ds::new(
+            compute_key_tag(&dk),
+            dk.algorithm,
+            DigestType::SHA256.to_u8(),
+            digest.into(),
+        );
+        anchors.add(TrustAnchor::new(signer, ds));
+        assert_eq!(
+            validate_rrset(
+                &owner,
+                RecordClass::IN,
+                RecordType::A,
+                &rdatas,
+                &[sig],
+                std::slice::from_ref(&dk),
+                &anchors,
+                now,
+            ),
+            ValidationStatus::Secure
+        );
+
+        // Root wildcard `*.` signed by root (`.`, label_count = 0, labels = 0) stays valid.
+        let root = Name::root();
+        let root_sig = sign_ecdsa(
+            &kp,
+            &dk,
+            &root,
+            &owner,
+            RecordType::A,
+            0,
+            &rdatas,
+            now - 60,
+            now + 300,
+        );
+        assert_eq!(
+            verify_rrsig(&root_sig, &dk, &owner, RecordClass::IN, &rdatas, now),
+            ValidationStatus::Secure
+        );
+    }
+
+    #[test]
+    fn rejects_cross_zone_owner_directly_in_verify_rrsig() {
+        let (dk, kp) = gen_p256();
+        let signer = name("attacker.test.");
+        let own_owner = name("www.attacker.test.");
+        let victim = name("victim.other.");
+        let rdatas = vec![RData::A(Ipv4Addr::new(192, 0, 2, 77))];
+        let now = 1_700_000_500u32;
+
+        let sig = sign_ecdsa(
+            &kp,
+            &dk,
+            &signer,
+            &own_owner,
+            RecordType::A,
+            2,
+            &rdatas,
+            now - 60,
+            now + 300,
+        );
+        assert!(matches!(
+            verify_rrsig(&sig, &dk, &victim, RecordClass::IN, &rdatas, now),
+            ValidationStatus::Bogus(_)
+        ));
+    }
+
+    #[test]
+    fn keytrap_caps_cryptographic_verification_attempts() {
+        // Construct 10 distinct DNSKEYs sharing the exact same key tag and algorithm, and 10
+        // invalid RRSIGs targeting that key tag (100 potential pairs > MAX_SIG_VERIFICATIONS_PER_RRSET).
+        let signer = name("trap.test.");
+        let owner = name("www.trap.test.");
+        let rdatas = vec![RData::A(Ipv4Addr::new(192, 0, 2, 99))];
+        let now = 1_700_000_500u32;
+
+        let (base_dk, _) = gen_p256();
+        let target_tag = compute_key_tag(&base_dk);
+        let mut keys = Vec::new();
+        for _ in 0..10u8 {
+            let dk = base_dk.clone();
+            assert_eq!(compute_key_tag(&dk), target_tag);
+            keys.push(dk);
+        }
+        let mut sigs = Vec::new();
+        for i in 0..10u8 {
+            let mut raw = [0u8; 64];
+            raw[0] = i;
+            sigs.push(Rrsig {
+                type_covered: RecordType::A,
+                algorithm: base_dk.algorithm,
+                labels: 3,
+                original_ttl: 300,
+                signature_expiration: now + 300,
+                signature_inception: now - 60,
+                key_tag: target_tag,
+                signer_name: signer.clone(),
+                signature: Box::from(&raw[..]),
+            });
+        }
+        let anchors = TrustAnchorStore::new();
+        assert_eq!(
+            validate_rrset(
+                &owner,
+                RecordClass::IN,
+                RecordType::A,
+                &rdatas,
+                &sigs,
+                &keys,
+                &anchors,
+                now,
+            ),
+            ValidationStatus::Bogus("RRSIG verification budget exceeded")
+        );
     }
 }
