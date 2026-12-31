@@ -6,6 +6,8 @@
 
 pub mod config;
 pub mod engine;
+#[cfg(feature = "server")]
+pub mod server;
 pub mod views;
 
 pub use config::{
@@ -13,4 +15,9 @@ pub use config::{
     MIN_UDP_PAYLOAD_SIZE,
 };
 pub use engine::AuthoritativeEngine;
+#[cfg(feature = "server")]
+pub use server::{
+    AuthoritativeServer, DEFAULT_MAX_IN_FLIGHT, DEFAULT_MAX_TCP_CONNECTIONS,
+    DEFAULT_TCP_IDLE_TIMEOUT, DEFAULT_TCP_READ_TIMEOUT, ServerConfig, ServerHandle,
+};
 pub use views::{DnsView, IpNet, IpNetError, ViewRouter};

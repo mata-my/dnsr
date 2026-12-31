@@ -28,8 +28,10 @@ dependencies = [
 name = "dnsr-authoritative"
 version = "0.1.0"
 dependencies = [
+ "dnsr-net",
  "dnsr-proto",
  "dnsr-zone",
+ "tokio",
 ]
 
 [[package]]

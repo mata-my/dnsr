@@ -8,9 +8,19 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+[features]
+default = ["server"]
+server = ["dep:tokio", "dep:dnsr-net"]
+
 [dependencies]
 dnsr-proto = { workspace = true, features = ["std"] }
 dnsr-zone = { workspace = true }
+dnsr-net = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["net", "time", "io-util", "sync", "rt", "macros"], optional = true }
+
+[dev-dependencies]
+dnsr-net = { workspace = true, features = ["tokio"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]
 workspace = true
