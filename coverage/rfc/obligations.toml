@@ -295,17 +295,32 @@ interop_tests = []
 evidence = []
 
 [[obligation]]
+id = "DNSR-REC-003"
+category = "recursive"
+rfc = 9156
+section = "3"
+role = "recursive"
+level = "required"
+status = "tested"
+summary = "Minimise query names across ancestor servers during iterative resolution with fallback on unexpected NXDOMAIN or error."
+implementation = ["crates/dnsr-recursor/src/recursor.rs"]
+positive_tests = ["dnsr_recursor::recursor::tests::qname_minimisation_walks_hierarchy_without_leaking_labels", "dnsr_recursor::recursor::tests::rfc9156_fallback_on_intermediate_nxdomain"]
+negative_tests = ["dnsr_recursor::recursor::tests::glueless_ns_cname_loop_and_query_budget_enforcement"]
+interop_tests = []
+evidence = []
+
+[[obligation]]
 id = "DNSR-DNSSEC-001"
 category = "dnssec"
 rfc = 4035
 section = "5"
 role = "dnssec"
 level = "required"
-status = "planned"
+status = "tested"
 summary = "Distinguish Secure, Insecure, Bogus, and Indeterminate DNSSEC outcomes without silent downgrade."
-implementation = []
-positive_tests = []
-negative_tests = []
+implementation = ["crates/dnsr-dnssec/src/trust.rs", "crates/dnsr-dnssec/src/validate.rs", "crates/dnsr-recursor/src/recursor.rs"]
+positive_tests = ["dnsr_dnssec::validate::tests::key_tag_and_ds_sha256_sha384_matching", "dnsr_dnssec::validate::tests::validates_p256_p384_ed25519_canonical_sorting_and_wildcard", "dnsr_dnssec::validate::tests::distinguishes_bogus_insecure_and_indeterminate_outcomes", "dnsr_recursor::recursor::tests::dnssec_secure_insecure_and_bogus_outcomes"]
+negative_tests = ["dnsr_dnssec::validate::tests::distinguishes_bogus_insecure_and_indeterminate_outcomes", "dnsr_recursor::recursor::tests::dnssec_secure_insecure_and_bogus_outcomes"]
 interop_tests = []
 evidence = []
 

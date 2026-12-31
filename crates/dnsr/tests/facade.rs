@@ -435,3 +435,75 @@ fn facade_policy_matches_suffix_and_propagates_ede() {
     assert_eq!(decision.ede, Some(ExtendedDnsErrorCode::FILTERED));
     assert_eq!(decision.matched_rule_id.as_deref(), Some("filter-ads"));
 }
+
+#[cfg(feature = "recursor")]
+#[test]
+fn facade_recursor_runs_deterministically() {
+    use core::future::Future;
+    use core::task::{Context, Poll, Waker};
+    use std::sync::Arc;
+
+    use dnsr::cache::ManualClock;
+    use dnsr::net::InMemoryTransport;
+    use dnsr::recursor::{IterativeRecursor, RecursorConfig, RecursorStatus, RootHint, RootHints};
+
+    fn block_on_ready<F: Future>(fut: F) -> F::Output {
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut pinned = core::pin::pin!(fut);
+        match pinned.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => out,
+            Poll::Pending => unreachable!("InMemoryTransport is always immediately ready"),
+        }
+    }
+
+    let transport = InMemoryTransport::from_handler(|q| {
+        let qv = MessageView::parse(q, ResourceLimits::DEFAULT).unwrap();
+        let qref = qv.questions().next().unwrap().to_owned_question();
+        let mut flags = HeaderFlags::response_from(qv.header().flags, ResponseCode::NOERROR);
+        flags.set_authoritative(true);
+        let mut buf = vec![0u8; 512];
+        let mut b = MessageBuilder::new(
+            WireWriter::new(&mut buf, ResourceLimits::DEFAULT),
+            qv.header().id,
+            flags,
+            true,
+        )
+        .unwrap();
+        b.push_question(&qref).unwrap();
+        assert!(
+            b.try_push_answer(&ResourceRecord::new(
+                qref.qname,
+                RecordClass::IN,
+                Ttl::from_wire(60),
+                RData::A(Ipv4Addr::new(192, 0, 2, 111)),
+            ))
+            .unwrap()
+        );
+        let len = b.finish().unwrap();
+        buf.truncate(len);
+        Ok(buf)
+    });
+
+    let hints = RootHints::new(vec![RootHint::new(
+        Name::from_presentation("a.root-servers.net.").unwrap(),
+        vec!["192.0.2.1".parse().unwrap()],
+    )]);
+    let recursor = IterativeRecursor::new(
+        RecursorConfig::new(hints),
+        transport,
+        Arc::new(ManualClock::new(0)),
+    )
+    .unwrap();
+    let out = block_on_ready(recursor.resolve(
+        &Name::from_presentation("example.my.").unwrap(),
+        RecordType::A,
+        1_700_000_000,
+    ))
+    .unwrap();
+    assert_eq!(out.status, RecursorStatus::Answer);
+    assert_eq!(
+        out.records[0].rdata,
+        RData::A(Ipv4Addr::new(192, 0, 2, 111))
+    );
+}

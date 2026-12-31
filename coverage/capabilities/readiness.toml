@@ -69,9 +69,9 @@ notes = "O(1) exact and O(label_count) suffix PolicySnapshot compiler, client-CI
 id = "dnssec-recursor"
 name = "DNSSEC & Recursive Resolver"
 crate = "dnsr-recursor"
-version = ""
-readiness = "R0"
-notes = "Planned for Phase 8 (v0.8): iterative resolution, DNSSEC validation, QNAME minimisation."
+version = "0.1.0"
+readiness = "R2"
+notes = "RFC 4034/4035 validation (ECDSA P-256/P-384, Ed25519, RSA-SHA256/512 via ring, trust anchors, Secure/Insecure/Bogus/Indeterminate) and deterministic iterative recursor with RFC 9156 QNAME minimisation pass automated simulated-hierarchy tests. R3 requires independent interop against Unbound/PowerDNS."
 
 [[component]]
 id = "proxy"

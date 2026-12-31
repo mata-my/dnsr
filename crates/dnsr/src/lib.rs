@@ -34,6 +34,9 @@ pub use dnsr_policy as policy;
 #[cfg(feature = "resolver")]
 pub use dnsr_resolver as resolver;
 
+#[cfg(feature = "recursor")]
+pub use dnsr_recursor as recursor;
+
 #[cfg(feature = "authoritative")]
 pub use dnsr_authoritative as authoritative;
 

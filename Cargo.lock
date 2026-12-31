@@ -74,6 +74,7 @@ dependencies = [
  "dnsr-observe",
  "dnsr-policy",
  "dnsr-proto",
+ "dnsr-recursor",
  "dnsr-resolver",
  "dnsr-server",
  "dnsr-service",
@@ -170,6 +171,18 @@ dependencies = [
 [[package]]
 name = "dnsr-proto"
 version = "0.1.0"
+
+[[package]]
+name = "dnsr-recursor"
+version = "0.1.0"
+dependencies = [
+ "dnsr-cache",
+ "dnsr-dnssec",
+ "dnsr-net",
+ "dnsr-proto",
+ "ring",
+ "thiserror",
+]
 
 [[package]]
 name = "dnsr-resolver"

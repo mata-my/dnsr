@@ -10,6 +10,7 @@ members = [
     "crates/dnsr-observe",
     "crates/dnsr-policy",
     "crates/dnsr-proto",
+    "crates/dnsr-recursor",
     "crates/dnsr-resolver",
     "crates/dnsr-server",
     "crates/dnsr-service",
@@ -41,6 +42,7 @@ dnsr-zone = { version = "0.1.0", path = "crates/dnsr-zone" }
 dnsr-authoritative = { version = "0.1.0", path = "crates/dnsr-authoritative" }
 dnsr-cache = { version = "0.1.0", path = "crates/dnsr-cache" }
 dnsr-policy = { version = "0.1.0", path = "crates/dnsr-policy" }
+dnsr-recursor = { version = "0.1.0", path = "crates/dnsr-recursor" }
 dnsr-resolver = { version = "0.1.0", path = "crates/dnsr-resolver" }
 dnsr-dnssec = { version = "0.1.0", path = "crates/dnsr-dnssec" }
 dnsr-observe = { version = "0.1.0", path = "crates/dnsr-observe" }

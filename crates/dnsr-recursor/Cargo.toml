@@ -1,0 +1,22 @@
+[package]
+name = "dnsr-recursor"
+description = "Deterministic iterative DNS recursor with RFC 9156 QNAME minimisation, caching, and DNSSEC validation."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+dnsr-proto = { workspace = true, features = ["std"] }
+dnsr-net = { workspace = true, default-features = false }
+dnsr-cache = { workspace = true }
+dnsr-dnssec = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+ring = { workspace = true }
+
+[lints]
+workspace = true
