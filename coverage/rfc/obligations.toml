@@ -91,11 +91,11 @@ rfc = 1035
 section = "4.1.4"
 role = "protocol"
 level = "required"
-status = "planned"
+status = "tested"
 summary = "Decode compressed wire names with strict pointer loop detection and hop limits."
-implementation = []
-positive_tests = []
-negative_tests = []
+implementation = ["crates/dnsr-proto/src/wire/compression.rs", "crates/dnsr-proto/src/wire/cursor.rs", "crates/dnsr-proto/src/wire/encode.rs"]
+positive_tests = ["dnsr_proto::wire::compression::tests::parses_single_and_chained_compression_pointers", "dnsr_proto::wire::compression::tests::accepts_max_14bit_pointer_offset", "dnsr_proto::wire::encode::tests::respects_compression_hop_budget_on_round_trip"]
+negative_tests = ["dnsr_proto::wire::compression::tests::rejects_loops_forward_oob_truncated_and_reserved_tags", "dnsr_proto::wire::compression::tests::enforces_hop_label_and_expanded_length_limits", "dnsr_proto::wire::compression::tests::post_jump_truncated_pointer_reports_compression_loop"]
 interop_tests = []
 evidence = []
 
@@ -106,11 +106,11 @@ rfc = 3597
 section = "4"
 role = "protocol"
 level = "required"
-status = "planned"
+status = "tested"
 summary = "Preserve unknown resource record types and raw RDATA payloads losslessly during round-trip."
-implementation = []
-positive_tests = []
-negative_tests = []
+implementation = ["crates/dnsr-proto/src/rdata/unknown.rs", "crates/dnsr-proto/src/rdata/types.rs"]
+positive_tests = ["dnsr_proto::rdata::types::tests::unknown_preserves_pointer_like_bytes_verbatim_and_rejects_oversize"]
+negative_tests = ["dnsr_proto::rdata::types::tests::unknown_preserves_pointer_like_bytes_verbatim_and_rejects_oversize"]
 interop_tests = []
 evidence = []
 
@@ -121,11 +121,41 @@ rfc = 6891
 section = "6.1"
 role = "protocol"
 level = "required"
-status = "planned"
+status = "tested"
 summary = "Parse and emit EDNS(0) OPT pseudo-records with UDP payload size, extended RCODE, DO bit, and options."
-implementation = []
-positive_tests = []
-negative_tests = []
+implementation = ["crates/dnsr-proto/src/edns/opt.rs", "crates/dnsr-proto/src/edns/option.rs"]
+positive_tests = ["dnsr_proto::edns::opt::tests::minimal_opt_and_badvers_extended_rcode", "dnsr_proto::edns::opt::tests::multiple_options_round_trip_and_hash_parity"]
+negative_tests = ["dnsr_proto::edns::opt::tests::rejects_invalid_owner_truncated_tlv_cookie_and_ede_lengths", "dnsr_proto::edns::opt::tests::atomic_encode_rollback_and_rdlength_overflow", "dnsr_proto::message::view::tests::rejects_opt_in_wrong_section_duplicate_opt_and_non_root_opt"]
+interop_tests = []
+evidence = []
+
+[[obligation]]
+id = "DNSR-PROTO-009"
+category = "protocol"
+rfc = 1035
+section = "4.1.1-4.1.2"
+role = "protocol"
+level = "required"
+status = "tested"
+summary = "Decode and encode fixed DNS headers, questions, resource records, and messages with atomic RRset truncation."
+implementation = ["crates/dnsr-proto/src/header.rs", "crates/dnsr-proto/src/question.rs", "crates/dnsr-proto/src/record.rs", "crates/dnsr-proto/src/message/view.rs", "crates/dnsr-proto/src/message/owned.rs", "crates/dnsr-proto/src/message/builder.rs"]
+positive_tests = ["dnsr_proto::header::tests::standard_query_and_authoritative_response_round_trip", "dnsr_proto::question::tests::uncompressed_question_round_trip_and_hash_consistency", "dnsr_proto::message::view::tests::full_response_round_trip_with_compression_and_edns", "dnsr_proto::message::view::tests::rrset_truncation_rolls_back_atomically_and_sets_tc"]
+negative_tests = ["dnsr_proto::header::tests::rejects_truncated_header_and_small_encode_buffer", "dnsr_proto::header::tests::enforces_strict_udp_section_and_total_rr_bounds", "dnsr_proto::question::tests::rejects_truncated_tail_and_compression_loop", "dnsr_proto::message::view::tests::rejects_truncated_section_record_and_builder_limit_overflow"]
+interop_tests = []
+evidence = []
+
+[[obligation]]
+id = "DNSR-PROTO-010"
+category = "protocol"
+rfc = 4034
+section = "4.1.2,6.2"
+role = "protocol"
+level = "required"
+status = "tested"
+summary = "Validate NSEC/NSEC3 type bit maps and produce RFC 4034/6840 canonical wire encodings."
+implementation = ["crates/dnsr-proto/src/rdata/type_bitmap.rs", "crates/dnsr-proto/src/rdata/rrsig.rs", "crates/dnsr-proto/src/rdata/nsec.rs", "crates/dnsr-proto/src/rdata/nsec3.rs", "crates/dnsr-proto/src/rdata/types.rs"]
+positive_tests = ["dnsr_proto::rdata::types::tests::type_bitmap_multi_window_contains_iter_and_errors", "dnsr_proto::rdata::types::tests::rrsig_uncompressed_canonical_and_rejects_compression", "dnsr_proto::rdata::types::tests::nsec_preserves_case_in_canonical_and_rejects_compression_and_empty", "dnsr_proto::rdata::types::tests::nsec3_empty_and_non_empty_salt_and_ent_bitmap"]
+negative_tests = ["dnsr_proto::rdata::types::tests::type_bitmap_multi_window_contains_iter_and_errors", "dnsr_proto::rdata::types::tests::rrsig_uncompressed_canonical_and_rejects_compression", "dnsr_proto::rdata::types::tests::nsec_preserves_case_in_canonical_and_rejects_compression_and_empty"]
 interop_tests = []
 evidence = []
 

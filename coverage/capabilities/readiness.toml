@@ -6,16 +6,16 @@ id = "protocol-l0"
 name = "Protocol (L0 types)"
 crate = "dnsr-proto"
 version = "0.1.0"
-readiness = "R1"
-notes = "no_std + alloc names, labels, TTL, RFC 1982 serials, limits, typed errors."
+readiness = "R2"
+notes = "no_std + alloc names, labels, TTL, RFC 1982 serials, limits, typed errors; automated correctness and robustness suites pass. R3 requires independent interop comparison."
 
 [[component]]
 id = "protocol-l1"
 name = "Protocol (L1 wire)"
 crate = "dnsr-proto"
-version = ""
-readiness = "R0"
-notes = "Planned for Phase 1 (v0.1): wire codec, compression, EDNS, P0/P1 RDATA."
+version = "0.1.0"
+readiness = "R2"
+notes = "Wire cursor/writer, RFC 1035 compression, header/question/record/message codecs, EDNS(0) OPT, P0/DNSSEC/P1 RDATA; automated correctness and robustness suites pass. R3 requires independent interop comparison."
 
 [[component]]
 id = "transport"
