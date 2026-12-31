@@ -285,7 +285,14 @@ pub struct ProfileConfig {
     /// Allowlist exception domains overriding `blocked_domains` at equal priority (suffix match).
     #[serde(default)]
     pub allowed_domains: Vec<String>,
-    /// Optional upstream resolver cache-isolation profile name.
+    /// Optional named upstream resolver group selecting which `[forwarding.groups]` pool handles
+    /// queries for this profile.
+    #[serde(default)]
+    pub resolver_group: Option<String>,
+    /// Optional cache partition key isolating cached entries independently from upstream group.
+    #[serde(default)]
+    pub cache_partition: Option<String>,
+    /// Backwards-compatible fallback alias for `resolver_group` and `cache_partition`.
     #[serde(default)]
     pub resolver_profile: Option<String>,
 }
@@ -303,7 +310,11 @@ pub struct ResolvedProfileConfig {
     pub blocked_domains: Vec<Name>,
     /// Validated allowlisted exception domain names (suffix match).
     pub allowed_domains: Vec<Name>,
-    /// Optional upstream resolver profile name.
+    /// Optional named upstream resolver group.
+    pub resolver_group: Option<String>,
+    /// Optional cache partition key isolating cached entries independently from upstream group.
+    pub cache_partition: Option<String>,
+    /// Backwards-compatible fallback alias for `resolver_group` and `cache_partition`.
     pub resolver_profile: Option<String>,
 }
 
@@ -505,6 +516,8 @@ impl ResolvedConfig {
                 rpz_file: p.rpz_file.clone(),
                 blocked_domains: p.blocked_domains.iter().map(ToString::to_string).collect(),
                 allowed_domains: p.allowed_domains.iter().map(ToString::to_string).collect(),
+                resolver_group: p.resolver_group.clone(),
+                cache_partition: p.cache_partition.clone(),
                 resolver_profile: p.resolver_profile.clone(),
             })
             .collect();
@@ -920,12 +933,44 @@ fn resolve_config(raw: ServerFileConfig, base_dir: &Path) -> Result<ResolvedConf
             })?;
             allowed_domains.push(parsed);
         }
+        let effective_group = profile
+            .resolver_group
+            .as_deref()
+            .or(profile.resolver_profile.as_deref());
+        if let Some(group_name) = effective_group {
+            if group_name.trim().is_empty() {
+                return Err(ServerError::ConfigValidation(format!(
+                    "profile `{}` resolver_group must not be empty",
+                    profile.name
+                )));
+            }
+            let known = raw
+                .forwarding
+                .as_ref()
+                .is_some_and(|fwd| fwd.groups.contains_key(group_name));
+            if !known {
+                return Err(ServerError::ConfigValidation(format!(
+                    "profile `{}` references unknown resolver_group `{group_name}`",
+                    profile.name
+                )));
+            }
+        }
+        if let Some(ref partition) = profile.cache_partition
+            && partition.trim().is_empty()
+        {
+            return Err(ServerError::ConfigValidation(format!(
+                "profile `{}` cache_partition must not be empty",
+                profile.name
+            )));
+        }
         resolved_profiles.push(ResolvedProfileConfig {
             name: profile.name,
             networks,
             rpz_file,
             blocked_domains,
             allowed_domains,
+            resolver_group: profile.resolver_group,
+            cache_partition: profile.cache_partition,
             resolver_profile: profile.resolver_profile,
         });
     }
@@ -982,7 +1027,9 @@ fn resolve_config(raw: ServerFileConfig, base_dir: &Path) -> Result<ResolvedConf
             UnmatchedClientPolicy::AuthoritativeOnly
         }
         Some(TomlUnmatchedClientPolicy::AllowForwarding) => UnmatchedClientPolicy::AllowForwarding,
-        None if resolved_profiles.is_empty() => UnmatchedClientPolicy::AllowForwarding,
+        None if resolved_profiles.is_empty() && raw.forwarding.is_some() => {
+            UnmatchedClientPolicy::AllowForwarding
+        }
         None => UnmatchedClientPolicy::AuthoritativeOnly,
     };
     let access_control = ResolvedAccessControl {
@@ -1530,9 +1577,9 @@ pub(crate) fn compile_profiles(
                 })?;
             rules.extend(rpz_snap.rules().iter().cloned());
         }
-        for domain in &profile.blocked_domains {
+        for (idx, domain) in profile.blocked_domains.iter().enumerate() {
             rules.push(PolicyRule {
-                id: format!("{}:block:{domain}", profile.name),
+                id: format!("{}-block-{:04}", profile.name, idx.saturating_add(1)),
                 priority: 100,
                 is_exception: false,
                 domain: Some(DomainMatch::Suffix(domain.clone())),
@@ -1543,9 +1590,9 @@ pub(crate) fn compile_profiles(
                 tags: vec![String::from("config-block")],
             });
         }
-        for domain in &profile.allowed_domains {
+        for (idx, domain) in profile.allowed_domains.iter().enumerate() {
             rules.push(PolicyRule {
-                id: format!("{}:allow:{domain}", profile.name),
+                id: format!("{}-allow-{:04}", profile.name, idx.saturating_add(1)),
                 priority: 100,
                 is_exception: true,
                 domain: Some(DomainMatch::Suffix(domain.clone())),
@@ -1566,6 +1613,8 @@ pub(crate) fn compile_profiles(
             name: profile.name.clone(),
             networks,
             policy,
+            resolver_group: profile.resolver_group.clone(),
+            cache_partition: profile.cache_partition.clone(),
             resolver_profile: profile.resolver_profile.clone(),
         });
     }

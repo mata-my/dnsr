@@ -27,7 +27,8 @@ const BASE_OPT_WIRE_LEN: usize = 11;
 const EDE_OPTION_HEADER_LEN: usize = 6; // 2-byte option code + 2-byte length + 2-byte info-code
 const MAX_EDE_TEXT_BYTES: usize = 64;
 
-/// CIDR-scoped client profile selecting a protective policy snapshot and optional resolver profile.
+/// CIDR-scoped client profile selecting a protective policy snapshot, optional upstream resolver
+/// group, and optional cache partition key.
 #[derive(Debug, Clone)]
 pub struct ClientProfile {
     /// Human-readable profile name recorded in [`DecisionRecord`].
@@ -36,7 +37,11 @@ pub struct ClientProfile {
     pub networks: Vec<ClientCidr>,
     /// Optional per-profile protective policy overriding the pipeline default policy.
     pub policy: Option<Arc<PolicySnapshot>>,
-    /// Optional upstream resolver profile isolating cache entries for this client group.
+    /// Optional named upstream resolver group selecting which upstream pool handles queries.
+    pub resolver_group: Option<String>,
+    /// Optional cache partition key isolating cached entries independently from upstream group.
+    pub cache_partition: Option<String>,
+    /// Backwards-compatible fallback alias for `resolver_group` and `cache_partition`.
     pub resolver_profile: Option<String>,
 }
 
@@ -45,6 +50,23 @@ impl ClientProfile {
     #[must_use]
     pub fn matches(&self, client_ip: IpAddr) -> bool {
         self.networks.iter().any(|cidr| cidr.contains(client_ip))
+    }
+
+    /// Returns the effective explicit upstream resolver group, if configured.
+    #[must_use]
+    pub fn effective_resolver_group(&self) -> Option<&str> {
+        self.resolver_group
+            .as_deref()
+            .or(self.resolver_profile.as_deref())
+    }
+
+    /// Returns the effective cache partition key, defaulting to [`Self::name`].
+    #[must_use]
+    pub fn effective_cache_partition(&self) -> &str {
+        self.cache_partition
+            .as_deref()
+            .or(self.resolver_profile.as_deref())
+            .unwrap_or(self.name.as_str())
     }
 }
 
@@ -305,6 +327,11 @@ where
             } else {
                 meta.qname.map_or_else(String::new, ToString::to_string)
             };
+            let matched_rule_id = if cfg.redact_qname {
+                meta.matched_rule_id.map(|_| String::from("[redacted]"))
+            } else {
+                meta.matched_rule_id
+            };
             self.decisions.record(DecisionRecord {
                 timestamp_epoch_secs: ts,
                 client_ip: redact_client_ip(ctx.client_ip, cfg.client_redaction),
@@ -312,7 +339,7 @@ where
                 qname,
                 qtype: resp.qtype,
                 action: meta.action,
-                matched_rule_id: meta.matched_rule_id,
+                matched_rule_id,
                 ede_code: meta.ede_code,
                 rcode: resp.rcode,
                 served_stale: meta.served_stale,
@@ -355,7 +382,7 @@ where
                         ede_code: None,
                         served_stale: false,
                     },
-                    || String::from("malformed DNS query"),
+                    || String::from("malformed_query"),
                 );
                 return Ok(Some(resp));
             }
@@ -373,7 +400,7 @@ where
                         ede_code: None,
                         served_stale: false,
                     },
-                    || String::from("unsupported DNS opcode"),
+                    || String::from("unsupported_opcode"),
                 );
                 return Ok(Some(resp));
             }
@@ -391,7 +418,7 @@ where
                         ede_code: None,
                         served_stale: false,
                     },
-                    || String::from("unsupported EDNS version"),
+                    || String::from("unsupported_edns_version"),
                 );
                 return Ok(Some(resp));
             }
@@ -414,7 +441,6 @@ where
 
         let matched_profile = self.select_profile(ctx.client_ip);
         if matched_profile.is_none()
-            && !self.profiles.is_empty()
             && self.access_control.unmatched_client_policy == UnmatchedClientPolicy::Refuse
         {
             let resp = encode_error_only(out_buf, id, qflags, ResponseCode::REFUSED, Some(qtype))?;
@@ -430,7 +456,7 @@ where
                     ede_code: None,
                     served_stale: false,
                 },
-                || String::from("unmatched client refused by admission policy"),
+                || String::from("admission_refused"),
             );
             return Ok(Some(resp));
         }
@@ -439,12 +465,13 @@ where
         let policy = matched_profile
             .and_then(|p| p.policy.clone())
             .or_else(|| self.active_default_policy());
-        let mut target_resolver_profile = matched_profile
-            .and_then(|p| p.resolver_profile.as_deref())
-            .unwrap_or(&self.default_resolver_profile)
-            .to_owned();
+        let cache_partition = matched_profile.map_or_else(
+            || self.default_resolver_profile.as_str(),
+            ClientProfile::effective_cache_partition,
+        );
 
         let mut policy_decision: Option<PolicyDecision> = None;
+        let mut policy_forward_group: Option<String> = None;
         let mut force_forward = false;
 
         if let Some(snapshot) = policy {
@@ -457,8 +484,8 @@ where
                 PolicyAction::Allow | PolicyAction::Observe | PolicyAction::Tag(_) => {
                     policy_decision = Some(decision);
                 }
-                PolicyAction::Forward(profile) => {
-                    target_resolver_profile.clone_from(profile);
+                PolicyAction::Forward(group) => {
+                    policy_forward_group = Some(group.clone());
                     force_forward = true;
                     policy_decision = Some(decision);
                 }
@@ -488,7 +515,7 @@ where
                             ede_code: decision.ede.map(ExtendedDnsErrorCode::to_u16),
                             served_stale: false,
                         },
-                        || decision.reason,
+                        || String::from("policy_refused"),
                     );
                     return Ok(Some(resp));
                 }
@@ -518,7 +545,7 @@ where
                             ede_code: decision.ede.map(ExtendedDnsErrorCode::to_u16),
                             served_stale: false,
                         },
-                        || decision.reason,
+                        || String::from("policy_blocked"),
                     );
                     return Ok(Some(resp));
                 }
@@ -548,7 +575,7 @@ where
                             ede_code: decision.ede.map(ExtendedDnsErrorCode::to_u16),
                             served_stale: false,
                         },
-                        || decision.reason,
+                        || String::from("policy_blocked"),
                     );
                     return Ok(Some(resp));
                 }
@@ -590,7 +617,7 @@ where
                             ede_code: decision.ede.map(ExtendedDnsErrorCode::to_u16),
                             served_stale: false,
                         },
-                        || decision.reason,
+                        || String::from("policy_redirected"),
                     );
                     return Ok(Some(resp));
                 }
@@ -618,7 +645,7 @@ where
                         ede_code: None,
                         served_stale: false,
                     },
-                    || String::from("client not permitted for authoritative queries"),
+                    || String::from("admission_refused"),
                 );
                 return Ok(Some(resp));
             }
@@ -637,6 +664,7 @@ where
                 let rule_id = policy_decision
                     .as_ref()
                     .and_then(|d| d.matched_rule_id.clone());
+                let has_policy = policy_decision.is_some();
                 self.record_and_observe(
                     ctx,
                     elapsed_us,
@@ -650,28 +678,23 @@ where
                         served_stale: false,
                     },
                     || {
-                        policy_decision.map_or_else(
-                            || String::from("matched local authoritative zone"),
-                            |d| format!("{} (authoritative zone)", d.reason),
-                        )
+                        if has_policy {
+                            String::from("policy_allowed")
+                        } else {
+                            String::from("authoritative_answer")
+                        }
                     },
                 );
                 return Ok(Some(resp));
             }
         }
 
-        // Admission check for forwarding resolution (never silently forward unmatched clients
-        // when AuthoritativeOnly is active, or clients outside permitted_recursive_clients).
+        // Admission check for forwarding resolution (applies deterministically regardless of
+        // whether profiles is empty or non-empty).
         let unmatched_disallows_forward = matched_profile.is_none()
-            && !self.profiles.is_empty()
             && self.access_control.unmatched_client_policy
                 == UnmatchedClientPolicy::AuthoritativeOnly;
         if unmatched_disallows_forward || !self.is_recursive_permitted(ctx.client_ip) {
-            let reason_str = if unmatched_disallows_forward {
-                "unmatched client not permitted for forwarding"
-            } else {
-                "client not permitted for recursive forwarding"
-            };
             let resp = encode_error_only(out_buf, id, qflags, ResponseCode::REFUSED, Some(qtype))?;
             self.record_and_observe(
                 ctx,
@@ -685,38 +708,62 @@ where
                     ede_code: None,
                     served_stale: false,
                 },
-                || String::from(reason_str),
+                || String::from("admission_refused"),
             );
             return Ok(Some(resp));
         }
 
-        // Forwarding resolution path:
+        // Forwarding resolution path (explicit resolver group fails closed if missing):
         // 1. Explicit PolicyAction::Forward(group)
         // 2. Longest-suffix matching ConditionalForwardRule
-        // 3. Matched ClientProfile::resolver_profile
-        // 4. Default resolver with "default" profile
-        let selected_resolver: Option<(&EmbeddedResolver<U, T>, String)> = if force_forward {
-            self.named_resolvers
-                .get(&target_resolver_profile)
-                .or(self.resolver.as_ref())
-                .map(|r| (r.as_ref(), target_resolver_profile.clone()))
-        } else if let Some(rule) = self
-            .conditional_rules
-            .iter()
-            .find(|r| qname.is_subdomain_of(&r.suffix))
-        {
-            self.named_resolvers
-                .get(&rule.group)
-                .or(self.resolver.as_ref())
-                .map(|r| (r.as_ref(), rule.group.clone()))
+        // 3. Matched ClientProfile::resolver_group (or legacy resolver_profile)
+        // 4. Default resolver when no explicit group is selected
+        let matched_conditional = if force_forward {
+            None
         } else {
-            self.named_resolvers
-                .get(&target_resolver_profile)
-                .or(self.resolver.as_ref())
-                .map(|r| (r.as_ref(), target_resolver_profile.clone()))
+            self.conditional_rules
+                .iter()
+                .find(|r| qname.is_subdomain_of(&r.suffix))
+        };
+        let explicit_group: Option<&str> = policy_forward_group
+            .as_deref()
+            .or_else(|| matched_conditional.map(|r| r.group.as_str()))
+            .or_else(|| matched_profile.and_then(ClientProfile::effective_resolver_group));
+
+        let selected_resolver: Option<&EmbeddedResolver<U, T>> = if let Some(group) = explicit_group
+        {
+            match self.named_resolvers.get(group) {
+                Some(r) => Some(r.as_ref()),
+                None => {
+                    let resp = encode_error_only(
+                        out_buf,
+                        id,
+                        qflags,
+                        ResponseCode::SERVFAIL,
+                        Some(qtype),
+                    )?;
+                    self.record_and_observe(
+                        ctx,
+                        elapsed_us,
+                        resp,
+                        DecisionMeta {
+                            profile: profile_name,
+                            qname: Some(&qname),
+                            action: "servfail",
+                            matched_rule_id: policy_decision.and_then(|d| d.matched_rule_id),
+                            ede_code: None,
+                            served_stale: false,
+                        },
+                        || String::from("missing_resolver_group"),
+                    );
+                    return Ok(Some(resp));
+                }
+            }
+        } else {
+            self.resolver.as_ref().map(Arc::as_ref)
         };
 
-        let Some((resolver, selected_group)) = selected_resolver else {
+        let Some(resolver) = selected_resolver else {
             let resp = encode_error_only(out_buf, id, qflags, ResponseCode::REFUSED, Some(qtype))?;
             self.record_and_observe(
                 ctx,
@@ -730,7 +777,7 @@ where
                     ede_code: None,
                     served_stale: false,
                 },
-                || String::from("no forwarding resolver configured"),
+                || String::from("no_forwarding_resolver"),
             );
             return Ok(Some(resp));
         };
@@ -740,7 +787,7 @@ where
             .and_then(|d| d.matched_rule_id.clone());
 
         let req = ResolveRequest {
-            profile: &selected_group,
+            profile: cache_partition,
             qname: &qname,
             qtype,
             qclass,
@@ -800,22 +847,18 @@ where
                         served_stale: outcome.is_stale,
                     },
                     || {
-                        let base = policy_decision.map_or_else(
-                            || format!("forwarded via group `{selected_group}`"),
-                            |d| format!("{} (group `{selected_group}`)", d.reason),
-                        );
                         if outcome.is_stale {
-                            format!("served stale from cache ({base})")
+                            String::from("served_stale")
                         } else if outcome.from_cache {
-                            format!("served from cache ({base})")
+                            String::from("cache_hit")
                         } else {
-                            base
+                            String::from("forwarded_upstream")
                         }
                     },
                 );
                 Ok(Some(resp))
             }
-            Err(err) => {
+            Err(_) => {
                 let resp =
                     encode_error_only(out_buf, id, qflags, ResponseCode::SERVFAIL, Some(qtype))?;
                 self.record_and_observe(
@@ -830,7 +873,7 @@ where
                         ede_code: None,
                         served_stale: false,
                     },
-                    || format!("upstream resolution error: {err}"),
+                    || String::from("upstream_error"),
                 );
                 Ok(Some(resp))
             }
@@ -1401,13 +1444,17 @@ app IN A 192.0.2.50
                 name: String::from("student"),
                 networks: vec!["10.10.0.0/16".parse().unwrap()],
                 policy: Some(student_policy),
-                resolver_profile: Some(String::from("student")),
+                resolver_group: None,
+                cache_partition: Some(String::from("student")),
+                resolver_profile: None,
             },
             ClientProfile {
                 name: String::from("staff"),
                 networks: vec!["10.20.0.0/16".parse().unwrap()],
                 policy: None,
-                resolver_profile: Some(String::from("staff")),
+                resolver_group: None,
+                cache_partition: Some(String::from("staff")),
+                resolver_profile: None,
             },
         ];
 
@@ -1781,6 +1828,8 @@ app IN A 192.0.2.50
             name: String::from("staff"),
             networks: vec!["10.20.0.0/16".parse().unwrap()],
             policy: None,
+            resolver_group: None,
+            cache_partition: None,
             resolver_profile: None,
         }];
         let cfg = PipelineConfig {
@@ -1874,5 +1923,377 @@ app IN A 192.0.2.50
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].qname, "[redacted]");
         assert_eq!(entries[0].client_ip, "192.0.2.0/24");
+    }
+
+    #[tokio::test]
+    async fn pipeline_admission_matrix_is_deterministic_with_empty_and_non_empty_profiles() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let upstream = spawn_mock_upstream(
+            Ipv4Addr::new(203, 0, 113, 77),
+            60,
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&hits),
+            1,
+        )
+        .await;
+        let resolver =
+            Arc::new(EmbeddedResolver::new(ResolverConfig::new(vec![upstream])).unwrap());
+
+        let q_local = build_query("app.local.test.", RecordType::A, Some(1232));
+        let q_ext = build_query("ext.example.", RecordType::A, Some(1232));
+        let mut out = [0u8; 4096];
+
+        // Row 1-3: profiles = [] x (Refuse, AuthoritativeOnly, AllowForwarding) on local + external.
+        for (policy, exp_local, exp_ext, exp_hits_delta) in [
+            (
+                UnmatchedClientPolicy::Refuse,
+                ResponseCode::REFUSED,
+                ResponseCode::REFUSED,
+                0usize,
+            ),
+            (
+                UnmatchedClientPolicy::AuthoritativeOnly,
+                ResponseCode::NOERROR,
+                ResponseCode::REFUSED,
+                0usize,
+            ),
+            (
+                UnmatchedClientPolicy::AllowForwarding,
+                ResponseCode::NOERROR,
+                ResponseCode::NOERROR,
+                1usize,
+            ),
+        ] {
+            let before = hits.load(Ordering::Relaxed);
+            let pipeline = DnsPipeline::new(
+                PipelineConfig {
+                    access_control: AccessControl {
+                        unmatched_client_policy: policy,
+                        ..AccessControl::default()
+                    },
+                    ..PipelineConfig::default()
+                },
+                make_local_router(),
+                Some(Arc::clone(&resolver)),
+                None,
+                Vec::new(),
+                Arc::new(MetricsObserver::new(Arc::new(MetricsRegistry::new()))),
+            );
+            let ctx = QueryContext::new("192.168.50.1".parse().unwrap(), TransportKind::Udp, 10);
+            let rl = pipeline
+                .handle_async(&ctx, &q_local, &mut out, 1)
+                .await
+                .unwrap()
+                .unwrap();
+            let re = pipeline
+                .handle_async(&ctx, &q_ext, &mut out, 1)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(rl.rcode, exp_local, "profiles=[] policy={policy:?} local");
+            assert_eq!(re.rcode, exp_ext, "profiles=[] policy={policy:?} ext");
+            assert_eq!(hits.load(Ordering::Relaxed) - before, exp_hits_delta);
+        }
+
+        // Row 4-5: profiles = [student] unmatched client x (Refuse, AuthoritativeOnly).
+        let student_profile = || {
+            vec![ClientProfile {
+                name: String::from("student"),
+                networks: vec!["10.10.0.0/16".parse().unwrap()],
+                policy: None,
+                resolver_group: None,
+                cache_partition: Some(String::from("student")),
+                resolver_profile: None,
+            }]
+        };
+        for (policy, exp_local, exp_ext) in [
+            (
+                UnmatchedClientPolicy::Refuse,
+                ResponseCode::REFUSED,
+                ResponseCode::REFUSED,
+            ),
+            (
+                UnmatchedClientPolicy::AuthoritativeOnly,
+                ResponseCode::NOERROR,
+                ResponseCode::REFUSED,
+            ),
+        ] {
+            let pipeline = DnsPipeline::new(
+                PipelineConfig {
+                    access_control: AccessControl {
+                        unmatched_client_policy: policy,
+                        ..AccessControl::default()
+                    },
+                    ..PipelineConfig::default()
+                },
+                make_local_router(),
+                Some(Arc::clone(&resolver)),
+                None,
+                student_profile(),
+                Arc::new(MetricsObserver::new(Arc::new(MetricsRegistry::new()))),
+            );
+            let unmatched =
+                QueryContext::new("192.168.99.5".parse().unwrap(), TransportKind::Udp, 10);
+            let rl = pipeline
+                .handle_async(&unmatched, &q_local, &mut out, 1)
+                .await
+                .unwrap()
+                .unwrap();
+            let re = pipeline
+                .handle_async(&unmatched, &q_ext, &mut out, 1)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                rl.rcode, exp_local,
+                "profiles=[student] unmatched {policy:?} local"
+            );
+            assert_eq!(
+                re.rcode, exp_ext,
+                "profiles=[student] unmatched {policy:?} ext"
+            );
+        }
+
+        // Row 6: profiles = [student] matched client respects permitted_authoritative_clients /
+        // permitted_recursive_clients.
+        let pipeline = DnsPipeline::new(
+            PipelineConfig {
+                access_control: AccessControl {
+                    permitted_authoritative_clients: vec!["10.10.1.0/24".parse().unwrap()],
+                    permitted_recursive_clients: vec!["10.10.2.0/24".parse().unwrap()],
+                    unmatched_client_policy: UnmatchedClientPolicy::Refuse,
+                    default_profile: None,
+                },
+                ..PipelineConfig::default()
+            },
+            make_local_router(),
+            Some(resolver),
+            None,
+            student_profile(),
+            Arc::new(MetricsObserver::new(Arc::new(MetricsRegistry::new()))),
+        );
+        let auth_only = QueryContext::new("10.10.1.5".parse().unwrap(), TransportKind::Udp, 10);
+        let rec_only = QueryContext::new("10.10.2.5".parse().unwrap(), TransportKind::Udp, 10);
+
+        assert_eq!(
+            pipeline
+                .handle_async(&auth_only, &q_local, &mut out, 1)
+                .await
+                .unwrap()
+                .unwrap()
+                .rcode,
+            ResponseCode::NOERROR
+        );
+        assert_eq!(
+            pipeline
+                .handle_async(&auth_only, &q_ext, &mut out, 1)
+                .await
+                .unwrap()
+                .unwrap()
+                .rcode,
+            ResponseCode::REFUSED
+        );
+        assert_eq!(
+            pipeline
+                .handle_async(&rec_only, &q_local, &mut out, 1)
+                .await
+                .unwrap()
+                .unwrap()
+                .rcode,
+            ResponseCode::REFUSED
+        );
+        assert_eq!(
+            pipeline
+                .handle_async(&rec_only, &q_ext, &mut out, 1)
+                .await
+                .unwrap()
+                .unwrap()
+                .rcode,
+            ResponseCode::NOERROR
+        );
+    }
+
+    #[tokio::test]
+    async fn decision_json_privacy_redacts_domain_rule_id_and_client_ip() {
+        let policy = PolicySnapshot::compile(
+            1,
+            vec![PolicyRule {
+                id: String::from("custom-secret-tenant.example-block"),
+                priority: 10,
+                is_exception: false,
+                domain: Some(DomainMatch::Suffix(
+                    Name::from_presentation("secret-tenant.example.").unwrap(),
+                )),
+                client_cidr: None,
+                qtype: None,
+                action: PolicyAction::NxDomain,
+                ede: Some(ExtendedDnsErrorCode::BLOCKED),
+                tags: Vec::new(),
+            }],
+        );
+        let q = build_query("secret-tenant.example.", RecordType::A, Some(1232));
+        let ctx = QueryContext::new("127.0.0.1".parse().unwrap(), TransportKind::Udp, 100);
+        let mut out = [0u8; 4096];
+
+        for (redaction, expected_ip) in [
+            (
+                crate::decisions::ClientRedaction::SubnetPrefix,
+                "127.0.0.0/24",
+            ),
+            (crate::decisions::ClientRedaction::Omitted, "[redacted]"),
+        ] {
+            let log = Arc::new(DecisionLog::with_config(
+                crate::decisions::DecisionLogConfig {
+                    capacity: 16,
+                    mode: crate::decisions::DecisionLogMode::Full,
+                    client_redaction: redaction,
+                    redact_qname: true,
+                },
+            ));
+            let pipeline =
+                DnsPipeline::<dnsr_net::UdpTransport, dnsr_net::TcpTransport>::with_shared_state(
+                    PipelineConfig::default(),
+                    Arc::new(make_local_router()),
+                    None,
+                    Some(Arc::clone(&policy)),
+                    Vec::new(),
+                    Arc::new(MetricsObserver::new(Arc::new(MetricsRegistry::new()))),
+                    Arc::clone(&log),
+                );
+            let resp = pipeline
+                .handle_async(&ctx, &q, &mut out, 1)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(resp.rcode, ResponseCode::NXDOMAIN);
+
+            let payload = log.to_json_recent(100);
+            assert!(
+                !payload.contains("secret-tenant.example"),
+                "leaked domain: {payload}"
+            );
+            assert!(!payload.contains("127.0.0.1"), "leaked raw ip: {payload}");
+            assert!(payload.contains(&format!("\"client_ip\":\"{expected_ip}\"")));
+            assert!(payload.contains("\"qname\":\"[redacted]\""));
+            assert!(payload.contains("\"matched_rule_id\":\"[redacted]\""));
+            assert!(payload.contains("\"reason\":\"policy_blocked\""));
+        }
+    }
+
+    #[tokio::test]
+    async fn pipeline_resolver_group_fails_closed_and_separates_cache_partitions() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let upstream = spawn_mock_upstream(
+            Ipv4Addr::new(198, 51, 100, 9),
+            300,
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&hits),
+            1,
+        )
+        .await;
+        let shared_pool =
+            Arc::new(EmbeddedResolver::new(ResolverConfig::new(vec![upstream])).unwrap());
+        let mut named = HashMap::new();
+        named.insert(String::from("shared_pool"), shared_pool);
+
+        let profiles = vec![
+            ClientProfile {
+                name: String::from("student"),
+                networks: vec!["10.10.0.0/16".parse().unwrap()],
+                policy: None,
+                resolver_group: Some(String::from("shared_pool")),
+                cache_partition: Some(String::from("part_student")),
+                resolver_profile: None,
+            },
+            ClientProfile {
+                name: String::from("staff"),
+                networks: vec!["10.20.0.0/16".parse().unwrap()],
+                policy: None,
+                resolver_group: Some(String::from("shared_pool")),
+                cache_partition: Some(String::from("part_staff")),
+                resolver_profile: None,
+            },
+            ClientProfile {
+                name: String::from("broken"),
+                networks: vec!["10.30.0.0/16".parse().unwrap()],
+                policy: None,
+                resolver_group: Some(String::from("nonexistent_group")),
+                cache_partition: Some(String::from("part_broken")),
+                resolver_profile: None,
+            },
+        ];
+
+        let default_hits = Arc::new(AtomicUsize::new(0));
+        let default_upstream = spawn_mock_upstream(
+            Ipv4Addr::new(203, 0, 113, 250),
+            300,
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&default_hits),
+            1,
+        )
+        .await;
+        let default_resolver =
+            Arc::new(EmbeddedResolver::new(ResolverConfig::new(vec![default_upstream])).unwrap());
+
+        let pipeline = DnsPipeline::with_named_resolvers(
+            PipelineConfig::default(),
+            Arc::new(make_local_router()),
+            Some(default_resolver),
+            named,
+            Vec::new(),
+            None,
+            profiles,
+            Arc::new(MetricsObserver::new(Arc::new(MetricsRegistry::new()))),
+            Arc::new(DecisionLog::new(32)),
+        );
+
+        let q = build_query("shared.example.", RecordType::A, Some(1232));
+        let mut out = [0u8; 4096];
+
+        let student_ctx = QueryContext::new("10.10.0.1".parse().unwrap(), TransportKind::Udp, 1);
+        let staff_ctx = QueryContext::new("10.20.0.1".parse().unwrap(), TransportKind::Udp, 2);
+        let broken_ctx = QueryContext::new("10.30.0.1".parse().unwrap(), TransportKind::Udp, 3);
+
+        // First query for student populates part_student (miss -> upstream hit 1).
+        let r1 = pipeline
+            .handle_async(&student_ctx, &q, &mut out, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r1.rcode, ResponseCode::NOERROR);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        // Second query for student hits part_student cache (still 1 upstream hit).
+        let r2 = pipeline
+            .handle_async(&student_ctx, &q, &mut out, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r2.rcode, ResponseCode::NOERROR);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        // Query for staff uses the SAME resolver_group but distinct cache_partition -> miss (hit 2).
+        let r3 = pipeline
+            .handle_async(&staff_ctx, &q, &mut out, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r3.rcode, ResponseCode::NOERROR);
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+
+        // Missing explicit resolver_group fails closed with SERVFAIL (never hits default_resolver).
+        let r4 = pipeline
+            .handle_async(&broken_ctx, &q, &mut out, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r4.rcode, ResponseCode::SERVFAIL);
+        assert_eq!(default_hits.load(Ordering::Relaxed), 0);
+
+        let recs = pipeline.decisions().snapshot();
+        assert_eq!(recs[0].reason, "forwarded_upstream");
+        assert_eq!(recs[1].reason, "cache_hit");
+        assert_eq!(recs[2].reason, "forwarded_upstream");
+        assert_eq!(recs[3].reason, "missing_resolver_group");
     }
 }

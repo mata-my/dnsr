@@ -2078,4 +2078,153 @@ file = \"example.zone\"
         assert!(resp.ends_with("diagnostics disabled\n"));
         rt.shutdown().await;
     }
+
+    #[tokio::test]
+    async fn unit_d1_config_validation_default_admission_and_http_decision_privacy() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let dir = TempDirGuard::create();
+        dir.write("example.zone", &zone_text(1, "192.0.2.88"));
+
+        // 1. Unknown resolver_group fails config validation.
+        let bad_group_toml = "\
+schema_version = 1
+[listeners]
+udp = [\"127.0.0.1:0\"]
+[forwarding]
+timeout_ms = 500
+[forwarding.groups.primary]
+upstreams = [\"127.0.0.1:5353\"]
+[[profiles]]
+name = \"campus\"
+resolver_group = \"missing_group\"
+";
+        assert!(matches!(
+            parse_config_str(bad_group_toml, dir.path()),
+            Err(ServerError::ConfigValidation(msg)) if msg.contains("missing_group")
+        ));
+
+        // 2. Default unmatched_client_policy resolution.
+        let auth_only_cfg = parse_config_str(
+            "schema_version = 1\n[listeners]\nudp = [\"127.0.0.1:0\"]\n",
+            dir.path(),
+        )
+        .unwrap();
+        assert_eq!(
+            auth_only_cfg.access_control.unmatched_client_policy,
+            dnsr_service::UnmatchedClientPolicy::AuthoritativeOnly
+        );
+        let fwd_only_cfg = parse_config_str(
+            "schema_version = 1\n[listeners]\nudp = [\"127.0.0.1:0\"]\n[forwarding]\nupstreams = [\"127.0.0.1:5353\"]\n",
+            dir.path(),
+        )
+        .unwrap();
+        assert_eq!(
+            fwd_only_cfg.access_control.unmatched_client_policy,
+            dnsr_service::UnmatchedClientPolicy::AllowForwarding
+        );
+        let explicit_refuse_cfg = parse_config_str(
+            "schema_version = 1\n[listeners]\nudp = [\"127.0.0.1:0\"]\n[forwarding]\nupstreams = [\"127.0.0.1:5353\"]\n[access_control]\nunmatched_client_policy = \"refuse\"\n",
+            dir.path(),
+        )
+        .unwrap();
+        assert_eq!(
+            explicit_refuse_cfg.access_control.unmatched_client_policy,
+            dnsr_service::UnmatchedClientPolicy::Refuse
+        );
+
+        // 3. Compiled profile rule IDs are opaque (no domain text) and resolver_group /
+        //    cache_partition round-trip through TOML serialization.
+        let cfg_toml = "\
+schema_version = 1
+[listeners]
+udp = [\"127.0.0.1:0\"]
+admin_http = \"127.0.0.1:0\"
+[observability]
+enabled = true
+diagnostics_enabled = true
+decision_log_mode = \"full\"
+client_redaction = \"subnet_prefix\"
+redact_qname = true
+admin_auth_token = \"unit-d1-token\"
+[forwarding]
+timeout_ms = 500
+[forwarding.groups.shared]
+upstreams = [\"127.0.0.1:5353\"]
+[[profiles]]
+name = \"campus\"
+resolver_group = \"shared\"
+cache_partition = \"campus_cache\"
+blocked_domains = [\"secret-tenant.example.\"]
+[[views]]
+name = \"default\"
+default = true
+[[views.zones]]
+origin = \"example.my.\"
+file = \"example.zone\"
+";
+        let cfg = parse_config_str(cfg_toml, dir.path()).unwrap();
+        let round_trip = parse_config_str(&cfg.to_toml_string().unwrap(), dir.path()).unwrap();
+        assert_eq!(
+            round_trip.profiles[0].resolver_group.as_deref(),
+            Some("shared")
+        );
+        assert_eq!(
+            round_trip.profiles[0].cache_partition.as_deref(),
+            Some("campus_cache")
+        );
+
+        let compiled = compile_profiles(&cfg, 1).unwrap();
+        let rule_ids: Vec<&str> = compiled[0]
+            .policy
+            .as_ref()
+            .unwrap()
+            .rules()
+            .iter()
+            .map(|r| r.id.as_str())
+            .collect();
+        assert_eq!(rule_ids, vec!["campus-block-0001"]);
+
+        // 4. GET /diagnostics/decisions leaks neither queried domain nor raw IP.
+        let rt = DnsRuntime::start(cfg).await.unwrap();
+        let mut ccfg = ClientConfig::new(rt.local_udp_addrs()[0]);
+        ccfg.mode = QueryMode::UdpOnly;
+        let client = Client::new(ccfg);
+        let resp = client
+            .query(
+                &Name::from_presentation("secret-tenant.example.").unwrap(),
+                RecordType::A,
+                RecordClass::IN,
+            )
+            .await
+            .unwrap();
+        let view = MessageView::parse(&resp.wire, ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(view.header().flags.rcode(), ResponseCode::NXDOMAIN);
+
+        let http_addr = rt.admin_http_addr().unwrap();
+        let mut stream = TcpStream::connect(http_addr).await.unwrap();
+        stream
+            .write_all(
+                b"GET /diagnostics/decisions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer unit-d1-token\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        stream.flush().await.unwrap();
+        let mut http_resp = String::new();
+        stream.read_to_string(&mut http_resp).await.unwrap();
+        let (_, body) = http_resp.split_once("\r\n\r\n").unwrap();
+        assert!(http_resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(
+            !body.contains("secret-tenant.example"),
+            "leaked domain: {body}"
+        );
+        assert!(!body.contains("127.0.0.1"), "leaked raw ip: {body}");
+        assert!(body.contains("\"client_ip\":\"127.0.0.0/24\""));
+        assert!(body.contains("\"qname\":\"[redacted]\""));
+        assert!(body.contains("\"matched_rule_id\":\"[redacted]\""));
+        assert!(body.contains("\"reason\":\"policy_blocked\""));
+
+        rt.shutdown().await;
+    }
 }

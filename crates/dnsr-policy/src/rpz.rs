@@ -139,7 +139,7 @@ pub fn parse_rpz(
         let (action, is_exception, ede) = parse_rpz_action(&rtype_upper, raw_target, line_no)?;
 
         rules.push(PolicyRule {
-            id: format!("rpz:{line_no}:{trigger}"),
+            id: format!("rpz-{line_no:04}"),
             priority: 10,
             is_exception,
             domain: Some(domain_match),
