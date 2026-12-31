@@ -21,7 +21,7 @@ pub use decisions::{
 };
 #[cfg(feature = "pipeline")]
 pub use pipeline::{
-    AccessControl, ClientProfile, ConditionalForwardRule, DnsPipeline, PipelineConfig,
+    AccessControl, ClientProfile, ConditionalForwardRule, DnsPipeline, EcsConfig, PipelineConfig,
     SyncFastPathMeta, UnmatchedClientPolicy,
 };
 pub use service::{AsyncQueryService, QueryContext, QueryService, ServiceFuture, ServiceResponse};

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dnsr_authoritative::ViewRouter;
-use dnsr_net::{DnsTransport, SyncFastPath};
+use dnsr_net::{ClientSubnet, DnsTransport, SyncFastPath};
 use dnsr_observe::{Observer, QueryObservation, TransportKind};
 use dnsr_policy::{
     ClientCidr, PolicyAction, PolicyDecision, PolicyQuery, PolicySnapshot, RebindingConfig,
@@ -109,6 +109,54 @@ impl Default for AccessControl {
     }
 }
 
+/// Privacy-first selective RFC 7871 EDNS Client Subnet configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EcsConfig {
+    /// Enables outbound ECS emission when `true` (default `false`).
+    pub enabled: bool,
+    /// IPv4 prefix length emitted to upstreams (`0..=32`, default `24`).
+    pub ipv4_prefix: u8,
+    /// IPv6 prefix length emitted to upstreams (`0..=128`, default `56`).
+    pub ipv6_prefix: u8,
+    /// Domain suffixes permitted to carry masked ECS.
+    pub allow_domains: Vec<Name>,
+    /// Client CIDRs permitted to emit masked ECS.
+    pub allow_clients: Vec<ClientCidr>,
+}
+
+impl Default for EcsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            ipv4_prefix: 24,
+            ipv6_prefix: 56,
+            allow_domains: Vec::new(),
+            allow_clients: Vec::new(),
+        }
+    }
+}
+
+impl EcsConfig {
+    /// Returns a masked [`ClientSubnet`] when ECS is enabled and matches either `allow_domains`
+    /// or `allow_clients`.
+    #[must_use]
+    pub fn select_subnet(&self, client_ip: IpAddr, qname: NameRef<'_>) -> Option<ClientSubnet> {
+        if !self.enabled {
+            return None;
+        }
+        let domain_ok = self
+            .allow_domains
+            .iter()
+            .any(|suffix| qname.is_subdomain_of(suffix.as_name_ref()));
+        let client_ok = self
+            .allow_clients
+            .iter()
+            .any(|cidr| cidr.contains(client_ip));
+        (domain_ok || client_ok)
+            .then(|| ClientSubnet::masked(client_ip, self.ipv4_prefix, self.ipv6_prefix))
+    }
+}
+
 /// Configuration knobs controlling [`DnsPipeline`] defaults and bounds.
 #[derive(Debug, Clone)]
 pub struct PipelineConfig {
@@ -122,6 +170,8 @@ pub struct PipelineConfig {
     pub access_control: AccessControl,
     /// Optional response-phase DNS rebinding protection for external forwarded answers.
     pub rebinding: Option<RebindingConfig>,
+    /// Optional privacy-first selective RFC 7871 EDNS Client Subnet configuration.
+    pub ecs: Option<EcsConfig>,
 }
 
 impl Default for PipelineConfig {
@@ -132,6 +182,7 @@ impl Default for PipelineConfig {
             decision_log_capacity: 256,
             access_control: AccessControl::default(),
             rebinding: None,
+            ecs: None,
         }
     }
 }
@@ -143,6 +194,10 @@ pub struct ConditionalForwardRule {
     pub suffix: Name,
     /// Target named upstream resolver group.
     pub group: String,
+    /// When `true`, bypasses both cache lookup and cache insertion for matching queries.
+    pub no_cache: bool,
+    /// When `true`, omits the outbound EDNS(0) `OPT` record on upstream queries.
+    pub no_edns: bool,
 }
 
 /// Frozen immutable L7 async DNS query pipeline uniting client admission, protective policy/RPZ,
@@ -156,6 +211,7 @@ pub struct DnsPipeline<U, T> {
     default_policy: Option<Arc<PolicySnapshot>>,
     access_control: AccessControl,
     rebinding: Option<Arc<RebindingConfig>>,
+    ecs: Option<Arc<EcsConfig>>,
     router: Arc<ViewRouter>,
     resolver: Option<Arc<EmbeddedResolver<U, T>>>,
     named_resolvers: Arc<HashMap<String, Arc<EmbeddedResolver<U, T>>>>,
@@ -259,6 +315,7 @@ where
             default_policy,
             access_control: config.access_control,
             rebinding: config.rebinding.map(Arc::new),
+            ecs: config.ecs.map(Arc::new),
             router,
             resolver,
             named_resolvers: Arc::new(named_resolvers),
@@ -550,10 +607,11 @@ where
             out_buf.len(),
         );
 
-        // Zero-allocation fast path when no profiles, policy snapshots, or conditional rules exist.
+        // Zero-allocation fast path when no profiles, policy snapshots, conditional rules, or ECS exist.
         if self.profiles.is_empty()
             && self.default_policy.is_none()
             && self.conditional_rules.is_empty()
+            && self.ecs.is_none()
             && self.access_control.unmatched_client_policy != UnmatchedClientPolicy::Refuse
         {
             let auth_label_count = self.router.matched_authoritative_zone_label_count_ref(
@@ -1118,6 +1176,16 @@ where
             return SyncFastPathMeta::Handled(Some(resp));
         };
 
+        if matched_conditional.is_some_and(|r| r.no_cache || r.no_edns)
+            || self
+                .ecs
+                .as_deref()
+                .and_then(|cfg| cfg.select_subnet(ctx.client_ip, qname_ref))
+                .is_some()
+        {
+            return SyncFastPathMeta::NeedsAsync;
+        }
+
         let Some(hit) = resolver.try_resolve_cached_shared(
             cache_partition,
             qname_ref,
@@ -1639,6 +1707,15 @@ where
             .as_ref()
             .and_then(|d| d.matched_rule_id.clone());
 
+        let no_cache = matched_conditional.is_some_and(|r| r.no_cache);
+        let no_edns = matched_conditional.is_some_and(|r| r.no_edns);
+        let ecs = if no_edns {
+            None
+        } else {
+            self.ecs
+                .as_deref()
+                .and_then(|cfg| cfg.select_subnet(ctx.client_ip, qname.as_name_ref()))
+        };
         let req = ResolveRequest {
             profile: cache_partition,
             qname: &qname,
@@ -1648,6 +1725,9 @@ where
             checking_disabled: vq.cd,
             dnssec_ok: vq.do_bit,
             udp_payload_size: vq.client_edns_udp_size,
+            no_cache,
+            no_edns,
+            ecs,
         };
         match resolver.resolve_request(&req).await {
             Ok(outcome) => {
@@ -3681,5 +3761,156 @@ app IN A 192.0.2.50
         let log = decisions.snapshot();
         assert_eq!(log[0].reason, "rebinding_blocked");
         assert_eq!(log[1].reason, "rebinding_blocked");
+    }
+
+    #[tokio::test]
+    async fn conditional_no_cache_no_edns_and_selective_ecs_subnet_isolation() {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream = sock.local_addr().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let saw_opt = Arc::new(AtomicBool::new(false));
+        let saw_ecs = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+        let calls_t = Arc::clone(&calls);
+        let saw_opt_t = Arc::clone(&saw_opt);
+        let saw_ecs_t = Arc::clone(&saw_ecs);
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            let mut out = [0u8; 2048];
+            loop {
+                let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                calls_t.fetch_add(1, Ordering::Relaxed);
+                let Ok(view) = MessageView::parse(&buf[..n], ResourceLimits::DEFAULT) else {
+                    continue;
+                };
+                saw_opt_t.store(view.edns().is_some(), Ordering::Relaxed);
+                if let Some(opt) = view.edns() {
+                    let mut found_ecs = Vec::new();
+                    for entry in opt.options() {
+                        if let EdnsOptionRef::ClientSubnet(raw) = entry {
+                            found_ecs = raw.to_vec();
+                        }
+                    }
+                    saw_ecs_t
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(found_ecs);
+                }
+                let Some(q) = view.questions().next() else {
+                    continue;
+                };
+                let qowned = q.to_owned_question();
+                let mut b = MessageBuilder::new(
+                    WireWriter::new(&mut out, ResourceLimits::DEFAULT),
+                    view.header().id,
+                    HeaderFlags::response_from(view.header().flags, ResponseCode::NOERROR),
+                    true,
+                )
+                .unwrap();
+                b.push_question(&qowned).unwrap();
+                assert!(
+                    b.try_push_answer(&ResourceRecord::new(
+                        qowned.qname,
+                        RecordClass::IN,
+                        Ttl::from_wire(300),
+                        RData::A(Ipv4Addr::new(192, 0, 2, 55)),
+                    ))
+                    .unwrap()
+                );
+                let len = b.finish().unwrap();
+                let _ = sock.send_to(&out[..len], peer).await;
+            }
+        });
+
+        let default_res =
+            Arc::new(EmbeddedResolver::new(ResolverConfig::new(vec![upstream])).unwrap());
+        let mut named = HashMap::new();
+        named.insert(
+            String::from("k8s"),
+            Arc::new(EmbeddedResolver::new(ResolverConfig::new(vec![upstream])).unwrap()),
+        );
+        let pipeline = DnsPipeline::with_named_resolvers(
+            PipelineConfig {
+                ecs: Some(EcsConfig {
+                    enabled: true,
+                    ipv4_prefix: 24,
+                    ipv6_prefix: 56,
+                    allow_domains: vec![Name::from_presentation("cdn.example.").unwrap()],
+                    allow_clients: Vec::new(),
+                }),
+                ..PipelineConfig::default()
+            },
+            Arc::new(make_local_router()),
+            Some(default_res),
+            named,
+            vec![ConditionalForwardRule {
+                suffix: Name::from_presentation("cluster.local.").unwrap(),
+                group: String::from("k8s"),
+                no_cache: true,
+                no_edns: true,
+            }],
+            None,
+            Vec::new(),
+            Arc::new(dnsr_observe::NoopObserver),
+            Arc::new(DecisionLog::new(32)),
+        );
+
+        let cli_a = QueryContext::new("198.51.100.12".parse().unwrap(), TransportKind::Udp, 1);
+        let cli_b = QueryContext::new("203.0.113.99".parse().unwrap(), TransportKind::Udp, 2);
+        let mut out = [0u8; 4096];
+
+        // 1. cluster.local. bypasses cache every time and sends ZERO OPT.
+        let q_k8s = build_query("svc.cluster.local.", RecordType::A, Some(1232));
+        let _ = pipeline
+            .handle_async(&cli_a, &q_k8s, &mut out, 0)
+            .await
+            .unwrap();
+        assert!(!saw_opt.load(Ordering::Relaxed));
+        assert_eq!(
+            pipeline.try_handle_sync(&cli_a, &q_k8s, &mut out),
+            SyncFastPath::NeedsAsync
+        );
+        let _ = pipeline
+            .handle_async(&cli_a, &q_k8s, &mut out, 0)
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+        // 2. other.example. emits NO ECS option.
+        let q_other = build_query("other.example.", RecordType::A, Some(1232));
+        let _ = pipeline
+            .handle_async(&cli_a, &q_other, &mut out, 0)
+            .await
+            .unwrap();
+        assert_eq!(saw_ecs.lock().unwrap().last().unwrap(), &Vec::<u8>::new());
+
+        // 3. video.cdn.example. emits masked /24 ECS and isolates caches between /24 subnets.
+        let q_cdn = build_query("video.cdn.example.", RecordType::A, Some(1232));
+        let _ = pipeline
+            .handle_async(&cli_a, &q_cdn, &mut out, 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            saw_ecs.lock().unwrap().last().unwrap(),
+            &vec![0, 1, 24, 0, 198, 51, 100]
+        );
+        let calls_after_a = calls.load(Ordering::Relaxed);
+        // Same subnet cli_a hits cache (no extra upstream call).
+        let _ = pipeline
+            .handle_async(&cli_a, &q_cdn, &mut out, 0)
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), calls_after_a);
+        // Different /24 subnet cli_b misses cache and emits its own masked /24 ECS.
+        let _ = pipeline
+            .handle_async(&cli_b, &q_cdn, &mut out, 0)
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), calls_after_a + 1);
+        assert_eq!(
+            saw_ecs.lock().unwrap().last().unwrap(),
+            &vec![0, 1, 24, 0, 203, 0, 113]
+        );
     }
 }

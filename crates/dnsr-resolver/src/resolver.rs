@@ -16,7 +16,7 @@ use dnsr_cache::{
     FailureKind, NegativeKind, SharedPositiveHit,
 };
 use dnsr_net::{
-    Client, ClientConfig, DnsTransport, ExchangeRequest, ExchangeResponse, QueryMode,
+    Client, ClientConfig, ClientSubnet, DnsTransport, ExchangeRequest, ExchangeResponse, QueryMode,
     TransportError,
 };
 #[cfg(feature = "tokio")]
@@ -92,6 +92,12 @@ pub struct ResolveRequest<'a> {
     pub dnssec_ok: bool,
     /// Optional EDNS(0) UDP payload size advertised by the client.
     pub udp_payload_size: Option<u16>,
+    /// When `true`, bypasses both cache lookup and cache insertion.
+    pub no_cache: bool,
+    /// When `true`, omits the outbound EDNS(0) `OPT` pseudo-record on upstream queries.
+    pub no_edns: bool,
+    /// Optional masked RFC 7871 EDNS Client Subnet attached when EDNS is enabled.
+    pub ecs: Option<ClientSubnet>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -100,11 +106,25 @@ struct ResolveWireOptions {
     checking_disabled: bool,
     dnssec_ok: bool,
     udp_payload_size: Option<u16>,
+    no_cache: bool,
+    no_edns: bool,
+    ecs: Option<ClientSubnet>,
 }
 
-fn cache_partition(profile: &str, checking_disabled: bool, isolate_dnssec_ok: bool) -> String {
-    if !checking_disabled && !isolate_dnssec_ok {
+fn cache_partition(
+    profile: &str,
+    checking_disabled: bool,
+    isolate_dnssec_ok: bool,
+    ecs: Option<ClientSubnet>,
+) -> String {
+    if !checking_disabled && !isolate_dnssec_ok && ecs.is_none() {
         profile.to_owned()
+    } else if let Some(subnet) = ecs {
+        format!(
+            "{profile}\0cd={}\0do={}\0ecs={subnet}",
+            u8::from(checking_disabled),
+            u8::from(isolate_dnssec_ok)
+        )
     } else {
         format!(
             "{profile}\0cd={}\0do={}",
@@ -217,7 +237,7 @@ where
             self.cache
                 .lookup_positive_shared(profile, qname, qtype, qclass)
         } else {
-            let partition = cache_partition(profile, checking_disabled, isolate_do);
+            let partition = cache_partition(profile, checking_disabled, isolate_do, None);
             self.cache
                 .lookup_positive_shared(&partition, qname, qtype, qclass)
         }
@@ -245,6 +265,9 @@ where
             checking_disabled: false,
             dnssec_ok: self.config.dnssec_ok,
             udp_payload_size: self.config.edns_udp_payload_size,
+            no_cache: false,
+            no_edns: false,
+            ecs: None,
         };
         self.resolve_request(&req).await
     }
@@ -265,10 +288,18 @@ where
     ) -> Result<ResolveOutcome, ResolverError> {
         let started = Instant::now();
         let isolate_do = req.dnssec_ok && !self.config.dnssec_ok;
-        let partition = cache_partition(req.profile, req.checking_disabled, isolate_do);
+        let effective_ecs = (!req.no_edns).then_some(req.ecs).flatten();
+        let partition = cache_partition(
+            req.profile,
+            req.checking_disabled,
+            isolate_do,
+            effective_ecs,
+        );
         let key = CacheKey::new(partition, req.qname.clone(), req.qtype, req.qclass);
 
-        if let Some(hit) = self.check_fresh_cache(&key, started) {
+        if !req.no_cache
+            && let Some(hit) = self.check_fresh_cache(&key, started)
+        {
             return Ok(hit);
         }
 
@@ -299,10 +330,13 @@ where
             checking_disabled: req.checking_disabled,
             dnssec_ok: req.dnssec_ok || self.config.dnssec_ok,
             udp_payload_size: req.udp_payload_size,
+            no_cache: req.no_cache,
+            no_edns: req.no_edns,
+            ecs: effective_ecs,
         };
 
         #[cfg(feature = "tokio")]
-        if self.config.coalesce_in_flight {
+        if self.config.coalesce_in_flight && !req.no_cache {
             return self.resolve_coalesced(key, wire_opts, started).await;
         }
 
@@ -613,15 +647,22 @@ where
             client_cfg.mode = QueryMode::UdpWithTcpFallback;
             client_cfg.timeout = self.config.timeout;
             client_cfg.max_udp_retries = self.config.max_udp_retries;
-            client_cfg.edns_udp_payload_size = wire_opts
-                .udp_payload_size
-                .or(self.config.edns_udp_payload_size)
-                .or_else(|| {
-                    wire_opts
-                        .dnssec_ok
-                        .then_some(dnsr_net::DEFAULT_UDP_PAYLOAD_SIZE)
-                });
-            client_cfg.dnssec_ok = wire_opts.dnssec_ok;
+            if wire_opts.no_edns {
+                client_cfg.edns_udp_payload_size = None;
+                client_cfg.dnssec_ok = false;
+                client_cfg.ecs = None;
+            } else {
+                client_cfg.edns_udp_payload_size = wire_opts
+                    .udp_payload_size
+                    .or(self.config.edns_udp_payload_size)
+                    .or_else(|| {
+                        wire_opts
+                            .dnssec_ok
+                            .then_some(dnsr_net::DEFAULT_UDP_PAYLOAD_SIZE)
+                    });
+                client_cfg.dnssec_ok = wire_opts.dnssec_ok;
+                client_cfg.ecs = wire_opts.ecs;
+            }
             client_cfg.recursion_desired = wire_opts.recursion_desired;
             client_cfg.checking_disabled = wire_opts.checking_disabled;
 
@@ -654,18 +695,22 @@ where
 
             let status = match rcode {
                 ResponseCode::NOERROR if !answers.is_empty() => {
-                    let _ = self.cache.insert_positive_with_sections(
-                        key.clone(),
-                        answers.clone(),
-                        authority.clone(),
-                        additionals.clone(),
-                        None,
-                        CacheValidationMeta::default(),
-                    );
+                    if !wire_opts.no_cache {
+                        let _ = self.cache.insert_positive_with_sections(
+                            key.clone(),
+                            answers.clone(),
+                            authority.clone(),
+                            additionals.clone(),
+                            None,
+                            CacheValidationMeta::default(),
+                        );
+                    }
                     ResolveStatus::Answer
                 }
                 ResponseCode::NOERROR => {
-                    if let Some(soa) = find_soa(&authority) {
+                    if !wire_opts.no_cache
+                        && let Some(soa) = find_soa(&authority)
+                    {
                         let _ = self.cache.insert_negative(
                             key.clone(),
                             NegativeKind::NoData,
@@ -676,7 +721,9 @@ where
                     ResolveStatus::NoData
                 }
                 ResponseCode::NXDOMAIN => {
-                    if let Some(soa) = find_soa(&authority) {
+                    if !wire_opts.no_cache
+                        && let Some(soa) = find_soa(&authority)
+                    {
                         let _ = self.cache.insert_negative(
                             key.clone(),
                             NegativeKind::NxDomain,
@@ -691,16 +738,18 @@ where
                         last_retryable_status = Some(ResolveStatus::ServFail);
                         continue;
                     }
-                    if let Some(stale) =
-                        self.check_stale_cache(key, upstreams_tried.clone(), started)
-                    {
-                        return Ok(stale);
+                    if !wire_opts.no_cache {
+                        if let Some(stale) =
+                            self.check_stale_cache(key, upstreams_tried.clone(), started)
+                        {
+                            return Ok(stale);
+                        }
+                        let _ = self.cache.insert_failure(
+                            key.clone(),
+                            FailureKind::ServFail,
+                            self.config.cache_config.max_failure_ttl_secs,
+                        );
                     }
-                    let _ = self.cache.insert_failure(
-                        key.clone(),
-                        FailureKind::ServFail,
-                        self.config.cache_config.max_failure_ttl_secs,
-                    );
                     ResolveStatus::ServFail
                 }
                 ResponseCode::REFUSED => {
@@ -734,7 +783,9 @@ where
             });
         }
 
-        if let Some(stale) = self.check_stale_cache(key, upstreams_tried.clone(), started) {
+        if !wire_opts.no_cache
+            && let Some(stale) = self.check_stale_cache(key, upstreams_tried.clone(), started)
+        {
             return Ok(stale);
         }
 
@@ -1445,6 +1496,9 @@ mod tests {
             checking_disabled: true,
             dnssec_ok: true,
             udp_payload_size: Some(1232),
+            no_cache: false,
+            no_edns: false,
+            ecs: None,
         }))
         .unwrap();
         assert_eq!(miss.status, ResolveStatus::Refused);
@@ -1460,6 +1514,9 @@ mod tests {
             checking_disabled: true,
             dnssec_ok: true,
             udp_payload_size: Some(1232),
+            no_cache: false,
+            no_edns: false,
+            ecs: None,
         }))
         .unwrap();
         assert_eq!(hit.status, ResolveStatus::Answer);
@@ -1478,6 +1535,9 @@ mod tests {
             checking_disabled: true,
             dnssec_ok: true,
             udp_payload_size: Some(1232),
+            no_cache: false,
+            no_edns: false,
+            ecs: None,
         }))
         .unwrap();
         assert_eq!(cached.status, ResolveStatus::Answer);
@@ -1664,6 +1724,9 @@ mod tests {
             checking_disabled: false,
             dnssec_ok: false,
             udp_payload_size: Some(1232),
+            no_cache: false,
+            no_edns: false,
+            ecs: None,
         };
         let c1 = block_on_ready(resolver.resolve_request(&req_pos)).unwrap();
         assert!(!c1.from_cache);

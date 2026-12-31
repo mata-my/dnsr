@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use dnsr_authoritative::{AuthoritativeConfig, AuthoritativeEngine, DnsView, IpNet, ViewRouter};
+use dnsr_authoritative::{
+    AuthoritativeConfig, AuthoritativeEngine, ChaosIdentity, DnsView, IpNet, ViewRouter,
+};
 use dnsr_cache::{DnsCache, MonotonicSystemClock};
 use dnsr_net::{
     DEFAULT_RRL_BURST, DEFAULT_RRL_IPV4_PREFIX, DEFAULT_RRL_IPV6_PREFIX, DEFAULT_RRL_MAX_BUCKETS,
@@ -22,7 +24,7 @@ use dnsr_proto::{ExtendedDnsErrorCode, Name, RData, RecordClass, RecordType, Ser
 use dnsr_resolver::{EmbeddedResolver, ResolverConfig};
 use dnsr_service::{
     ClientProfile, ClientRedaction, ConditionalForwardRule, DecisionLogConfig, DecisionLogMode,
-    UnmatchedClientPolicy,
+    EcsConfig, UnmatchedClientPolicy,
 };
 use dnsr_zone::{
     ZoneCatalog, ZoneDocument, ZoneGeneration, ZoneLimits, ZoneSnapshot, compile_snapshot,
@@ -160,6 +162,26 @@ pub struct ServerFileConfig {
     /// Optional transport and response security controls (`[security]`).
     #[serde(default)]
     pub security: SecurityConfig,
+    /// Optional server identity controls (`[identity]`, hardened/refused by default).
+    #[serde(default)]
+    pub identity: IdentityConfig,
+}
+
+/// Optional TOML server identity settings (`[identity]`).
+///
+/// Leaving fields unset refuses CHAOS identity queries and omits `NSID` responses.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct IdentityConfig {
+    /// Optional RFC 5001 Name Server Identifier echoed only when clients request option code `3`.
+    #[serde(default)]
+    pub nsid: Option<String>,
+    /// Optional `CH TXT` response for `version.bind.` and `version.server.` (`None` -> `REFUSED`).
+    #[serde(default)]
+    pub chaos_version: Option<String>,
+    /// Optional `CH TXT` response for `hostname.bind.` and `id.server.` (`None` -> `REFUSED`).
+    #[serde(default)]
+    pub chaos_hostname: Option<String>,
 }
 
 /// Optional TOML security controls (`[security]`).
@@ -175,6 +197,50 @@ pub struct SecurityConfig {
     /// Response-phase DNS rebinding protection (`[security.rebinding]`).
     #[serde(default)]
     pub rebinding: TomlRebindingConfig,
+    /// Privacy-first selective RFC 7871 EDNS Client Subnet (`[security.ecs]`).
+    #[serde(default)]
+    pub ecs: TomlEcsConfig,
+}
+
+/// Serde representation of selective RFC 7871 EDNS Client Subnet under `[security.ecs]`.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TomlEcsConfig {
+    /// Enables selective ECS emission when `true`.
+    #[serde(default)]
+    pub enabled: bool,
+    /// IPv4 prefix length emitted to upstreams (`0..=32`, default `24`).
+    #[serde(default = "default_ecs_v4_prefix")]
+    pub ipv4_prefix: u8,
+    /// IPv6 prefix length emitted to upstreams (`0..=128`, default `56`).
+    #[serde(default = "default_ecs_v6_prefix")]
+    pub ipv6_prefix: u8,
+    /// Domain suffixes permitted to carry masked ECS.
+    #[serde(default)]
+    pub allow_domains: Vec<String>,
+    /// Client CIDRs permitted to emit masked ECS.
+    #[serde(default)]
+    pub allow_clients: Vec<String>,
+}
+
+const fn default_ecs_v4_prefix() -> u8 {
+    24
+}
+
+const fn default_ecs_v6_prefix() -> u8 {
+    56
+}
+
+impl Default for TomlEcsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            ipv4_prefix: 24,
+            ipv6_prefix: 56,
+            allow_domains: Vec::new(),
+            allow_clients: Vec::new(),
+        }
+    }
 }
 
 /// Serde representation of [`RrlConfig`] under `[security.rrl]`.
@@ -291,6 +357,8 @@ pub struct ResolvedSecurityConfig {
     pub cookies: TomlCookieConfig,
     /// Response-phase DNS rebinding protection (`HotReload`).
     pub rebinding: RebindingConfig,
+    /// Privacy-first selective RFC 7871 EDNS Client Subnet (`HotReload`).
+    pub ecs: EcsConfig,
 }
 
 /// Serde representation of the unmatched client disposition in TOML configuration.
@@ -399,6 +467,12 @@ pub struct ConditionalForwardConfig {
     pub suffix: String,
     /// Target upstream group name defined in `[forwarding.groups]`.
     pub group: String,
+    /// Bypasses both cache lookup and cache insertion for matching queries.
+    #[serde(default)]
+    pub no_cache: bool,
+    /// Omits the outbound EDNS(0) `OPT` record on upstream queries.
+    #[serde(default)]
+    pub no_edns: bool,
 }
 
 /// Upstream forwarding resolver configuration for non-authoritative DNS queries.
@@ -652,6 +726,8 @@ pub struct ResolvedConfig {
     pub serial_policy: SerialPolicy,
     /// Validated transport and response security controls.
     pub security: ResolvedSecurityConfig,
+    /// Validated server identity settings (`NSID` and `CH TXT` answers).
+    pub identity: IdentityConfig,
 }
 
 impl ResolvedConfig {
@@ -741,7 +817,27 @@ impl ResolvedConfig {
                         .map(ToString::to_string)
                         .collect(),
                 },
+                ecs: TomlEcsConfig {
+                    enabled: self.security.ecs.enabled,
+                    ipv4_prefix: self.security.ecs.ipv4_prefix,
+                    ipv6_prefix: self.security.ecs.ipv6_prefix,
+                    allow_domains: self
+                        .security
+                        .ecs
+                        .allow_domains
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect(),
+                    allow_clients: self
+                        .security
+                        .ecs
+                        .allow_clients
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect(),
+                },
             },
+            identity: self.identity.clone(),
         };
         toml::to_string_pretty(&raw)
             .map_err(|err| ServerError::ConfigValidation(format!("failed to serialize LKG: {err}")))
@@ -809,6 +905,10 @@ pub struct ConfigDiff {
     pub serial_policy_changed: bool,
     /// `true` when `security.rebinding` changed (hot-reloadable).
     pub rebinding_changed: bool,
+    /// `true` when `security.ecs` changed (hot-reloadable).
+    pub ecs_changed: bool,
+    /// `true` when `identity` changed (hot-reloadable).
+    pub identity_changed: bool,
     /// Exact field names requiring a full restart before taking effect.
     pub restart_required_fields: Vec<&'static str>,
     /// View names added in the new configuration.
@@ -836,6 +936,8 @@ impl ConfigDiff {
             && !self.lkg_state_path_changed
             && !self.serial_policy_changed
             && !self.rebinding_changed
+            && !self.ecs_changed
+            && !self.identity_changed
             && self.restart_required_fields.is_empty()
             && self.views_added.is_empty()
             && self.views_removed.is_empty()
@@ -1324,6 +1426,34 @@ fn resolve_config(raw: ServerFileConfig, base_dir: &Path) -> Result<ResolvedConf
         })?;
         rebinding_allow_cidrs.push(parsed);
     }
+    if raw.security.ecs.ipv4_prefix > 32 {
+        return Err(ServerError::ConfigValidation(String::from(
+            "security.ecs.ipv4_prefix must be between 0 and 32",
+        )));
+    }
+    if raw.security.ecs.ipv6_prefix > 128 {
+        return Err(ServerError::ConfigValidation(String::from(
+            "security.ecs.ipv6_prefix must be between 0 and 128",
+        )));
+    }
+    let mut ecs_allow_domains = Vec::with_capacity(raw.security.ecs.allow_domains.len());
+    for raw_domain in raw.security.ecs.allow_domains {
+        let parsed = Name::from_presentation(&raw_domain).map_err(|err| {
+            ServerError::ConfigValidation(format!(
+                "security.ecs.allow_domains has invalid domain `{raw_domain}`: {err}"
+            ))
+        })?;
+        ecs_allow_domains.push(parsed);
+    }
+    let mut ecs_allow_clients = Vec::with_capacity(raw.security.ecs.allow_clients.len());
+    for raw_cidr in raw.security.ecs.allow_clients {
+        let parsed: ClientCidr = raw_cidr.parse().map_err(|err| {
+            ServerError::ConfigValidation(format!(
+                "security.ecs.allow_clients has invalid CIDR `{raw_cidr}`: {err}"
+            ))
+        })?;
+        ecs_allow_clients.push(parsed);
+    }
     let security = ResolvedSecurityConfig {
         rrl: raw.security.rrl,
         cookies: raw.security.cookies,
@@ -1331,6 +1461,13 @@ fn resolve_config(raw: ServerFileConfig, base_dir: &Path) -> Result<ResolvedConf
             enabled: raw.security.rebinding.enabled,
             allow_domains: rebinding_allow_domains,
             allow_cidrs: rebinding_allow_cidrs,
+        },
+        ecs: EcsConfig {
+            enabled: raw.security.ecs.enabled,
+            ipv4_prefix: raw.security.ecs.ipv4_prefix,
+            ipv6_prefix: raw.security.ecs.ipv6_prefix,
+            allow_domains: ecs_allow_domains,
+            allow_clients: ecs_allow_clients,
         },
     };
 
@@ -1349,6 +1486,7 @@ fn resolve_config(raw: ServerFileConfig, base_dir: &Path) -> Result<ResolvedConf
         lkg_state_path,
         serial_policy: raw.serial_policy,
         security,
+        identity: raw.identity,
     })
 }
 
@@ -1401,6 +1539,7 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
         lkg_state_path: old_lkg_state_path,
         serial_policy: old_serial_policy,
         security: old_security,
+        identity: old_identity,
     } = old;
     let ResolvedConfig {
         schema_version: new_schema_version,
@@ -1413,6 +1552,7 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
         lkg_state_path: new_lkg_state_path,
         serial_policy: new_serial_policy,
         security: new_security,
+        identity: new_identity,
     } = new;
 
     let ListenersConfig {
@@ -1492,6 +1632,8 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
         restart_required_fields.push("security.cookies");
     }
     let rebinding_changed = old_security.rebinding != new_security.rebinding;
+    let ecs_changed = old_security.ecs != new_security.ecs;
+    let identity_changed = old_identity != new_identity;
 
     let max_in_flight_changed = old_max_in_flight != new_max_in_flight;
     if max_in_flight_changed {
@@ -1599,6 +1741,8 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
         lkg_state_path_changed,
         serial_policy_changed,
         rebinding_changed,
+        ecs_changed,
+        identity_changed,
         restart_required_fields,
         views_added,
         views_removed,
@@ -2076,7 +2220,11 @@ fn compile_candidate_inner(
             );
         }
 
-        let engine = AuthoritativeEngine::new_frozen(catalog, AuthoritativeConfig::default());
+        let engine = AuthoritativeEngine::new_frozen(catalog, AuthoritativeConfig::default())
+            .with_identity(ChaosIdentity {
+                version: cfg.identity.chaos_version.clone(),
+                hostname: cfg.identity.chaos_hostname.clone(),
+            });
         let dns_view = DnsView::new(
             view_cfg.name.clone(),
             view_cfg.match_clients.clone(),
@@ -2407,6 +2555,8 @@ pub(crate) fn build_resolvers_with_cache(
         conditional_rules.push(ConditionalForwardRule {
             suffix,
             group: rule.group.clone(),
+            no_cache: rule.no_cache,
+            no_edns: rule.no_edns,
         });
     }
 

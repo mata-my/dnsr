@@ -5,9 +5,11 @@ pub mod config;
 pub mod cookies;
 #[cfg(feature = "tokio")]
 pub mod dual;
+pub mod ecs;
 pub mod error;
 pub mod framing;
 pub mod memory;
+pub mod nsid;
 pub mod rrl;
 #[cfg(feature = "tokio")]
 pub mod server;
@@ -24,9 +26,11 @@ pub use cookies::{
 };
 #[cfg(feature = "tokio")]
 pub use dual::DualTransport;
+pub use ecs::ClientSubnet;
 pub use error::TransportError;
 pub use framing::{TCP_LEN_PREFIX_BYTES, decode_tcp_frame, encode_tcp_frame, read_tcp_frame_len};
 pub use memory::InMemoryTransport;
+pub use nsid::apply_nsid_echo;
 pub use rrl::{
     DEFAULT_RRL_BURST, DEFAULT_RRL_IPV4_PREFIX, DEFAULT_RRL_IPV6_PREFIX, DEFAULT_RRL_MAX_BUCKETS,
     DEFAULT_RRL_RPS, DEFAULT_RRL_SLIP, ResponseRateLimiter, RrlConfig, RrlDecision,

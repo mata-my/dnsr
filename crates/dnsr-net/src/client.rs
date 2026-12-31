@@ -6,13 +6,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use dnsr_proto::{
-    HeaderFlags, MAX_NAME_LEN, MessageBuilder, MessageView, Name, NameRef, OptRecord, Question,
-    RecordClass, RecordType, WireWriter,
+    EdnsOption, HeaderFlags, MAX_NAME_LEN, MessageBuilder, MessageView, Name, NameRef, OptRecord,
+    Question, RecordClass, RecordType, WireWriter,
 };
 
 use crate::config::{
     DEFAULT_TIMEOUT, DEFAULT_UDP_PAYLOAD_SIZE, TransportLimits, TransportProtocol,
 };
+use crate::ecs::ClientSubnet;
 use crate::error::TransportError;
 use crate::transport::{DnsTransport, ExchangeRequest, ExchangeResponse};
 #[cfg(feature = "tokio")]
@@ -52,6 +53,8 @@ pub struct ClientConfig {
     /// Randomizes outbound query name ASCII case (bit `0x20`) and rejects responses whose echoed
     /// question case differs.
     pub verify_0x20: bool,
+    /// Optional masked RFC 7871 EDNS Client Subnet attached when EDNS is enabled.
+    pub ecs: Option<ClientSubnet>,
     /// Transport and protocol decode limits.
     pub limits: TransportLimits,
 }
@@ -70,6 +73,7 @@ impl ClientConfig {
             recursion_desired: true,
             checking_disabled: false,
             verify_0x20: false,
+            ecs: None,
             limits: TransportLimits::DEFAULT,
         }
     }
@@ -309,7 +313,12 @@ fn build_query(
     };
 
     if let Some(udp_payload_size) = config.edns_udp_payload_size {
-        let opt = OptRecord::new(udp_payload_size).with_dnssec_ok(config.dnssec_ok);
+        let mut opt = OptRecord::new(udp_payload_size).with_dnssec_ok(config.dnssec_ok);
+        if let Some(ecs) = config.ecs {
+            opt.push_option(EdnsOption::ClientSubnet(
+                ecs.to_wire_option().into_boxed_slice(),
+            ));
+        }
         builder.set_edns(&opt)?;
     }
     let len = builder.finish()?;

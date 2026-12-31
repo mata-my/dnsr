@@ -6,7 +6,7 @@ use std::sync::Arc;
 use dnsr_proto::{
     EncodeError, HEADER_LEN, HeaderFlags, MAX_NAME_LEN, MessageBuilder, MessageView, Name, NameRef,
     OperationCode, OptRecord, Question, RData, RecordClass, RecordType, ResourceLimits,
-    ResourceRecord, ResponseCode, WireWriter,
+    ResourceRecord, ResponseCode, Ttl, WireWriter,
 };
 use dnsr_zone::{FrozenZoneCatalog, LookupOutcome, Rrset, ZoneCatalog, ZoneSnapshot};
 
@@ -44,12 +44,25 @@ impl Deref for ZoneHit<'_> {
     }
 }
 
+/// Optional CHAOS (`CH TXT`) identity answers for `version.bind.`, `version.server.`,
+/// `hostname.bind.`, and `id.server.`.
+///
+/// Unset fields return `REFUSED` by default to prevent fingerprinting.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ChaosIdentity {
+    /// Optional `CH TXT` answer for `version.bind.` and `version.server.`.
+    pub version: Option<String>,
+    /// Optional `CH TXT` answer for `hostname.bind.` and `id.server.`.
+    pub hostname: Option<String>,
+}
+
 /// Pure, socket-free authoritative DNS query engine backed by a [`ZoneCatalog`].
 #[derive(Debug, Clone)]
 pub struct AuthoritativeEngine {
     catalog: ZoneCatalog,
     config: AuthoritativeConfig,
     frozen: Option<FrozenZoneCatalog>,
+    identity: Option<Arc<ChaosIdentity>>,
 }
 
 impl AuthoritativeEngine {
@@ -60,6 +73,7 @@ impl AuthoritativeEngine {
             catalog,
             config,
             frozen: None,
+            identity: None,
         }
     }
 
@@ -73,7 +87,19 @@ impl AuthoritativeEngine {
             catalog,
             config,
             frozen: Some(frozen),
+            identity: None,
         }
+    }
+
+    /// Attaches optional CHAOS (`CH TXT`) identity answers to this engine.
+    #[must_use]
+    pub fn with_identity(mut self, identity: ChaosIdentity) -> Self {
+        if identity.version.is_some() || identity.hostname.is_some() {
+            self.identity = Some(Arc::new(identity));
+        } else {
+            self.identity = None;
+        }
+        self
     }
 
     /// Returns a cloned `AuthoritativeEngine` with a frozen lock-free zone lookup index.
@@ -83,6 +109,7 @@ impl AuthoritativeEngine {
             catalog: self.catalog.clone(),
             config: self.config,
             frozen: Some(self.catalog.freeze()),
+            identity: self.identity.clone(),
         }
     }
 
@@ -256,6 +283,20 @@ impl AuthoritativeEngine {
                 Some(&question),
                 response_opt.as_ref(),
             );
+        }
+
+        // CHAOS identity hardening: refuse version/hostname/id queries unless explicitly configured.
+        if qclass == RecordClass::CH
+            && let Some(meta) = maybe_handle_chaos_identity(
+                self.identity.as_deref(),
+                effective_buf,
+                qheader.id,
+                qflags,
+                &qref,
+                response_opt.as_ref(),
+            )?
+        {
+            return Ok(meta);
         }
 
         // Zero-allocation borrowed fast path for direct exact-hit responses without DNSSEC OK
@@ -785,6 +826,104 @@ fn write_simple_error_with_opt(
     flags.set_authoritative(false);
     flags.set_recursion_available(false);
     write_response(out_buf, id, flags, question, &[], &[], &[], opt)
+}
+
+fn maybe_handle_chaos_identity(
+    identity: Option<&ChaosIdentity>,
+    out_buf: &mut [u8],
+    id: u16,
+    qflags: HeaderFlags,
+    qref: &dnsr_proto::QuestionRef<'_>,
+    response_opt: Option<&OptRecord>,
+) -> Result<Option<QueryResponseMeta>, EncodeError> {
+    let mut name_buf = [0u8; MAX_NAME_LEN];
+    let Ok(nlen) = qref.qname().write_uncompressed(&mut name_buf) else {
+        return Ok(None);
+    };
+    let Some(raw) = name_buf.get_mut(..nlen) else {
+        return Ok(None);
+    };
+    for b in raw.iter_mut() {
+        *b = b.to_ascii_lowercase();
+    }
+    let kind = match &*raw {
+        b"\x07version\x04bind\x00" | b"\x07version\x06server\x00" => ChaosField::Version,
+        b"\x08hostname\x04bind\x00" | b"\x02id\x06server\x00" => ChaosField::Hostname,
+        _ => return Ok(None),
+    };
+    let qtype = qref.qtype();
+    let question = qref.to_owned_question();
+    let configured = identity.and_then(|id_cfg| match kind {
+        ChaosField::Version => id_cfg.version.as_deref(),
+        ChaosField::Hostname => id_cfg.hostname.as_deref(),
+    });
+    let Some(text) = configured else {
+        return write_simple_error_with_opt(
+            out_buf,
+            id,
+            qflags,
+            ResponseCode::REFUSED,
+            Some(&question),
+            response_opt,
+        )
+        .map(Some);
+    };
+    if !matches!(qtype, RecordType::TXT | RecordType::ANY) {
+        let mut rflags = HeaderFlags::response_from(qflags, ResponseCode::NOERROR);
+        rflags.set_authoritative(true);
+        rflags.set_recursion_available(false);
+        return write_response(
+            out_buf,
+            id,
+            rflags,
+            Some(&question),
+            &[],
+            &[],
+            &[],
+            response_opt,
+        )
+        .map(Some);
+    }
+    let mut txt_wire = Vec::with_capacity(text.len().saturating_add(4));
+    if text.is_empty() {
+        txt_wire.push(0);
+    } else {
+        for chunk in text.as_bytes().chunks(255) {
+            let Ok(len_u8) = u8::try_from(chunk.len()) else {
+                return Ok(None);
+            };
+            txt_wire.push(len_u8);
+            txt_wire.extend_from_slice(chunk);
+        }
+    }
+    let Ok(txt) = dnsr_proto::Txt::from_wire(&txt_wire) else {
+        return Ok(None);
+    };
+    let answer = ResourceRecord::new(
+        question.qname.clone(),
+        RecordClass::CH,
+        Ttl::from_wire(0),
+        RData::TXT(txt),
+    );
+    let mut rflags = HeaderFlags::response_from(qflags, ResponseCode::NOERROR);
+    rflags.set_authoritative(true);
+    rflags.set_recursion_available(false);
+    write_response(
+        out_buf,
+        id,
+        rflags,
+        Some(&question),
+        &[vec![answer]],
+        &[],
+        &[],
+        response_opt,
+    )
+    .map(Some)
+}
+
+enum ChaosField {
+    Version,
+    Hostname,
 }
 
 fn write_badvers(
@@ -1618,5 +1757,65 @@ sub.dest IN A 192.0.2.31
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn chaos_identity_refuses_by_default_and_serves_configured_txt() {
+        let cat = ZoneCatalog::new();
+        let default_engine = AuthoritativeEngine::new(cat.clone(), AuthoritativeConfig::default());
+        let configured_engine = AuthoritativeEngine::new(cat, AuthoritativeConfig::default())
+            .with_identity(ChaosIdentity {
+                version: Some(String::from("dnsr-test")),
+                hostname: Some(String::from("edge-01")),
+            });
+
+        let make_ch_query = |qname: &str| -> Vec<u8> {
+            let mut buf = vec![0u8; 512];
+            let mut b = MessageBuilder::new(
+                WireWriter::new(&mut buf, ResourceLimits::DEFAULT),
+                0x3333,
+                HeaderFlags::query(false),
+                false,
+            )
+            .unwrap();
+            b.push_question(&Question::new(
+                Name::from_presentation(qname).unwrap(),
+                RecordType::TXT,
+                RecordClass::CH,
+            ))
+            .unwrap();
+            let len = b.finish().unwrap();
+            buf.truncate(len);
+            buf
+        };
+
+        for qname in [
+            "version.bind.",
+            "VERSION.SERVER.",
+            "hostname.bind.",
+            "id.server.",
+        ] {
+            let q = make_ch_query(qname);
+            let r_def = query_and_parse(&default_engine, &q, false);
+            let v_def = MessageView::parse(&r_def, ResourceLimits::DEFAULT).unwrap();
+            assert_eq!(v_def.header().flags.rcode(), ResponseCode::REFUSED);
+        }
+
+        let r_ver = query_and_parse(&configured_engine, &make_ch_query("version.bind."), false);
+        let v_ver = MessageView::parse(&r_ver, ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(v_ver.header().flags.rcode(), ResponseCode::NOERROR);
+        assert_eq!(v_ver.answers().count(), 1);
+        assert!(matches!(
+            v_ver.answers().next().unwrap().rdata(),
+            RDataRef::TXT(raw) if raw.as_wire() == b"\x09dnsr-test"
+        ));
+
+        let r_host = query_and_parse(&configured_engine, &make_ch_query("ID.SERVER."), false);
+        let v_host = MessageView::parse(&r_host, ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(v_host.header().flags.rcode(), ResponseCode::NOERROR);
+        assert!(matches!(
+            v_host.answers().next().unwrap().rdata(),
+            RDataRef::TXT(raw) if raw.as_wire() == b"\x07edge-01"
+        ));
     }
 }

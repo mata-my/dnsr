@@ -11,7 +11,7 @@ use dnsr_authoritative::{AxfrServePolicy, ViewRouter, handle_tcp_axfr_query};
 use dnsr_net::{
     AsyncDnsServerHandler, BoundDnsServer, CookieEngine, DEFAULT_UDP_BUF_BYTES, DnsServerHandler,
     RunningDnsServer, ServerHandlerFuture, ServerListenerConfig, SyncFastPath, TcpQueryOutcome,
-    TcpTransport, TransportLimits, UdpTransport, apply_cookie_echo,
+    TcpTransport, TransportLimits, UdpTransport, apply_cookie_echo, apply_nsid_echo,
 };
 use dnsr_observe::{
     BoundedEventQueue, EventLevel, MetricsRegistry, MetricsSnapshot, NoopObserver,
@@ -173,8 +173,20 @@ impl DnsServerHandler for RuntimeHandler {
             &self.snapshot_epoch,
             &self.snapshot,
             |snap| {
-                snap.router
-                    .handle_query_for_with_meta(peer.ip(), query, resp_buf, false)
+                let res = snap
+                    .router
+                    .handle_query_for_with_meta(peer.ip(), query, resp_buf, false);
+                match res {
+                    Ok(Some(mut meta)) => {
+                        if let Some(ref nsid) = snap.config.identity.nsid {
+                            let cap = resp_buf.len();
+                            meta.len =
+                                apply_nsid_echo(nsid.as_bytes(), query, resp_buf, meta.len, cap);
+                        }
+                        Ok(Some(meta))
+                    }
+                    other => other,
+                }
             },
         );
         match result {
@@ -320,15 +332,35 @@ impl AsyncDnsServerHandler for AsyncRuntimeHandler {
                         0
                     };
                     let ctx = QueryContext::new(peer.ip(), TransportKind::Udp, received_at_us);
-                    pipeline.try_handle_sync_with_meta(&ctx, query, resp_buf)
+                    match pipeline.try_handle_sync_with_meta(&ctx, query, resp_buf) {
+                        SyncFastPathMeta::Handled(Some(mut resp)) => {
+                            if let Some(ref nsid) = snap.config.identity.nsid {
+                                let cap = resp_buf.len();
+                                resp.bytes_written = apply_nsid_echo(
+                                    nsid.as_bytes(),
+                                    query,
+                                    resp_buf,
+                                    resp.bytes_written,
+                                    cap,
+                                );
+                            }
+                            SyncFastPathMeta::Handled(Some(resp))
+                        }
+                        other => other,
+                    }
                 } else {
                     match snap
                         .router
                         .handle_query_for_with_meta(peer.ip(), query, resp_buf, false)
                     {
                         Ok(Some(meta)) => {
+                            let mut len = meta.len;
+                            if let Some(ref nsid) = snap.config.identity.nsid {
+                                let cap = resp_buf.len();
+                                len = apply_nsid_echo(nsid.as_bytes(), query, resp_buf, len, cap);
+                            }
                             SyncFastPathMeta::Handled(Some(dnsr_service::ServiceResponse {
-                                bytes_written: meta.len,
+                                bytes_written: len,
                                 rcode: meta.rcode,
                                 truncated: meta.truncated,
                                 qtype: meta.qtype,
@@ -392,20 +424,15 @@ impl AsyncDnsServerHandler for AsyncRuntimeHandler {
                 let ctx = QueryContext::new(peer.ip(), TransportKind::Udp, received_at_us);
                 match pipeline.handle_async(&ctx, query, resp_buf, 0).await {
                     Ok(Some(resp)) => {
-                        let len = match self.cookies.as_deref() {
-                            Some(engine) => {
-                                let cap = resp_buf.len();
-                                apply_cookie_echo(
-                                    engine,
-                                    peer.ip(),
-                                    query,
-                                    resp_buf,
-                                    resp.bytes_written,
-                                    cap,
-                                )
-                            }
-                            None => resp.bytes_written,
-                        };
+                        let mut len = resp.bytes_written;
+                        if let Some(ref nsid) = snap.config.identity.nsid {
+                            let cap = resp_buf.len();
+                            len = apply_nsid_echo(nsid.as_bytes(), query, resp_buf, len, cap);
+                        }
+                        if let Some(engine) = self.cookies.as_deref() {
+                            let cap = resp_buf.len();
+                            len = apply_cookie_echo(engine, peer.ip(), query, resp_buf, len, cap);
+                        }
                         if let Some(started) = started {
                             let latency_us =
                                 u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -432,13 +459,15 @@ impl AsyncDnsServerHandler for AsyncRuntimeHandler {
                     .handle_query_for_with_meta(peer.ip(), query, resp_buf, false)
                 {
                     Ok(Some(meta)) => {
-                        let len = match self.cookies.as_deref() {
-                            Some(engine) => {
-                                let cap = resp_buf.len();
-                                apply_cookie_echo(engine, peer.ip(), query, resp_buf, meta.len, cap)
-                            }
-                            None => meta.len,
-                        };
+                        let mut len = meta.len;
+                        if let Some(ref nsid) = snap.config.identity.nsid {
+                            let cap = resp_buf.len();
+                            len = apply_nsid_echo(nsid.as_bytes(), query, resp_buf, len, cap);
+                        }
+                        if let Some(engine) = self.cookies.as_deref() {
+                            let cap = resp_buf.len();
+                            len = apply_cookie_echo(engine, peer.ip(), query, resp_buf, len, cap);
+                        }
                         if let Some(started) = started {
                             let latency_us =
                                 u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -584,11 +613,13 @@ fn build_pipeline(
         .rebinding
         .enabled
         .then(|| cfg.security.rebinding.clone());
+    let ecs = cfg.security.ecs.enabled.then(|| cfg.security.ecs.clone());
     let pipeline = DnsPipeline::with_named_resolvers(
         PipelineConfig {
             decision_log_capacity: DEFAULT_DECISION_LOG_CAPACITY,
             access_control,
             rebinding,
+            ecs,
             ..PipelineConfig::default()
         },
         router,

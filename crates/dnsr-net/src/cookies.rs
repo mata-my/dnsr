@@ -17,6 +17,7 @@ pub const SERVER_COOKIE_LEN: usize = 8;
 pub const COOKIE_OPTION_LEN: usize = CLIENT_COOKIE_LEN + SERVER_COOKIE_LEN;
 
 /// Wire size of an appended EDNS Cookie option (`code:2 + len:2 + data:16`).
+#[cfg(test)]
 const COOKIE_WIRE_TLV_LEN: usize = 4 + COOKIE_OPTION_LEN;
 
 #[derive(Debug, Clone, Copy)]
@@ -128,28 +129,50 @@ pub fn apply_cookie_echo(
     let effective_cap = usize::from(client_udp_size.max(512))
         .min(max_cap)
         .min(resp_buf.len());
-    let Some(new_len) = resp_len.checked_add(COOKIE_WIRE_TLV_LEN) else {
+    let cookie_payload = engine.make_cookie_option(client_ip, client_cookie);
+    append_edns_option_to_response(
+        EdnsOptionCode::COOKIE,
+        &cookie_payload,
+        resp_buf,
+        resp_len,
+        effective_cap,
+    )
+}
+
+pub(crate) fn append_edns_option_to_response(
+    code: EdnsOptionCode,
+    payload: &[u8],
+    resp_buf: &mut [u8],
+    resp_len: usize,
+    effective_cap: usize,
+) -> usize {
+    let Some(tlv_len) = 4usize.checked_add(payload.len()) else {
         return resp_len;
     };
-    if new_len > effective_cap {
+    let Some(new_len) = resp_len.checked_add(tlv_len) else {
+        return resp_len;
+    };
+    if new_len > effective_cap.min(resp_buf.len()) {
         return resp_len;
     }
 
     // Only patch when the trailing additional record is an OPT pseudo-record (owner 0x00,
-    // type 41) and does not already contain a COOKIE option.
-    let Some(opt_info) = find_trailing_opt(resp_buf.get(..resp_len).unwrap_or(&[])) else {
+    // type 41) and does not already contain the same option code.
+    let Some(opt_info) = find_trailing_opt(resp_buf.get(..resp_len).unwrap_or(&[]), code) else {
         return resp_len;
     };
-    if opt_info.has_cookie {
+    if opt_info.has_option {
         return resp_len;
     }
-    let Some(new_rdlen) = opt_info
-        .rdlen
-        .checked_add(u16::try_from(COOKIE_WIRE_TLV_LEN).unwrap_or(u16::MAX))
-    else {
+    let Ok(tlv_u16) = u16::try_from(tlv_len) else {
         return resp_len;
     };
-    let cookie_payload = engine.make_cookie_option(client_ip, client_cookie);
+    let Ok(payload_u16) = u16::try_from(payload.len()) else {
+        return resp_len;
+    };
+    let Some(new_rdlen) = opt_info.rdlen.checked_add(tlv_u16) else {
+        return resp_len;
+    };
     let rdlen_pos = opt_info.rdlen_offset;
     if let Some(rdlen_slot) = resp_buf.get_mut(rdlen_pos..rdlen_pos.saturating_add(2)) {
         rdlen_slot.copy_from_slice(&new_rdlen.to_be_bytes());
@@ -160,13 +183,13 @@ pub fn apply_cookie_echo(
         return resp_len;
     };
     if let Some(code_slot) = dst.get_mut(..2) {
-        code_slot.copy_from_slice(&EdnsOptionCode::COOKIE.to_u16().to_be_bytes());
+        code_slot.copy_from_slice(&code.to_u16().to_be_bytes());
     }
     if let Some(len_slot) = dst.get_mut(2..4) {
-        len_slot.copy_from_slice(&(COOKIE_OPTION_LEN as u16).to_be_bytes());
+        len_slot.copy_from_slice(&payload_u16.to_be_bytes());
     }
     if let Some(data_slot) = dst.get_mut(4..) {
-        data_slot.copy_from_slice(&cookie_payload);
+        data_slot.copy_from_slice(payload);
     }
     new_len
 }
@@ -190,13 +213,13 @@ fn extract_client_cookie_and_budget(query_wire: &[u8]) -> Option<([u8; 8], u16)>
 struct TrailingOptInfo {
     rdlen_offset: usize,
     rdlen: u16,
-    has_cookie: bool,
+    has_option: bool,
 }
 
-fn find_trailing_opt(resp_wire: &[u8]) -> Option<TrailingOptInfo> {
+fn find_trailing_opt(resp_wire: &[u8], target: EdnsOptionCode) -> Option<TrailingOptInfo> {
     let view = MessageView::parse(resp_wire, ResourceLimits::DEFAULT).ok()?;
     let opt = view.edns()?;
-    let has_cookie = opt.options().any(|o| matches!(o, EdnsOptionRef::Cookie(_)));
+    let has_option = opt.options().any(|o| o.code() == target);
     let rdata_len = opt.raw_rdata().len();
     let rdlen = u16::try_from(rdata_len).ok()?;
     // Trailing OPT ends at `resp_wire.len()`: `[0x00][type:2][class:2][ttl:4][rdlen:2][rdata:rdlen]`.
@@ -213,7 +236,7 @@ fn find_trailing_opt(resp_wire: &[u8]) -> Option<TrailingOptInfo> {
     Some(TrailingOptInfo {
         rdlen_offset,
         rdlen,
-        has_cookie,
+        has_option,
     })
 }
 
