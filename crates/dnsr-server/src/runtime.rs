@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use dnsr_authoritative::{AxfrServePolicy, ViewRouter, handle_tcp_axfr_query};
 use dnsr_net::{
@@ -25,8 +25,9 @@ use dnsr_service::{
 #[cfg(test)]
 use crate::config::compile_profiles;
 use crate::config::{
-    CompiledCandidate, ResolvedConfig, ResolverCacheMap, ZoneGenMap, ZoneStateMap,
-    build_resolvers_with_cache, compile_candidate, current_epoch_secs, diff_configs,
+    ResolvedConfig, ResolverCacheMap, ValidatedDeployment, ZoneGenMap, ZoneStateMap,
+    build_resolvers_with_cache, compile_candidate, compile_deployment, current_epoch_secs,
+    diff_configs,
 };
 use crate::error::ServerError;
 use crate::http::{AdminHttpState, RunningAdminHttp};
@@ -418,12 +419,26 @@ fn build_pipeline(
     Ok((Some(Arc::new(pipeline)), next_caches))
 }
 
+static NEXT_RUNTIME_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+fn next_runtime_epoch_id() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let pid = std::process::id();
+    let seq = NEXT_RUNTIME_EPOCH.fetch_add(1, Ordering::Relaxed);
+    format!("{nanos:x}-{pid:x}-{seq:x}")
+}
+
 /// Running DNS server runtime owning listeners, atomic serving snapshots, metrics, and events.
 pub struct DnsRuntime {
     snapshot: Arc<RwLock<Arc<ServingSnapshot>>>,
     previous_snapshot: Mutex<Option<Arc<ServingSnapshot>>>,
     next_content_revision: AtomicU64,
     publish_lock: Mutex<()>,
+    runtime_epoch_id: Arc<str>,
+    recovered_from_lkg: bool,
     metrics: Arc<MetricsRegistry>,
     events: Arc<BoundedEventQueue>,
     decision_log: Arc<DecisionLog>,
@@ -432,7 +447,12 @@ pub struct DnsRuntime {
     server: RunningDnsServer,
 }
 
-fn persist_lkg_snapshot(events: &BoundedEventQueue, snap: &ServingSnapshot, now: u64) {
+fn persist_lkg_snapshot(
+    metrics: &MetricsRegistry,
+    events: &BoundedEventQueue,
+    snap: &ServingSnapshot,
+    now: u64,
+) {
     let Some(ref lkg_path) = snap.config.lkg_state_path else {
         return;
     };
@@ -445,13 +465,17 @@ fn persist_lkg_snapshot(events: &BoundedEventQueue, snap: &ServingSnapshot, now:
         now,
     )
     .and_then(|bundle| write_lkg_bundle_atomic(lkg_path, &bundle));
-    if let Err(err) = res {
-        let _ = events.push(OperationalEvent {
-            timestamp_epoch_secs: now,
-            level: EventLevel::Error,
-            category: "lkg",
-            message: format!("failed to persist LKG bundle: {err}"),
-        });
+    match res {
+        Ok(()) => metrics.record_lkg_persist(true),
+        Err(err) => {
+            metrics.record_lkg_persist(false);
+            let _ = events.push(OperationalEvent {
+                timestamp_epoch_secs: now,
+                level: EventLevel::Error,
+                category: "lkg",
+                message: format!("failed to persist LKG bundle: {err}"),
+            });
+        }
     }
 }
 
@@ -467,17 +491,24 @@ impl DnsRuntime {
         cfg: ResolvedConfig,
         axfr_policy: Option<AxfrServePolicy>,
     ) -> Result<Self, ServerError> {
-        let candidate = compile_candidate(&cfg, None, current_epoch_secs())?;
-        Self::start_from_compiled(cfg, candidate, axfr_policy.map(Arc::new)).await
+        let deployment = compile_deployment(cfg, current_epoch_secs())?;
+        Self::start_from_deployment(deployment, axfr_policy.map(Arc::new)).await
     }
 
-    /// Starts listeners from an already-compiled [`CompiledCandidate`] (for example, loaded via
-    /// [`crate::load_and_compile_with_lkg_fallback`]).
-    pub async fn start_from_compiled(
-        cfg: ResolvedConfig,
-        candidate: CompiledCandidate,
+    /// Starts listeners from a pre-validated [`ValidatedDeployment`], preserving its initial
+    /// publication/content revisions and recovery provenance.
+    pub async fn start_from_deployment(
+        deployment: ValidatedDeployment,
         axfr_policy: Option<Arc<AxfrServePolicy>>,
     ) -> Result<Self, ServerError> {
+        let ValidatedDeployment {
+            config: cfg,
+            candidate,
+            initial_publication_revision,
+            initial_content_revision,
+            recovered_from_lkg,
+            fallback_reason: _,
+        } = deployment;
         let readiness = Arc::new(AtomicU8::new(ReadinessState::Starting as u8));
         let metrics = Arc::new(MetricsRegistry::new());
         let events = Arc::new(BoundedEventQueue::with_metrics(
@@ -494,6 +525,7 @@ impl DnsRuntime {
             .admin_auth_token
             .as_deref()
             .map(Arc::<str>::from);
+        let runtime_epoch_id: Arc<str> = Arc::from(next_runtime_epoch_id());
 
         let now = current_epoch_secs();
         let empty_caches = BTreeMap::new();
@@ -522,9 +554,9 @@ impl DnsRuntime {
         };
         let cfg_arc = Arc::new(cfg);
         let initial_snapshot = Arc::new(ServingSnapshot {
-            revision: 1,
-            publication_revision: 1,
-            content_revision: 1,
+            revision: initial_publication_revision,
+            publication_revision: initial_publication_revision,
+            content_revision: initial_content_revision,
             published_at_epoch_secs: now,
             config: Arc::clone(&cfg_arc),
             router: candidate.router,
@@ -564,6 +596,8 @@ impl DnsRuntime {
                 decisions: Arc::clone(&decision_log),
                 diagnostics_enabled,
                 admin_auth_token,
+                runtime_epoch_id: Arc::clone(&runtime_epoch_id),
+                recovered_from_lkg,
             };
             match RunningAdminHttp::bind_and_spawn(addr, http_state).await {
                 Ok(handle) => Some(handle),
@@ -577,19 +611,23 @@ impl DnsRuntime {
         };
 
         readiness.store(ReadinessState::Ready as u8, Ordering::Release);
-        persist_lkg_snapshot(&events, &initial_snapshot, now);
+        persist_lkg_snapshot(&metrics, &events, &initial_snapshot, now);
         let _ = events.push(OperationalEvent {
             timestamp_epoch_secs: now,
             level: EventLevel::Info,
             category: "runtime",
-            message: format!("started with {zone_count} zone(s) at revision 1"),
+            message: format!(
+                "started with {zone_count} zone(s) at pub={initial_publication_revision} content={initial_content_revision}"
+            ),
         });
 
         Ok(Self {
             snapshot,
             previous_snapshot: Mutex::new(None),
-            next_content_revision: AtomicU64::new(2),
+            next_content_revision: AtomicU64::new(initial_content_revision.saturating_add(1)),
             publish_lock: Mutex::new(()),
+            runtime_epoch_id,
+            recovered_from_lkg,
             metrics,
             events,
             decision_log,
@@ -597,6 +635,18 @@ impl DnsRuntime {
             admin_http,
             server,
         })
+    }
+
+    /// Returns the unique runtime epoch identifier generated when this instance started.
+    #[must_use]
+    pub fn runtime_epoch_id(&self) -> &str {
+        &self.runtime_epoch_id
+    }
+
+    /// Returns `true` when this runtime booted via last-known-good bundle recovery.
+    #[must_use]
+    pub const fn recovered_from_lkg(&self) -> bool {
+        self.recovered_from_lkg
     }
 
     /// Returns a coherent handle to the currently active [`ServingSnapshot`].
@@ -742,7 +792,7 @@ impl DnsRuntime {
 
         self.metrics.set_active_zones(zone_count as u64);
         self.metrics.record_zone_reload(true);
-        persist_lkg_snapshot(&self.events, &next_snapshot, now);
+        persist_lkg_snapshot(&self.metrics, &self.events, &next_snapshot, now);
         let _ = self.events.push(OperationalEvent {
             timestamp_epoch_secs: now,
             level: EventLevel::Info,
@@ -810,7 +860,7 @@ impl DnsRuntime {
 
         self.metrics.set_active_zones(zone_count as u64);
         self.metrics.record_zone_reload(true);
-        persist_lkg_snapshot(&self.events, &restored, now);
+        persist_lkg_snapshot(&self.metrics, &self.events, &restored, now);
         let _ = self.events.push(OperationalEvent {
             timestamp_epoch_secs: now,
             level: EventLevel::Info,
@@ -2316,5 +2366,102 @@ file = \"missing.zone\"
             &c1.zone_states.get(&k).unwrap().snapshot,
             &c2.zone_states.get(&k).unwrap().snapshot
         ));
+    }
+
+    #[tokio::test]
+    async fn unit_e2_embedded_isolation_size_limit_and_recovery_revisions() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let dir = TempDirGuard::create();
+        let zone_content = zone_text(1, "192.0.2.91");
+        let zone_path = dir.write("live.zone", &zone_content);
+        let cfg_toml = "\
+schema_version = 1
+[listeners]
+udp = [\"127.0.0.1:0\"]
+admin_http = \"127.0.0.1:0\"
+[observability]
+enabled = true
+[[views]]
+name = \"default\"
+default = true
+[[views.zones]]
+origin = \"example.my.\"
+file = \"live.zone\"
+";
+        let cfg = parse_config_str(cfg_toml, dir.path()).unwrap();
+
+        // 1. CompilationSource::Embedded MUST fail closed when key is missing even if live file exists.
+        let empty_zones = BTreeMap::new();
+        let empty_rpz = BTreeMap::new();
+        let emb_err = crate::config::compile_candidate_from_source(
+            &cfg,
+            None,
+            100,
+            crate::config::CompilationSource::Embedded {
+                zones: &empty_zones,
+                rpz: &empty_rpz,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(emb_err, ServerError::ZoneLoad { .. }));
+
+        // 2. normalize_bundle_key resolves `.` and `..` consistently.
+        let messy_path = dir.path().join("sub/.././live.zone");
+        assert_eq!(
+            crate::config::normalize_bundle_key(&messy_path),
+            crate::config::normalize_bundle_key(&zone_path)
+        );
+
+        // 3. write_lkg_bundle_atomic_with_limit rejects oversized bundle & preserves previous file.
+        let compiled = compile_candidate(&cfg, None, 100).unwrap();
+        let lkg_path = dir.path().join("lkg.toml");
+        let bundle = LkgBundle::from_compiled(&cfg, &compiled, 43, 41, 100).unwrap();
+        write_lkg_bundle_atomic(&lkg_path, &bundle).unwrap();
+        let before_bytes = std::fs::read(&lkg_path).unwrap();
+        assert!(
+            crate::recovery::write_lkg_bundle_atomic_with_limit(&lkg_path, &bundle, 16).is_err()
+        );
+        assert_eq!(std::fs::read(&lkg_path).unwrap(), before_bytes);
+
+        // 4. Restarting from LKG bundle (pub=43, content=41) preserves revisions, assigns unique
+        //    runtime_epoch_id, reports recovered_from_lkg=true in /healthz, and counts LKG writes.
+        let bad_primary = dir.write("broken.toml", "broken = [");
+        let d1 =
+            crate::recovery::load_and_compile_with_lkg_fallback(&bad_primary, &lkg_path, None, 200)
+                .unwrap();
+        assert!(d1.recovered_from_lkg);
+        assert_eq!(d1.initial_publication_revision, 43);
+        assert_eq!(d1.initial_content_revision, 41);
+
+        let rt1 = DnsRuntime::start_from_deployment(d1, None).await.unwrap();
+        assert_eq!(rt1.publication_revision(), 43);
+        assert_eq!(rt1.content_revision(), 41);
+        assert!(rt1.recovered_from_lkg());
+        let epoch1 = rt1.runtime_epoch_id().to_owned();
+
+        let http_addr = rt1.admin_http_addr().unwrap();
+        let mut stream = TcpStream::connect(http_addr).await.unwrap();
+        stream
+            .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        stream.flush().await.unwrap();
+        let mut health = String::new();
+        stream.read_to_string(&mut health).await.unwrap();
+        assert!(health.contains(&format!("\"runtime_epoch_id\":\"{epoch1}\"")));
+        assert!(health.contains("\"publication_revision\":43"));
+        assert!(health.contains("\"content_revision\":41"));
+        assert!(health.contains("\"recovered_from_lkg\":true"));
+        rt1.shutdown().await;
+
+        let mut cfg_with_lkg = cfg.clone();
+        cfg_with_lkg.lkg_state_path = Some(lkg_path);
+        let d2 = compile_deployment(cfg_with_lkg, 300).unwrap();
+        let rt2 = DnsRuntime::start_from_deployment(d2, None).await.unwrap();
+        assert_ne!(rt2.runtime_epoch_id(), epoch1);
+        assert_eq!(rt2.metrics().lkg_persist_success_total, 1);
+        rt2.shutdown().await;
     }
 }

@@ -1405,6 +1405,38 @@ pub struct CompiledCandidate {
     pub inlined_rpz: BTreeMap<String, String>,
 }
 
+/// Source backing zone and RPZ file reads during candidate compilation.
+#[derive(Debug, Clone, Copy)]
+pub enum CompilationSource<'a> {
+    /// Read zone and RPZ master files from the live filesystem.
+    Filesystem,
+    /// Read exclusively from inlined bundle maps (never falls back to live disk files).
+    Embedded {
+        /// Inlined zone master file contents keyed by [`normalize_bundle_key`].
+        zones: &'a BTreeMap<String, String>,
+        /// Inlined RPZ master file contents keyed by [`normalize_bundle_key`].
+        rpz: &'a BTreeMap<String, String>,
+    },
+}
+
+/// Validated deployment combining resolved configuration, compiled candidate, and startup
+/// revision/recovery provenance.
+#[derive(Debug)]
+pub struct ValidatedDeployment {
+    /// Validated server configuration (with any CLI/env overrides applied).
+    pub config: ResolvedConfig,
+    /// Pre-compiled authoritative views, profiles, RPZ rules, and inlined bundle sources.
+    pub candidate: CompiledCandidate,
+    /// Initial publication revision (`1` on fresh start, preserved bundle revision on recovery).
+    pub initial_publication_revision: u64,
+    /// Initial content revision (`1` on fresh start, preserved bundle revision on recovery).
+    pub initial_content_revision: u64,
+    /// `true` when loaded from a last-known-good recovery bundle.
+    pub recovered_from_lkg: bool,
+    /// Diagnostic error summary explaining why primary startup failed, if recovered.
+    pub fallback_reason: Option<String>,
+}
+
 struct CandidateParts {
     router: ViewRouter,
     zone_states: ZoneStateMap,
@@ -1414,8 +1446,47 @@ struct CandidateParts {
     inlined_rpz: BTreeMap<String, String>,
 }
 
-fn path_override_key(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
+/// Normalizes a filesystem path into a canonical `/`-separated bundle key with `.` and `..`
+/// components resolved lexically.
+#[must_use]
+pub fn normalize_bundle_key(path: &Path) -> String {
+    use std::path::Component;
+
+    let mut parts: Vec<String> = Vec::new();
+    let mut prefix = String::new();
+    let mut is_abs = false;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => {
+                prefix = p.as_os_str().to_string_lossy().replace('\\', "/");
+            }
+            Component::RootDir => {
+                is_abs = true;
+                parts.clear();
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if let Some(last) = parts.last()
+                    && last != ".."
+                {
+                    let _ = parts.pop();
+                } else if !is_abs {
+                    parts.push(String::from(".."));
+                }
+            }
+            Component::Normal(s) => {
+                parts.push(s.to_string_lossy().into_owned());
+            }
+        }
+    }
+    let joined = parts.join("/");
+    if is_abs {
+        format!("{prefix}/{joined}")
+    } else if !prefix.is_empty() {
+        format!("{prefix}{joined}")
+    } else {
+        joined
+    }
 }
 
 fn validate_resolved_invariants(cfg: &ResolvedConfig) -> Result<(), ServerError> {
@@ -1620,8 +1691,7 @@ fn compile_candidate_inner(
     prev_zones: Option<&ZoneStateMap>,
     prev_gens: Option<&ZoneGenMap>,
     now_epoch_secs: u64,
-    zone_overrides: Option<&BTreeMap<String, String>>,
-    rpz_overrides: Option<&BTreeMap<String, String>>,
+    source: CompilationSource<'_>,
 ) -> Result<CandidateParts, ServerError> {
     validate_resolved_invariants(cfg)?;
 
@@ -1635,18 +1705,24 @@ fn compile_candidate_inner(
     for view_cfg in &cfg.views {
         let catalog = ZoneCatalog::new();
         for zone_entry in &view_cfg.zones {
-            let override_key = path_override_key(&zone_entry.file);
-            let content =
-                if let Some(inlined) = zone_overrides.and_then(|map| map.get(&override_key)) {
-                    inlined.clone()
-                } else {
+            let override_key = normalize_bundle_key(&zone_entry.file);
+            let content = match source {
+                CompilationSource::Filesystem => {
                     read_bounded_utf8(&zone_entry.file, limits.max_file_bytes).map_err(
                         |message| ServerError::ZoneLoad {
                             path: zone_entry.file.clone(),
                             message,
                         },
                     )?
-                };
+                }
+                CompilationSource::Embedded { zones, .. } => zones
+                    .get(&override_key)
+                    .cloned()
+                    .ok_or_else(|| ServerError::ZoneLoad {
+                        path: zone_entry.file.clone(),
+                        message: format!("missing embedded zone content for key `{override_key}`"),
+                    })?,
+            };
             let key = (
                 view_cfg.name.clone(),
                 zone_entry.origin.clone(),
@@ -1728,7 +1804,7 @@ fn compile_candidate_inner(
         }
     }
 
-    let (profiles, inlined_rpz) = compile_profiles_with_overrides(cfg, 1, rpz_overrides)?;
+    let (profiles, inlined_rpz) = compile_profiles_with_source(cfg, 1, source)?;
     Ok(CandidateParts {
         router: ViewRouter::new(named_views, default_view),
         zone_states: next_states,
@@ -1740,33 +1816,45 @@ fn compile_candidate_inner(
 }
 
 /// Validates and compiles all views, zones, profiles, RPZ files, forwarding, access control, and
-/// observability invariants into one canonical [`CompiledCandidate`], reusing unchanged
-/// [`Arc<ZoneSnapshot>`] instances from `prev_zones`.
+/// observability invariants from the filesystem into one canonical [`CompiledCandidate`], reusing
+/// unchanged [`Arc<ZoneSnapshot>`] instances from `prev_zones`.
 pub fn compile_candidate(
     cfg: &ResolvedConfig,
     prev_zones: Option<&ZoneStateMap>,
     now_epoch_secs: u64,
 ) -> Result<CompiledCandidate, ServerError> {
-    compile_candidate_with_inlined(cfg, prev_zones, now_epoch_secs, None, None)
+    compile_candidate_from_source(
+        cfg,
+        prev_zones,
+        now_epoch_secs,
+        CompilationSource::Filesystem,
+    )
 }
 
-/// Validates and compiles a [`CompiledCandidate`] using optional inlined zone and RPZ file
-/// content overrides keyed by normalized path string.
-pub fn compile_candidate_with_inlined(
+/// Compiles `cfg` from the filesystem into a fresh [`ValidatedDeployment`] at revision `1`.
+pub fn compile_deployment(
+    cfg: ResolvedConfig,
+    now_epoch_secs: u64,
+) -> Result<ValidatedDeployment, ServerError> {
+    let candidate = compile_candidate(&cfg, None, now_epoch_secs)?;
+    Ok(ValidatedDeployment {
+        config: cfg,
+        candidate,
+        initial_publication_revision: 1,
+        initial_content_revision: 1,
+        recovered_from_lkg: false,
+        fallback_reason: None,
+    })
+}
+
+/// Validates and compiles a [`CompiledCandidate`] from an explicit [`CompilationSource`].
+pub fn compile_candidate_from_source(
     cfg: &ResolvedConfig,
     prev_zones: Option<&ZoneStateMap>,
     now_epoch_secs: u64,
-    zone_overrides: Option<&BTreeMap<String, String>>,
-    rpz_overrides: Option<&BTreeMap<String, String>>,
+    source: CompilationSource<'_>,
 ) -> Result<CompiledCandidate, ServerError> {
-    let parts = compile_candidate_inner(
-        cfg,
-        prev_zones,
-        None,
-        now_epoch_secs,
-        zone_overrides,
-        rpz_overrides,
-    )?;
+    let parts = compile_candidate_inner(cfg, prev_zones, None, now_epoch_secs, source)?;
     Ok(CompiledCandidate {
         router: Arc::new(parts.router),
         zone_states: parts.zone_states,
@@ -1777,6 +1865,30 @@ pub fn compile_candidate_with_inlined(
     })
 }
 
+/// Validates and compiles a [`CompiledCandidate`] using optional inlined zone and RPZ file
+/// content overrides keyed by normalized path string.
+///
+/// When both maps are `Some`, compiles strictly under [`CompilationSource::Embedded`] without
+/// touching the filesystem.
+pub fn compile_candidate_with_inlined(
+    cfg: &ResolvedConfig,
+    prev_zones: Option<&ZoneStateMap>,
+    now_epoch_secs: u64,
+    zone_overrides: Option<&BTreeMap<String, String>>,
+    rpz_overrides: Option<&BTreeMap<String, String>>,
+) -> Result<CompiledCandidate, ServerError> {
+    let source = match (zone_overrides, rpz_overrides) {
+        (Some(zones), Some(rpz)) => CompilationSource::Embedded { zones, rpz },
+        (None, None) => CompilationSource::Filesystem,
+        _ => {
+            return Err(ServerError::ConfigValidation(String::from(
+                "inlined zone and RPZ overrides must both be provided together",
+            )));
+        }
+    };
+    compile_candidate_from_source(cfg, prev_zones, now_epoch_secs, source)
+}
+
 /// Loads, validates, and compiles every configured zone while reusing unchanged [`Arc<ZoneSnapshot>`]
 /// instances and preserving their existing [`ZoneGeneration`] metadata.
 pub fn dry_run_validate_with_state(
@@ -1784,7 +1896,13 @@ pub fn dry_run_validate_with_state(
     prev: Option<&ZoneStateMap>,
     now_epoch_secs: u64,
 ) -> Result<(ViewRouter, ZoneStateMap, ZoneGenMap), ServerError> {
-    let parts = compile_candidate_inner(cfg, prev, None, now_epoch_secs, None, None)?;
+    let parts = compile_candidate_inner(
+        cfg,
+        prev,
+        None,
+        now_epoch_secs,
+        CompilationSource::Filesystem,
+    )?;
     Ok((parts.router, parts.zone_states, parts.zone_generations))
 }
 
@@ -1799,7 +1917,13 @@ pub fn dry_run_validate_with_history(
     prev: Option<&ZoneGenMap>,
     now_epoch_secs: u64,
 ) -> Result<(ViewRouter, ZoneGenMap), ServerError> {
-    let parts = compile_candidate_inner(cfg, None, prev, now_epoch_secs, None, None)?;
+    let parts = compile_candidate_inner(
+        cfg,
+        None,
+        prev,
+        now_epoch_secs,
+        CompilationSource::Filesystem,
+    )?;
     Ok((parts.router, parts.zone_generations))
 }
 
@@ -1810,13 +1934,14 @@ pub(crate) fn compile_profiles(
     cfg: &ResolvedConfig,
     generation: u64,
 ) -> Result<Vec<ClientProfile>, ServerError> {
-    compile_profiles_with_overrides(cfg, generation, None).map(|(profiles, _)| profiles)
+    compile_profiles_with_source(cfg, generation, CompilationSource::Filesystem)
+        .map(|(profiles, _)| profiles)
 }
 
-fn compile_profiles_with_overrides(
+fn compile_profiles_with_source(
     cfg: &ResolvedConfig,
     generation: u64,
-    rpz_overrides: Option<&BTreeMap<String, String>>,
+    source: CompilationSource<'_>,
 ) -> Result<(Vec<ClientProfile>, BTreeMap<String, String>), ServerError> {
     let mut compiled = Vec::with_capacity(cfg.profiles.len());
     let mut inlined_rpz: BTreeMap<String, String> = BTreeMap::new();
@@ -1826,16 +1951,23 @@ fn compile_profiles_with_overrides(
     for profile in &cfg.profiles {
         let mut rules: Vec<PolicyRule> = Vec::new();
         if let Some(ref rpz_path) = profile.rpz_file {
-            let override_key = path_override_key(rpz_path);
-            let text = if let Some(inlined) = rpz_overrides.and_then(|map| map.get(&override_key)) {
-                inlined.clone()
-            } else {
-                read_bounded_utf8(rpz_path, DEFAULT_RPZ_MAX_FILE_BYTES).map_err(|message| {
-                    ServerError::ZoneLoad {
+            let override_key = normalize_bundle_key(rpz_path);
+            let text = match source {
+                CompilationSource::Filesystem => {
+                    read_bounded_utf8(rpz_path, DEFAULT_RPZ_MAX_FILE_BYTES).map_err(|message| {
+                        ServerError::ZoneLoad {
+                            path: rpz_path.clone(),
+                            message,
+                        }
+                    })?
+                }
+                CompilationSource::Embedded { rpz, .. } => rpz
+                    .get(&override_key)
+                    .cloned()
+                    .ok_or_else(|| ServerError::ZoneLoad {
                         path: rpz_path.clone(),
-                        message,
-                    }
-                })?
+                        message: format!("missing embedded RPZ content for key `{override_key}`"),
+                    })?,
             };
             let rpz_snap =
                 parse_rpz(&text, &rpz_origin, generation, RpzLimits::DEFAULT).map_err(|err| {

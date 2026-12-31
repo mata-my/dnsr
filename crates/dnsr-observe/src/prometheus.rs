@@ -204,6 +204,22 @@ pub fn render_prometheus(snapshot: &MetricsSnapshot) -> String {
         snapshot.telemetry_dropped_events
     );
 
+    let _ = writeln!(
+        out,
+        "# HELP dnsr_lkg_persist_total Last-known-good bundle persistence outcomes."
+    );
+    let _ = writeln!(out, "# TYPE dnsr_lkg_persist_total counter");
+    let _ = writeln!(
+        out,
+        "dnsr_lkg_persist_total{{status=\"success\"}} {}",
+        snapshot.lkg_persist_success_total
+    );
+    let _ = writeln!(
+        out,
+        "dnsr_lkg_persist_total{{status=\"failure\"}} {}",
+        snapshot.lkg_persist_failures_total
+    );
+
     out
 }
 
@@ -244,6 +260,8 @@ mod tests {
             response_bytes: 40,
         });
         reg.set_active_zones(2);
+        reg.record_lkg_persist(true);
+        reg.record_lkg_persist(false);
 
         let text = render_prometheus(&reg.snapshot());
         assert!(text.contains("# TYPE dnsr_queries_total counter\ndnsr_queries_total 3\n"));
@@ -260,5 +278,7 @@ mod tests {
         assert!(text.contains("dnsr_query_latency_microseconds_bucket{le=\"+Inf\"} 3\n"));
         assert!(text.contains("dnsr_query_latency_microseconds_count 3\n"));
         assert!(text.contains("dnsr_active_zones 2\n"));
+        assert!(text.contains("dnsr_lkg_persist_total{status=\"success\"} 1\n"));
+        assert!(text.contains("dnsr_lkg_persist_total{status=\"failure\"} 1\n"));
     }
 }

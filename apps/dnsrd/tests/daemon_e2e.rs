@@ -417,3 +417,107 @@ async fn dnsrd_recovers_from_lkg_bundle_after_corrupting_config_zone_and_rpz() {
         .unwrap();
     assert_eq!(status2.code(), Some(0));
 }
+
+#[tokio::test]
+async fn dnsrd_cli_lkg_path_overrides_config_lkg_state_path() {
+    let dir = TempDirGuard::create();
+    dir.write_atomic("example.zone", &zone_body(1, "192.0.2.55"));
+    let ignored_lkg = dir.path.join("ignored.toml");
+    let override_lkg = dir.path.join("override.toml");
+    let cfg_path = dir.write_atomic(
+        "primary.toml",
+        "schema_version = 1\n\
+         lkg_state_path = \"ignored.toml\"\n\
+         [listeners]\n\
+         udp = [\"127.0.0.1:0\"]\n\
+         [[views]]\n\
+         name = \"default\"\n\
+         default = true\n\
+         [[views.zones]]\n\
+         origin = \"example.my.\"\n\
+         file = \"example.zone\"\n",
+    );
+    let qname = Name::from_presentation("a.example.my.").unwrap();
+
+    // 1. Start with --lkg-path override.toml -> override.toml written, ignored.toml NOT created.
+    let mut child1 = Command::new(env!("CARGO_BIN_EXE_dnsrd"))
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--lkg-path",
+            override_lkg.to_str().unwrap(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout1 = child1.stdout.take().unwrap();
+    let _stderr1 = spawn_stderr_reader(child1.stderr.take().unwrap());
+    let mut guard1 = ChildGuard::new(child1);
+
+    let mut banner1 = String::new();
+    BufReader::new(stdout1).read_line(&mut banner1).unwrap();
+    let udp1 = parse_first_addr(&banner1, "udp=[");
+    assert_eq!(
+        query_a(udp1, QueryMode::UdpOnly, &qname).await,
+        Ipv4Addr::new(192, 0, 2, 55)
+    );
+    send_signal(guard1.id(), "-TERM");
+    let mut raw1 = guard1.take();
+    assert_eq!(
+        tokio::task::spawn_blocking(move || raw1.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .code(),
+        Some(0)
+    );
+
+    assert!(override_lkg.exists(), "override.toml must be written");
+    assert!(
+        !ignored_lkg.exists(),
+        "ignored.toml must NOT be created when --lkg-path is supplied"
+    );
+
+    // 2. Corrupt primary.toml and zone file -> restart recovers from override.toml.
+    dir.write_atomic("primary.toml", "schema_version = 999\nbroken = [");
+    dir.write_atomic("example.zone", "NOT A ZONE");
+
+    let mut child2 = Command::new(env!("CARGO_BIN_EXE_dnsrd"))
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--lkg-path",
+            override_lkg.to_str().unwrap(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout2 = child2.stdout.take().unwrap();
+    let stderr2_rx = spawn_stderr_reader(child2.stderr.take().unwrap());
+    let mut guard2 = ChildGuard::new(child2);
+
+    wait_for_stderr_substring(
+        &stderr2_rx,
+        "recovered from last-known-good bundle",
+        Duration::from_secs(5),
+    );
+    let mut banner2 = String::new();
+    BufReader::new(stdout2).read_line(&mut banner2).unwrap();
+    let udp2 = parse_first_addr(&banner2, "udp=[");
+    assert_eq!(
+        query_a(udp2, QueryMode::UdpOnly, &qname).await,
+        Ipv4Addr::new(192, 0, 2, 55)
+    );
+    send_signal(guard2.id(), "-TERM");
+    let mut raw2 = guard2.take();
+    assert_eq!(
+        tokio::task::spawn_blocking(move || raw2.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .code(),
+        Some(0)
+    );
+}

@@ -105,6 +105,10 @@ pub struct MetricsSnapshot {
     pub active_zones: u64,
     /// Operational events dropped because a bounded event queue was full.
     pub telemetry_dropped_events: u64,
+    /// Successful last-known-good bundle writes.
+    pub lkg_persist_success_total: u64,
+    /// Failed last-known-good bundle writes.
+    pub lkg_persist_failures_total: u64,
 }
 
 /// Lock-free fixed-cardinality DNS metrics registry backed by relaxed atomics.
@@ -151,6 +155,8 @@ pub struct MetricsRegistry {
     zone_reload_errors_total: AtomicU64,
     active_zones: AtomicU64,
     telemetry_dropped_events: AtomicU64,
+    lkg_persist_success_total: AtomicU64,
+    lkg_persist_failures_total: AtomicU64,
 }
 
 impl Default for MetricsRegistry {
@@ -203,6 +209,8 @@ impl MetricsRegistry {
             zone_reload_errors_total: AtomicU64::new(0),
             active_zones: AtomicU64::new(0),
             telemetry_dropped_events: AtomicU64::new(0),
+            lkg_persist_success_total: AtomicU64::new(0),
+            lkg_persist_failures_total: AtomicU64::new(0),
         }
     }
 
@@ -293,6 +301,15 @@ impl MetricsRegistry {
         inc(&self.telemetry_dropped_events);
     }
 
+    /// Records the outcome of a last-known-good bundle persistence attempt.
+    pub fn record_lkg_persist(&self, success: bool) {
+        if success {
+            inc(&self.lkg_persist_success_total);
+        } else {
+            inc(&self.lkg_persist_failures_total);
+        }
+    }
+
     /// Captures an immutable snapshot of all current metric values.
     #[must_use]
     pub fn snapshot(&self) -> MetricsSnapshot {
@@ -341,6 +358,8 @@ impl MetricsRegistry {
             zone_reload_errors_total: load(&self.zone_reload_errors_total),
             active_zones: load(&self.active_zones),
             telemetry_dropped_events: load(&self.telemetry_dropped_events),
+            lkg_persist_success_total: load(&self.lkg_persist_success_total),
+            lkg_persist_failures_total: load(&self.lkg_persist_failures_total),
         }
     }
 }

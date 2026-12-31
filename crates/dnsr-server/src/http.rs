@@ -30,6 +30,8 @@ pub(crate) struct AdminHttpState {
     pub decisions: Arc<DecisionLog>,
     pub diagnostics_enabled: bool,
     pub admin_auth_token: Option<Arc<str>>,
+    pub runtime_epoch_id: Arc<str>,
+    pub recovered_from_lkg: bool,
 }
 
 /// Control handle for the spawned operational HTTP/1.1 endpoint task.
@@ -292,10 +294,12 @@ fn route_request(
                 "application/json",
                 "",
                 format!(
-                    "{{\"status\":\"ok\",\"revision\":{},\"publication_revision\":{},\"content_revision\":{},\"published_at_epoch_secs\":{}}}",
+                    "{{\"status\":\"ok\",\"runtime_epoch_id\":\"{}\",\"revision\":{},\"publication_revision\":{},\"content_revision\":{},\"recovered_from_lkg\":{},\"published_at_epoch_secs\":{}}}",
+                    state.runtime_epoch_id,
                     snap.revision,
                     snap.publication_revision,
                     snap.content_revision,
+                    state.recovered_from_lkg,
                     snap.published_at_epoch_secs
                 ),
             )

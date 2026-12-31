@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use args::{DaemonCommand, USAGE_TEXT, parse_args};
 use dnsr_server::{
-    DnsRuntime, dry_run_validate, load_and_compile_with_lkg_fallback,
+    DnsRuntime, compile_deployment, dry_run_validate, load_and_compile_with_lkg_fallback,
     load_config_with_token_override,
 };
 
@@ -77,15 +77,16 @@ async fn main() -> ExitCode {
             config_path,
             lkg_path,
         } => {
-            let effective_lkg_path: Option<PathBuf> =
+            let explicit_lkg_path: Option<PathBuf> =
                 lkg_path.or_else(|| env_non_empty("DNSR_LKG_PATH").map(PathBuf::from));
             let env_auth_token = env_non_empty("DNSR_ADMIN_AUTH_TOKEN");
-            let runtime = if let Some(ref lkg) = effective_lkg_path {
-                let mut loaded = match load_and_compile_with_lkg_fallback(
+            let now = current_epoch_secs();
+            let deployment = if let Some(ref lkg) = explicit_lkg_path {
+                let mut dep = match load_and_compile_with_lkg_fallback(
                     &config_path,
                     lkg,
                     env_auth_token.as_deref(),
-                    current_epoch_secs(),
+                    now,
                 ) {
                     Ok(res) => res,
                     Err(err) => {
@@ -93,23 +94,9 @@ async fn main() -> ExitCode {
                         return ExitCode::from(EXIT_RUNTIME_ERROR);
                     }
                 };
-                if loaded.used_lkg_fallback {
-                    eprintln!(
-                        "dnsrd: recovered from last-known-good bundle `{}` ({})",
-                        lkg.display(),
-                        loaded.fallback_reason.as_deref().unwrap_or("primary error")
-                    );
-                }
-                if loaded.config.lkg_state_path.is_none() {
-                    loaded.config.lkg_state_path = Some(lkg.clone());
-                }
-                match DnsRuntime::start_from_compiled(loaded.config, loaded.candidate, None).await {
-                    Ok(rt) => rt,
-                    Err(err) => {
-                        eprintln!("error: {err}");
-                        return ExitCode::from(EXIT_RUNTIME_ERROR);
-                    }
-                }
+                // Strict precedence: CLI --lkg-path > DNSR_LKG_PATH > config.lkg_state_path.
+                dep.config.lkg_state_path = Some(lkg.clone());
+                dep
             } else {
                 let cfg = match load_config_with_token_override(
                     &config_path,
@@ -121,12 +108,48 @@ async fn main() -> ExitCode {
                         return ExitCode::from(EXIT_RUNTIME_ERROR);
                     }
                 };
-                match DnsRuntime::start(cfg).await {
-                    Ok(rt) => rt,
-                    Err(err) => {
-                        eprintln!("error: {err}");
-                        return ExitCode::from(EXIT_RUNTIME_ERROR);
+                if let Some(ref cfg_lkg) = cfg.lkg_state_path {
+                    match load_and_compile_with_lkg_fallback(
+                        &config_path,
+                        cfg_lkg,
+                        env_auth_token.as_deref(),
+                        now,
+                    ) {
+                        Ok(res) => res,
+                        Err(err) => {
+                            eprintln!("error: {err}");
+                            return ExitCode::from(EXIT_RUNTIME_ERROR);
+                        }
                     }
+                } else {
+                    match compile_deployment(cfg, now) {
+                        Ok(res) => res,
+                        Err(err) => {
+                            eprintln!("error: {err}");
+                            return ExitCode::from(EXIT_RUNTIME_ERROR);
+                        }
+                    }
+                }
+            };
+            if deployment.recovered_from_lkg {
+                let active_lkg = deployment
+                    .config
+                    .lkg_state_path
+                    .as_deref()
+                    .map_or_else(|| String::from("<unknown>"), |p| p.display().to_string());
+                eprintln!(
+                    "dnsrd: recovered from last-known-good bundle `{active_lkg}` ({})",
+                    deployment
+                        .fallback_reason
+                        .as_deref()
+                        .unwrap_or("primary error")
+                );
+            }
+            let runtime = match DnsRuntime::start_from_deployment(deployment, None).await {
+                Ok(rt) => rt,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::from(EXIT_RUNTIME_ERROR);
                 }
             };
             if let Some(http_addr) = runtime.admin_http_addr() {
@@ -146,7 +169,7 @@ async fn main() -> ExitCode {
 
             run_until_shutdown(
                 &config_path,
-                effective_lkg_path.as_deref(),
+                explicit_lkg_path.as_deref(),
                 env_auth_token.as_deref(),
                 &runtime,
             )
@@ -160,7 +183,7 @@ async fn main() -> ExitCode {
 #[cfg(unix)]
 async fn run_until_shutdown(
     config_path: &Path,
-    effective_lkg_path: Option<&Path>,
+    explicit_lkg_path: Option<&Path>,
     env_auth_token: Option<&str>,
     runtime: &DnsRuntime,
 ) {
@@ -194,8 +217,8 @@ async fn run_until_shutdown(
             } => {
                 let res = load_config_with_token_override(config_path, env_auth_token).and_then(
                     |mut next| {
-                        if next.lkg_state_path.is_none() {
-                            next.lkg_state_path = effective_lkg_path.map(Path::to_path_buf);
+                        if let Some(override_lkg) = explicit_lkg_path {
+                            next.lkg_state_path = Some(override_lkg.to_path_buf());
                         }
                         runtime.reload_from_config(&next)
                     },
