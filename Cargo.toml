@@ -4,6 +4,7 @@ members = [
     "crates/dnsr",
     "crates/dnsr-net",
     "crates/dnsr-proto",
+    "crates/dnsr-zone",
     "tools/dnsr-bench",
     "tools/dnsr-conformance",
     "tools/dnsr-testkit",
@@ -27,6 +28,7 @@ categories = ["network-programming", "parser-implementations"]
 dnsr = { version = "0.1.0", path = "crates/dnsr", default-features = false }
 dnsr-proto = { version = "0.1.0", path = "crates/dnsr-proto", default-features = false }
 dnsr-net = { version = "0.1.0", path = "crates/dnsr-net" }
+dnsr-zone = { version = "0.1.0", path = "crates/dnsr-zone" }
 dnsr-conformance = { version = "0.1.0", path = "tools/dnsr-conformance" }
 
 # Tooling dependencies (never imported by dnsr-proto)

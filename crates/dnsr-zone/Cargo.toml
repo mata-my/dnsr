@@ -1,0 +1,16 @@
+[package]
+name = "dnsr-zone"
+description = "Zone data model, RRset invariants, master file parsing, validation, and immutable snapshots for dnsr."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+dnsr-proto = { workspace = true, features = ["std"] }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

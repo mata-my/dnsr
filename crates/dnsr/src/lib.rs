@@ -21,3 +21,6 @@ pub use dnsr_proto as proto;
 
 #[cfg(feature = "net")]
 pub use dnsr_net as net;
+
+#[cfg(feature = "zone")]
+pub use dnsr_zone as zone;

@@ -20,6 +20,7 @@ version = "0.1.0"
 dependencies = [
  "dnsr-net",
  "dnsr-proto",
+ "dnsr-zone",
 ]
 
 [[package]]
@@ -75,6 +76,14 @@ dependencies = [
  "dnsr-conformance",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "dnsr-zone"
+version = "0.1.0"
+dependencies = [
+ "dnsr-proto",
+ "thiserror",
 ]
 
 [[package]]

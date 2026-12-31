@@ -108,3 +108,21 @@ fn facade_net_client_runs_via_in_memory_transport() {
     assert_eq!(view.answers().count(), 1);
     assert_eq!(client.stats().tcp_fallbacks, 1);
 }
+
+#[cfg(feature = "zone")]
+#[test]
+fn facade_zone_document_builds_rrsets() {
+    use dnsr::zone::{TtlPolicy, ZoneDocument, ZoneLimits};
+
+    let origin = Name::from_presentation("example.my.").unwrap();
+    let mut doc = ZoneDocument::new(origin.clone(), RecordClass::IN, ZoneLimits::DEFAULT);
+    doc.push_record(ResourceRecord::new(
+        origin,
+        RecordClass::IN,
+        Ttl::from_wire(300),
+        RData::A(Ipv4Addr::new(192, 0, 2, 1)),
+    ))
+    .unwrap();
+    let rrsets = doc.build_rrsets(TtlPolicy::NormalizeLowest).unwrap();
+    assert_eq!(rrsets.len(), 1);
+}
