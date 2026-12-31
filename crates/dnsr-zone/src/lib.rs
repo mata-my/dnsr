@@ -4,12 +4,23 @@ pub mod document;
 pub mod error;
 pub mod generation;
 pub mod limits;
+pub mod parser;
 pub mod rrset;
 pub mod source;
+pub mod text_codec;
+pub mod writer;
 
 pub use document::ZoneDocument;
 pub use error::ZoneError;
 pub use generation::ZoneGeneration;
 pub use limits::ZoneLimits;
+pub use parser::parse_zone;
 pub use rrset::{Rrset, RrsetInsertOutcome, RrsetKey, TtlPolicy};
 pub use source::ZoneSource;
+pub use text_codec::{
+    decode_base32hex, decode_base64, decode_hex, encode_base32hex, encode_base64, encode_hex,
+    encode_type_bitmap, format_rrsig_timestamp, parse_presentation_name_with_origin,
+    parse_record_class, parse_record_type, parse_rrsig_timestamp, parse_ttl_duration,
+    parse_u32_duration,
+};
+pub use writer::{format_record, format_zone};

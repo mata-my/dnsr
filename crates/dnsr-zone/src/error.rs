@@ -2,7 +2,7 @@
 
 use std::io;
 
-use dnsr_proto::{DecodeError, Name, RecordClass, RecordType, Ttl};
+use dnsr_proto::{DecodeError, EncodeError, Name, RecordClass, RecordType, Ttl};
 use thiserror::Error;
 
 /// Error returned while constructing, parsing, or validating DNS zone data.
@@ -74,6 +74,9 @@ pub enum ZoneError {
         /// Error description.
         message: String,
     },
+    /// Wire encoding error encountered while formatting a record.
+    #[error("zone encode error: {0}")]
+    Encode(#[from] EncodeError),
     /// Underlying filesystem or stream I/O error.
     #[error("zone I/O error: {0}")]
     Io(#[from] io::Error),
