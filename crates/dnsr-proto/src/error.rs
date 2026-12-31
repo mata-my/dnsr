@@ -68,6 +68,11 @@ pub enum DecodeError {
     },
     /// A TXT record RDATA payload was empty (RFC 1035 section 3.3.14 requires at least one string).
     InvalidTxtLength,
+    /// A DNSSEC `NSEC` or `NSEC3` type bitmap was malformed (RFC 4034 section 4.1.2).
+    InvalidTypeBitmap {
+        /// Reason the bitmap failed validation.
+        reason: &'static str,
+    },
     /// An input violated a configured [`crate::ResourceLimits`] bound.
     ResourceLimitExceeded {
         /// Name of the exceeded resource limit.
@@ -131,6 +136,9 @@ impl fmt::Display for DecodeError {
             ),
             Self::InvalidTxtLength => {
                 f.write_str("TXT RDATA must contain at least one character-string")
+            }
+            Self::InvalidTypeBitmap { reason } => {
+                write!(f, "invalid DNSSEC type bitmap: {reason}")
             }
             Self::ResourceLimitExceeded { limit } => {
                 write!(f, "DNS resource limit exceeded: {limit}")

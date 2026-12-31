@@ -4,8 +4,13 @@ use core::net::{Ipv4Addr, Ipv6Addr};
 
 use crate::codes::RecordType;
 use crate::error::{DecodeError, EncodeError};
-use crate::name::Name;
+use crate::name::{Name, NameRef};
+use crate::rdata::dnskey::{Dnskey, DnskeyRef};
+use crate::rdata::ds::{Ds, DsRef};
 use crate::rdata::mx::{Mx, MxRef};
+use crate::rdata::nsec::{Nsec, NsecRef};
+use crate::rdata::nsec3::{Nsec3, Nsec3Ref};
+use crate::rdata::rrsig::{Rrsig, RrsigRef};
 use crate::rdata::soa::{Soa, SoaRef};
 use crate::rdata::txt::{Txt, TxtRef};
 use crate::rdata::unknown::{UnknownRData, UnknownRDataRef};
@@ -32,6 +37,16 @@ pub enum RDataRef<'a> {
     MX(MxRef<'a>),
     /// Character-string text (`TXT`, RFC 1035).
     TXT(TxtRef<'a>),
+    /// DNSSEC public key (`DNSKEY`, RFC 4034).
+    DNSKEY(DnskeyRef<'a>),
+    /// Delegation signer (`DS`, RFC 4034).
+    DS(DsRef<'a>),
+    /// DNSSEC signature (`RRSIG`, RFC 4034).
+    RRSIG(RrsigRef<'a>),
+    /// Next secure record (`NSEC`, RFC 4034).
+    NSEC(NsecRef<'a>),
+    /// Next secure record v3 (`NSEC3`, RFC 5155).
+    NSEC3(Nsec3Ref<'a>),
     /// Lossless unknown record data (RFC 3597).
     Unknown(UnknownRDataRef<'a>),
 }
@@ -49,6 +64,11 @@ impl<'a> RDataRef<'a> {
             Self::PTR(_) => RecordType::PTR,
             Self::MX(_) => RecordType::MX,
             Self::TXT(_) => RecordType::TXT,
+            Self::DNSKEY(_) => RecordType::DNSKEY,
+            Self::DS(_) => RecordType::DS,
+            Self::RRSIG(_) => RecordType::RRSIG,
+            Self::NSEC(_) => RecordType::NSEC,
+            Self::NSEC3(_) => RecordType::NSEC3,
             Self::Unknown(u) => u.rtype(),
         }
     }
@@ -99,6 +119,11 @@ impl<'a> RDataRef<'a> {
             RecordType::PTR => Self::PTR(sub.read_name()?),
             RecordType::MX => Self::MX(MxRef::decode(&mut sub)?),
             RecordType::TXT => Self::TXT(TxtRef::decode(&mut sub, rdlength)?),
+            RecordType::DNSKEY => Self::DNSKEY(DnskeyRef::decode(&mut sub, rdlength)?),
+            RecordType::DS => Self::DS(DsRef::decode(&mut sub, rdlength)?),
+            RecordType::RRSIG => Self::RRSIG(RrsigRef::decode(&mut sub)?),
+            RecordType::NSEC => Self::NSEC(NsecRef::decode(&mut sub)?),
+            RecordType::NSEC3 => Self::NSEC3(Nsec3Ref::decode(&mut sub)?),
             _ => Self::Unknown(UnknownRDataRef::decode(rtype, &mut sub, rdlength)?),
         };
         let remaining = sub.remaining();
@@ -120,12 +145,18 @@ impl<'a> RDataRef<'a> {
             Self::SOA(soa) => soa.encode_uncompressed_inner(w),
             Self::MX(mx) => mx.encode_uncompressed_inner(w),
             Self::TXT(txt) => txt.encode(w),
+            Self::DNSKEY(k) => k.encode_inner(w),
+            Self::DS(d) => d.encode_inner(w),
+            Self::RRSIG(r) => r.encode_uncompressed_inner(w),
+            Self::NSEC(n) => n.encode_inner(w),
+            Self::NSEC3(n) => n.encode_inner(w),
             Self::Unknown(u) => u.encode(w),
         })
     }
 
     /// Encodes this RDATA using RFC 1035 section 4.1.4 compression only for well-known RFC 1035
-    /// types (`NS`, `CNAME`, `PTR`, `SOA`, `MX`). `Unknown` payloads are written verbatim.
+    /// types (`NS`, `CNAME`, `PTR`, `SOA`, `MX`). DNSSEC types (`DNSKEY`, `DS`, `RRSIG`, `NSEC`,
+    /// `NSEC3`) and `Unknown` payloads are never compressed (RFC 3597 section 4).
     ///
     /// Returns the number of RDATA bytes written. On error, both `writer` and `table` are
     /// restored to their prior states.
@@ -138,7 +169,15 @@ impl<'a> RDataRef<'a> {
             Self::NS(n) | Self::CNAME(n) | Self::PTR(n) => Some(n.uncompressed_wire_len()),
             Self::MX(mx) => Some(mx.exchange().uncompressed_wire_len().saturating_add(2)),
             Self::SOA(_) => None,
-            Self::A(_) | Self::AAAA(_) | Self::TXT(_) | Self::Unknown(_) => Some(0),
+            Self::A(_)
+            | Self::AAAA(_)
+            | Self::TXT(_)
+            | Self::DNSKEY(_)
+            | Self::DS(_)
+            | Self::RRSIG(_)
+            | Self::NSEC(_)
+            | Self::NSEC3(_)
+            | Self::Unknown(_) => Some(0),
         };
         encode_atomic(writer, Some(table), worst_case, |w, t| match self {
             Self::A(ip) => w.write_bytes(&ip.octets()),
@@ -156,12 +195,18 @@ impl<'a> RDataRef<'a> {
                 None => mx.encode_uncompressed_inner(w),
             },
             Self::TXT(txt) => txt.encode(w),
+            Self::DNSKEY(k) => k.encode_inner(w),
+            Self::DS(d) => d.encode_inner(w),
+            Self::RRSIG(r) => r.encode_uncompressed_inner(w),
+            Self::NSEC(n) => n.encode_inner(w),
+            Self::NSEC3(n) => n.encode_inner(w),
             Self::Unknown(u) => u.encode(w),
         })
     }
 
     /// Encodes this RDATA in RFC 4034 section 6.2 canonical wire form (uncompressed lowercase
-    /// domain names for well-known RFC 1035 types).
+    /// domain names for well-known RFC 1035 types and `RRSIG.signer_name`; `NSEC.next_domain_name`
+    /// case is preserved per RFC 6840 section 5.1).
     ///
     /// Returns the number of RDATA bytes written. On error, `writer` is restored to its prior
     /// position.
@@ -173,6 +218,11 @@ impl<'a> RDataRef<'a> {
             Self::SOA(soa) => soa.encode_canonical_inner(w),
             Self::MX(mx) => mx.encode_canonical_inner(w),
             Self::TXT(txt) => txt.encode(w),
+            Self::DNSKEY(k) => k.encode_inner(w),
+            Self::DS(d) => d.encode_inner(w),
+            Self::RRSIG(r) => r.encode_canonical_inner(w),
+            Self::NSEC(n) => n.encode_inner(w),
+            Self::NSEC3(n) => n.encode_inner(w),
             Self::Unknown(u) => u.encode(w),
         })
     }
@@ -189,6 +239,11 @@ impl<'a> RDataRef<'a> {
             Self::PTR(n) => RData::PTR(n.to_owned_name()),
             Self::MX(mx) => RData::MX(mx.to_owned_mx()),
             Self::TXT(txt) => RData::TXT(txt.to_owned_txt()),
+            Self::DNSKEY(k) => RData::DNSKEY(k.to_owned_dnskey()),
+            Self::DS(d) => RData::DS(d.to_owned_ds()),
+            Self::RRSIG(r) => RData::RRSIG(r.to_owned_rrsig()),
+            Self::NSEC(n) => RData::NSEC(n.to_owned_nsec()),
+            Self::NSEC3(n) => RData::NSEC3(n.to_owned_nsec3()),
             Self::Unknown(u) => RData::Unknown(u.to_owned_unknown()),
         }
     }
@@ -205,6 +260,11 @@ impl PartialEq<RData> for RDataRef<'_> {
             (Self::SOA(a), RData::SOA(b)) => a == b,
             (Self::MX(a), RData::MX(b)) => a == b,
             (Self::TXT(a), RData::TXT(b)) => a == b,
+            (Self::DNSKEY(a), RData::DNSKEY(b)) => a == b,
+            (Self::DS(a), RData::DS(b)) => a == b,
+            (Self::RRSIG(a), RData::RRSIG(b)) => a == b,
+            (Self::NSEC(a), RData::NSEC(b)) => a == b,
+            (Self::NSEC3(a), RData::NSEC3(b)) => a == b,
             (Self::Unknown(a), RData::Unknown(b)) => a == b,
             _ => false,
         }
@@ -239,6 +299,16 @@ pub enum RData {
     MX(Mx),
     /// Character-string text (`TXT`, RFC 1035).
     TXT(Txt),
+    /// DNSSEC public key (`DNSKEY`, RFC 4034).
+    DNSKEY(Dnskey),
+    /// Delegation signer (`DS`, RFC 4034).
+    DS(Ds),
+    /// DNSSEC signature (`RRSIG`, RFC 4034).
+    RRSIG(Rrsig),
+    /// Next secure record (`NSEC`, RFC 4034).
+    NSEC(Nsec),
+    /// Next secure record v3 (`NSEC3`, RFC 5155).
+    NSEC3(Nsec3),
     /// Lossless unknown record data (RFC 3597).
     Unknown(UnknownRData),
 }
@@ -256,6 +326,11 @@ impl RData {
             Self::PTR(_) => RecordType::PTR,
             Self::MX(_) => RecordType::MX,
             Self::TXT(_) => RecordType::TXT,
+            Self::DNSKEY(_) => RecordType::DNSKEY,
+            Self::DS(_) => RecordType::DS,
+            Self::RRSIG(_) => RecordType::RRSIG,
+            Self::NSEC(_) => RecordType::NSEC,
+            Self::NSEC3(_) => RecordType::NSEC3,
             Self::Unknown(u) => u.rtype(),
         }
     }
@@ -271,12 +346,18 @@ impl RData {
             Self::SOA(soa) => soa.encode_uncompressed_inner(w),
             Self::MX(mx) => mx.encode_uncompressed_inner(w),
             Self::TXT(txt) => txt.encode(w),
+            Self::DNSKEY(k) => k.as_ref_dnskey().encode_inner(w),
+            Self::DS(d) => d.as_ref_ds().encode_inner(w),
+            Self::RRSIG(r) => r.as_ref_rrsig().encode_uncompressed_inner(w),
+            Self::NSEC(n) => n.as_ref_nsec().encode_inner(w),
+            Self::NSEC3(n) => n.as_ref_nsec3().encode_inner(w),
             Self::Unknown(u) => u.encode(w),
         })
     }
 
     /// Encodes this RDATA using RFC 1035 section 4.1.4 compression only for well-known RFC 1035
-    /// types (`NS`, `CNAME`, `PTR`, `SOA`, `MX`). `Unknown` payloads are written verbatim.
+    /// types (`NS`, `CNAME`, `PTR`, `SOA`, `MX`). DNSSEC types and `Unknown` payloads are never
+    /// compressed (RFC 3597 section 4).
     pub fn encode_compressed(
         &self,
         writer: &mut WireWriter<'_>,
@@ -286,7 +367,15 @@ impl RData {
             Self::NS(n) | Self::CNAME(n) | Self::PTR(n) => Some(n.wire_len()),
             Self::MX(mx) => Some(mx.exchange.wire_len().saturating_add(2)),
             Self::SOA(_) => None,
-            Self::A(_) | Self::AAAA(_) | Self::TXT(_) | Self::Unknown(_) => Some(0),
+            Self::A(_)
+            | Self::AAAA(_)
+            | Self::TXT(_)
+            | Self::DNSKEY(_)
+            | Self::DS(_)
+            | Self::RRSIG(_)
+            | Self::NSEC(_)
+            | Self::NSEC3(_)
+            | Self::Unknown(_) => Some(0),
         };
         encode_atomic(writer, Some(table), worst_case, |w, t| match self {
             Self::A(ip) => w.write_bytes(&ip.octets()),
@@ -304,6 +393,11 @@ impl RData {
                 None => mx.encode_uncompressed_inner(w),
             },
             Self::TXT(txt) => txt.encode(w),
+            Self::DNSKEY(k) => k.as_ref_dnskey().encode_inner(w),
+            Self::DS(d) => d.as_ref_ds().encode_inner(w),
+            Self::RRSIG(r) => r.as_ref_rrsig().encode_uncompressed_inner(w),
+            Self::NSEC(n) => n.as_ref_nsec().encode_inner(w),
+            Self::NSEC3(n) => n.as_ref_nsec3().encode_inner(w),
             Self::Unknown(u) => u.encode(w),
         })
     }
@@ -317,9 +411,33 @@ impl RData {
             Self::SOA(soa) => soa.encode_canonical_inner(w),
             Self::MX(mx) => mx.encode_canonical_inner(w),
             Self::TXT(txt) => txt.encode(w),
+            Self::DNSKEY(k) => k.as_ref_dnskey().encode_inner(w),
+            Self::DS(d) => d.as_ref_ds().encode_inner(w),
+            Self::RRSIG(r) => r.as_ref_rrsig().encode_canonical_inner(w),
+            Self::NSEC(n) => n.as_ref_nsec().encode_inner(w),
+            Self::NSEC3(n) => n.as_ref_nsec3().encode_inner(w),
             Self::Unknown(u) => u.encode(w),
         })
     }
+}
+
+/// Parses an uncompressed wire-format DNS name within `cursor`'s remaining slice, enforcing
+/// `cursor.limits()` and rejecting compression pointers per RFC 3597 section 4.
+pub(crate) fn read_uncompressed_name<'a>(
+    cursor: &mut WireCursor<'a>,
+) -> Result<NameRef<'a>, DecodeError> {
+    let remaining = cursor
+        .buffer()
+        .get(cursor.position()..cursor.end())
+        .ok_or(DecodeError::UnexpectedEof)?;
+    let (name, consumed) = NameRef::parse_wire_prefix(remaining)?;
+    let limits = cursor.limits();
+    limits.check_name_len(name.wire_len())?;
+    for label in name.labels() {
+        limits.check_label_len(label.len())?;
+    }
+    cursor.skip(consumed)?;
+    Ok(name)
 }
 
 /// Runs an RDATA write atomically, restoring `writer` and `table` on any error or `> u16::MAX`
@@ -750,5 +868,340 @@ mod tests {
             mx_table.lookup(&dummy, dummy.len(), ex.as_name_ref(), 4),
             None
         );
+    }
+
+    #[test]
+    fn type_bitmap_multi_window_contains_iter_and_errors() {
+        use crate::rdata::type_bitmap::{TypeBitmap, TypeBitmapRef};
+
+        // Window 0, len 7: bits for A(1), NS(2), SOA(6), RRSIG(46), NSEC(47), DNSKEY(48)
+        // Byte 0: A(1)=0x40, NS(2)=0x20, SOA(6)=0x02 => 0x62
+        // Byte 5 (40..47): RRSIG(46)=0x02, NSEC(47)=0x01 => 0x03
+        // Byte 6 (48..55): DNSKEY(48)=0x80 => 0x80
+        // Window 1 (256..511), len 1: CAA(257 = 256 + 1) => 0x40
+        let wire = [0, 7, 0x62, 0x00, 0x00, 0x00, 0x00, 0x03, 0x80, 1, 1, 0x40];
+        let bm_ref = TypeBitmapRef::parse_nsec(&wire).unwrap();
+        let bm_owned = TypeBitmap::from_wire_nsec(&wire).unwrap();
+        assert_eq!(bm_ref, bm_owned);
+        assert_eq!(hash_of(&bm_ref), hash_of(&bm_owned));
+        assert!(bm_ref.contains(RecordType::A));
+        assert!(bm_ref.contains(RecordType::DNSKEY));
+        assert!(bm_ref.contains(RecordType::CAA));
+        assert!(!bm_ref.contains(RecordType::AAAA));
+        assert!(!bm_ref.contains(RecordType::MX));
+        assert_eq!(
+            bm_ref.iter().collect::<Vec<_>>(),
+            vec![
+                RecordType::A,
+                RecordType::NS,
+                RecordType::SOA,
+                RecordType::RRSIG,
+                RecordType::NSEC,
+                RecordType::DNSKEY,
+                RecordType::CAA,
+            ]
+        );
+
+        // NSEC3 permits empty bitmap.
+        let empty = TypeBitmapRef::parse_nsec3(&[]).unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(empty.iter().count(), 0);
+        // NSEC rejects empty bitmap.
+        assert!(matches!(
+            TypeBitmapRef::parse_nsec(&[]),
+            Err(DecodeError::InvalidTypeBitmap { .. })
+        ));
+        // len = 0
+        assert!(matches!(
+            TypeBitmapRef::parse_nsec(&[0, 0]),
+            Err(DecodeError::InvalidTypeBitmap { .. })
+        ));
+        // len = 33
+        let mut too_wide = vec![0u8, 33];
+        too_wide.extend_from_slice(&[0xFF; 33]);
+        assert!(matches!(
+            TypeBitmapRef::parse_nsec(&too_wide),
+            Err(DecodeError::InvalidTypeBitmap { .. })
+        ));
+        // Trailing zero octet
+        assert!(matches!(
+            TypeBitmapRef::parse_nsec(&[0, 2, 0x40, 0x00]),
+            Err(DecodeError::InvalidTypeBitmap { .. })
+        ));
+        // Duplicate window
+        assert!(matches!(
+            TypeBitmapRef::parse_nsec(&[0, 1, 0x40, 0, 1, 0x20]),
+            Err(DecodeError::InvalidTypeBitmap { .. })
+        ));
+        // Decreasing window
+        assert!(matches!(
+            TypeBitmapRef::parse_nsec(&[1, 1, 0x40, 0, 1, 0x40]),
+            Err(DecodeError::InvalidTypeBitmap { .. })
+        ));
+        // Truncated bitmap
+        assert_eq!(
+            TypeBitmapRef::parse_nsec(&[0, 3, 0x40, 0x00]),
+            Err(DecodeError::UnexpectedEof)
+        );
+    }
+
+    #[test]
+    fn dnskey_and_ds_round_trip_flags_and_errors() {
+        use alloc::boxed::Box;
+
+        use crate::rdata::dnskey::{DNSKEY_FLAG_SEP, DNSKEY_FLAG_ZONE_KEY};
+
+        let key = Dnskey::new(
+            DNSKEY_FLAG_ZONE_KEY | DNSKEY_FLAG_SEP,
+            3,
+            13,
+            Box::from(&[0xAA, 0xBB, 0xCC, 0xDD][..]),
+        );
+        assert!(key.is_zone_key());
+        assert!(key.is_sep());
+        assert!(key.is_dnssec_protocol());
+        let key_rdata = RData::DNSKEY(key.clone());
+
+        let mut buf = [0u8; 64];
+        let mut writer = WireWriter::new(&mut buf, ResourceLimits::DEFAULT);
+        let klen = key_rdata.encode_uncompressed(&mut writer).unwrap();
+        assert_eq!(klen, 8);
+        let mut kc = WireCursor::new(writer.written(), ResourceLimits::DEFAULT).unwrap();
+        let kref = RDataRef::decode(RecordType::DNSKEY, &mut kc, klen).unwrap();
+        assert_eq!(kref, key_rdata);
+        assert_eq!(hash_of(&kref), hash_of(&key_rdata));
+
+        let mut bad_k = WireCursor::new(&[0u8; 3], ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(
+            RDataRef::decode(RecordType::DNSKEY, &mut bad_k, 3),
+            Err(DecodeError::InvalidRDataLength {
+                rtype: RecordType::DNSKEY,
+                expected: 4,
+                actual: 3,
+            })
+        );
+
+        let ds = Ds::new(12345, 13, 2, Box::from(&[0x11; 32][..]));
+        let ds_rdata = RData::DS(ds.clone());
+        writer.truncate(0);
+        let dlen = ds_rdata.encode_uncompressed(&mut writer).unwrap();
+        assert_eq!(dlen, 36);
+        let mut dc = WireCursor::new(writer.written(), ResourceLimits::DEFAULT).unwrap();
+        let dref = RDataRef::decode(RecordType::DS, &mut dc, dlen).unwrap();
+        assert_eq!(dref, ds_rdata);
+        assert_eq!(hash_of(&dref), hash_of(&ds_rdata));
+
+        let mut bad_d = WireCursor::new(&[0u8; 3], ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(
+            RDataRef::decode(RecordType::DS, &mut bad_d, 3),
+            Err(DecodeError::InvalidRDataLength {
+                rtype: RecordType::DS,
+                expected: 4,
+                actual: 3,
+            })
+        );
+
+        // Direct encode atomicity on tight buffer.
+        let mut tiny = [0u8; 5];
+        let mut tw = WireWriter::new(&mut tiny, ResourceLimits::DEFAULT);
+        assert!(key.encode(&mut tw).is_err());
+        assert_eq!(tw.position(), 0);
+        tw.truncate(0);
+        assert!(ds.encode(&mut tw).is_err());
+        assert_eq!(tw.position(), 0);
+    }
+
+    #[test]
+    fn rrsig_uncompressed_canonical_and_rejects_compression() {
+        use alloc::boxed::Box;
+
+        let rrsig = Rrsig {
+            type_covered: RecordType::A,
+            algorithm: 13,
+            labels: 2,
+            original_ttl: 300,
+            signature_expiration: 1_800_000_000,
+            signature_inception: 1_799_000_000,
+            key_tag: 54321,
+            signer_name: Name::from_presentation("Example.COM.").unwrap(),
+            signature: Box::from(&[0xDE, 0xAD, 0xBE, 0xEF][..]),
+        };
+        let owned = RData::RRSIG(rrsig.clone());
+
+        let mut buf = [0u8; 128];
+        let mut table = CompressionTable::new();
+        let mut writer = WireWriter::new(&mut buf, ResourceLimits::DEFAULT);
+        // Pre-seed table with example.com. — RRSIG must still NOT compress signer_name!
+        writer
+            .write_name_compressed(rrsig.signer_name.as_name_ref(), &mut table)
+            .unwrap();
+        let off = writer.position();
+        let rlen = owned.encode_compressed(&mut writer, &mut table).unwrap();
+        assert_eq!(rlen, 18 + rrsig.signer_name.wire_len() + 4);
+
+        let mut cursor =
+            WireCursor::with_offset(writer.written(), off, ResourceLimits::DEFAULT).unwrap();
+        let rref = RDataRef::decode(RecordType::RRSIG, &mut cursor, rlen).unwrap();
+        assert_eq!(rref, owned);
+        assert_eq!(hash_of(&rref), hash_of(&owned));
+
+        // Canonical encoding lowercases signer_name.
+        let mut canon = [0u8; 128];
+        let mut cw = WireWriter::new(&mut canon, ResourceLimits::DEFAULT);
+        rref.encode_canonical(&mut cw).unwrap();
+        assert_eq!(&cw.written()[18..18 + 13], b"\x07example\x03com\x00");
+
+        // Reject truncated fixed header (17 bytes).
+        let mut trunc = WireCursor::new(&[0u8; 17], ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(
+            RDataRef::decode(RecordType::RRSIG, &mut trunc, 17),
+            Err(DecodeError::InvalidRDataLength {
+                rtype: RecordType::RRSIG,
+                expected: 18,
+                actual: 17,
+            })
+        );
+
+        // Reject compressed signer_name pointer.
+        let mut comp = vec![0u8; 18];
+        comp.extend_from_slice(&[0xC0, 0x0C]);
+        let mut cc = WireCursor::new(&comp, ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(
+            RDataRef::decode(RecordType::RRSIG, &mut cc, comp.len()),
+            Err(DecodeError::CompressionNotAllowed { tag: 0xC0 })
+        );
+
+        // Direct encode atomicity on tight buffer.
+        let mut tiny = [0u8; 22];
+        let mut tw = WireWriter::new(&mut tiny, ResourceLimits::DEFAULT);
+        assert!(rrsig.encode_uncompressed(&mut tw).is_err());
+        assert_eq!(tw.position(), 0);
+    }
+
+    #[test]
+    fn nsec_preserves_case_in_canonical_and_rejects_compression_and_empty() {
+        use crate::rdata::type_bitmap::TypeBitmap;
+
+        let nsec = Nsec {
+            next_domain_name: Name::from_presentation("Next.Example.COM.").unwrap(),
+            type_bitmaps: TypeBitmap::from_wire_nsec(&[0, 1, 0x40]).unwrap(), // A
+        };
+        let owned = RData::NSEC(nsec.clone());
+
+        let mut buf = [0u8; 64];
+        let mut table = CompressionTable::new();
+        let mut writer = WireWriter::new(&mut buf, ResourceLimits::DEFAULT);
+        let ex = Name::from_presentation("example.com.").unwrap();
+        writer
+            .write_name_compressed(ex.as_name_ref(), &mut table)
+            .unwrap();
+        let off = writer.position();
+        let nlen = owned.encode_compressed(&mut writer, &mut table).unwrap();
+        assert_eq!(nlen, nsec.next_domain_name.wire_len() + 3);
+
+        let mut cursor =
+            WireCursor::with_offset(writer.written(), off, ResourceLimits::DEFAULT).unwrap();
+        let nref = RDataRef::decode(RecordType::NSEC, &mut cursor, nlen).unwrap();
+        assert_eq!(nref, owned);
+        assert_eq!(hash_of(&nref), hash_of(&owned));
+
+        // Canonical form MUST preserve case per RFC 6840 section 5.1!
+        let mut canon = [0u8; 64];
+        let mut cw = WireWriter::new(&mut canon, ResourceLimits::DEFAULT);
+        nref.encode_canonical(&mut cw).unwrap();
+        assert_eq!(
+            &cw.written()[..nsec.next_domain_name.wire_len()],
+            nsec.next_domain_name.as_wire()
+        );
+
+        // Reject compressed next_domain_name.
+        let comp = [0xC0, 0x0C, 0, 1, 0x40];
+        let mut cc = WireCursor::new(&comp, ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(
+            RDataRef::decode(RecordType::NSEC, &mut cc, comp.len()),
+            Err(DecodeError::CompressionNotAllowed { tag: 0xC0 })
+        );
+
+        // Reject empty bitmap.
+        let empty_bm = b"\x04next\x00";
+        let mut ec = WireCursor::new(empty_bm, ResourceLimits::DEFAULT).unwrap();
+        assert!(matches!(
+            RDataRef::decode(RecordType::NSEC, &mut ec, empty_bm.len()),
+            Err(DecodeError::InvalidTypeBitmap { .. })
+        ));
+
+        // Direct encode atomicity on tight buffer.
+        let mut tiny = [0u8; 10];
+        let mut tw = WireWriter::new(&mut tiny, ResourceLimits::DEFAULT);
+        assert!(nsec.encode_uncompressed(&mut tw).is_err());
+        assert_eq!(tw.position(), 0);
+    }
+
+    #[test]
+    fn nsec3_empty_and_non_empty_salt_and_ent_bitmap() {
+        use alloc::boxed::Box;
+
+        use crate::rdata::nsec3::NSEC3_FLAG_OPT_OUT;
+        use crate::rdata::type_bitmap::TypeBitmap;
+
+        // Empty salt + empty bitmap (empty non-terminal).
+        let ent = Nsec3 {
+            hash_algorithm: 1,
+            flags: NSEC3_FLAG_OPT_OUT,
+            iterations: 0,
+            salt: Box::from(&[][..]),
+            next_hashed_owner_name: Box::from(&[0x01; 20][..]),
+            type_bitmaps: TypeBitmap::from_wire_nsec3(&[]).unwrap(),
+        };
+        assert!(ent.is_opt_out());
+        let owned_ent = RData::NSEC3(ent.clone());
+        let mut buf = [0u8; 64];
+        let mut w = WireWriter::new(&mut buf, ResourceLimits::DEFAULT);
+        let elen = owned_ent.encode_uncompressed(&mut w).unwrap();
+        assert_eq!(elen, 4 + 1 + 1 + 20);
+        let mut ec = WireCursor::new(w.written(), ResourceLimits::DEFAULT).unwrap();
+        let eref = RDataRef::decode(RecordType::NSEC3, &mut ec, elen).unwrap();
+        assert_eq!(eref, owned_ent);
+        assert_eq!(hash_of(&eref), hash_of(&owned_ent));
+
+        // Non-empty salt + bitmap.
+        let full = Nsec3 {
+            hash_algorithm: 1,
+            flags: 0,
+            iterations: 5,
+            salt: Box::from(&[0xAA, 0xBB][..]),
+            next_hashed_owner_name: Box::from(&[0x02; 20][..]),
+            type_bitmaps: TypeBitmap::from_wire_nsec3(&[0, 1, 0x40]).unwrap(),
+        };
+        assert!(!full.is_opt_out());
+        let owned_full = RData::NSEC3(full.clone());
+        w.truncate(0);
+        let flen = owned_full.encode_uncompressed(&mut w).unwrap();
+        let mut fc = WireCursor::new(w.written(), ResourceLimits::DEFAULT).unwrap();
+        let fref = RDataRef::decode(RecordType::NSEC3, &mut fc, flen).unwrap();
+        assert_eq!(fref, owned_full);
+        assert_eq!(hash_of(&fref), hash_of(&owned_full));
+
+        // Truncated salt length.
+        let bad_salt = [1, 0, 0, 0, 5, 0xAA, 0xBB];
+        let mut bs = WireCursor::new(&bad_salt, ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(
+            RDataRef::decode(RecordType::NSEC3, &mut bs, bad_salt.len()),
+            Err(DecodeError::UnexpectedEof)
+        );
+
+        // Truncated hash length.
+        let bad_hash = [1, 0, 0, 0, 0, 20, 0x01, 0x02];
+        let mut bh = WireCursor::new(&bad_hash, ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(
+            RDataRef::decode(RecordType::NSEC3, &mut bh, bad_hash.len()),
+            Err(DecodeError::UnexpectedEof)
+        );
+
+        // Direct encode atomicity on tight buffer.
+        let mut tiny = [0u8; 8];
+        let mut tw = WireWriter::new(&mut tiny, ResourceLimits::DEFAULT);
+        assert!(full.encode(&mut tw).is_err());
+        assert_eq!(tw.position(), 0);
     }
 }
