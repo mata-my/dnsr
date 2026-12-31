@@ -1,5 +1,6 @@
 //! Async dual-stack UDP/TCP server runtime backed by atomic [`ServingSnapshot`] publication.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -16,7 +17,7 @@ use dnsr_observe::{
     BoundedEventQueue, EventLevel, MetricsRegistry, MetricsSnapshot, NoopObserver,
     OperationalEvent, QueryObservation, TransportKind, render_prometheus,
 };
-use dnsr_proto::{RData, RecordClass, RecordType, ResourceRecord, Serial};
+use dnsr_proto::{RData, RecordClass, RecordType, ResourceRecord, ResponseCode, Serial};
 use dnsr_service::{
     AccessControl, AsyncQueryService, ClientProfile, DecisionLog, DnsPipeline, PipelineConfig,
     QueryContext,
@@ -106,30 +107,78 @@ impl ReadinessState {
     }
 }
 
+thread_local! {
+    static CACHED_SNAPSHOT: RefCell<Option<(u64, u64, Arc<ServingSnapshot>)>> =
+        const { RefCell::new(None) };
+}
+
+fn with_current_snapshot<R>(
+    runtime_id: u64,
+    snapshot_epoch: &AtomicU64,
+    snapshot: &RwLock<Arc<ServingSnapshot>>,
+    f: impl FnOnce(&ServingSnapshot) -> R,
+) -> R {
+    let epoch = snapshot_epoch.load(Ordering::Acquire);
+    CACHED_SNAPSHOT.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if let Some((cached_rt, cached_epoch, snap)) = slot.as_ref()
+            && *cached_rt == runtime_id
+            && *cached_epoch == epoch
+        {
+            return f(snap);
+        }
+        let fresh = Arc::clone(&snapshot.read().unwrap_or_else(|err| err.into_inner()));
+        let res = f(&fresh);
+        *slot = Some((runtime_id, epoch, fresh));
+        res
+    })
+}
+
+fn load_cached_snapshot(
+    runtime_id: u64,
+    snapshot_epoch: &AtomicU64,
+    snapshot: &RwLock<Arc<ServingSnapshot>>,
+) -> Arc<ServingSnapshot> {
+    let epoch = snapshot_epoch.load(Ordering::Acquire);
+    CACHED_SNAPSHOT.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if let Some((cached_rt, cached_epoch, snap)) = slot.as_ref()
+            && *cached_rt == runtime_id
+            && *cached_epoch == epoch
+        {
+            return Arc::clone(snap);
+        }
+        let fresh = Arc::clone(&snapshot.read().unwrap_or_else(|err| err.into_inner()));
+        let out = Arc::clone(&fresh);
+        *slot = Some((runtime_id, epoch, fresh));
+        out
+    })
+}
+
 struct RuntimeHandler {
+    runtime_id: u64,
+    snapshot_epoch: Arc<AtomicU64>,
     snapshot: Arc<RwLock<Arc<ServingSnapshot>>>,
     metrics: Arc<MetricsRegistry>,
     observability_enabled: bool,
     axfr_policy: Option<Arc<AxfrServePolicy>>,
 }
 
-impl RuntimeHandler {
-    fn current_snapshot(&self) -> Arc<ServingSnapshot> {
-        let guard = self.snapshot.read().unwrap_or_else(|err| err.into_inner());
-        Arc::clone(&guard)
-    }
-}
-
 impl DnsServerHandler for RuntimeHandler {
     fn handle_udp(&self, peer: SocketAddr, query: &[u8], resp_buf: &mut [u8]) -> Option<usize> {
-        let snap = self.current_snapshot();
-        let started = Instant::now();
-        match snap
-            .router
-            .handle_query_for_with_meta(peer.ip(), query, resp_buf, false)
-        {
+        let started = self.observability_enabled.then(Instant::now);
+        let result = with_current_snapshot(
+            self.runtime_id,
+            &self.snapshot_epoch,
+            &self.snapshot,
+            |snap| {
+                snap.router
+                    .handle_query_for_with_meta(peer.ip(), query, resp_buf, false)
+            },
+        );
+        match result {
             Ok(Some(meta)) => {
-                if self.observability_enabled {
+                if let Some(started) = started {
                     let latency_us =
                         u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
                     self.metrics.record_query(&QueryObservation {
@@ -152,31 +201,51 @@ impl DnsServerHandler for RuntimeHandler {
     }
 
     fn handle_tcp(&self, peer: SocketAddr, query: &[u8], resp_buf: &mut [u8]) -> TcpQueryOutcome {
-        let snap = self.current_snapshot();
-        let started = Instant::now();
-        if let Some(axfr) =
-            handle_tcp_axfr_query(&snap.router, self.axfr_policy.as_deref(), peer.ip(), query)
-        {
-            if self.observability_enabled {
-                let latency_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-                self.metrics.record_query(&QueryObservation {
-                    transport: TransportKind::Tcp,
-                    qtype: Some(RecordType::AXFR),
-                    rcode: axfr.rcode(),
-                    truncated: false,
-                    latency_us,
-                    response_bytes: 0,
-                });
-            }
-            return TcpQueryOutcome::Stream(axfr.into_frames());
+        let started = self.observability_enabled.then(Instant::now);
+        enum TcpDispatch {
+            Axfr(ResponseCode, dnsr_net::TcpFrameStream),
+            Query(Result<Option<dnsr_authoritative::QueryResponseMeta>, dnsr_proto::EncodeError>),
         }
-
-        match snap
-            .router
-            .handle_query_for_with_meta(peer.ip(), query, resp_buf, true)
-        {
-            Ok(Some(meta)) => {
-                if self.observability_enabled {
+        let dispatched = with_current_snapshot(
+            self.runtime_id,
+            &self.snapshot_epoch,
+            &self.snapshot,
+            |snap| {
+                if let Some(axfr) = handle_tcp_axfr_query(
+                    &snap.router,
+                    self.axfr_policy.as_deref(),
+                    peer.ip(),
+                    query,
+                ) {
+                    TcpDispatch::Axfr(axfr.rcode(), axfr.into_frames())
+                } else {
+                    TcpDispatch::Query(snap.router.handle_query_for_with_meta(
+                        peer.ip(),
+                        query,
+                        resp_buf,
+                        true,
+                    ))
+                }
+            },
+        );
+        match dispatched {
+            TcpDispatch::Axfr(rcode, frames) => {
+                if let Some(started) = started {
+                    let latency_us =
+                        u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                    self.metrics.record_query(&QueryObservation {
+                        transport: TransportKind::Tcp,
+                        qtype: Some(RecordType::AXFR),
+                        rcode,
+                        truncated: false,
+                        latency_us,
+                        response_bytes: 0,
+                    });
+                }
+                TcpQueryOutcome::Stream(frames)
+            }
+            TcpDispatch::Query(Ok(Some(meta))) => {
+                if let Some(started) = started {
                     let latency_us =
                         u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
                     self.metrics.record_query(&QueryObservation {
@@ -190,8 +259,8 @@ impl DnsServerHandler for RuntimeHandler {
                 }
                 TcpQueryOutcome::Single(meta.len)
             }
-            Ok(None) => TcpQueryOutcome::Drop,
-            Err(_) => {
+            TcpDispatch::Query(Ok(None)) => TcpQueryOutcome::Drop,
+            TcpDispatch::Query(Err(_)) => {
                 self.metrics.record_error();
                 TcpQueryOutcome::Drop
             }
@@ -208,6 +277,8 @@ impl DnsServerHandler for RuntimeHandler {
 }
 
 struct AsyncRuntimeHandler {
+    runtime_id: u64,
+    snapshot_epoch: Arc<AtomicU64>,
     snapshot: Arc<RwLock<Arc<ServingSnapshot>>>,
     metrics: Arc<MetricsRegistry>,
     observability_enabled: bool,
@@ -216,8 +287,7 @@ struct AsyncRuntimeHandler {
 
 impl AsyncRuntimeHandler {
     fn current_snapshot(&self) -> Arc<ServingSnapshot> {
-        let guard = self.snapshot.read().unwrap_or_else(|err| err.into_inner());
-        Arc::clone(&guard)
+        load_cached_snapshot(self.runtime_id, &self.snapshot_epoch, &self.snapshot)
     }
 }
 
@@ -230,13 +300,13 @@ impl AsyncDnsServerHandler for AsyncRuntimeHandler {
     ) -> ServerHandlerFuture<'a, Option<usize>> {
         Box::pin(async move {
             let snap = self.current_snapshot();
-            let started = Instant::now();
+            let started = self.observability_enabled.then(Instant::now);
             if let Some(ref pipeline) = snap.pipeline {
                 let received_at_us = current_epoch_secs().saturating_mul(1_000_000);
                 let ctx = QueryContext::new(peer.ip(), TransportKind::Udp, received_at_us);
                 match pipeline.handle_async(&ctx, query, resp_buf, 0).await {
                     Ok(Some(resp)) => {
-                        if self.observability_enabled {
+                        if let Some(started) = started {
                             let latency_us =
                                 u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
                             self.metrics.record_query(&QueryObservation {
@@ -262,7 +332,7 @@ impl AsyncDnsServerHandler for AsyncRuntimeHandler {
                     .handle_query_for_with_meta(peer.ip(), query, resp_buf, false)
                 {
                     Ok(Some(meta)) => {
-                        if self.observability_enabled {
+                        if let Some(started) = started {
                             let latency_us =
                                 u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
                             self.metrics.record_query(&QueryObservation {
@@ -294,11 +364,11 @@ impl AsyncDnsServerHandler for AsyncRuntimeHandler {
     ) -> ServerHandlerFuture<'a, TcpQueryOutcome> {
         Box::pin(async move {
             let snap = self.current_snapshot();
-            let started = Instant::now();
+            let started = self.observability_enabled.then(Instant::now);
             if let Some(axfr) =
                 handle_tcp_axfr_query(&snap.router, self.axfr_policy.as_deref(), peer.ip(), query)
             {
-                if self.observability_enabled {
+                if let Some(started) = started {
                     let latency_us =
                         u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
                     self.metrics.record_query(&QueryObservation {
@@ -318,7 +388,7 @@ impl AsyncDnsServerHandler for AsyncRuntimeHandler {
                 let ctx = QueryContext::new(peer.ip(), TransportKind::Tcp, received_at_us);
                 match pipeline.handle_async(&ctx, query, resp_buf, 0).await {
                     Ok(Some(resp)) => {
-                        if self.observability_enabled {
+                        if let Some(started) = started {
                             let latency_us =
                                 u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
                             self.metrics.record_query(&QueryObservation {
@@ -344,7 +414,7 @@ impl AsyncDnsServerHandler for AsyncRuntimeHandler {
                     .handle_query_for_with_meta(peer.ip(), query, resp_buf, true)
                 {
                     Ok(Some(meta)) => {
-                        if self.observability_enabled {
+                        if let Some(started) = started {
                             let latency_us =
                                 u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
                             self.metrics.record_query(&QueryObservation {
@@ -435,6 +505,7 @@ fn next_runtime_epoch_id() -> String {
 
 /// Running DNS server runtime owning listeners, atomic serving snapshots, metrics, and events.
 pub struct DnsRuntime {
+    snapshot_epoch: Arc<AtomicU64>,
     snapshot: Arc<RwLock<Arc<ServingSnapshot>>>,
     previous_snapshot: Mutex<Option<Arc<ServingSnapshot>>>,
     next_content_revision: AtomicU64,
@@ -608,9 +679,13 @@ impl DnsRuntime {
             inlined_zones: Arc::new(candidate.inlined_zones),
             inlined_rpz: Arc::new(candidate.inlined_rpz),
         });
+        let runtime_id = NEXT_RUNTIME_EPOCH.fetch_add(1, Ordering::Relaxed);
+        let snapshot_epoch = Arc::new(AtomicU64::new(0));
         let snapshot = Arc::new(RwLock::new(Arc::clone(&initial_snapshot)));
         let server = if use_async {
             let handler = Arc::new(AsyncRuntimeHandler {
+                runtime_id,
+                snapshot_epoch: Arc::clone(&snapshot_epoch),
                 snapshot: Arc::clone(&snapshot),
                 metrics: Arc::clone(&metrics),
                 observability_enabled,
@@ -621,6 +696,8 @@ impl DnsRuntime {
                 .spawn()
         } else {
             let handler = Arc::new(RuntimeHandler {
+                runtime_id,
+                snapshot_epoch: Arc::clone(&snapshot_epoch),
                 snapshot: Arc::clone(&snapshot),
                 metrics: Arc::clone(&metrics),
                 observability_enabled,
@@ -663,6 +740,7 @@ impl DnsRuntime {
         });
 
         Ok(Self {
+            snapshot_epoch,
             snapshot,
             previous_snapshot: Mutex::new(None),
             next_content_revision: AtomicU64::new(initial_content_revision.saturating_add(1)),
@@ -826,6 +904,7 @@ impl DnsRuntime {
             let mut guard = self.snapshot.write().unwrap_or_else(|err| err.into_inner());
             *guard = Arc::clone(&next_snapshot);
         }
+        self.snapshot_epoch.fetch_add(1, Ordering::Release);
         *self
             .previous_snapshot
             .lock()
@@ -1008,6 +1087,7 @@ impl DnsRuntime {
             let mut guard = self.snapshot.write().unwrap_or_else(|err| err.into_inner());
             *guard = Arc::clone(&restored);
         }
+        self.snapshot_epoch.fetch_add(1, Ordering::Release);
         *self
             .previous_snapshot
             .lock()

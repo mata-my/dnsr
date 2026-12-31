@@ -1,11 +1,14 @@
 //! Pure RFC 1034 section 4.3.2 authoritative DNS query processor.
 
+use std::ops::Deref;
+use std::sync::Arc;
+
 use dnsr_proto::{
     EncodeError, HEADER_LEN, HeaderFlags, MAX_NAME_LEN, MessageBuilder, MessageView, Name, NameRef,
     OperationCode, OptRecord, Question, RData, RecordClass, RecordType, ResourceLimits,
     ResourceRecord, ResponseCode, WireWriter,
 };
-use dnsr_zone::{LookupOutcome, Rrset, ZoneCatalog};
+use dnsr_zone::{FrozenZoneCatalog, LookupOutcome, Rrset, ZoneCatalog, ZoneSnapshot};
 
 use crate::config::{AuthoritativeConfig, MIN_UDP_PAYLOAD_SIZE};
 
@@ -25,18 +28,62 @@ pub struct QueryResponseMeta {
     pub truncated: bool,
 }
 
+enum ZoneHit<'a> {
+    Borrowed(&'a ZoneSnapshot),
+    Owned(Arc<ZoneSnapshot>),
+}
+
+impl Deref for ZoneHit<'_> {
+    type Target = ZoneSnapshot;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(snap) => snap,
+            Self::Owned(snap) => snap.as_ref(),
+        }
+    }
+}
+
 /// Pure, socket-free authoritative DNS query engine backed by a [`ZoneCatalog`].
 #[derive(Debug, Clone)]
 pub struct AuthoritativeEngine {
     catalog: ZoneCatalog,
     config: AuthoritativeConfig,
+    frozen: Option<FrozenZoneCatalog>,
 }
 
 impl AuthoritativeEngine {
     /// Constructs a new `AuthoritativeEngine` serving zones from `catalog` under `config`.
     #[must_use]
     pub const fn new(catalog: ZoneCatalog, config: AuthoritativeConfig) -> Self {
-        Self { catalog, config }
+        Self {
+            catalog,
+            config,
+            frozen: None,
+        }
+    }
+
+    /// Constructs a new `AuthoritativeEngine` backed by a pre-frozen lock-free zone snapshot.
+    ///
+    /// Subsequent mutations to `catalog` are not observed on query lookups.
+    #[must_use]
+    pub fn new_frozen(catalog: ZoneCatalog, config: AuthoritativeConfig) -> Self {
+        let frozen = catalog.freeze();
+        Self {
+            catalog,
+            config,
+            frozen: Some(frozen),
+        }
+    }
+
+    /// Returns a cloned `AuthoritativeEngine` with a frozen lock-free zone lookup index.
+    #[must_use]
+    pub fn freeze(&self) -> Self {
+        Self {
+            catalog: self.catalog.clone(),
+            config: self.config,
+            frozen: Some(self.catalog.freeze()),
+        }
     }
 
     /// Returns a reference to the backing [`ZoneCatalog`].
@@ -49,6 +96,31 @@ impl AuthoritativeEngine {
     #[must_use]
     pub const fn config(&self) -> &AuthoritativeConfig {
         &self.config
+    }
+
+    fn find_zone_borrowed<'a>(
+        &'a self,
+        qname: NameRef<'_>,
+        class: RecordClass,
+    ) -> Option<ZoneHit<'a>> {
+        if let Some(ref frozen) = self.frozen {
+            frozen
+                .find_zone_ref_for_class(qname, class)
+                .map(ZoneHit::Borrowed)
+        } else {
+            self.catalog
+                .find_zone_ref_for_class(qname, class)
+                .map(ZoneHit::Owned)
+        }
+    }
+
+    pub(crate) fn find_zone_label_count(
+        &self,
+        qname: NameRef<'_>,
+        class: RecordClass,
+    ) -> Option<usize> {
+        self.find_zone_borrowed(qname, class)
+            .map(|snap| snap.origin().label_count())
     }
 
     /// Handles a raw wire DNS query, writing the authoritative response into `out_buf`.
@@ -205,7 +277,7 @@ impl AuthoritativeEngine {
             if let Ok(qname_len) = qref.qname().write_uncompressed(&mut qname_stack)
                 && let Some(qname_bytes) = qname_stack.get(..qname_len)
                 && let Ok(qname_ref) = NameRef::from_wire_uncompressed(qname_bytes)
-                && let Some(snap) = self.catalog.find_zone_ref_for_class(qname_ref, qclass)
+                && let Some(snap) = self.find_zone_borrowed(qname_ref, qclass)
                 && let Some(rrset) = snap.lookup_exact_borrowed(qname_ref, qtype)
             {
                 let mut rflags = HeaderFlags::response_from(qflags, ResponseCode::NOERROR);
@@ -255,7 +327,7 @@ impl AuthoritativeEngine {
         let mut rcode = ResponseCode::NOERROR;
 
         for step in 0..=self.config.max_cname_depth {
-            let Some(snap) = self.catalog.find_zone_for_class(&current_qname, qclass) else {
+            let Some(snap) = self.find_zone_borrowed(current_qname.as_name_ref(), qclass) else {
                 if step == 0 {
                     rcode = ResponseCode::REFUSED;
                     authoritative = false;

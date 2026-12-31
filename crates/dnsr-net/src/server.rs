@@ -22,6 +22,18 @@ use crate::framing::{TCP_LEN_PREFIX_BYTES, encode_tcp_frame, read_tcp_frame_len}
 /// Default UDP receive and response scratch buffer size in bytes.
 pub const DEFAULT_UDP_BUF_BYTES: usize = 4096;
 
+/// Maximum number of UDP datagrams drained per readiness notification.
+const UDP_BATCH_SIZE: usize = 64;
+
+/// Initial per-connection TCP read buffer size in bytes.
+const TCP_READ_BUF_INIT: usize = 8192;
+
+/// Initial per-connection TCP write coalescing buffer capacity in bytes.
+const TCP_WRITE_BUF_INIT: usize = 8192;
+
+/// Coalesced TCP write buffer flush threshold in bytes.
+const TCP_WRITE_FLUSH_THRESHOLD: usize = 16_384;
+
 /// Default number of UDP receive worker tasks per configured listener address.
 pub const DEFAULT_UDP_WORKERS: usize = 1;
 
@@ -125,11 +137,35 @@ pub trait DnsServerHandler: Send + Sync + 'static {
 /// Boxed future type returned by [`AsyncDnsServerHandler`] methods.
 pub type ServerHandlerFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// Result of attempting to answer a UDP datagram inline without spawning an async task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncFastPath {
+    /// Query was handled synchronously; `Some(len)` carries the reply length in `resp_buf`,
+    /// while `None` drops the packet silently (for example, runt packets).
+    Handled(Option<usize>),
+    /// Query requires async execution (for example, upstream forwarding I/O).
+    NeedsAsync,
+}
+
 /// Async protocol dispatch hook invoked by [`RunningDnsServer`] for UDP datagrams and TCP frames.
 ///
 /// Unlike [`DnsServerHandler`], UDP queries dispatched through an async handler execute on bounded
-/// spawned tasks so slow upstream forwarding never stalls the UDP receive loop.
+/// spawned tasks so slow upstream forwarding never stalls the UDP receive loop. Handlers can
+/// override [`Self::try_handle_udp_sync`] to answer zero-I/O hits inline with zero task spawning.
 pub trait AsyncDnsServerHandler: Send + Sync + 'static {
+    /// Attempts to answer an incoming UDP datagram inline without spawning a task or locking pools.
+    ///
+    /// Returning [`SyncFastPath::NeedsAsync`] (the default) falls back to the bounded spawned
+    /// [`Self::handle_udp`] path.
+    fn try_handle_udp_sync(
+        &self,
+        _peer: SocketAddr,
+        _query: &[u8],
+        _resp_buf: &mut [u8],
+    ) -> SyncFastPath {
+        SyncFastPath::NeedsAsync
+    }
+
     /// Handles one incoming UDP DNS query datagram, writing any reply into `resp_buf`.
     fn handle_udp<'a>(
         &'a self,
@@ -433,6 +469,16 @@ impl Drop for PooledBuf {
     }
 }
 
+async fn send_udp_fast(socket: &UdpSocket, pkt: &[u8], peer: SocketAddr) {
+    match socket.try_send_to(pkt, peer) {
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+            let _ = socket.send_to(pkt, peer).await;
+        }
+        Err(_) => {}
+    }
+}
+
 async fn run_udp_listener(
     socket: Arc<UdpSocket>,
     handler: HandlerKind,
@@ -445,71 +491,95 @@ async fn run_udp_listener(
     let mut resp_buf = vec![0u8; udp_buf_bytes];
     let mut udp_tasks: JoinSet<()> = JoinSet::new();
 
-    loop {
+    'outer: loop {
         while udp_tasks.try_join_next().is_some() {}
         if *shutdown_rx.borrow() {
             break;
         }
-        let recv_res = tokio::select! {
+        tokio::select! {
+            biased;
             changed = shutdown_rx.changed() => {
                 if changed.is_err() || *shutdown_rx.borrow() {
                     break;
                 }
                 continue;
             }
-            res = socket.recv_from(&mut recv_buf) => res,
-        };
-        let Ok((n, peer)) = recv_res else {
-            if *shutdown_rx.borrow() {
-                break;
-            }
-            continue;
-        };
-        let Some(query_pkt) = recv_buf.get(..n) else {
-            continue;
-        };
-        match &handler {
-            HandlerKind::Sync(sync_handler) => {
-                let Ok(_permit) = in_flight.try_acquire() else {
-                    sync_handler.on_drop();
+            res = socket.readable() => {
+                if res.is_err() {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
                     continue;
-                };
-                if let Some(resp_len) = sync_handler.handle_udp(peer, query_pkt, &mut resp_buf)
-                    && let Some(resp_pkt) = resp_buf.get(..resp_len)
-                {
-                    let _ = socket.send_to(resp_pkt, peer).await;
                 }
             }
-            HandlerKind::Async(async_handler) => {
-                let Ok(permit) = Arc::clone(&in_flight).try_acquire_owned() else {
-                    async_handler.on_drop();
-                    continue;
-                };
-                let query_pooled = buf_pool.acquire_copy(query_pkt);
-                let task_pool = Arc::clone(&buf_pool);
-                let task_sock = Arc::clone(&socket);
-                let task_handler = Arc::clone(async_handler);
-                let mut task_shutdown = shutdown_rx.clone();
-                udp_tasks.spawn(async move {
-                    let _permit = permit;
-                    if *task_shutdown.borrow() {
-                        return;
+        }
+        for _ in 0..UDP_BATCH_SIZE {
+            let (n, peer) = match socket.try_recv_from(&mut recv_buf) {
+                Ok(pair) => pair,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(_) => {
+                    if *shutdown_rx.borrow() {
+                        break 'outer;
                     }
-                    let mut task_resp_pooled = task_pool.acquire_zeroed();
-                    let handled = tokio::select! {
-                        changed = task_shutdown.changed() => {
-                            let _ = changed;
+                    break;
+                }
+            };
+            let Some(query_pkt) = recv_buf.get(..n) else {
+                continue;
+            };
+            match &handler {
+                HandlerKind::Sync(sync_handler) => {
+                    // Each sync worker processes at most one datagram at a time; skip semaphore CAS.
+                    if let Some(resp_len) = sync_handler.handle_udp(peer, query_pkt, &mut resp_buf)
+                        && let Some(resp_pkt) = resp_buf.get(..resp_len)
+                    {
+                        send_udp_fast(&socket, resp_pkt, peer).await;
+                    }
+                }
+                HandlerKind::Async(async_handler) => {
+                    match async_handler.try_handle_udp_sync(peer, query_pkt, &mut resp_buf) {
+                        SyncFastPath::Handled(Some(resp_len)) => {
+                            if let Some(resp_pkt) = resp_buf.get(..resp_len) {
+                                send_udp_fast(&socket, resp_pkt, peer).await;
+                            }
+                            continue;
+                        }
+                        SyncFastPath::Handled(None) => continue,
+                        SyncFastPath::NeedsAsync => {}
+                    }
+                    let Ok(permit) = Arc::clone(&in_flight).try_acquire_owned() else {
+                        async_handler.on_drop();
+                        continue;
+                    };
+                    let query_pooled = buf_pool.acquire_copy(query_pkt);
+                    let task_pool = Arc::clone(&buf_pool);
+                    let task_sock = Arc::clone(&socket);
+                    let task_handler = Arc::clone(async_handler);
+                    let mut task_shutdown = shutdown_rx.clone();
+                    udp_tasks.spawn(async move {
+                        let _permit = permit;
+                        if *task_shutdown.borrow() {
                             return;
                         }
-                        res = task_handler.handle_udp(peer, &query_pooled.buf, &mut task_resp_pooled.buf) => res,
-                    };
-                    if let Some(resp_len) = handled
-                        && let Some(resp_pkt) = task_resp_pooled.buf.get(..resp_len)
-                    {
-                        let _ = task_sock.send_to(resp_pkt, peer).await;
-                    }
-                });
+                        let mut task_resp_pooled = task_pool.acquire_zeroed();
+                        let handled = tokio::select! {
+                            changed = task_shutdown.changed() => {
+                                let _ = changed;
+                                return;
+                            }
+                            res = task_handler.handle_udp(peer, &query_pooled.buf, &mut task_resp_pooled.buf) => res,
+                        };
+                        if let Some(resp_len) = handled
+                            && let Some(resp_pkt) = task_resp_pooled.buf.get(..resp_len)
+                        {
+                            send_udp_fast(&task_sock, resp_pkt, peer).await;
+                        }
+                    });
+                }
             }
+        }
+        if *shutdown_rx.borrow() {
+            break;
         }
     }
 
@@ -583,107 +653,230 @@ async fn handle_tcp_connection(
     mut shutdown_rx: watch::Receiver<bool>,
     _conn_permit: OwnedSemaphorePermit,
 ) {
-    let mut prefix = [0u8; TCP_LEN_PREFIX_BYTES];
-    let mut query_buf: Vec<u8> = Vec::new();
+    let mut read_buf = vec![0u8; TCP_READ_BUF_INIT];
+    let mut head: usize = 0;
+    let mut tail: usize = 0;
+    let mut write_buf = Vec::with_capacity(TCP_WRITE_BUF_INIT);
     let mut resp_buf = vec![0u8; usize::from(u16::MAX)];
     let mut frame_buf = vec![0u8; usize::from(u16::MAX).saturating_add(TCP_LEN_PREFIX_BYTES)];
+    let max_frame_total =
+        TCP_LEN_PREFIX_BYTES.saturating_add(limits.max_tcp_frame.min(usize::from(u16::MAX)));
 
-    loop {
-        if *shutdown_rx.borrow() {
-            break;
-        }
-        let prefix_res = tokio::select! {
-            changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() {
-                    break;
-                }
-                continue;
+    'conn: loop {
+        while tail.saturating_sub(head) >= TCP_LEN_PREFIX_BYTES {
+            if *shutdown_rx.borrow() {
+                break 'conn;
             }
-            res = tokio::time::timeout(idle_timeout, stream.read_exact(&mut prefix)) => res,
-        };
-        let Ok(Ok(_)) = prefix_res else {
-            break;
-        };
-        let Ok(frame_len) = read_tcp_frame_len(prefix, &limits) else {
-            handler.on_error();
-            break;
-        };
-        query_buf.resize(frame_len, 0);
-        if *shutdown_rx.borrow() {
-            break;
-        }
-        let body_res = tokio::select! {
-            changed = shutdown_rx.changed() => {
-                let _ = changed;
+            let Some(prefix_slice) = read_buf.get(head..head.saturating_add(TCP_LEN_PREFIX_BYTES))
+            else {
+                break 'conn;
+            };
+            let Ok(prefix) = <[u8; TCP_LEN_PREFIX_BYTES]>::try_from(prefix_slice) else {
+                break 'conn;
+            };
+            let Ok(frame_len) = read_tcp_frame_len(prefix, &limits) else {
+                let _ =
+                    flush_write_buf(&mut stream, &mut write_buf, read_timeout, &mut shutdown_rx)
+                        .await;
+                handler.on_error();
+                break 'conn;
+            };
+            let Some(total_len) = TCP_LEN_PREFIX_BYTES.checked_add(frame_len) else {
+                handler.on_error();
+                break 'conn;
+            };
+            if tail.saturating_sub(head) < total_len {
                 break;
             }
-            res = tokio::time::timeout(read_timeout, stream.read_exact(&mut query_buf)) => res,
-        };
-        let Ok(Ok(_)) = body_res else {
-            break;
-        };
-        let Ok(_permit) = in_flight.try_acquire() else {
-            handler.on_drop();
-            break;
-        };
-        let outcome = match &handler {
-            HandlerKind::Sync(sync_handler) => {
-                sync_handler.handle_tcp(peer, &query_buf, &mut resp_buf)
-            }
-            HandlerKind::Async(async_handler) => {
-                tokio::select! {
-                    changed = shutdown_rx.changed() => {
-                        let _ = changed;
-                        break;
+            let payload_start = head.saturating_add(TCP_LEN_PREFIX_BYTES);
+            let payload_end = head.saturating_add(total_len);
+            let Some(query_slice) = read_buf.get(payload_start..payload_end) else {
+                break 'conn;
+            };
+            let Ok(_permit) = in_flight.try_acquire() else {
+                let _ =
+                    flush_write_buf(&mut stream, &mut write_buf, read_timeout, &mut shutdown_rx)
+                        .await;
+                handler.on_drop();
+                break 'conn;
+            };
+            let outcome = match &handler {
+                HandlerKind::Sync(sync_handler) => {
+                    sync_handler.handle_tcp(peer, query_slice, &mut resp_buf)
+                }
+                HandlerKind::Async(async_handler) => {
+                    tokio::select! {
+                        biased;
+                        changed = shutdown_rx.changed() => {
+                            let _ = changed;
+                            break 'conn;
+                        }
+                        res = async_handler.handle_tcp(peer, query_slice, &mut resp_buf) => res,
                     }
-                    res = async_handler.handle_tcp(peer, &query_buf, &mut resp_buf) => res,
                 }
+            };
+            head = payload_end;
+            if head == tail {
+                head = 0;
+                tail = 0;
             }
-        };
-        match outcome {
-            TcpQueryOutcome::Single(resp_len) => {
-                let Some(resp_slice) = resp_buf.get(..resp_len) else {
-                    handler.on_error();
-                    break;
-                };
-                if !write_framed_message(
-                    &mut stream,
-                    resp_slice,
-                    &mut frame_buf,
-                    &limits,
-                    read_timeout,
-                    &mut shutdown_rx,
-                )
-                .await
-                {
-                    break;
+            match outcome {
+                TcpQueryOutcome::Single(resp_len) => {
+                    let Some(resp_slice) = resp_buf.get(..resp_len) else {
+                        handler.on_error();
+                        break 'conn;
+                    };
+                    if !append_framed_message(&mut write_buf, resp_slice, &limits) {
+                        handler.on_error();
+                        break 'conn;
+                    }
+                    if write_buf.len() >= TCP_WRITE_FLUSH_THRESHOLD
+                        && !flush_write_buf(
+                            &mut stream,
+                            &mut write_buf,
+                            read_timeout,
+                            &mut shutdown_rx,
+                        )
+                        .await
+                    {
+                        break 'conn;
+                    }
                 }
-            }
-            TcpQueryOutcome::Stream(messages) => {
-                let mut ok = true;
-                for msg in messages {
-                    if !write_framed_message(
+                TcpQueryOutcome::Stream(messages) => {
+                    if !flush_write_buf(&mut stream, &mut write_buf, read_timeout, &mut shutdown_rx)
+                        .await
+                    {
+                        break 'conn;
+                    }
+                    for msg in messages {
+                        if !write_framed_message(
+                            &mut stream,
+                            &msg,
+                            &mut frame_buf,
+                            &limits,
+                            read_timeout,
+                            &mut shutdown_rx,
+                        )
+                        .await
+                        {
+                            break 'conn;
+                        }
+                    }
+                }
+                TcpQueryOutcome::Drop => {}
+                TcpQueryOutcome::Close => {
+                    let _ = flush_write_buf(
                         &mut stream,
-                        &msg,
-                        &mut frame_buf,
-                        &limits,
+                        &mut write_buf,
                         read_timeout,
                         &mut shutdown_rx,
                     )
-                    .await
-                    {
-                        ok = false;
-                        break;
-                    }
-                }
-                if !ok {
-                    break;
+                    .await;
+                    break 'conn;
                 }
             }
-            TcpQueryOutcome::Drop => continue,
-            TcpQueryOutcome::Close => break,
+        }
+
+        if !flush_write_buf(&mut stream, &mut write_buf, read_timeout, &mut shutdown_rx).await {
+            break 'conn;
+        }
+        if *shutdown_rx.borrow() {
+            break 'conn;
+        }
+
+        if head > 0 {
+            if head < tail {
+                read_buf.copy_within(head..tail, 0);
+                tail = tail.saturating_sub(head);
+            } else {
+                tail = 0;
+            }
+            head = 0;
+        }
+
+        if tail >= TCP_LEN_PREFIX_BYTES
+            && let Some(prefix_slice) = read_buf.get(..TCP_LEN_PREFIX_BYTES)
+            && let Ok(prefix) = <[u8; TCP_LEN_PREFIX_BYTES]>::try_from(prefix_slice)
+            && let Ok(frame_len) = read_tcp_frame_len(prefix, &limits)
+        {
+            let needed = TCP_LEN_PREFIX_BYTES.saturating_add(frame_len);
+            if read_buf.len() < needed {
+                read_buf.resize(needed, 0);
+            }
+        } else if read_buf.len().saturating_sub(tail) < 1024 {
+            let target = read_buf.len().saturating_mul(2).min(max_frame_total);
+            if target > read_buf.len() {
+                read_buf.resize(target, 0);
+            }
+        }
+
+        let Some(dst) = read_buf.get_mut(tail..) else {
+            break 'conn;
+        };
+        if dst.is_empty() {
+            break 'conn;
+        }
+        let wait_timeout = if tail > 0 { read_timeout } else { idle_timeout };
+        let read_res = tokio::select! {
+            biased;
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break 'conn;
+                }
+                continue;
+            }
+            res = tokio::time::timeout(wait_timeout, stream.read(dst)) => res,
+        };
+        match read_res {
+            Ok(Ok(0)) => break 'conn,
+            Ok(Ok(n)) => tail = tail.saturating_add(n),
+            _ => break 'conn,
         }
     }
+}
+
+fn append_framed_message(
+    write_buf: &mut Vec<u8>,
+    payload: &[u8],
+    limits: &TransportLimits,
+) -> bool {
+    if limits.check_tcp_frame_len(payload.len()).is_err() {
+        return false;
+    }
+    let Ok(len_u16) = u16::try_from(payload.len()) else {
+        return false;
+    };
+    write_buf.reserve(TCP_LEN_PREFIX_BYTES.saturating_add(payload.len()));
+    write_buf.extend_from_slice(&len_u16.to_be_bytes());
+    write_buf.extend_from_slice(payload);
+    true
+}
+
+async fn flush_write_buf(
+    stream: &mut TcpStream,
+    write_buf: &mut Vec<u8>,
+    read_timeout: Duration,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    if write_buf.is_empty() {
+        return true;
+    }
+    if *shutdown_rx.borrow() {
+        return false;
+    }
+    let write_res = tokio::select! {
+        biased;
+        changed = shutdown_rx.changed() => {
+            let _ = changed;
+            return false;
+        }
+        res = tokio::time::timeout(read_timeout, async {
+            stream.write_all(write_buf).await?;
+            stream.flush().await
+        }) => res,
+    };
+    write_buf.clear();
+    matches!(write_res, Ok(Ok(())))
 }
 
 async fn write_framed_message(
@@ -1003,5 +1196,107 @@ mod tests {
             assert_eq!(&r[..n], &msg);
         }
         rp.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn tcp_pipelined_batch_preserves_order_and_sync_fast_path_bypasses_async() {
+        struct FastPathHandler {
+            fast_hits: AtomicUsize,
+            async_hits: AtomicUsize,
+        }
+
+        impl AsyncDnsServerHandler for FastPathHandler {
+            fn try_handle_udp_sync(
+                &self,
+                _peer: SocketAddr,
+                query: &[u8],
+                resp_buf: &mut [u8],
+            ) -> SyncFastPath {
+                if query.starts_with(b"fast") {
+                    self.fast_hits.fetch_add(1, Ordering::Relaxed);
+                    let n = query.len().min(resp_buf.len());
+                    resp_buf[..n].copy_from_slice(&query[..n]);
+                    SyncFastPath::Handled(Some(n))
+                } else {
+                    SyncFastPath::NeedsAsync
+                }
+            }
+
+            fn handle_udp<'a>(
+                &'a self,
+                _peer: SocketAddr,
+                query: &'a [u8],
+                resp_buf: &'a mut [u8],
+            ) -> ServerHandlerFuture<'a, Option<usize>> {
+                Box::pin(async move {
+                    self.async_hits.fetch_add(1, Ordering::Relaxed);
+                    let n = query.len().min(resp_buf.len());
+                    resp_buf[..n].copy_from_slice(&query[..n]);
+                    Some(n)
+                })
+            }
+
+            fn handle_tcp<'a>(
+                &'a self,
+                _peer: SocketAddr,
+                query: &'a [u8],
+                resp_buf: &'a mut [u8],
+            ) -> ServerHandlerFuture<'a, TcpQueryOutcome> {
+                Box::pin(async move {
+                    let n = query.len().min(resp_buf.len());
+                    resp_buf[..n].copy_from_slice(&query[..n]);
+                    TcpQueryOutcome::Single(n)
+                })
+            }
+        }
+
+        let handler = Arc::new(FastPathHandler {
+            fast_hits: AtomicUsize::new(0),
+            async_hits: AtomicUsize::new(0),
+        });
+        let cfg = ServerListenerConfig {
+            udp_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            tcp_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            ..ServerListenerConfig::default()
+        };
+        let handler_dyn: Arc<dyn AsyncDnsServerHandler> = handler.clone();
+        let running = BoundDnsServer::bind_async(cfg, handler_dyn)
+            .await
+            .unwrap()
+            .spawn();
+        let udp_addr = running.local_udp_addrs()[0];
+        let tcp_addr = running.local_tcp_addrs()[0];
+
+        // UDP fast path vs async fallback.
+        let cli = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut r = [0u8; 32];
+        cli.send_to(b"fast-1", udp_addr).await.unwrap();
+        let (n, _) = cli.recv_from(&mut r).await.unwrap();
+        assert_eq!(&r[..n], b"fast-1");
+        cli.send_to(b"slow-1", udp_addr).await.unwrap();
+        let (n, _) = cli.recv_from(&mut r).await.unwrap();
+        assert_eq!(&r[..n], b"slow-1");
+        assert_eq!(handler.fast_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(handler.async_hits.load(Ordering::Relaxed), 1);
+
+        // 32 pipelined TCP frames written in one batch return in exact order.
+        let mut stream = TcpStream::connect(tcp_addr).await.unwrap();
+        let mut batch = Vec::new();
+        for i in 0..32u8 {
+            let payload = format!("frame-{i:02}");
+            let mut frame = vec![0u8; payload.len() + TCP_LEN_PREFIX_BYTES];
+            let flen = encode_tcp_frame(payload.as_bytes(), &mut frame, &TransportLimits::DEFAULT)
+                .unwrap();
+            batch.extend_from_slice(&frame[..flen]);
+        }
+        stream.write_all(&batch).await.unwrap();
+        stream.flush().await.unwrap();
+        for i in 0..32u8 {
+            let expected = format!("frame-{i:02}");
+            let got = recv_frame(&mut stream).await;
+            assert_eq!(got, expected.as_bytes());
+        }
+
+        running.shutdown().await;
     }
 }

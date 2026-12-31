@@ -1858,7 +1858,7 @@ fn compile_candidate_inner(
             );
         }
 
-        let engine = AuthoritativeEngine::new(catalog, AuthoritativeConfig::default());
+        let engine = AuthoritativeEngine::new_frozen(catalog, AuthoritativeConfig::default());
         let dns_view = DnsView::new(
             view_cfg.name.clone(),
             view_cfg.match_clients.clone(),

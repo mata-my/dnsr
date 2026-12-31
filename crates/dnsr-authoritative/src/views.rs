@@ -203,6 +203,16 @@ impl DnsView {
         &self.engine
     }
 
+    /// Returns a cloned `DnsView` whose engine serves from a frozen lock-free zone index.
+    #[must_use]
+    pub fn freeze(&self) -> Self {
+        Self {
+            name: self.name.clone(),
+            match_clients: self.match_clients.clone(),
+            engine: self.engine.freeze(),
+        }
+    }
+
     /// Returns `true` when `client_ip` matches any CIDR prefix in this view.
     #[must_use]
     pub fn matches(&self, client_ip: IpAddr) -> bool {
@@ -251,6 +261,15 @@ impl ViewRouter {
         self.default_view.as_ref()
     }
 
+    /// Returns a cloned `ViewRouter` whose views serve from frozen lock-free zone indexes.
+    #[must_use]
+    pub fn freeze(&self) -> Self {
+        Self {
+            views: self.views.iter().map(DnsView::freeze).collect(),
+            default_view: self.default_view.as_ref().map(DnsView::freeze),
+        }
+    }
+
     /// Selects the first matching [`DnsView`] for `client_ip`, or `default_view` if none match.
     #[must_use]
     pub fn select(&self, client_ip: IpAddr) -> Option<&DnsView> {
@@ -284,9 +303,7 @@ impl ViewRouter {
     ) -> Option<usize> {
         self.select(client_ip).and_then(|view| {
             view.engine()
-                .catalog()
-                .find_zone_for_class(qname, qclass)
-                .map(|snap| snap.origin().label_count())
+                .find_zone_label_count(qname.as_name_ref(), qclass)
         })
     }
 

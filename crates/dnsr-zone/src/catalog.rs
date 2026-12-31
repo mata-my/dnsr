@@ -228,6 +228,115 @@ impl ZoneCatalog {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// Builds an immutable, lock-free [`FrozenZoneCatalog`] snapshot from the current zones.
+    #[must_use]
+    pub fn freeze(&self) -> FrozenZoneCatalog {
+        let inner = self.inner.read().unwrap_or_else(|err| err.into_inner());
+        let mut by_origin = HashMap::with_capacity(inner.by_origin.len());
+        for (key, bucket) in &inner.by_origin {
+            let frozen_bucket = bucket
+                .iter()
+                .map(|(class, zone)| (*class, zone.load()))
+                .collect();
+            let _ = by_origin.insert(key.clone(), frozen_bucket);
+        }
+        FrozenZoneCatalog {
+            by_origin,
+            count: inner.count,
+        }
+    }
+}
+
+type FrozenBucket = Vec<(RecordClass, Arc<ZoneSnapshot>)>;
+
+/// Immutable, lock-free snapshot of a [`ZoneCatalog`].
+///
+/// Lookups read directly from an uncontended hash table without acquiring any `RwLock` or
+/// cloning/dropping `Arc<ZoneSnapshot>`.
+#[derive(Debug, Clone, Default)]
+pub struct FrozenZoneCatalog {
+    by_origin: HashMap<Box<[u8]>, FrozenBucket>,
+    count: usize,
+}
+
+impl FrozenZoneCatalog {
+    /// Returns the snapshot matching `(origin, class)` exactly.
+    #[must_use]
+    pub fn get_exact_for_class(&self, origin: &Name, class: RecordClass) -> Option<&ZoneSnapshot> {
+        let mut buf = [0u8; MAX_NAME_LEN];
+        let total_len = lowercase_wire_into(origin, &mut buf);
+        let key_slice = buf.get(..total_len)?;
+
+        self.by_origin
+            .get(key_slice)?
+            .iter()
+            .find(|(c, _)| *c == class)
+            .map(|(_, snap)| snap.as_ref())
+    }
+
+    /// Returns the snapshot with the longest matching apex for `(qname, class)`.
+    #[must_use]
+    pub fn find_zone_for_class(&self, qname: &Name, class: RecordClass) -> Option<&ZoneSnapshot> {
+        self.find_ancestor_ref(qname.as_name_ref(), Some(class))
+    }
+
+    /// Returns the snapshot with the longest matching apex for borrowed `(qname, class)` with
+    /// zero locks, zero heap allocations, and zero `Arc` refcount operations.
+    #[must_use]
+    pub fn find_zone_ref_for_class(
+        &self,
+        qname: NameRef<'_>,
+        class: RecordClass,
+    ) -> Option<&ZoneSnapshot> {
+        self.find_ancestor_ref(qname, Some(class))
+    }
+
+    /// Returns the snapshot with the longest matching apex for `qname` regardless of class.
+    #[must_use]
+    pub fn find_zone(&self, qname: &Name) -> Option<&ZoneSnapshot> {
+        self.find_ancestor_ref(qname.as_name_ref(), None)
+    }
+
+    fn find_ancestor_ref(
+        &self,
+        qname: NameRef<'_>,
+        class: Option<RecordClass>,
+    ) -> Option<&ZoneSnapshot> {
+        let mut buf = [0u8; MAX_NAME_LEN];
+        let total_len = lowercase_wire_ref_into(qname, &mut buf);
+
+        let mut offset = 0usize;
+        loop {
+            let candidate = buf.get(offset..total_len)?;
+            if let Some(bucket) = self.by_origin.get(candidate) {
+                let matched = match class {
+                    Some(cls) => bucket.iter().find(|(c, _)| *c == cls),
+                    None => bucket.first(),
+                };
+                if let Some((_, snap)) = matched {
+                    return Some(snap.as_ref());
+                }
+            }
+            let &label_len = buf.get(offset)?;
+            if label_len == 0 {
+                return None;
+            }
+            offset = offset.checked_add(1)?.checked_add(usize::from(label_len))?;
+        }
+    }
+
+    /// Returns the number of registered zones.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.count
+    }
+
+    /// Returns `true` when zero zones are registered.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.count == 0
+    }
 }
 
 /// Copies `name`'s uncompressed wire bytes into `buf` with every label ASCII-lowercased.
@@ -423,6 +532,71 @@ mod tests {
         assert!(
             catalog
                 .find_zone(&Name::from_presentation("unmatched.tld.").unwrap())
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn frozen_catalog_is_lock_free_case_insensitive_and_isolated_from_updates() {
+        let catalog = ZoneCatalog::new();
+        assert!(catalog.freeze().is_empty());
+
+        catalog
+            .insert_or_publish(make_snap("example.org.", RecordClass::IN, 0, 1))
+            .unwrap();
+        catalog
+            .insert_or_publish(make_snap("sub.example.org.", RecordClass::IN, 0, 1))
+            .unwrap();
+        catalog
+            .insert_or_publish(make_snap("example.org.", RecordClass::CH, 0, 7))
+            .unwrap();
+
+        let frozen = catalog.freeze();
+        assert_eq!(frozen.len(), 3);
+        assert!(!frozen.is_empty());
+
+        // Mutating the source catalog after freeze must not affect the frozen snapshot.
+        assert!(
+            catalog
+                .remove_for_class(
+                    &Name::from_presentation("sub.example.org.").unwrap(),
+                    RecordClass::IN
+                )
+                .is_some()
+        );
+        catalog
+            .insert_or_publish(make_snap("new.example.org.", RecordClass::IN, 0, 1))
+            .unwrap();
+
+        let mixed = Name::from_presentation("WWW.Sub.EXAMPLE.Org.").unwrap();
+        let hit = frozen
+            .find_zone_ref_for_class(mixed.as_name_ref(), RecordClass::IN)
+            .unwrap();
+        assert_eq!(
+            hit.origin(),
+            &Name::from_presentation("sub.example.org.").unwrap()
+        );
+        assert_eq!(
+            frozen
+                .find_zone_for_class(
+                    &Name::from_presentation("a.example.org.").unwrap(),
+                    RecordClass::CH
+                )
+                .unwrap()
+                .class(),
+            RecordClass::CH
+        );
+        assert!(
+            frozen
+                .get_exact_for_class(
+                    &Name::from_presentation("new.example.org.").unwrap(),
+                    RecordClass::IN
+                )
+                .is_none()
+        );
+        assert!(
+            frozen
+                .find_zone(&Name::from_presentation("missing.invalid.").unwrap())
                 .is_none()
         );
     }

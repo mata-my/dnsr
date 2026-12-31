@@ -27,7 +27,7 @@ pub use server::{
     AsyncDnsServerHandler, BoundDnsServer, DEFAULT_MAX_IN_FLIGHT, DEFAULT_MAX_TCP_CONNECTIONS,
     DEFAULT_TCP_IDLE_TIMEOUT as DEFAULT_SERVER_TCP_IDLE_TIMEOUT, DEFAULT_TCP_READ_TIMEOUT,
     DEFAULT_UDP_BUF_BYTES, DEFAULT_UDP_WORKERS, DnsServerHandler, RunningDnsServer,
-    ServerHandlerFuture, ServerListenerConfig, TcpFrameStream, TcpQueryOutcome,
+    ServerHandlerFuture, ServerListenerConfig, SyncFastPath, TcpFrameStream, TcpQueryOutcome,
 };
 #[cfg(feature = "tokio")]
 pub use tcp::{DEFAULT_TCP_IDLE_TIMEOUT, TcpTransport};

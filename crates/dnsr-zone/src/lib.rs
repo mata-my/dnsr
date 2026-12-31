@@ -17,7 +17,7 @@ pub mod validate;
 pub mod writer;
 
 pub use builder::compile_snapshot;
-pub use catalog::ZoneCatalog;
+pub use catalog::{FrozenZoneCatalog, ZoneCatalog};
 pub use diff::{RrsetChange, ZoneDiff, diff_snapshots};
 pub use document::ZoneDocument;
 pub use error::ZoneError;
