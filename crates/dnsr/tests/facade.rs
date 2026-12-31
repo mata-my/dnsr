@@ -421,6 +421,7 @@ fn facade_policy_matches_suffix_and_propagates_ede() {
             )),
             client_cidr: None,
             qtype: None,
+            response_trigger: None,
             action: PolicyAction::NxDomain,
             ede: Some(ExtendedDnsErrorCode::FILTERED),
             tags: vec![String::from("ads")],

@@ -515,6 +515,7 @@ fn bench_policy_large_scale(rule_count: usize, smoke: bool) -> Result<PolicyScal
             domain: Some(domain),
             client_cidr: None,
             qtype: None,
+            response_trigger: None,
             action: PolicyAction::NxDomain,
             ede: Some(ExtendedDnsErrorCode::FILTERED),
             tags: Vec::new(),

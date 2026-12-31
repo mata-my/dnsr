@@ -23,8 +23,8 @@ use dnsr_policy::{
 use dnsr_proto::{ExtendedDnsErrorCode, Name, RData, RecordClass, RecordType, Serial};
 use dnsr_resolver::{EmbeddedResolver, ResolverConfig};
 use dnsr_service::{
-    ClientProfile, ClientRedaction, ConditionalForwardRule, DecisionLogConfig, DecisionLogMode,
-    EcsConfig, UnmatchedClientPolicy,
+    ClientProfile, ClientRedaction, ConditionalForwardRule, DEFAULT_DNS64_PREFIX,
+    DecisionLogConfig, DecisionLogMode, Dns64Config, EcsConfig, UnmatchedClientPolicy,
 };
 use dnsr_zone::{
     ZoneCatalog, ZoneDocument, ZoneGeneration, ZoneLimits, ZoneSnapshot, compile_snapshot,
@@ -171,6 +171,34 @@ pub struct ServerFileConfig {
     /// Optional RFC 2136 dynamic update ACL rules authenticated via TSIG.
     #[serde(default)]
     pub update_acls: Vec<UpdateAclConfig>,
+    /// Optional RFC 6147 DNS64 synthesis configuration (`[dns64]`).
+    #[serde(default)]
+    pub dns64: Option<TomlDns64Config>,
+}
+
+/// Optional TOML configuration for RFC 6147 DNS64 `AAAA` synthesis (`[dns64]`).
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TomlDns64Config {
+    /// Enables DNS64 synthesis when `true`.
+    #[serde(default)]
+    pub enabled: bool,
+    /// `/96` IPv6 synthesis prefix (defaults to `64:ff9b::`).
+    #[serde(default = "default_dns64_prefix")]
+    pub prefix: String,
+    /// Optional client CIDR allowlist; empty enables DNS64 for all clients.
+    #[serde(default)]
+    pub clients: Vec<String>,
+    /// Domain suffixes excluded from DNS64 synthesis.
+    #[serde(default)]
+    pub exclude_suffixes: Vec<String>,
+    /// IPv4 CIDRs excluded from being synthesized into `AAAA` records.
+    #[serde(default)]
+    pub exclude_mapped: Vec<String>,
+}
+
+fn default_dns64_prefix() -> String {
+    DEFAULT_DNS64_PREFIX.to_string()
 }
 
 /// Declarative RFC 2136 dynamic update ACL rule (`[[update_acls]]`).
@@ -911,6 +939,8 @@ pub struct ResolvedConfig {
     pub secondary_zones: Vec<ResolvedSecondaryZoneConfig>,
     /// Validated RFC 2136 dynamic update ACL rules.
     pub update_acls: Vec<ResolvedUpdateAclConfig>,
+    /// Optional validated RFC 6147 DNS64 synthesis configuration.
+    pub dns64: Option<Dns64Config>,
 }
 
 impl ResolvedConfig {
@@ -1062,6 +1092,13 @@ impl ResolvedConfig {
                     }
                 })
                 .collect(),
+            dns64: self.dns64.as_ref().map(|d| TomlDns64Config {
+                enabled: d.enabled,
+                prefix: d.prefix.to_string(),
+                clients: d.clients.iter().map(ToString::to_string).collect(),
+                exclude_suffixes: d.exclude_suffixes.iter().map(ToString::to_string).collect(),
+                exclude_mapped: d.exclude_mapped.iter().map(ToString::to_string).collect(),
+            }),
         };
         toml::to_string_pretty(&raw)
             .map_err(|err| ServerError::ConfigValidation(format!("failed to serialize LKG: {err}")))
@@ -1137,6 +1174,8 @@ pub struct ConfigDiff {
     pub secondary_zones_changed: bool,
     /// `true` when `update_acls` changed (hot-reloadable).
     pub update_acls_changed: bool,
+    /// `true` when `dns64` changed (hot-reloadable).
+    pub dns64_changed: bool,
     /// Exact field names requiring a full restart before taking effect.
     pub restart_required_fields: Vec<&'static str>,
     /// View names added in the new configuration.
@@ -1168,6 +1207,7 @@ impl ConfigDiff {
             && !self.identity_changed
             && !self.secondary_zones_changed
             && !self.update_acls_changed
+            && !self.dns64_changed
             && self.restart_required_fields.is_empty()
             && self.views_added.is_empty()
             && self.views_removed.is_empty()
@@ -1928,6 +1968,59 @@ fn resolve_config(
         });
     }
 
+    let dns64 = match raw.dns64 {
+        Some(d) => {
+            let prefix_raw = d.prefix.trim();
+            let prefix_no_len = prefix_raw.strip_suffix("/96").unwrap_or(prefix_raw);
+            let prefix: std::net::Ipv6Addr = prefix_no_len.parse().map_err(|err| {
+                ServerError::ConfigValidation(format!(
+                    "dns64.prefix `{}` is not a valid IPv6 /96 prefix: {err}",
+                    d.prefix
+                ))
+            })?;
+            let mut clients = Vec::with_capacity(d.clients.len());
+            for c in &d.clients {
+                let parsed: ClientCidr = c.parse().map_err(|err| {
+                    ServerError::ConfigValidation(format!("dns64.clients invalid `{c}`: {err}"))
+                })?;
+                clients.push(parsed);
+            }
+            let mut exclude_suffixes = Vec::with_capacity(d.exclude_suffixes.len());
+            for s in &d.exclude_suffixes {
+                let parsed = Name::from_presentation(s).map_err(|err| {
+                    ServerError::ConfigValidation(format!(
+                        "dns64.exclude_suffixes invalid `{s}`: {err}"
+                    ))
+                })?;
+                exclude_suffixes.push(parsed);
+            }
+            let mut exclude_mapped = Vec::with_capacity(d.exclude_mapped.len());
+            for m in &d.exclude_mapped {
+                let parsed: ClientCidr = m.parse().map_err(|err| {
+                    ServerError::ConfigValidation(format!(
+                        "dns64.exclude_mapped invalid `{m}`: {err}"
+                    ))
+                })?;
+                exclude_mapped.push(parsed);
+            }
+            let cfg = Dns64Config {
+                enabled: d.enabled,
+                prefix,
+                clients,
+                exclude_suffixes,
+                exclude_mapped,
+            };
+            if !cfg.is_valid_prefix() {
+                return Err(ServerError::ConfigValidation(format!(
+                    "dns64.prefix `{}` must have bottom 32 bits zero (/96)",
+                    d.prefix
+                )));
+            }
+            Some(cfg)
+        }
+        None => None,
+    };
+
     let lkg_state_path = raw
         .lkg_state_path
         .map(|p| if p.is_absolute() { p } else { base_dir.join(p) });
@@ -1946,6 +2039,7 @@ fn resolve_config(
         identity: raw.identity,
         secondary_zones,
         update_acls,
+        dns64,
     })
 }
 
@@ -2001,6 +2095,7 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
         identity: old_identity,
         secondary_zones: old_secondary_zones,
         update_acls: old_update_acls,
+        dns64: old_dns64,
     } = old;
     let ResolvedConfig {
         schema_version: new_schema_version,
@@ -2016,6 +2111,7 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
         identity: new_identity,
         secondary_zones: new_secondary_zones,
         update_acls: new_update_acls,
+        dns64: new_dns64,
     } = new;
 
     let ListenersConfig {
@@ -2112,6 +2208,7 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
         restart_required_fields.push("secondary_zones");
     }
     let update_acls_changed = old_update_acls != new_update_acls;
+    let dns64_changed = old_dns64 != new_dns64;
 
     let max_in_flight_changed = old_max_in_flight != new_max_in_flight;
     if max_in_flight_changed {
@@ -2223,6 +2320,7 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
         identity_changed,
         secondary_zones_changed,
         update_acls_changed,
+        dns64_changed,
         restart_required_fields,
         views_added,
         views_removed,
@@ -2900,6 +2998,7 @@ fn compile_profiles_with_source(
                 domain: Some(DomainMatch::Suffix(domain.clone())),
                 client_cidr: None,
                 qtype: None,
+                response_trigger: None,
                 action: PolicyAction::NxDomain,
                 ede: Some(ExtendedDnsErrorCode::BLOCKED),
                 tags: vec![String::from("config-block")],
@@ -2913,6 +3012,7 @@ fn compile_profiles_with_source(
                 domain: Some(DomainMatch::Suffix(domain.clone())),
                 client_cidr: None,
                 qtype: None,
+                response_trigger: None,
                 action: PolicyAction::Allow,
                 ede: None,
                 tags: vec![String::from("config-allow")],

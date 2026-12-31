@@ -14,4 +14,7 @@ pub use rebinding::{RebindingConfig, is_private_or_reserved_ip};
 pub use rpz::{DEFAULT_RPZ_MAX_FILE_BYTES, DEFAULT_RPZ_MAX_RULES, RpzLimits, parse_rpz};
 pub use snapshot::PolicySnapshot;
 pub use store::AtomicPolicy;
-pub use types::{ClientCidr, DomainMatch, PolicyAction, PolicyDecision, PolicyQuery, PolicyRule};
+pub use types::{
+    ClientCidr, DomainMatch, PolicyAction, PolicyDecision, PolicyQuery, PolicyResponseContext,
+    PolicyRule, ResponseTrigger,
+};

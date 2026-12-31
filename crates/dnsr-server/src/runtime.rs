@@ -738,12 +738,14 @@ pub(crate) fn build_pipeline(
         .enabled
         .then(|| cfg.security.rebinding.clone());
     let ecs = cfg.security.ecs.enabled.then(|| cfg.security.ecs.clone());
+    let dns64 = cfg.dns64.clone().filter(|d| d.enabled);
     let pipeline = DnsPipeline::with_named_resolvers(
         PipelineConfig {
             decision_log_capacity: DEFAULT_DECISION_LOG_CAPACITY,
             access_control,
             rebinding,
             ecs,
+            dns64,
             ..PipelineConfig::default()
         },
         router,

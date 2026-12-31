@@ -25,8 +25,25 @@ pub enum PolicyAction {
     Forward(String),
     /// Annotate query with a logical policy tag while allowing resolution.
     Tag(String),
+    /// Synthesize an empty `NOERROR` response with `TC=1` (`AD=0`; `rpz-tcp-only.` / DAF).
+    Truncate,
+    /// Record an audit mirror target without mutating the served response.
+    Mirror(String),
     /// Record telemetry/audit observation without altering resolution.
     Observe,
+}
+
+/// Response-phase matcher evaluated after upstream or cache resolution.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ResponseTrigger {
+    /// Matches any `A` or `AAAA` address in the answer section (`rpz-ip`).
+    Ip(ClientCidr),
+    /// Matches any `A` or `AAAA` glue address in the additional section (`rpz-nsip`).
+    NsIp(ClientCidr),
+    /// Matches any authoritative `NS` hostname in the authority section (`rpz-nsdname`).
+    NsDname(DomainMatch),
+    /// Matches any `CNAME` target hostname in the answer section.
+    CnameTarget(DomainMatch),
 }
 
 /// Domain matching mode for a [`PolicyRule`].
@@ -163,12 +180,31 @@ pub struct PolicyRule {
     pub client_cidr: Option<ClientCidr>,
     /// Optional query type restriction (`None` matches every record type).
     pub qtype: Option<RecordType>,
+    /// Optional response-phase trigger (`rpz-ip`, `rpz-nsip`, `rpz-nsdname`, `CNAME` target).
+    pub response_trigger: Option<ResponseTrigger>,
     /// Action applied when this rule wins.
     pub action: PolicyAction,
     /// Optional RFC 8914 Extended DNS Error code attached to blocked/filtered/forged answers.
     pub ede: Option<ExtendedDnsErrorCode>,
     /// Descriptive tags attached to matching decisions.
     pub tags: Vec<String>,
+}
+
+/// Response sections evaluated against response-phase policy rules.
+#[derive(Debug, Clone, Copy)]
+pub struct PolicyResponseContext<'a> {
+    /// Source IP address of the DNS client.
+    pub client_ip: IpAddr,
+    /// Original queried domain name.
+    pub qname: &'a Name,
+    /// Original queried record type.
+    pub qtype: RecordType,
+    /// Resolved answer resource records.
+    pub answers: &'a [dnsr_proto::ResourceRecord],
+    /// Resolved authority resource records.
+    pub authorities: &'a [dnsr_proto::ResourceRecord],
+    /// Resolved additional resource records.
+    pub additionals: &'a [dnsr_proto::ResourceRecord],
 }
 
 /// Incoming query attributes evaluated against a [`crate::PolicySnapshot`].

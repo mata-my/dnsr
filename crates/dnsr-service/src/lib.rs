@@ -9,6 +9,8 @@
 pub mod authoritative;
 pub mod decisions;
 #[cfg(feature = "pipeline")]
+pub mod dns64;
+#[cfg(feature = "pipeline")]
 pub mod pipeline;
 pub mod service;
 pub mod validated;
@@ -19,6 +21,8 @@ pub use decisions::{
     ClientRedaction, DecisionLog, DecisionLogConfig, DecisionLogMode, DecisionRecord,
     redact_client_ip,
 };
+#[cfg(feature = "pipeline")]
+pub use dns64::{DEFAULT_DNS64_PREFIX, Dns64Config};
 #[cfg(feature = "pipeline")]
 pub use pipeline::{
     AccessControl, ClientProfile, ConditionalForwardRule, DnsPipeline, EcsConfig, PipelineConfig,

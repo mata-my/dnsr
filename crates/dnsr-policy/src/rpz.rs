@@ -8,7 +8,7 @@ use dnsr_proto::{ExtendedDnsErrorCode, Name, RData};
 
 use crate::error::PolicyError;
 use crate::snapshot::PolicySnapshot;
-use crate::types::{DomainMatch, PolicyAction, PolicyRule};
+use crate::types::{ClientCidr, DomainMatch, PolicyAction, PolicyRule, ResponseTrigger};
 
 /// Default maximum RPZ input file size in bytes (64 MiB).
 pub const DEFAULT_RPZ_MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
@@ -52,6 +52,7 @@ impl Default for RpzLimits {
 /// - `CNAME *.` -> [`PolicyAction::NoData`] (`FILTERED`)
 /// - `CNAME rpz-passthru.` -> [`PolicyAction::Allow`] (`is_exception = true`)
 /// - `CNAME rpz-drop.` -> [`PolicyAction::Refuse`] (`BLOCKED`)
+/// - `CNAME rpz-tcp-only.` -> [`PolicyAction::Truncate`] (`FILTERED`)
 /// - `A <ipv4>` / `AAAA <ipv6>` -> [`PolicyAction::Redirect`] (`FORGED_ANSWER`)
 pub fn parse_rpz(
     text: &str,
@@ -135,16 +136,17 @@ pub fn parse_rpz(
         }
 
         let trigger = strip_origin(raw_owner, &origin_with_dot, line_no)?;
-        let domain_match = parse_trigger_domain(&trigger, line_no)?;
+        let (domain, response_trigger) = parse_rpz_trigger(&trigger, line_no)?;
         let (action, is_exception, ede) = parse_rpz_action(&rtype_upper, raw_target, line_no)?;
 
         rules.push(PolicyRule {
             id: format!("rpz-{line_no:04}"),
             priority: 10,
             is_exception,
-            domain: Some(domain_match),
+            domain,
             client_cidr: None,
             qtype: None,
+            response_trigger,
             action,
             ede,
             tags: vec![String::from("rpz")],
@@ -231,6 +233,126 @@ fn strip_origin(
     }
 }
 
+fn parse_rpz_trigger(
+    trigger: &str,
+    line: usize,
+) -> Result<(Option<DomainMatch>, Option<ResponseTrigger>), PolicyError> {
+    let lower = trigger.to_ascii_lowercase();
+    if let Some(prefix) = lower.strip_suffix(".rpz-ip") {
+        let cidr = parse_reversed_ip_cidr(prefix, line)?;
+        return Ok((None, Some(ResponseTrigger::Ip(cidr))));
+    }
+    if let Some(prefix) = lower.strip_suffix(".rpz-nsip") {
+        let cidr = parse_reversed_ip_cidr(prefix, line)?;
+        return Ok((None, Some(ResponseTrigger::NsIp(cidr))));
+    }
+    if let Some(prefix) = lower.strip_suffix(".rpz-nsdname") {
+        let dm = parse_trigger_domain(prefix, line)?;
+        return Ok((None, Some(ResponseTrigger::NsDname(dm))));
+    }
+    let dm = parse_trigger_domain(trigger, line)?;
+    Ok((Some(dm), None))
+}
+
+fn parse_reversed_ip_cidr(raw: &str, line: usize) -> Result<ClientCidr, PolicyError> {
+    let labels: Vec<&str> = raw.split('.').collect();
+    let Some((prefix_s, rest)) = labels.split_first() else {
+        return Err(PolicyError::RpzParse {
+            line,
+            message: format!("empty RPZ IP trigger `{raw}`"),
+        });
+    };
+    let prefix = prefix_s.parse::<u8>().map_err(|_| PolicyError::RpzParse {
+        line,
+        message: format!("invalid RPZ IP prefix length `{prefix_s}`"),
+    })?;
+
+    // IPv4 reversed notation: `<prefix>.<o4>.<o3>.<o2>.<o1>`.
+    if rest.len() == 4
+        && !rest.iter().any(|l| l.eq_ignore_ascii_case("zz"))
+        && let (Ok(o4), Ok(o3), Ok(o2), Ok(o1)) = (
+            rest.first().copied().unwrap_or("").parse::<u8>(),
+            rest.get(1).copied().unwrap_or("").parse::<u8>(),
+            rest.get(2).copied().unwrap_or("").parse::<u8>(),
+            rest.get(3).copied().unwrap_or("").parse::<u8>(),
+        )
+    {
+        return ClientCidr::new_v4(Ipv4Addr::new(o1, o2, o3, o4), prefix).map_err(|_| {
+            PolicyError::RpzParse {
+                line,
+                message: format!("invalid IPv4 prefix length `{prefix}` in `{raw}`"),
+            }
+        });
+    }
+
+    // IPv6 reversed notation with optional single `zz` zero-group compression.
+    let mut zz_idx: Option<usize> = None;
+    for (idx, &lbl) in rest.iter().enumerate() {
+        if lbl.eq_ignore_ascii_case("zz") {
+            if zz_idx.is_some() {
+                return Err(PolicyError::RpzParse {
+                    line,
+                    message: format!("multiple `zz` labels in IPv6 RPZ trigger `{raw}`"),
+                });
+            }
+            zz_idx = Some(idx);
+        }
+    }
+    let mut groups: Vec<u16> = Vec::with_capacity(8);
+    if let Some(pos) = zz_idx {
+        let non_zz = rest.len().saturating_sub(1);
+        if non_zz > 8 {
+            return Err(PolicyError::RpzParse {
+                line,
+                message: format!("too many IPv6 groups in RPZ trigger `{raw}`"),
+            });
+        }
+        let zeros = 8usize.saturating_sub(non_zz);
+        for &lbl in rest.get(..pos).unwrap_or(&[]) {
+            groups.push(parse_hex_u16(lbl, line)?);
+        }
+        groups.resize(groups.len().saturating_add(zeros), 0);
+        for &lbl in rest.get(pos.saturating_add(1)..).unwrap_or(&[]) {
+            groups.push(parse_hex_u16(lbl, line)?);
+        }
+    } else {
+        if rest.len() != 8 {
+            return Err(PolicyError::RpzParse {
+                line,
+                message: format!("invalid IP RPZ trigger `{raw}`"),
+            });
+        }
+        for &lbl in rest {
+            groups.push(parse_hex_u16(lbl, line)?);
+        }
+    }
+    groups.reverse();
+    let segs: [u16; 8] = groups
+        .as_slice()
+        .try_into()
+        .map_err(|_| PolicyError::RpzParse {
+            line,
+            message: format!("invalid IPv6 RPZ trigger `{raw}`"),
+        })?;
+    ClientCidr::new_v6(Ipv6Addr::from(segs), prefix).map_err(|_| PolicyError::RpzParse {
+        line,
+        message: format!("invalid IPv6 prefix length `{prefix}` in `{raw}`"),
+    })
+}
+
+fn parse_hex_u16(lbl: &str, line: usize) -> Result<u16, PolicyError> {
+    if lbl.is_empty() || lbl.len() > 4 {
+        return Err(PolicyError::RpzParse {
+            line,
+            message: format!("invalid hex group `{lbl}` in IPv6 RPZ trigger"),
+        });
+    }
+    u16::from_str_radix(lbl, 16).map_err(|_| PolicyError::RpzParse {
+        line,
+        message: format!("invalid hex group `{lbl}` in IPv6 RPZ trigger"),
+    })
+}
+
 fn parse_trigger_domain(trigger: &str, line: usize) -> Result<DomainMatch, PolicyError> {
     if let Some(rest) = trigger.strip_prefix("*.") {
         let name = Name::from_presentation(rest).map_err(|err| PolicyError::RpzParse {
@@ -271,6 +393,11 @@ fn parse_rpz_action(
                     PolicyAction::Refuse,
                     false,
                     Some(ExtendedDnsErrorCode::BLOCKED),
+                )),
+                "rpz-tcp-only." | "rpz-tcp-only" => Ok((
+                    PolicyAction::Truncate,
+                    false,
+                    Some(ExtendedDnsErrorCode::FILTERED),
                 )),
                 other => Err(PolicyError::RpzParse {
                     line,

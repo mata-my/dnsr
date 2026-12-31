@@ -53,6 +53,7 @@ fn build_snapshot(rule_count: usize) -> Result<Arc<PolicySnapshot>, String> {
             domain: Some(domain),
             client_cidr: None,
             qtype: None,
+            response_trigger: None,
             action: PolicyAction::NxDomain,
             ede: Some(ExtendedDnsErrorCode::FILTERED),
             tags: Vec::new(),

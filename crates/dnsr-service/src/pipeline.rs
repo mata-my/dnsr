@@ -10,7 +10,8 @@ use dnsr_authoritative::ViewRouter;
 use dnsr_net::{ClientSubnet, DnsTransport, SyncFastPath};
 use dnsr_observe::{Observer, QueryObservation, TransportKind};
 use dnsr_policy::{
-    ClientCidr, PolicyAction, PolicyDecision, PolicyQuery, PolicySnapshot, RebindingConfig,
+    ClientCidr, PolicyAction, PolicyDecision, PolicyQuery, PolicyResponseContext, PolicySnapshot,
+    RebindingConfig,
 };
 use dnsr_proto::{
     DEFAULT_EDNS_UDP_PAYLOAD_SIZE, EdnsOption, EncodeError, ExtendedDnsError, ExtendedDnsErrorCode,
@@ -21,6 +22,7 @@ use dnsr_proto::{
 use dnsr_resolver::{EmbeddedResolver, ResolveRequest, ResolveStatus};
 
 use crate::decisions::{DecisionLog, DecisionRecord, redact_client_ip};
+use crate::dns64::Dns64Config;
 use crate::service::{AsyncQueryService, QueryContext, ServiceFuture, ServiceResponse};
 use crate::validated::{QueryValidationError, ValidatedQuery};
 
@@ -172,6 +174,8 @@ pub struct PipelineConfig {
     pub rebinding: Option<RebindingConfig>,
     /// Optional privacy-first selective RFC 7871 EDNS Client Subnet configuration.
     pub ecs: Option<EcsConfig>,
+    /// Optional RFC 6147 DNS64 synthesis configuration.
+    pub dns64: Option<Dns64Config>,
 }
 
 impl Default for PipelineConfig {
@@ -183,6 +187,7 @@ impl Default for PipelineConfig {
             access_control: AccessControl::default(),
             rebinding: None,
             ecs: None,
+            dns64: None,
         }
     }
 }
@@ -212,6 +217,7 @@ pub struct DnsPipeline<U, T> {
     access_control: AccessControl,
     rebinding: Option<Arc<RebindingConfig>>,
     ecs: Option<Arc<EcsConfig>>,
+    dns64: Option<Arc<Dns64Config>>,
     router: Arc<ViewRouter>,
     resolver: Option<Arc<EmbeddedResolver<U, T>>>,
     named_resolvers: Arc<HashMap<String, Arc<EmbeddedResolver<U, T>>>>,
@@ -316,6 +322,7 @@ where
             access_control: config.access_control,
             rebinding: config.rebinding.map(Arc::new),
             ecs: config.ecs.map(Arc::new),
+            dns64: config.dns64.map(Arc::new),
             router,
             resolver,
             named_resolvers: Arc::new(named_resolvers),
@@ -724,6 +731,9 @@ where
                 return SyncFastPathMeta::Handled(Some(resp));
             };
 
+            if self.dns64.is_some() && qtype == RecordType::AAAA {
+                return SyncFastPathMeta::NeedsAsync;
+            }
             let Some(hit) = resolver.try_resolve_cached_shared(
                 self.default_resolver_profile.as_str(),
                 qname_ref,
@@ -858,8 +868,41 @@ where
                 qtype,
             });
             match &decision.action {
-                PolicyAction::Allow | PolicyAction::Observe | PolicyAction::Tag(_) => {
+                PolicyAction::Allow
+                | PolicyAction::Observe
+                | PolicyAction::Tag(_)
+                | PolicyAction::Mirror(_) => {
                     policy_decision = Some(decision);
+                }
+                PolicyAction::Truncate => {
+                    let Ok(resp) = encode_truncate_response(
+                        out_buf,
+                        budget,
+                        id,
+                        qflags,
+                        &question,
+                        client_has_edns,
+                        self.max_udp_payload_size,
+                        decision.ede,
+                        &decision.reason,
+                    ) else {
+                        return SyncFastPathMeta::NeedsAsync;
+                    };
+                    self.record_and_observe(
+                        ctx,
+                        0,
+                        resp,
+                        DecisionMeta {
+                            profile: profile_name,
+                            qname: Some(qname.as_name_ref()),
+                            action: "truncate",
+                            matched_rule_id: decision.matched_rule_id,
+                            ede_code: decision.ede.map(ExtendedDnsErrorCode::to_u16),
+                            served_stale: false,
+                        },
+                        || String::from("policy_truncated"),
+                    );
+                    return SyncFastPathMeta::Handled(Some(resp));
                 }
                 PolicyAction::Forward(group) => {
                     policy_forward_group = Some(group.clone());
@@ -1065,7 +1108,11 @@ where
                     let rule_id = policy_decision
                         .as_ref()
                         .and_then(|d| d.matched_rule_id.clone());
+                    let is_mirror = policy_decision
+                        .as_ref()
+                        .is_some_and(|d| matches!(d.action, PolicyAction::Mirror(_)));
                     let has_policy = policy_decision.is_some();
+                    let action_label = if is_mirror { "mirror" } else { "authoritative" };
                     self.record_and_observe(
                         ctx,
                         0,
@@ -1073,13 +1120,15 @@ where
                         DecisionMeta {
                             profile: profile_name,
                             qname: Some(qname.as_name_ref()),
-                            action: "authoritative",
+                            action: action_label,
                             matched_rule_id: rule_id,
                             ede_code: None,
                             served_stale: false,
                         },
                         || {
-                            if has_policy {
+                            if is_mirror {
+                                String::from("policy_mirrored")
+                            } else if has_policy {
                                 String::from("policy_allowed")
                             } else {
                                 String::from("authoritative_answer")
@@ -1179,6 +1228,13 @@ where
         };
 
         if matched_conditional.is_some_and(|r| r.no_cache || r.no_edns)
+            || matched_profile
+                .and_then(|p| p.policy.as_ref())
+                .is_some_and(|p| p.has_response_rules())
+            || self
+                .active_default_policy()
+                .is_some_and(|p| p.has_response_rules())
+            || (self.dns64.is_some() && qtype == RecordType::AAAA)
             || self
                 .ecs
                 .as_deref()
@@ -1257,6 +1313,9 @@ where
         ) else {
             return SyncFastPathMeta::NeedsAsync;
         };
+        let is_req_mirror = policy_decision
+            .as_ref()
+            .is_some_and(|d| matches!(d.action, PolicyAction::Mirror(_)));
         self.record_and_observe(
             ctx,
             0,
@@ -1264,12 +1323,18 @@ where
             DecisionMeta {
                 profile: profile_name,
                 qname: Some(qname.as_name_ref()),
-                action: "forward",
+                action: if is_req_mirror { "mirror" } else { "forward" },
                 matched_rule_id: rule_id,
                 ede_code: None,
                 served_stale: false,
             },
-            || String::from("cache_hit"),
+            || {
+                if is_req_mirror {
+                    String::from("policy_mirrored")
+                } else {
+                    String::from("cache_hit")
+                }
+            },
         );
         SyncFastPathMeta::Handled(Some(resp))
     }
@@ -1392,6 +1457,7 @@ where
         let mut policy_forward_group: Option<String> = None;
         let mut force_forward = false;
 
+        let active_policy = policy.clone();
         if let Some(snapshot) = policy {
             let decision = snapshot.evaluate(&PolicyQuery {
                 client_ip: ctx.client_ip,
@@ -1399,8 +1465,39 @@ where
                 qtype,
             });
             match &decision.action {
-                PolicyAction::Allow | PolicyAction::Observe | PolicyAction::Tag(_) => {
+                PolicyAction::Allow
+                | PolicyAction::Observe
+                | PolicyAction::Tag(_)
+                | PolicyAction::Mirror(_) => {
                     policy_decision = Some(decision);
+                }
+                PolicyAction::Truncate => {
+                    let resp = encode_truncate_response(
+                        out_buf,
+                        budget,
+                        id,
+                        qflags,
+                        &question,
+                        client_has_edns,
+                        self.max_udp_payload_size,
+                        decision.ede,
+                        &decision.reason,
+                    )?;
+                    self.record_and_observe(
+                        ctx,
+                        elapsed_us,
+                        resp,
+                        DecisionMeta {
+                            profile: profile_name,
+                            qname: Some(qname.as_name_ref()),
+                            action: "truncate",
+                            matched_rule_id: decision.matched_rule_id,
+                            ede_code: decision.ede.map(ExtendedDnsErrorCode::to_u16),
+                            served_stale: false,
+                        },
+                        || String::from("policy_truncated"),
+                    );
+                    return Ok(Some(resp));
                 }
                 PolicyAction::Forward(group) => {
                     policy_forward_group = Some(group.clone());
@@ -1596,6 +1693,9 @@ where
                 let rule_id = policy_decision
                     .as_ref()
                     .and_then(|d| d.matched_rule_id.clone());
+                let is_mirror = policy_decision
+                    .as_ref()
+                    .is_some_and(|d| matches!(d.action, PolicyAction::Mirror(_)));
                 let has_policy = policy_decision.is_some();
                 self.record_and_observe(
                     ctx,
@@ -1604,13 +1704,15 @@ where
                     DecisionMeta {
                         profile: profile_name,
                         qname: Some(qname.as_name_ref()),
-                        action: "authoritative",
+                        action: if is_mirror { "mirror" } else { "authoritative" },
                         matched_rule_id: rule_id,
                         ede_code: None,
                         served_stale: false,
                     },
                     || {
-                        if has_policy {
+                        if is_mirror {
+                            String::from("policy_mirrored")
+                        } else if has_policy {
                             String::from("policy_allowed")
                         } else {
                             String::from("authoritative_answer")
@@ -1749,6 +1851,138 @@ where
                 } else {
                     (None, "")
                 };
+                let mut mirror_hit: Option<PolicyDecision> = None;
+                if let Some(ref snap) = active_policy
+                    && let Some(resp_dec) = snap.evaluate_response(&PolicyResponseContext {
+                        client_ip: ctx.client_ip,
+                        qname: &qname,
+                        qtype,
+                        answers: &outcome.records,
+                        authorities: &outcome.authority,
+                        additionals: &outcome.additionals,
+                    })
+                {
+                    match &resp_dec.action {
+                        PolicyAction::Mirror(_) => {
+                            mirror_hit = Some(resp_dec);
+                        }
+                        PolicyAction::Allow | PolicyAction::Observe | PolicyAction::Tag(_) => {}
+                        PolicyAction::Forward(_) => {}
+                        PolicyAction::Refuse
+                        | PolicyAction::NxDomain
+                        | PolicyAction::NoData
+                        | PolicyAction::Truncate
+                        | PolicyAction::Redirect(_) => {
+                            let resp = match &resp_dec.action {
+                                PolicyAction::Refuse => encode_policy_response(
+                                    out_buf,
+                                    budget,
+                                    id,
+                                    qflags,
+                                    &question,
+                                    ResponseCode::REFUSED,
+                                    &[],
+                                    client_has_edns,
+                                    self.max_udp_payload_size,
+                                    resp_dec.ede,
+                                    &resp_dec.reason,
+                                )?,
+                                PolicyAction::NxDomain => encode_policy_response(
+                                    out_buf,
+                                    budget,
+                                    id,
+                                    qflags,
+                                    &question,
+                                    ResponseCode::NXDOMAIN,
+                                    &[],
+                                    client_has_edns,
+                                    self.max_udp_payload_size,
+                                    resp_dec.ede,
+                                    &resp_dec.reason,
+                                )?,
+                                PolicyAction::NoData => encode_policy_response(
+                                    out_buf,
+                                    budget,
+                                    id,
+                                    qflags,
+                                    &question,
+                                    ResponseCode::NOERROR,
+                                    &[],
+                                    client_has_edns,
+                                    self.max_udp_payload_size,
+                                    resp_dec.ede,
+                                    &resp_dec.reason,
+                                )?,
+                                PolicyAction::Truncate => encode_truncate_response(
+                                    out_buf,
+                                    budget,
+                                    id,
+                                    qflags,
+                                    &question,
+                                    client_has_edns,
+                                    self.max_udp_payload_size,
+                                    resp_dec.ede,
+                                    &resp_dec.reason,
+                                )?,
+                                PolicyAction::Redirect(rdatas) => {
+                                    let answers: Vec<ResourceRecord> = rdatas
+                                        .iter()
+                                        .cloned()
+                                        .map(|rdata| {
+                                            ResourceRecord::new(
+                                                qname.clone(),
+                                                qclass,
+                                                Ttl::from_wire(REDIRECT_TTL_SECS),
+                                                rdata,
+                                            )
+                                        })
+                                        .collect();
+                                    encode_policy_response(
+                                        out_buf,
+                                        budget,
+                                        id,
+                                        qflags,
+                                        &question,
+                                        ResponseCode::NOERROR,
+                                        &answers,
+                                        client_has_edns,
+                                        self.max_udp_payload_size,
+                                        resp_dec.ede,
+                                        &resp_dec.reason,
+                                    )?
+                                }
+                                _ => {
+                                    return Err(EncodeError::BufferTooSmall {
+                                        required: 0,
+                                        available: out_buf.len(),
+                                    });
+                                }
+                            };
+                            let action_label = match resp_dec.action {
+                                PolicyAction::Refuse => "refuse",
+                                PolicyAction::NxDomain => "nxdomain",
+                                PolicyAction::NoData => "nodata",
+                                PolicyAction::Truncate => "truncate",
+                                _ => "redirect",
+                            };
+                            self.record_and_observe(
+                                ctx,
+                                elapsed_us,
+                                resp,
+                                DecisionMeta {
+                                    profile: profile_name,
+                                    qname: Some(qname.as_name_ref()),
+                                    action: action_label,
+                                    matched_rule_id: resp_dec.matched_rule_id,
+                                    ede_code: resp_dec.ede.map(ExtendedDnsErrorCode::to_u16),
+                                    served_stale: false,
+                                },
+                                || String::from("response_policy"),
+                            );
+                            return Ok(Some(resp));
+                        }
+                    }
+                }
                 if self.rebinding.as_ref().is_some_and(|r| {
                     r.response_triggers_rebinding_with_additionals(
                         qname.as_name_ref(),
@@ -1786,6 +2020,139 @@ where
                     );
                     return Ok(Some(resp));
                 }
+                // RFC 6147 DNS64 synthesis when AAAA query yielded NOERROR without any AAAA answer.
+                if let Some(dns64) = self.dns64.as_deref()
+                    && dns64.should_apply(
+                        ctx.client_ip,
+                        qname.as_name_ref(),
+                        qtype,
+                        vq.do_bit,
+                        vq.cd,
+                    )
+                    && matches!(
+                        outcome.status,
+                        ResolveStatus::NoData | ResolveStatus::Answer
+                    )
+                    && !outcome
+                        .records
+                        .iter()
+                        .any(|rr| rr.rtype() == RecordType::AAAA)
+                {
+                    let mut target_name = qname.clone();
+                    let mut cname_chain: Vec<ResourceRecord> = Vec::new();
+                    for rr in &outcome.records {
+                        if let dnsr_proto::RData::CNAME(ref t) = rr.rdata {
+                            cname_chain.push(rr.clone());
+                            target_name = t.clone();
+                        }
+                    }
+                    let a_req = ResolveRequest {
+                        profile: cache_partition,
+                        qname: &target_name,
+                        qtype: RecordType::A,
+                        qclass,
+                        recursion_desired: vq.rd,
+                        checking_disabled: vq.cd,
+                        dnssec_ok: vq.do_bit,
+                        udp_payload_size: vq.client_edns_udp_size,
+                        no_cache,
+                        no_edns,
+                        ecs,
+                    };
+                    if let Ok(a_outcome) = resolver.resolve_request(&a_req).await {
+                        let a_blocked_by_policy = active_policy.as_ref().is_some_and(|snap| {
+                            snap.evaluate_response(&PolicyResponseContext {
+                                client_ip: ctx.client_ip,
+                                qname: &target_name,
+                                qtype: RecordType::A,
+                                answers: &a_outcome.records,
+                                authorities: &a_outcome.authority,
+                                additionals: &a_outcome.additionals,
+                            })
+                            .is_some_and(|d| {
+                                !matches!(
+                                    d.action,
+                                    PolicyAction::Allow
+                                        | PolicyAction::Observe
+                                        | PolicyAction::Tag(_)
+                                        | PolicyAction::Mirror(_)
+                                )
+                            })
+                        });
+                        let a_blocked_by_rebind = self.rebinding.as_ref().is_some_and(|r| {
+                            r.response_triggers_rebinding_with_additionals(
+                                target_name.as_name_ref(),
+                                &a_outcome.records,
+                                &a_outcome.additionals,
+                            )
+                        });
+                        if !a_blocked_by_policy && !a_blocked_by_rebind {
+                            let syn_aaaa =
+                                dns64.synthesize_records(&target_name, &a_outcome.records);
+                            if !syn_aaaa.is_empty() {
+                                let mut answers = cname_chain;
+                                answers.extend(syn_aaaa);
+                                let (opt, opt_reserve) = build_opt_and_reserve(
+                                    client_has_edns,
+                                    self.max_udp_payload_size,
+                                    None,
+                                    "",
+                                );
+                                // RFC 6147: synthesized AAAA answers must never assert AD=1.
+                                let resp = encode_response_with_sections(
+                                    out_buf,
+                                    budget,
+                                    id,
+                                    qflags,
+                                    &question,
+                                    ResponseCode::NOERROR,
+                                    false,
+                                    true,
+                                    false,
+                                    &answers,
+                                    &[],
+                                    &[],
+                                    opt.as_ref(),
+                                    opt_reserve,
+                                )?;
+                                let req_mirror = policy_decision
+                                    .as_ref()
+                                    .filter(|d| matches!(d.action, PolicyAction::Mirror(_)));
+                                let (d64_action, d64_rule_id, d64_reason) =
+                                    if let Some(m) = mirror_hit {
+                                        (
+                                            "mirror",
+                                            m.matched_rule_id,
+                                            String::from("dns64_synthesized_mirrored"),
+                                        )
+                                    } else if let Some(m) = req_mirror {
+                                        (
+                                            "mirror",
+                                            m.matched_rule_id.clone(),
+                                            String::from("dns64_synthesized_mirrored"),
+                                        )
+                                    } else {
+                                        ("dns64", rule_id, String::from("dns64_synthesized"))
+                                    };
+                                self.record_and_observe(
+                                    ctx,
+                                    elapsed_us,
+                                    resp,
+                                    DecisionMeta {
+                                        profile: profile_name,
+                                        qname: Some(qname.as_name_ref()),
+                                        action: d64_action,
+                                        matched_rule_id: d64_rule_id,
+                                        ede_code: None,
+                                        served_stale: false,
+                                    },
+                                    || d64_reason,
+                                );
+                                return Ok(Some(resp));
+                            }
+                        }
+                    }
+                }
                 let (opt, opt_reserve) = build_opt_and_reserve(
                     client_has_edns,
                     self.max_udp_payload_size,
@@ -1808,6 +2175,30 @@ where
                     opt.as_ref(),
                     opt_reserve,
                 )?;
+                let req_mirror = policy_decision
+                    .as_ref()
+                    .filter(|d| matches!(d.action, PolicyAction::Mirror(_)));
+                let (final_action, final_rule_id, final_reason) = if let Some(m) = mirror_hit {
+                    ("mirror", m.matched_rule_id, String::from("policy_mirrored"))
+                } else if let Some(m) = req_mirror {
+                    (
+                        "mirror",
+                        m.matched_rule_id.clone(),
+                        String::from("policy_mirrored"),
+                    )
+                } else {
+                    (
+                        "forward",
+                        rule_id,
+                        if outcome.is_stale {
+                            String::from("served_stale")
+                        } else if outcome.from_cache {
+                            String::from("cache_hit")
+                        } else {
+                            String::from("forwarded_upstream")
+                        },
+                    )
+                };
                 self.record_and_observe(
                     ctx,
                     elapsed_us,
@@ -1815,20 +2206,12 @@ where
                     DecisionMeta {
                         profile: profile_name,
                         qname: Some(qname.as_name_ref()),
-                        action: "forward",
-                        matched_rule_id: rule_id,
+                        action: final_action,
+                        matched_rule_id: final_rule_id,
                         ede_code: ede_code.map(ExtendedDnsErrorCode::to_u16),
                         served_stale: outcome.is_stale,
                     },
-                    || {
-                        if outcome.is_stale {
-                            String::from("served_stale")
-                        } else if outcome.from_cache {
-                            String::from("cache_hit")
-                        } else {
-                            String::from("forwarded_upstream")
-                        }
-                    },
+                    || final_reason,
                 );
                 Ok(Some(resp))
             }
@@ -2106,6 +2489,77 @@ fn encode_policy_response(
         opt.as_ref(),
         opt_reserve,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_truncate_response(
+    out_buf: &mut [u8],
+    budget: usize,
+    id: u16,
+    qflags: HeaderFlags,
+    question: &Question,
+    client_has_edns: bool,
+    server_max_udp: u16,
+    ede_code: Option<ExtendedDnsErrorCode>,
+    reason: &str,
+) -> Result<ServiceResponse, EncodeError> {
+    let mut flags = HeaderFlags::response_from(qflags, ResponseCode::NOERROR);
+    flags.set_authoritative(false);
+    flags.set_recursion_available(true);
+    flags.set_authentic_data(false);
+    flags.set_truncated(true);
+
+    let effective_limit = budget.min(out_buf.len());
+    let try_encode =
+        |buf: &mut [u8], include_opt: bool, include_ede: bool| -> Result<usize, EncodeError> {
+            let mut builder = MessageBuilder::new(
+                WireWriter::new(buf, ResourceLimits::DEFAULT),
+                id,
+                flags,
+                false,
+            )?;
+            builder.push_question(question)?;
+            if include_opt {
+                let mut opt = OptRecord::new(server_max_udp);
+                if include_ede && let Some(code) = ede_code {
+                    opt.push_option(EdnsOption::ExtendedDnsError(ExtendedDnsError::new(
+                        code,
+                        reason.as_bytes().to_vec().into_boxed_slice(),
+                    )));
+                }
+                builder.set_edns(&opt)?;
+            }
+            builder.finish()
+        };
+
+    let bytes_written = if client_has_edns && ede_code.is_some() {
+        match try_encode(out_buf, true, true) {
+            Ok(n) if n <= effective_limit => n,
+            _ => match try_encode(out_buf, true, false) {
+                Ok(n) if n <= effective_limit => n,
+                _ => try_encode(out_buf, false, false)?,
+            },
+        }
+    } else if client_has_edns {
+        match try_encode(out_buf, true, false) {
+            Ok(n) if n <= effective_limit => n,
+            _ => try_encode(out_buf, false, false)?,
+        }
+    } else {
+        try_encode(out_buf, false, false)?
+    };
+    if bytes_written > effective_limit {
+        return Err(EncodeError::BufferTooSmall {
+            required: bytes_written,
+            available: effective_limit,
+        });
+    }
+    Ok(ServiceResponse {
+        bytes_written,
+        rcode: ResponseCode::NOERROR,
+        truncated: true,
+        qtype: Some(question.qtype),
+    })
 }
 
 fn encode_badvers(
@@ -2513,6 +2967,7 @@ app IN A 192.0.2.50
                     )),
                     client_cidr: None,
                     qtype: None,
+                    response_trigger: None,
                     action: PolicyAction::NxDomain,
                     ede: Some(ExtendedDnsErrorCode::BLOCKED),
                     tags: vec![String::from("safety")],
@@ -2526,6 +2981,7 @@ app IN A 192.0.2.50
                     )),
                     client_cidr: None,
                     qtype: None,
+                    response_trigger: None,
                     action: PolicyAction::Allow,
                     ede: None,
                     tags: Vec::new(),
@@ -2539,6 +2995,7 @@ app IN A 192.0.2.50
                     )),
                     client_cidr: None,
                     qtype: Some(RecordType::A),
+                    response_trigger: None,
                     action: PolicyAction::Redirect(vec![RData::A(Ipv4Addr::new(10, 99, 0, 1))]),
                     ede: Some(ExtendedDnsErrorCode::FORGED_ANSWER),
                     tags: Vec::new(),
@@ -2552,6 +3009,7 @@ app IN A 192.0.2.50
                     )),
                     client_cidr: None,
                     qtype: None,
+                    response_trigger: None,
                     action: PolicyAction::Refuse,
                     ede: Some(ExtendedDnsErrorCode::PROHIBITED),
                     tags: Vec::new(),
@@ -3246,6 +3704,7 @@ app IN A 192.0.2.50
                 )),
                 client_cidr: None,
                 qtype: None,
+                response_trigger: None,
                 action: PolicyAction::NxDomain,
                 ede: Some(ExtendedDnsErrorCode::BLOCKED),
                 tags: Vec::new(),
@@ -3455,6 +3914,7 @@ app IN A 192.0.2.50
                 domain: Some(DomainMatch::Exact(blocked_name.clone())),
                 client_cidr: None,
                 qtype: None,
+                response_trigger: None,
                 action: PolicyAction::NxDomain,
                 ede: Some(ExtendedDnsErrorCode::BLOCKED),
                 tags: Vec::new(),
@@ -3920,5 +4380,147 @@ app IN A 192.0.2.50
             saw_ecs.lock().unwrap().last().unwrap(),
             &vec![0, 1, 24, 0, 203, 0, 113]
         );
+    }
+
+    #[tokio::test]
+    async fn mirror_action_preserves_response_and_logs_mirror_on_request_and_response_phases() {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream = sock.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            let mut out = [0u8; 2048];
+            while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
+                let Ok(qv) = MessageView::parse(&buf[..n], ResourceLimits::DEFAULT) else {
+                    continue;
+                };
+                let Some(q) = qv.questions().next() else {
+                    continue;
+                };
+                let qname = q.qname().to_owned_name();
+                let Ok(mut mb) = MessageBuilder::new(
+                    WireWriter::new(&mut out, ResourceLimits::DEFAULT),
+                    qv.header().id,
+                    HeaderFlags::response_from(qv.header().flags, ResponseCode::NOERROR),
+                    false,
+                ) else {
+                    continue;
+                };
+                let _ = mb.push_question(&q.to_owned_question());
+                let ip = if qname == Name::from_presentation("resp-mirror.example.").unwrap() {
+                    Ipv4Addr::new(192, 0, 2, 77)
+                } else {
+                    Ipv4Addr::new(192, 0, 2, 1)
+                };
+                let _ = mb.try_push_answer(&ResourceRecord::new(
+                    qname,
+                    RecordClass::IN,
+                    Ttl::from_wire(120),
+                    RData::A(ip),
+                ));
+                if let Ok(len) = mb.finish() {
+                    let _ = sock.send_to(&out[..len], peer).await;
+                }
+            }
+        });
+
+        let router = Arc::new(make_local_router());
+        let resolver =
+            Arc::new(EmbeddedResolver::new(ResolverConfig::new(vec![upstream])).unwrap());
+        let decisions = Arc::new(DecisionLog::with_config(
+            crate::decisions::DecisionLogConfig {
+                capacity: 16,
+                mode: crate::decisions::DecisionLogMode::Full,
+                client_redaction: crate::decisions::ClientRedaction::None,
+                redact_qname: false,
+            },
+        ));
+        let policy = PolicySnapshot::compile(
+            1,
+            vec![
+                PolicyRule {
+                    id: String::from("req-mirror-rule"),
+                    priority: 10,
+                    is_exception: false,
+                    domain: Some(DomainMatch::Exact(
+                        Name::from_presentation("req-mirror.example.").unwrap(),
+                    )),
+                    client_cidr: None,
+                    qtype: None,
+                    response_trigger: None,
+                    action: PolicyAction::Mirror(String::from("tap-a")),
+                    ede: None,
+                    tags: Vec::new(),
+                },
+                PolicyRule {
+                    id: String::from("resp-mirror-rule"),
+                    priority: 10,
+                    is_exception: false,
+                    domain: None,
+                    client_cidr: None,
+                    qtype: None,
+                    response_trigger: Some(dnsr_policy::ResponseTrigger::Ip(
+                        "192.0.2.77/32".parse().unwrap(),
+                    )),
+                    action: PolicyAction::Mirror(String::from("tap-b")),
+                    ede: None,
+                    tags: Vec::new(),
+                },
+            ],
+        );
+        let profile = ClientProfile {
+            name: String::from("corp"),
+            networks: vec!["10.0.0.0/8".parse().unwrap()],
+            policy: Some(policy),
+            resolver_group: None,
+            cache_partition: None,
+            resolver_profile: None,
+        };
+        let pipeline = DnsPipeline::with_named_resolvers(
+            PipelineConfig::default(),
+            router,
+            Some(resolver),
+            HashMap::new(),
+            Vec::new(),
+            None,
+            vec![profile],
+            Arc::new(dnsr_observe::NoopObserver),
+            Arc::clone(&decisions),
+        );
+
+        let ctx = QueryContext::new("10.0.0.5".parse().unwrap(), TransportKind::Udp, 100);
+        let mut out = [0u8; 512];
+
+        // 1. Request-phase Mirror (async miss).
+        let q_req = build_query("req-mirror.example.", RecordType::A, None);
+        let r1 = pipeline
+            .handle_async(&ctx, &q_req, &mut out, 0)
+            .await
+            .unwrap()
+            .unwrap();
+        let v1 = MessageView::parse(&out[..r1.bytes_written], ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(v1.header().flags.rcode(), ResponseCode::NOERROR);
+        assert!(v1.answers().next().is_some());
+
+        // 2. Response-phase Mirror (async).
+        let q_resp = build_query("resp-mirror.example.", RecordType::A, None);
+        let r2 = pipeline
+            .handle_async(&ctx, &q_resp, &mut out, 0)
+            .await
+            .unwrap()
+            .unwrap();
+        let v2 = MessageView::parse(&out[..r2.bytes_written], ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(v2.header().flags.rcode(), ResponseCode::NOERROR);
+        assert!(v2.answers().next().is_some());
+
+        let log = decisions.snapshot();
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[0].action, "mirror");
+        assert_eq!(log[0].matched_rule_id.as_deref(), Some("req-mirror-rule"));
+        assert_eq!(log[0].reason, "policy_mirrored");
+        assert_eq!(log[1].action, "mirror");
+        assert_eq!(log[1].matched_rule_id.as_deref(), Some("resp-mirror-rule"));
+        assert_eq!(log[1].reason, "policy_mirrored");
+
+        task.abort();
     }
 }

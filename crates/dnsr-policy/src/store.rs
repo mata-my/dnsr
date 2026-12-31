@@ -76,6 +76,7 @@ mod tests {
                 )),
                 client_cidr: None,
                 qtype: None,
+                response_trigger: None,
                 action: PolicyAction::NxDomain,
                 ede: Some(ExtendedDnsErrorCode::FILTERED),
                 tags: Vec::new(),

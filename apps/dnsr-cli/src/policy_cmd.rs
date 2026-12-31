@@ -137,6 +137,8 @@ fn format_action(action: &PolicyAction) -> String {
         PolicyAction::Redirect(items) => format!("redirect({} records)", items.len()),
         PolicyAction::Forward(profile) => format!("forward({profile})"),
         PolicyAction::Tag(tag) => format!("tag({tag})"),
+        PolicyAction::Truncate => String::from("truncate"),
+        PolicyAction::Mirror(target) => format!("mirror({target})"),
         PolicyAction::Observe => String::from("observe"),
     }
 }
