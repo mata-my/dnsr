@@ -450,3 +450,650 @@ storage_dir = "store"
     assert_eq!(v.header().flags.rcode(), ResponseCode::NOERROR);
     assert_eq!(rx.try_recv().ok(), Some(origin));
 }
+
+async fn query_rcode(server: std::net::SocketAddr, qname: &str) -> ResponseCode {
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut buf = [0u8; 512];
+    let mut b = MessageBuilder::new(
+        WireWriter::new(&mut buf, ResourceLimits::DEFAULT),
+        0x1099,
+        HeaderFlags::query(false),
+        false,
+    )
+    .unwrap();
+    b.push_question(&Question::new(
+        Name::from_presentation(qname).unwrap(),
+        RecordType::A,
+        RecordClass::IN,
+    ))
+    .unwrap();
+    let len = b.finish().unwrap();
+    sock.send_to(&buf[..len], server).await.unwrap();
+    let mut rbuf = [0u8; 2048];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut rbuf))
+        .await
+        .unwrap()
+        .unwrap();
+    MessageView::parse(&rbuf[..n], ResourceLimits::DEFAULT)
+        .unwrap()
+        .header()
+        .flags
+        .rcode()
+}
+
+fn zone_with_timers(serial: u32, ip: &str, refresh: u32, retry: u32, expire: u32) -> String {
+    format!(
+        "$TTL 300\n\
+         @ IN SOA ns1.sync.example. hm.sync.example. {serial} {refresh} {retry} {expire} 60\n\
+         @ IN NS ns1.sync.example.\n\
+         ns1 IN A 127.0.0.1\n\
+         www IN A {ip}\n"
+    )
+}
+
+#[tokio::test]
+async fn secondary_restart_preserves_meta_last_refresh_unix_secs() {
+    let dir = TempDirGuard::new("meta-restart");
+    let origin = Name::from_presentation("sync.example.").unwrap();
+    let sec_store = dir.0.join("sec-store");
+    std::fs::create_dir_all(&sec_store).unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    // Case 1: Persisted zone whose .meta.toml says last refresh was 100s ago (> expire=2s)
+    // MUST start directly in SERVFAIL rather than resetting last_refresh to now.
+    let stale_zone = sec_store.join("sync.example.zone");
+    std::fs::write(&stale_zone, zone_with_timers(7, "192.0.2.7", 1, 1, 2)).unwrap();
+    std::fs::write(
+        sec_store.join("sync.example.zone.meta.toml"),
+        format!(
+            "last_refresh_unix_secs = {}\nsoa_serial = 7\nsoa_expire = 2\n",
+            now.saturating_sub(100)
+        ),
+    )
+    .unwrap();
+
+    let toml = r#"
+schema_version = 1
+[listeners]
+udp = ["127.0.0.1:0"]
+tcp = ["127.0.0.1:0"]
+[[secondary_zones]]
+origin = "sync.example."
+primaries = ["127.0.0.1:1"]
+storage_dir = "sec-store"
+refresh_override_secs = 60
+"#;
+    let rt_expired = DnsRuntime::start(parse_config_str(toml, &dir.0).unwrap())
+        .await
+        .unwrap();
+    let udp_exp = rt_expired.local_udp_addrs()[0];
+    // Give startup task a moment to publish withdrawal.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        query_rcode(udp_exp, "www.sync.example.").await,
+        ResponseCode::SERVFAIL
+    );
+    rt_expired.shutdown().await;
+
+    // Case 2: Persisted zone whose .meta.toml says last refresh was just now (within expire=60s)
+    // MUST continue serving while primary is unreachable.
+    std::fs::write(&stale_zone, zone_with_timers(8, "192.0.2.8", 60, 60, 60)).unwrap();
+    std::fs::write(
+        sec_store.join("sync.example.zone.meta.toml"),
+        format!("last_refresh_unix_secs = {now}\nsoa_serial = 8\nsoa_expire = 60\n"),
+    )
+    .unwrap();
+    let rt_fresh = DnsRuntime::start(parse_config_str(toml, &dir.0).unwrap())
+        .await
+        .unwrap();
+    let udp_fresh = rt_fresh.local_udp_addrs()[0];
+    wait_for_ip(udp_fresh, "www.sync.example.", Ipv4Addr::new(192, 0, 2, 8)).await;
+    rt_fresh.shutdown().await;
+    let _ = origin;
+}
+
+#[tokio::test]
+async fn secondary_expires_to_servfail_and_recovers_when_primary_returns() {
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let dir = TempDirGuard::new("expire-recover");
+    let sec_store = dir.0.join("sec-store");
+    std::fs::create_dir_all(&sec_store).unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    // Reserve a loopback port that starts closed (primary down).
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pri_addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    // Seed a zone that is valid right now but expires in 2 seconds.
+    std::fs::write(
+        sec_store.join("sync.example.zone"),
+        zone_with_timers(10, "192.0.2.10", 1, 1, 2),
+    )
+    .unwrap();
+    std::fs::write(
+        sec_store.join("sync.example.zone.meta.toml"),
+        format!("last_refresh_unix_secs = {now}\nsoa_serial = 10\nsoa_expire = 2\n"),
+    )
+    .unwrap();
+
+    let toml = format!(
+        "schema_version = 1\n\
+         [listeners]\n\
+         udp = [\"127.0.0.1:0\"]\n\
+         tcp = [\"127.0.0.1:0\"]\n\
+         [[secondary_zones]]\n\
+         origin = \"sync.example.\"\n\
+         primaries = [\"{pri_addr}\"]\n\
+         storage_dir = \"sec-store\"\n\
+         refresh_override_secs = 1\n"
+    );
+    let runtime = DnsRuntime::start(parse_config_str(&toml, &dir.0).unwrap())
+        .await
+        .unwrap();
+    let udp = runtime.local_udp_addrs()[0];
+
+    // Within expire window -> still serves stale persisted zone.
+    wait_for_ip(udp, "www.sync.example.", Ipv4Addr::new(192, 0, 2, 10)).await;
+
+    // Wait past expire=2s with primary down -> MUST withdraw and return SERVFAIL.
+    let mut saw_servfail = false;
+    for _ in 0..40 {
+        if query_rcode(udp, "www.sync.example.").await == ResponseCode::SERVFAIL {
+            saw_servfail = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    assert!(
+        saw_servfail,
+        "secondary did not transition to SERVFAIL after SOA expire"
+    );
+
+    // Bring primary back online with serial 11 serving 192.0.2.11 (TCP SOA + AXFR).
+    let pri_zone_text = zone_with_timers(11, "192.0.2.11", 60, 60, 3600);
+    let doc = dnsr_zone::parse_zone(
+        &pri_zone_text,
+        &Name::from_presentation("sync.example.").unwrap(),
+        RecordClass::IN,
+        dnsr_zone::ZoneLimits::DEFAULT,
+    )
+    .unwrap();
+    let snap = Arc::new(
+        dnsr_zone::compile_snapshot(
+            &doc,
+            dnsr_zone::ZoneGeneration::new(1, dnsr_proto::Serial::new(11), now),
+            dnsr_zone::ZoneLimits::DEFAULT,
+        )
+        .unwrap(),
+    );
+    let pri_listener = TcpListener::bind(pri_addr).await.unwrap();
+    let srv_snap = Arc::clone(&snap);
+    let srv = tokio::spawn(async move {
+        use dnsr_authoritative::{AxfrLimits, encode_axfr_messages};
+        use dnsr_net::{
+            TCP_LEN_PREFIX_BYTES, TransportLimits, encode_tcp_frame, read_tcp_frame_len,
+        };
+        loop {
+            let Ok((mut stream, _)) = pri_listener.accept().await else {
+                break;
+            };
+            let snap = Arc::clone(&srv_snap);
+            tokio::spawn(async move {
+                let mut len_buf = [0u8; TCP_LEN_PREFIX_BYTES];
+                if stream.read_exact(&mut len_buf).await.is_err() {
+                    return;
+                }
+                let Ok(qlen) = read_tcp_frame_len(len_buf, &TransportLimits::DEFAULT) else {
+                    return;
+                };
+                let mut q = vec![0u8; qlen];
+                if stream.read_exact(&mut q).await.is_err() {
+                    return;
+                }
+                let Ok(view) = MessageView::parse(&q, ResourceLimits::DEFAULT) else {
+                    return;
+                };
+                let Some(ques) = view.questions().next() else {
+                    return;
+                };
+                let mut fbuf = vec![0u8; 65540];
+                if ques.qtype() == RecordType::SOA {
+                    let mut mbuf = [0u8; 1024];
+                    let mut mb = MessageBuilder::new(
+                        WireWriter::new(&mut mbuf, ResourceLimits::DEFAULT),
+                        view.header().id,
+                        HeaderFlags::response_from(view.header().flags, ResponseCode::NOERROR),
+                        false,
+                    )
+                    .unwrap();
+                    mb.push_question(&ques.to_owned_question()).unwrap();
+                    let soa_rr = snap.soa().to_records()[0].clone();
+                    mb.try_push_answer(&soa_rr).unwrap();
+                    let mlen = mb.finish().unwrap();
+                    let flen =
+                        encode_tcp_frame(&mbuf[..mlen], &mut fbuf, &TransportLimits::DEFAULT)
+                            .unwrap();
+                    let _ = stream.write_all(&fbuf[..flen]).await;
+                } else if ques.qtype() == RecordType::AXFR {
+                    let frames = encode_axfr_messages(
+                        &snap,
+                        view.header().id,
+                        RecordClass::IN,
+                        &AxfrLimits::default(),
+                        None,
+                    )
+                    .unwrap();
+                    for fr in frames {
+                        let flen =
+                            encode_tcp_frame(&fr, &mut fbuf, &TransportLimits::DEFAULT).unwrap();
+                        if stream.write_all(&fbuf[..flen]).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                let _ = stream.flush().await;
+            });
+        }
+    });
+
+    // Retry loop MUST automatically recover and serve serial 11 (192.0.2.11).
+    wait_for_ip(udp, "www.sync.example.", Ipv4Addr::new(192, 0, 2, 11)).await;
+    srv.abort();
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn secondary_soa_first_skips_unchanged_and_tries_ixfr_before_axfr_fallback() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let dir = TempDirGuard::new("soa-ixfr-axfr");
+    let sec_store = dir.0.join("sec-store");
+    std::fs::create_dir_all(&sec_store).unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let origin = Name::from_presentation("sync.example.").unwrap();
+
+    let make_snap = |serial: u32, ip: &str| {
+        let text = zone_with_timers(serial, ip, 60, 60, 3600);
+        let doc = dnsr_zone::parse_zone(
+            &text,
+            &origin,
+            RecordClass::IN,
+            dnsr_zone::ZoneLimits::DEFAULT,
+        )
+        .unwrap();
+        Arc::new(
+            dnsr_zone::compile_snapshot(
+                &doc,
+                dnsr_zone::ZoneGeneration::new(1, dnsr_proto::Serial::new(serial), now),
+                dnsr_zone::ZoneLimits::DEFAULT,
+            )
+            .unwrap(),
+        )
+    };
+
+    let active_snap = Arc::new(tokio::sync::RwLock::new(make_snap(10, "192.0.2.10")));
+    let soa_count = Arc::new(AtomicUsize::new(0));
+    let ixfr_count = Arc::new(AtomicUsize::new(0));
+    let axfr_count = Arc::new(AtomicUsize::new(0));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pri_addr = listener.local_addr().unwrap();
+
+    let srv_snap = Arc::clone(&active_snap);
+    let srv_soa = Arc::clone(&soa_count);
+    let srv_ixfr = Arc::clone(&ixfr_count);
+    let srv_axfr = Arc::clone(&axfr_count);
+    let srv = tokio::spawn(async move {
+        use dnsr_authoritative::{AxfrLimits, encode_axfr_messages};
+        use dnsr_net::{
+            TCP_LEN_PREFIX_BYTES, TransportLimits, encode_tcp_frame, read_tcp_frame_len,
+        };
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let snap_lock = Arc::clone(&srv_snap);
+            let soa_c = Arc::clone(&srv_soa);
+            let ixfr_c = Arc::clone(&srv_ixfr);
+            let axfr_c = Arc::clone(&srv_axfr);
+            tokio::spawn(async move {
+                let mut len_buf = [0u8; TCP_LEN_PREFIX_BYTES];
+                if stream.read_exact(&mut len_buf).await.is_err() {
+                    return;
+                }
+                let Ok(qlen) = read_tcp_frame_len(len_buf, &TransportLimits::DEFAULT) else {
+                    return;
+                };
+                let mut q = vec![0u8; qlen];
+                if stream.read_exact(&mut q).await.is_err() {
+                    return;
+                }
+                let Ok(view) = MessageView::parse(&q, ResourceLimits::DEFAULT) else {
+                    return;
+                };
+                let Some(ques) = view.questions().next() else {
+                    return;
+                };
+                let snap = Arc::clone(&*snap_lock.read().await);
+                let mut fbuf = vec![0u8; 65540];
+                match ques.qtype() {
+                    RecordType::SOA => {
+                        soa_c.fetch_add(1, Ordering::SeqCst);
+                        let mut mbuf = [0u8; 1024];
+                        let mut mb = MessageBuilder::new(
+                            WireWriter::new(&mut mbuf, ResourceLimits::DEFAULT),
+                            view.header().id,
+                            HeaderFlags::response_from(view.header().flags, ResponseCode::NOERROR),
+                            false,
+                        )
+                        .unwrap();
+                        mb.push_question(&ques.to_owned_question()).unwrap();
+                        let soa_rr = snap.soa().to_records()[0].clone();
+                        mb.try_push_answer(&soa_rr).unwrap();
+                        let mlen = mb.finish().unwrap();
+                        let flen =
+                            encode_tcp_frame(&mbuf[..mlen], &mut fbuf, &TransportLimits::DEFAULT)
+                                .unwrap();
+                        let _ = stream.write_all(&fbuf[..flen]).await;
+                    }
+                    RecordType::IXFR => {
+                        ixfr_c.fetch_add(1, Ordering::SeqCst);
+                        // Reject IXFR with NOTIMP to force AXFR fallback.
+                        let mut mbuf = [0u8; 512];
+                        let mut mb = MessageBuilder::new(
+                            WireWriter::new(&mut mbuf, ResourceLimits::DEFAULT),
+                            view.header().id,
+                            HeaderFlags::response_from(view.header().flags, ResponseCode::NOTIMP),
+                            false,
+                        )
+                        .unwrap();
+                        mb.push_question(&ques.to_owned_question()).unwrap();
+                        let mlen = mb.finish().unwrap();
+                        let flen =
+                            encode_tcp_frame(&mbuf[..mlen], &mut fbuf, &TransportLimits::DEFAULT)
+                                .unwrap();
+                        let _ = stream.write_all(&fbuf[..flen]).await;
+                    }
+                    RecordType::AXFR => {
+                        axfr_c.fetch_add(1, Ordering::SeqCst);
+                        let frames = encode_axfr_messages(
+                            &snap,
+                            view.header().id,
+                            RecordClass::IN,
+                            &AxfrLimits::default(),
+                            None,
+                        )
+                        .unwrap();
+                        for fr in frames {
+                            let flen = encode_tcp_frame(&fr, &mut fbuf, &TransportLimits::DEFAULT)
+                                .unwrap();
+                            if stream.write_all(&fbuf[..flen]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                let _ = stream.flush().await;
+            });
+        }
+    });
+
+    // Seed local secondary at serial 10 with stale last_refresh (due for SOA check, NOT expired).
+    std::fs::write(
+        sec_store.join("sync.example.zone"),
+        zone_with_timers(10, "192.0.2.10", 60, 60, 3600),
+    )
+    .unwrap();
+    std::fs::write(
+        sec_store.join("sync.example.zone.meta.toml"),
+        format!(
+            "last_refresh_unix_secs = {}\nsoa_serial = 10\nsoa_expire = 3600\n",
+            now.saturating_sub(120)
+        ),
+    )
+    .unwrap();
+
+    let toml = format!(
+        "schema_version = 1\n\
+         [listeners]\n\
+         udp = [\"127.0.0.1:0\"]\n\
+         tcp = [\"127.0.0.1:0\"]\n\
+         [[secondary_zones]]\n\
+         origin = \"sync.example.\"\n\
+         primaries = [\"{pri_addr}\"]\n\
+         storage_dir = \"sec-store\"\n\
+         refresh_override_secs = 60\n"
+    );
+    let runtime = DnsRuntime::start(parse_config_str(&toml, &dir.0).unwrap())
+        .await
+        .unwrap();
+    let udp = runtime.local_udp_addrs()[0];
+
+    // Wait for initial SOA-only check -> unchanged serial MUST perform 0 IXFR and 0 AXFR.
+    for _ in 0..30 {
+        if soa_count.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(soa_count.load(Ordering::SeqCst) >= 1);
+    assert_eq!(ixfr_count.load(Ordering::SeqCst), 0);
+    assert_eq!(axfr_count.load(Ordering::SeqCst), 0);
+
+    // Advance primary to serial 11 and send NOTIFY -> MUST try IXFR first, then fall back to AXFR.
+    *active_snap.write().await = make_snap(11, "192.0.2.11");
+    let mut notify_buf = [0u8; 512];
+    let notify_len = build_notify(0x9988, &origin, RecordClass::IN, &mut notify_buf).unwrap();
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    sock.send_to(&notify_buf[..notify_len], udp).await.unwrap();
+
+    wait_for_ip(udp, "www.sync.example.", Ipv4Addr::new(192, 0, 2, 11)).await;
+    assert_eq!(
+        ixfr_count.load(Ordering::SeqCst),
+        1,
+        "must try IXFR before AXFR"
+    );
+    assert_eq!(
+        axfr_count.load(Ordering::SeqCst),
+        1,
+        "must fall back to AXFR after IXFR NOTIMP"
+    );
+
+    srv.abort();
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn secondary_applies_real_ixfr_delta_without_axfr() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let dir = TempDirGuard::new("real-ixfr");
+    let sec_store = dir.0.join("sec-store");
+    std::fs::create_dir_all(&sec_store).unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let origin = Name::from_presentation("sync.example.").unwrap();
+
+    let make_snap = |serial: u32, ip: &str| {
+        let text = zone_with_timers(serial, ip, 60, 60, 3600);
+        let doc = dnsr_zone::parse_zone(
+            &text,
+            &origin,
+            RecordClass::IN,
+            dnsr_zone::ZoneLimits::DEFAULT,
+        )
+        .unwrap();
+        Arc::new(
+            dnsr_zone::compile_snapshot(
+                &doc,
+                dnsr_zone::ZoneGeneration::new(
+                    u64::from(serial),
+                    dnsr_proto::Serial::new(serial),
+                    now,
+                ),
+                dnsr_zone::ZoneLimits::DEFAULT,
+            )
+            .unwrap(),
+        )
+    };
+
+    let snap10 = make_snap(10, "192.0.2.10");
+    let snap11 = make_snap(11, "192.0.2.11");
+    let diff = dnsr_zone::diff_snapshots(&snap10, &snap11).unwrap();
+    let mut journal = dnsr_authoritative::ZoneJournal::new(origin.clone(), RecordClass::IN, 16);
+    journal.record_diff(diff).unwrap();
+    let ixfr_count = Arc::new(AtomicUsize::new(0));
+    let axfr_count = Arc::new(AtomicUsize::new(0));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pri_addr = listener.local_addr().unwrap();
+
+    let srv_snap = Arc::clone(&snap11);
+    let srv_journal = Arc::new(journal);
+    let srv_ixfr = Arc::clone(&ixfr_count);
+    let srv_axfr = Arc::clone(&axfr_count);
+    let srv = tokio::spawn(async move {
+        use dnsr_authoritative::{AxfrLimits, encode_ixfr_messages};
+        use dnsr_net::{
+            TCP_LEN_PREFIX_BYTES, TransportLimits, encode_tcp_frame, read_tcp_frame_len,
+        };
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let snap = Arc::clone(&srv_snap);
+            let journal = Arc::clone(&srv_journal);
+            let ixfr_c = Arc::clone(&srv_ixfr);
+            let axfr_c = Arc::clone(&srv_axfr);
+            tokio::spawn(async move {
+                let mut len_buf = [0u8; TCP_LEN_PREFIX_BYTES];
+                if stream.read_exact(&mut len_buf).await.is_err() {
+                    return;
+                }
+                let Ok(qlen) = read_tcp_frame_len(len_buf, &TransportLimits::DEFAULT) else {
+                    return;
+                };
+                let mut q = vec![0u8; qlen];
+                if stream.read_exact(&mut q).await.is_err() {
+                    return;
+                }
+                let Ok(view) = MessageView::parse(&q, ResourceLimits::DEFAULT) else {
+                    return;
+                };
+                let Some(ques) = view.questions().next() else {
+                    return;
+                };
+                let mut fbuf = vec![0u8; 65540];
+                match ques.qtype() {
+                    RecordType::SOA => {
+                        let mut mbuf = [0u8; 1024];
+                        let mut mb = MessageBuilder::new(
+                            WireWriter::new(&mut mbuf, ResourceLimits::DEFAULT),
+                            view.header().id,
+                            HeaderFlags::response_from(view.header().flags, ResponseCode::NOERROR),
+                            false,
+                        )
+                        .unwrap();
+                        mb.push_question(&ques.to_owned_question()).unwrap();
+                        let soa_rr = snap.soa().to_records()[0].clone();
+                        mb.try_push_answer(&soa_rr).unwrap();
+                        let mlen = mb.finish().unwrap();
+                        let flen =
+                            encode_tcp_frame(&mbuf[..mlen], &mut fbuf, &TransportLimits::DEFAULT)
+                                .unwrap();
+                        let _ = stream.write_all(&fbuf[..flen]).await;
+                    }
+                    RecordType::IXFR => {
+                        ixfr_c.fetch_add(1, Ordering::SeqCst);
+                        let (_kind, frames) = encode_ixfr_messages(
+                            &snap,
+                            &journal,
+                            dnsr_proto::Serial::new(10),
+                            view.header().id,
+                            RecordClass::IN,
+                            &AxfrLimits::default(),
+                            None,
+                        )
+                        .unwrap();
+                        for fr in frames {
+                            let flen = encode_tcp_frame(&fr, &mut fbuf, &TransportLimits::DEFAULT)
+                                .unwrap();
+                            if stream.write_all(&fbuf[..flen]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    RecordType::AXFR => {
+                        axfr_c.fetch_add(1, Ordering::SeqCst);
+                    }
+                    _ => {}
+                }
+                let _ = stream.flush().await;
+            });
+        }
+    });
+
+    // Seed local secondary at serial 10 due for refresh.
+    std::fs::write(
+        sec_store.join("sync.example.zone"),
+        zone_with_timers(10, "192.0.2.10", 60, 60, 3600),
+    )
+    .unwrap();
+    std::fs::write(
+        sec_store.join("sync.example.zone.meta.toml"),
+        format!(
+            "last_refresh_unix_secs = {}\nsoa_serial = 10\nsoa_expire = 3600\n",
+            now.saturating_sub(120)
+        ),
+    )
+    .unwrap();
+
+    let toml = format!(
+        "schema_version = 1\n\
+         [listeners]\n\
+         udp = [\"127.0.0.1:0\"]\n\
+         tcp = [\"127.0.0.1:0\"]\n\
+         [[secondary_zones]]\n\
+         origin = \"sync.example.\"\n\
+         primaries = [\"{pri_addr}\"]\n\
+         storage_dir = \"sec-store\"\n\
+         refresh_override_secs = 60\n"
+    );
+    let runtime = DnsRuntime::start(parse_config_str(&toml, &dir.0).unwrap())
+        .await
+        .unwrap();
+    let udp = runtime.local_udp_addrs()[0];
+
+    wait_for_ip(udp, "www.sync.example.", Ipv4Addr::new(192, 0, 2, 11)).await;
+    assert_eq!(ixfr_count.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        axfr_count.load(Ordering::SeqCst),
+        0,
+        "real IXFR delta must avoid AXFR"
+    );
+
+    srv.abort();
+    runtime.shutdown().await;
+}

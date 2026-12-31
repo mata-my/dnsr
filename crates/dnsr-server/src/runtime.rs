@@ -1,7 +1,7 @@
 //! Async dual-stack UDP/TCP server runtime backed by atomic [`ServingSnapshot`] publication.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -39,8 +39,9 @@ use crate::http::{AdminHttpState, RunningAdminHttp};
 use crate::publish::PublicationCoordinator;
 use crate::recovery::{LkgBundle, write_lkg_bundle_atomic, write_text_atomic_durable};
 use crate::secondary::{
-    SecondaryContext, SecondaryRuntimeHandle, SecondarySnapshotMap, apply_secondary_snapshots,
-    handle_inbound_notify, spawn_secondary_scheduler,
+    ExpiredSecondarySet, SecondaryContext, SecondaryRuntimeHandle, SecondarySnapshotMap,
+    apply_secondary_snapshots, handle_inbound_notify, maybe_build_expired_secondary_servfail,
+    spawn_secondary_scheduler,
 };
 use crate::update::{
     DynamicSnapshotMap, UpdateContext, apply_dynamic_snapshots_on_reload, handle_inbound_update,
@@ -74,6 +75,8 @@ pub struct ServingSnapshot {
     pub(crate) resolver_caches: ResolverCacheMap,
     /// Active replicated secondary zone snapshots preserved across reloads and rollbacks.
     pub(crate) secondary_snapshots: Arc<SecondarySnapshotMap>,
+    /// Configured secondary zones currently expired and returning `SERVFAIL` until recovered.
+    pub(crate) expired_secondary_zones: Arc<ExpiredSecondarySet>,
     /// Active dynamic primary zone snapshots preserved across unrelated reloads.
     pub(crate) dynamic_snapshots: Arc<DynamicSnapshotMap>,
     /// Compiled client profiles retained so secondary updates can rebuild `DnsPipeline`.
@@ -214,6 +217,16 @@ impl DnsServerHandler for RuntimeHandler {
             self.publisher.snapshot_epoch(),
             self.publisher.snapshot_lock(),
             |snap| {
+                if let Some(len) =
+                    maybe_build_expired_secondary_servfail(snap, peer.ip(), query, resp_buf)
+                {
+                    return Ok(Some(dnsr_authoritative::QueryResponseMeta {
+                        len,
+                        rcode: ResponseCode::SERVFAIL,
+                        truncated: false,
+                        qtype: None,
+                    }));
+                }
                 let res = snap
                     .router
                     .handle_query_for_with_meta(peer.ip(), query, resp_buf, false);
@@ -294,6 +307,16 @@ impl DnsServerHandler for RuntimeHandler {
             self.publisher.snapshot_epoch(),
             self.publisher.snapshot_lock(),
             |snap| {
+                if let Some(len) =
+                    maybe_build_expired_secondary_servfail(snap, peer.ip(), query, resp_buf)
+                {
+                    return TcpDispatch::Query(Ok(Some(dnsr_authoritative::QueryResponseMeta {
+                        len,
+                        rcode: ResponseCode::SERVFAIL,
+                        truncated: false,
+                        qtype: None,
+                    })));
+                }
                 if let Some(axfr) = handle_tcp_axfr_query(
                     &snap.router,
                     self.axfr_policy.as_deref(),
@@ -416,6 +439,16 @@ impl AsyncDnsServerHandler for AsyncRuntimeHandler {
             self.publisher.snapshot_epoch(),
             self.publisher.snapshot_lock(),
             |snap| {
+                if let Some(len) =
+                    maybe_build_expired_secondary_servfail(snap, peer.ip(), query, resp_buf)
+                {
+                    return SyncFastPathMeta::Handled(Some(dnsr_service::ServiceResponse {
+                        bytes_written: len,
+                        rcode: ResponseCode::SERVFAIL,
+                        truncated: false,
+                        qtype: None,
+                    }));
+                }
                 if let Some(ref pipeline) = snap.pipeline {
                     let received_at_us = if self.observability_enabled {
                         current_epoch_secs().saturating_mul(1_000_000)
@@ -510,6 +543,23 @@ impl AsyncDnsServerHandler for AsyncRuntimeHandler {
         Box::pin(async move {
             let snap = self.current_snapshot();
             let started = self.observability_enabled.then(Instant::now);
+            if let Some(len) =
+                maybe_build_expired_secondary_servfail(&snap, peer.ip(), query, resp_buf)
+            {
+                if let Some(started) = started {
+                    let latency_us =
+                        u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                    self.metrics.record_query(&QueryObservation {
+                        transport: TransportKind::Udp,
+                        qtype: None,
+                        rcode: ResponseCode::SERVFAIL,
+                        truncated: false,
+                        latency_us,
+                        response_bytes: len,
+                    });
+                }
+                return Some(len);
+            }
             if let Some(ref pipeline) = snap.pipeline {
                 let received_at_us = current_epoch_secs().saturating_mul(1_000_000);
                 let ctx = QueryContext::new(peer.ip(), TransportKind::Udp, received_at_us);
@@ -614,6 +664,23 @@ impl AsyncDnsServerHandler for AsyncRuntimeHandler {
             }
             let snap = self.current_snapshot();
             let started = self.observability_enabled.then(Instant::now);
+            if let Some(len) =
+                maybe_build_expired_secondary_servfail(&snap, peer.ip(), query, resp_buf)
+            {
+                if let Some(started) = started {
+                    let latency_us =
+                        u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                    self.metrics.record_query(&QueryObservation {
+                        transport: TransportKind::Tcp,
+                        qtype: None,
+                        rcode: ResponseCode::SERVFAIL,
+                        truncated: false,
+                        latency_us,
+                        response_bytes: len,
+                    });
+                }
+                return TcpQueryOutcome::Single(len);
+            }
             if let Some(axfr) =
                 handle_tcp_axfr_query(&snap.router, self.axfr_policy.as_deref(), peer.ip(), query)
             {
@@ -1007,6 +1074,7 @@ impl DnsRuntime {
             pipeline,
             resolver_caches: initial_caches,
             secondary_snapshots: Arc::new(BTreeMap::new()),
+            expired_secondary_zones: Arc::new(BTreeSet::new()),
             dynamic_snapshots: Arc::new(initial_dynamic),
             compiled_profiles,
             inlined_zones: Arc::new(initial_inlined_zones),
@@ -1487,6 +1555,16 @@ impl DnsRuntime {
             doh.commit_prepared(p);
         }
 
+        let next_expired_secondary: ExpiredSecondarySet = current
+            .expired_secondary_zones
+            .iter()
+            .filter(|(v, origin)| {
+                cfg.secondary_zones
+                    .iter()
+                    .any(|sz| sz.view == *v && sz.origin == *origin)
+            })
+            .cloned()
+            .collect();
         let next_snapshot = ServingSnapshot {
             revision: 0,
             publication_revision: 0,
@@ -1499,6 +1577,7 @@ impl DnsRuntime {
             pipeline,
             resolver_caches: next_caches,
             secondary_snapshots: Arc::clone(&current.secondary_snapshots),
+            expired_secondary_zones: Arc::new(next_expired_secondary),
             dynamic_snapshots: Arc::new(next_dynamic),
             compiled_profiles,
             inlined_zones: Arc::new(effective_inlined),
@@ -1645,6 +1724,7 @@ impl DnsRuntime {
                     pipeline,
                     resolver_caches: next_caches,
                     secondary_snapshots: Arc::clone(&current.secondary_snapshots),
+                    expired_secondary_zones: Arc::clone(&current.expired_secondary_zones),
                     dynamic_snapshots: Arc::clone(&prev.dynamic_snapshots),
                     compiled_profiles,
                     inlined_zones: Arc::new(next_inlined_zones),
@@ -1692,6 +1772,7 @@ impl DnsRuntime {
                     pipeline,
                     resolver_caches: next_caches,
                     secondary_snapshots: Arc::clone(&current.secondary_snapshots),
+                    expired_secondary_zones: Arc::clone(&current.expired_secondary_zones),
                     dynamic_snapshots: Arc::clone(&prev.dynamic_snapshots),
                     compiled_profiles: Arc::clone(&prev.compiled_profiles),
                     inlined_zones: Arc::clone(&prev.inlined_zones),
@@ -1740,6 +1821,7 @@ impl DnsRuntime {
                 pipeline,
                 resolver_caches: next_caches,
                 secondary_snapshots: Arc::clone(&current.secondary_snapshots),
+                expired_secondary_zones: Arc::clone(&current.expired_secondary_zones),
                 dynamic_snapshots: Arc::clone(&prev.dynamic_snapshots),
                 compiled_profiles: Arc::clone(&prev.compiled_profiles),
                 inlined_zones: Arc::clone(&prev.inlined_zones),

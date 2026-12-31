@@ -41,6 +41,7 @@ pub use recovery::{
 };
 pub use runtime::{DnsRuntime, ReadinessState, ServingSnapshot};
 pub use secondary::{
-    SecondaryContext, SecondaryRuntimeHandle, handle_inbound_notify, parse_tsig_key,
-    sanitized_zone_filename, spawn_secondary_scheduler, zone_file_path,
+    SecondaryContext, SecondaryRuntimeHandle, SecondaryZoneMeta, handle_inbound_notify,
+    parse_tsig_key, sanitized_zone_filename, spawn_secondary_scheduler, zone_file_path,
+    zone_meta_path,
 };

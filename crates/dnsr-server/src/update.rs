@@ -484,6 +484,7 @@ pub(crate) fn handle_inbound_update(
             pipeline,
             resolver_caches: next_caches,
             secondary_snapshots: Arc::clone(&current.secondary_snapshots),
+            expired_secondary_zones: Arc::clone(&current.expired_secondary_zones),
             dynamic_snapshots: Arc::new(next_dynamic),
             compiled_profiles: Arc::clone(&current.compiled_profiles),
             inlined_zones: Arc::new(next_inlined_zones),
