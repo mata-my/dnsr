@@ -76,6 +76,9 @@ impl LkgBundle {
     ) -> Result<Self, ServerError> {
         let mut sanitized = cfg.clone();
         sanitized.observability.admin_auth_token = None;
+        for sz in &mut sanitized.secondary_zones {
+            sz.tsig_secret_b64 = None;
+        }
         let config_toml = sanitized.to_toml_string()?;
         Ok(Self {
             schema_version: LKG_BUNDLE_SCHEMA_VERSION,

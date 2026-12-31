@@ -27,14 +27,18 @@ use dnsr_zone::{ZoneDocument, ZoneGeneration, ZoneLimits, format_zone, parse_zon
 #[cfg(test)]
 use crate::config::compile_profiles;
 use crate::config::{
-    CompilationSource, CompiledZoneState, ResolvedConfig, ResolverCacheMap, SerialPolicy,
-    ValidatedDeployment, ZoneGenMap, ZoneStateMap, build_resolvers_with_cache, compile_candidate,
-    compile_candidate_from_source, compile_deployment, current_epoch_secs, diff_configs,
-    normalize_bundle_key,
+    CompilationSource, CompiledZoneState, ResolvedConfig, ResolvedSecondaryZoneConfig,
+    ResolverCacheMap, SerialPolicy, ValidatedDeployment, ZoneGenMap, ZoneStateMap,
+    build_resolvers_with_cache, compile_candidate, compile_candidate_from_source,
+    compile_deployment, current_epoch_secs, diff_configs, normalize_bundle_key,
 };
 use crate::error::ServerError;
 use crate::http::{AdminHttpState, RunningAdminHttp};
 use crate::recovery::{LkgBundle, write_lkg_bundle_atomic};
+use crate::secondary::{
+    SecondaryContext, SecondaryRuntimeHandle, SecondarySnapshotMap, apply_secondary_snapshots,
+    handle_inbound_notify, spawn_secondary_scheduler,
+};
 
 const DEFAULT_DECISION_LOG_CAPACITY: usize = 256;
 
@@ -61,6 +65,10 @@ pub struct ServingSnapshot {
     pub pipeline: Option<Arc<DnsPipeline<UdpTransport, TcpTransport>>>,
     /// Snapshot-scoped warm forwarding caches per group, restored automatically on rollback.
     pub(crate) resolver_caches: ResolverCacheMap,
+    /// Active replicated secondary zone snapshots preserved across reloads and rollbacks.
+    pub(crate) secondary_snapshots: Arc<SecondarySnapshotMap>,
+    /// Compiled client profiles retained so secondary updates can rebuild `DnsPipeline`.
+    pub(crate) compiled_profiles: Arc<[ClientProfile]>,
     /// Inlined zone file contents captured for self-contained LKG bundle persistence.
     pub(crate) inlined_zones: Arc<BTreeMap<String, String>>,
     /// Inlined RPZ file contents captured for self-contained LKG bundle persistence.
@@ -163,10 +171,23 @@ struct RuntimeHandler {
     observability_enabled: bool,
     axfr_policy: Option<Arc<AxfrServePolicy>>,
     cookies: Option<Arc<CookieEngine>>,
+    secondary_zones: Arc<[ResolvedSecondaryZoneConfig]>,
+    notify_tx: Option<tokio::sync::mpsc::Sender<dnsr_proto::Name>>,
 }
 
 impl DnsServerHandler for RuntimeHandler {
     fn handle_udp(&self, peer: SocketAddr, query: &[u8], resp_buf: &mut [u8]) -> Option<usize> {
+        if !self.secondary_zones.is_empty()
+            && let Some(len) = handle_inbound_notify(
+                &self.secondary_zones,
+                self.notify_tx.as_ref(),
+                peer.ip(),
+                query,
+                resp_buf,
+            )
+        {
+            return Some(len);
+        }
         let started = self.observability_enabled.then(Instant::now);
         let result = with_current_snapshot(
             self.runtime_id,
@@ -221,6 +242,17 @@ impl DnsServerHandler for RuntimeHandler {
     }
 
     fn handle_tcp(&self, peer: SocketAddr, query: &[u8], resp_buf: &mut [u8]) -> TcpQueryOutcome {
+        if !self.secondary_zones.is_empty()
+            && let Some(len) = handle_inbound_notify(
+                &self.secondary_zones,
+                self.notify_tx.as_ref(),
+                peer.ip(),
+                query,
+                resp_buf,
+            )
+        {
+            return TcpQueryOutcome::Single(len);
+        }
         let started = self.observability_enabled.then(Instant::now);
         enum TcpDispatch {
             Axfr(ResponseCode, dnsr_net::TcpFrameStream),
@@ -304,6 +336,8 @@ struct AsyncRuntimeHandler {
     observability_enabled: bool,
     axfr_policy: Option<Arc<AxfrServePolicy>>,
     cookies: Option<Arc<CookieEngine>>,
+    secondary_zones: Arc<[ResolvedSecondaryZoneConfig]>,
+    notify_tx: Option<tokio::sync::mpsc::Sender<dnsr_proto::Name>>,
 }
 
 impl AsyncRuntimeHandler {
@@ -319,6 +353,17 @@ impl AsyncDnsServerHandler for AsyncRuntimeHandler {
         query: &[u8],
         resp_buf: &mut [u8],
     ) -> SyncFastPath {
+        if !self.secondary_zones.is_empty()
+            && let Some(len) = handle_inbound_notify(
+                &self.secondary_zones,
+                self.notify_tx.as_ref(),
+                peer.ip(),
+                query,
+                resp_buf,
+            )
+        {
+            return SyncFastPath::Handled(Some(len));
+        }
         let started = self.observability_enabled.then(Instant::now);
         let outcome = with_current_snapshot(
             self.runtime_id,
@@ -499,6 +544,17 @@ impl AsyncDnsServerHandler for AsyncRuntimeHandler {
         resp_buf: &'a mut [u8],
     ) -> ServerHandlerFuture<'a, TcpQueryOutcome> {
         Box::pin(async move {
+            if !self.secondary_zones.is_empty()
+                && let Some(len) = handle_inbound_notify(
+                    &self.secondary_zones,
+                    self.notify_tx.as_ref(),
+                    peer.ip(),
+                    query,
+                    resp_buf,
+                )
+            {
+                return TcpQueryOutcome::Single(len);
+            }
             let snap = self.current_snapshot();
             let started = self.observability_enabled.then(Instant::now);
             if let Some(axfr) =
@@ -584,7 +640,7 @@ impl AsyncDnsServerHandler for AsyncRuntimeHandler {
 }
 
 #[allow(clippy::type_complexity)]
-fn build_pipeline(
+pub(crate) fn build_pipeline(
     cfg: &ResolvedConfig,
     router: Arc<ViewRouter>,
     profiles: Vec<ClientProfile>,
@@ -653,7 +709,7 @@ pub struct DnsRuntime {
     snapshot: Arc<RwLock<Arc<ServingSnapshot>>>,
     previous_snapshot: Mutex<Option<Arc<ServingSnapshot>>>,
     next_content_revision: AtomicU64,
-    publish_lock: Mutex<()>,
+    publish_lock: Arc<Mutex<()>>,
     runtime_epoch_id: Arc<str>,
     recovered_from_lkg: bool,
     metrics: Arc<MetricsRegistry>,
@@ -661,6 +717,8 @@ pub struct DnsRuntime {
     decision_log: Arc<DecisionLog>,
     readiness: Arc<AtomicU8>,
     admin_http: Option<RunningAdminHttp>,
+    secondary_shutdown_tx: Option<tokio::sync::watch::Sender<bool>>,
+    secondary_handle: Option<SecondaryRuntimeHandle>,
     server: RunningDnsServer,
 }
 
@@ -784,6 +842,7 @@ impl DnsRuntime {
 
         let now = current_epoch_secs();
         let empty_caches = BTreeMap::new();
+        let compiled_profiles: Arc<[ClientProfile]> = Arc::from(candidate.profiles.as_slice());
         let (pipeline, initial_caches) = build_pipeline(
             &cfg,
             Arc::clone(&candidate.router),
@@ -826,12 +885,36 @@ impl DnsRuntime {
             zone_states: Arc::new(candidate.zone_states),
             pipeline,
             resolver_caches: initial_caches,
+            secondary_snapshots: Arc::new(BTreeMap::new()),
+            compiled_profiles,
             inlined_zones: Arc::new(candidate.inlined_zones),
             inlined_rpz: Arc::new(candidate.inlined_rpz),
         });
         let runtime_id = NEXT_RUNTIME_EPOCH.fetch_add(1, Ordering::Relaxed);
         let snapshot_epoch = Arc::new(AtomicU64::new(0));
+        let publish_lock = Arc::new(Mutex::new(()));
         let snapshot = Arc::new(RwLock::new(Arc::clone(&initial_snapshot)));
+        let secondary_zones: Arc<[ResolvedSecondaryZoneConfig]> =
+            Arc::from(cfg_arc.secondary_zones.clone());
+        let (secondary_shutdown_tx, secondary_handle, notify_tx) = if secondary_zones.is_empty() {
+            (None, None, None)
+        } else {
+            let (sec_tx, sec_rx) = tokio::sync::watch::channel(false);
+            let handle = spawn_secondary_scheduler(
+                SecondaryContext {
+                    zones: Arc::clone(&secondary_zones),
+                    snapshot: Arc::clone(&snapshot),
+                    snapshot_epoch: Arc::clone(&snapshot_epoch),
+                    publish_lock: Arc::clone(&publish_lock),
+                    decision_log: Arc::clone(&decision_log),
+                    metrics: Arc::clone(&metrics),
+                    events: Arc::clone(&events),
+                },
+                sec_rx,
+            );
+            let ntx = handle.notify_sender();
+            (Some(sec_tx), Some(handle), Some(ntx))
+        };
         let server = if use_async {
             let handler = Arc::new(AsyncRuntimeHandler {
                 runtime_id,
@@ -841,6 +924,8 @@ impl DnsRuntime {
                 observability_enabled,
                 axfr_policy,
                 cookies,
+                secondary_zones: Arc::clone(&secondary_zones),
+                notify_tx,
             });
             BoundDnsServer::bind_async(listener_cfg, handler)
                 .await?
@@ -854,6 +939,8 @@ impl DnsRuntime {
                 observability_enabled,
                 axfr_policy,
                 cookies,
+                secondary_zones: Arc::clone(&secondary_zones),
+                notify_tx,
             });
             BoundDnsServer::bind(listener_cfg, handler).await?.spawn()
         };
@@ -896,7 +983,7 @@ impl DnsRuntime {
             snapshot,
             previous_snapshot: Mutex::new(None),
             next_content_revision: AtomicU64::new(initial_content_revision.saturating_add(1)),
-            publish_lock: Mutex::new(()),
+            publish_lock,
             runtime_epoch_id,
             recovered_from_lkg,
             metrics,
@@ -904,6 +991,8 @@ impl DnsRuntime {
             decision_log,
             readiness,
             admin_http,
+            secondary_shutdown_tx,
+            secondary_handle,
             server,
         })
     }
@@ -1015,12 +1104,35 @@ impl DnsRuntime {
             }
         };
 
-        let zone_count = candidate.zone_generations.len();
+        let (effective_router, effective_gens) = if current.secondary_snapshots.is_empty() {
+            (candidate.router, candidate.zone_generations)
+        } else {
+            match apply_secondary_snapshots(
+                &candidate.router,
+                &candidate.zone_generations,
+                cfg,
+                &current.secondary_snapshots,
+            ) {
+                Ok((router, gens)) => (Arc::new(router), gens),
+                Err(err) => {
+                    self.metrics.record_zone_reload(false);
+                    let _ = self.events.push(OperationalEvent {
+                        timestamp_epoch_secs: now,
+                        level: EventLevel::Error,
+                        category: "reload",
+                        message: format!("reload rejected: {err}"),
+                    });
+                    return Err(err);
+                }
+            }
+        };
+        let zone_count = effective_gens.len();
         let next_pub_rev = current.publication_revision.saturating_add(1);
         let next_content_rev = self.next_content_revision.load(Ordering::Relaxed);
+        let compiled_profiles: Arc<[ClientProfile]> = Arc::from(candidate.profiles.as_slice());
         let (pipeline, next_caches) = match build_pipeline(
             cfg,
-            Arc::clone(&candidate.router),
+            Arc::clone(&effective_router),
             candidate.profiles,
             Arc::clone(&self.decision_log),
             &current.resolver_caches,
@@ -1043,11 +1155,13 @@ impl DnsRuntime {
             content_revision: next_content_rev,
             published_at_epoch_secs: now,
             config: Arc::new(cfg.clone()),
-            router: candidate.router,
-            zone_generations: Arc::new(candidate.zone_generations),
+            router: effective_router,
+            zone_generations: Arc::new(effective_gens),
             zone_states: Arc::new(candidate.zone_states),
             pipeline,
             resolver_caches: next_caches,
+            secondary_snapshots: Arc::clone(&current.secondary_snapshots),
+            compiled_profiles,
             inlined_zones: Arc::new(candidate.inlined_zones),
             inlined_rpz: Arc::new(candidate.inlined_rpz),
         });
@@ -1105,7 +1219,6 @@ impl DnsRuntime {
         };
 
         let now = current_epoch_secs();
-        let zone_count = prev.zone_generations.len();
         let next_pub_rev = current.publication_revision.saturating_add(1);
         let auto_bump = current.config.serial_policy == SerialPolicy::AutoBumpOnRollback
             || prev.config.serial_policy == SerialPolicy::AutoBumpOnRollback;
@@ -1182,9 +1295,22 @@ impl DnsRuntime {
                         rpz: prev.inlined_rpz.as_ref(),
                     },
                 )?;
+                let (effective_router, effective_gens) = if current.secondary_snapshots.is_empty() {
+                    (candidate.router, next_gens)
+                } else {
+                    let (router, gens) = apply_secondary_snapshots(
+                        &candidate.router,
+                        &next_gens,
+                        &prev.config,
+                        &current.secondary_snapshots,
+                    )?;
+                    (Arc::new(router), gens)
+                };
+                let compiled_profiles: Arc<[ClientProfile]> =
+                    Arc::from(candidate.profiles.as_slice());
                 let (pipeline, next_caches) = build_pipeline(
                     &prev.config,
-                    Arc::clone(&candidate.router),
+                    Arc::clone(&effective_router),
                     candidate.profiles,
                     Arc::clone(&self.decision_log),
                     &prev.resolver_caches,
@@ -1195,46 +1321,111 @@ impl DnsRuntime {
                     content_revision: prev.content_revision,
                     published_at_epoch_secs: now,
                     config: Arc::clone(&prev.config),
-                    router: candidate.router,
-                    zone_generations: Arc::new(next_gens),
+                    router: effective_router,
+                    zone_generations: Arc::new(effective_gens),
                     zone_states: Arc::new(next_states),
                     pipeline,
                     resolver_caches: next_caches,
+                    secondary_snapshots: Arc::clone(&current.secondary_snapshots),
+                    compiled_profiles,
                     inlined_zones: Arc::new(next_inlined_zones),
                     inlined_rpz: Arc::clone(&prev.inlined_rpz),
                 })
             } else {
+                let (effective_router, effective_gens, pipeline, next_caches) =
+                    if current.secondary_snapshots.is_empty() {
+                        (
+                            Arc::clone(&prev.router),
+                            Arc::clone(&prev.zone_generations),
+                            prev.pipeline.clone(),
+                            prev.resolver_caches.clone(),
+                        )
+                    } else {
+                        let (r, g) = apply_secondary_snapshots(
+                            &prev.router,
+                            &prev.zone_generations,
+                            &prev.config,
+                            &current.secondary_snapshots,
+                        )?;
+                        let r = Arc::new(r);
+                        let (p, c) = if prev.pipeline.is_some() {
+                            build_pipeline(
+                                &prev.config,
+                                Arc::clone(&r),
+                                prev.compiled_profiles.to_vec(),
+                                Arc::clone(&self.decision_log),
+                                &prev.resolver_caches,
+                            )?
+                        } else {
+                            (None, prev.resolver_caches.clone())
+                        };
+                        (r, Arc::new(g), p, c)
+                    };
                 Arc::new(ServingSnapshot {
                     revision: next_pub_rev,
                     publication_revision: next_pub_rev,
                     content_revision: prev.content_revision,
                     published_at_epoch_secs: now,
                     config: Arc::clone(&prev.config),
-                    router: Arc::clone(&prev.router),
-                    zone_generations: Arc::clone(&prev.zone_generations),
+                    router: effective_router,
+                    zone_generations: effective_gens,
                     zone_states: Arc::clone(&prev.zone_states),
-                    pipeline: prev.pipeline.clone(),
-                    resolver_caches: prev.resolver_caches.clone(),
+                    pipeline,
+                    resolver_caches: next_caches,
+                    secondary_snapshots: Arc::clone(&current.secondary_snapshots),
+                    compiled_profiles: Arc::clone(&prev.compiled_profiles),
                     inlined_zones: Arc::clone(&prev.inlined_zones),
                     inlined_rpz: Arc::clone(&prev.inlined_rpz),
                 })
             }
         } else {
+            let (effective_router, effective_gens, pipeline, next_caches) =
+                if current.secondary_snapshots.is_empty() {
+                    (
+                        Arc::clone(&prev.router),
+                        Arc::clone(&prev.zone_generations),
+                        prev.pipeline.clone(),
+                        prev.resolver_caches.clone(),
+                    )
+                } else {
+                    let (r, g) = apply_secondary_snapshots(
+                        &prev.router,
+                        &prev.zone_generations,
+                        &prev.config,
+                        &current.secondary_snapshots,
+                    )?;
+                    let r = Arc::new(r);
+                    let (p, c) = if prev.pipeline.is_some() {
+                        build_pipeline(
+                            &prev.config,
+                            Arc::clone(&r),
+                            prev.compiled_profiles.to_vec(),
+                            Arc::clone(&self.decision_log),
+                            &prev.resolver_caches,
+                        )?
+                    } else {
+                        (None, prev.resolver_caches.clone())
+                    };
+                    (r, Arc::new(g), p, c)
+                };
             Arc::new(ServingSnapshot {
                 revision: next_pub_rev,
                 publication_revision: next_pub_rev,
                 content_revision: prev.content_revision,
                 published_at_epoch_secs: now,
                 config: Arc::clone(&prev.config),
-                router: Arc::clone(&prev.router),
-                zone_generations: Arc::clone(&prev.zone_generations),
+                router: effective_router,
+                zone_generations: effective_gens,
                 zone_states: Arc::clone(&prev.zone_states),
-                pipeline: prev.pipeline.clone(),
-                resolver_caches: prev.resolver_caches.clone(),
+                pipeline,
+                resolver_caches: next_caches,
+                secondary_snapshots: Arc::clone(&current.secondary_snapshots),
+                compiled_profiles: Arc::clone(&prev.compiled_profiles),
                 inlined_zones: Arc::clone(&prev.inlined_zones),
                 inlined_rpz: Arc::clone(&prev.inlined_rpz),
             })
         };
+        let zone_count = restored.zone_generations.len();
         {
             let mut guard = self.snapshot.write().unwrap_or_else(|err| err.into_inner());
             *guard = Arc::clone(&restored);
@@ -1313,6 +1504,12 @@ impl DnsRuntime {
     pub async fn shutdown(self) {
         self.readiness
             .store(ReadinessState::Draining as u8, Ordering::Release);
+        if let Some(tx) = self.secondary_shutdown_tx {
+            let _ = tx.send(true);
+        }
+        if let Some(handle) = self.secondary_handle {
+            handle.shutdown().await;
+        }
         if let Some(http) = self.admin_http {
             http.shutdown().await;
         }

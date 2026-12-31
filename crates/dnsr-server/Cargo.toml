@@ -12,7 +12,8 @@ repository.workspace = true
 dnsr-proto = { workspace = true, features = ["std"] }
 dnsr-net = { workspace = true, features = ["tokio"] }
 dnsr-zone = { workspace = true }
-dnsr-authoritative = { workspace = true }
+dnsr-authoritative = { workspace = true, features = ["server"] }
+dnsr-dnssec = { workspace = true }
 dnsr-policy = { workspace = true }
 dnsr-resolver = { workspace = true }
 dnsr-cache = { workspace = true }

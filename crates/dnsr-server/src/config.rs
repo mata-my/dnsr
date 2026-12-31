@@ -165,6 +165,93 @@ pub struct ServerFileConfig {
     /// Optional server identity controls (`[identity]`, hardened/refused by default).
     #[serde(default)]
     pub identity: IdentityConfig,
+    /// Optional secondary zones replicated automatically via `AXFR` + `NOTIFY` + SOA timers.
+    #[serde(default)]
+    pub secondary_zones: Vec<SecondaryZoneConfig>,
+}
+
+/// Declarative secondary zone replication entry (`[[secondary_zones]]`).
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SecondaryZoneConfig {
+    /// Authoritative zone origin apex (for example, `"sync.example."`).
+    pub origin: String,
+    /// Ordered list of authorized primary server addresses for `NOTIFY` and `AXFR`.
+    pub primaries: Vec<SocketAddr>,
+    /// Optional target view name (defaults to the default view or first view).
+    #[serde(default)]
+    pub view: Option<String>,
+    /// Optional RFC 8945 TSIG key name shared with the primary.
+    #[serde(default)]
+    pub tsig_key_name: Option<String>,
+    /// Optional TSIG algorithm (`"hmac-sha256"`, `"hmac-sha384"`, or `"hmac-sha512"`).
+    #[serde(default)]
+    pub tsig_algorithm: Option<String>,
+    /// Optional base64-encoded TSIG shared secret (redacted in `Debug`, stripped from LKG bundles).
+    #[serde(default)]
+    pub tsig_secret_b64: Option<String>,
+    /// Directory storing atomically persisted secondary zone files for restart resume.
+    pub storage_dir: PathBuf,
+    /// Optional refresh interval override in seconds (overrides SOA `refresh` timer).
+    #[serde(default)]
+    pub refresh_override_secs: Option<u32>,
+}
+
+impl std::fmt::Debug for SecondaryZoneConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecondaryZoneConfig")
+            .field("origin", &self.origin)
+            .field("primaries", &self.primaries)
+            .field("view", &self.view)
+            .field("tsig_key_name", &self.tsig_key_name)
+            .field("tsig_algorithm", &self.tsig_algorithm)
+            .field(
+                "tsig_secret_b64",
+                &self.tsig_secret_b64.as_ref().map(|_| "[redacted]"),
+            )
+            .field("storage_dir", &self.storage_dir)
+            .field("refresh_override_secs", &self.refresh_override_secs)
+            .finish()
+    }
+}
+
+/// Validated secondary zone replication entry with resolved paths and parsed origin [`Name`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct ResolvedSecondaryZoneConfig {
+    /// Parsed authoritative zone origin apex.
+    pub origin: Name,
+    /// Ordered authorized primary server addresses.
+    pub primaries: Vec<SocketAddr>,
+    /// Optional target view name.
+    pub view: Option<String>,
+    /// Optional parsed TSIG key name.
+    pub tsig_key_name: Option<Name>,
+    /// Optional normalized TSIG algorithm identifier.
+    pub tsig_algorithm: Option<String>,
+    /// Optional base64-encoded TSIG shared secret (redacted in `Debug`).
+    pub tsig_secret_b64: Option<String>,
+    /// Resolved absolute/anchored directory storing persisted secondary zone files.
+    pub storage_dir: PathBuf,
+    /// Optional refresh interval override in seconds.
+    pub refresh_override_secs: Option<u32>,
+}
+
+impl std::fmt::Debug for ResolvedSecondaryZoneConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedSecondaryZoneConfig")
+            .field("origin", &self.origin)
+            .field("primaries", &self.primaries)
+            .field("view", &self.view)
+            .field("tsig_key_name", &self.tsig_key_name)
+            .field("tsig_algorithm", &self.tsig_algorithm)
+            .field(
+                "tsig_secret_b64",
+                &self.tsig_secret_b64.as_ref().map(|_| "[redacted]"),
+            )
+            .field("storage_dir", &self.storage_dir)
+            .field("refresh_override_secs", &self.refresh_override_secs)
+            .finish()
+    }
 }
 
 /// Optional TOML server identity settings (`[identity]`).
@@ -728,6 +815,8 @@ pub struct ResolvedConfig {
     pub security: ResolvedSecurityConfig,
     /// Validated server identity settings (`NSID` and `CH TXT` answers).
     pub identity: IdentityConfig,
+    /// Validated secondary zone replication entries.
+    pub secondary_zones: Vec<ResolvedSecondaryZoneConfig>,
 }
 
 impl ResolvedConfig {
@@ -838,6 +927,20 @@ impl ResolvedConfig {
                 },
             },
             identity: self.identity.clone(),
+            secondary_zones: self
+                .secondary_zones
+                .iter()
+                .map(|z| SecondaryZoneConfig {
+                    origin: z.origin.to_string(),
+                    primaries: z.primaries.clone(),
+                    view: z.view.clone(),
+                    tsig_key_name: z.tsig_key_name.as_ref().map(ToString::to_string),
+                    tsig_algorithm: z.tsig_algorithm.clone(),
+                    tsig_secret_b64: z.tsig_secret_b64.clone(),
+                    storage_dir: z.storage_dir.clone(),
+                    refresh_override_secs: z.refresh_override_secs,
+                })
+                .collect(),
         };
         toml::to_string_pretty(&raw)
             .map_err(|err| ServerError::ConfigValidation(format!("failed to serialize LKG: {err}")))
@@ -909,6 +1012,8 @@ pub struct ConfigDiff {
     pub ecs_changed: bool,
     /// `true` when `identity` changed (hot-reloadable).
     pub identity_changed: bool,
+    /// `true` when `secondary_zones` topology changed (restart-required).
+    pub secondary_zones_changed: bool,
     /// Exact field names requiring a full restart before taking effect.
     pub restart_required_fields: Vec<&'static str>,
     /// View names added in the new configuration.
@@ -938,6 +1043,7 @@ impl ConfigDiff {
             && !self.rebinding_changed
             && !self.ecs_changed
             && !self.identity_changed
+            && !self.secondary_zones_changed
             && self.restart_required_fields.is_empty()
             && self.views_added.is_empty()
             && self.views_removed.is_empty()
@@ -1471,6 +1577,99 @@ fn resolve_config(raw: ServerFileConfig, base_dir: &Path) -> Result<ResolvedConf
         },
     };
 
+    let mut secondary_zones = Vec::with_capacity(raw.secondary_zones.len());
+    let mut seen_secondary: BTreeSet<(Option<String>, Name)> = BTreeSet::new();
+    for sz in raw.secondary_zones {
+        let origin = Name::from_presentation(&sz.origin).map_err(|err| {
+            ServerError::ConfigValidation(format!(
+                "secondary_zones has invalid origin `{}`: {err}",
+                sz.origin
+            ))
+        })?;
+        if sz.primaries.is_empty() {
+            return Err(ServerError::ConfigValidation(format!(
+                "secondary_zones entry `{origin}` must list at least one primary address"
+            )));
+        }
+        match sz.view {
+            Some(ref vname) if !seen_views.contains(vname) => {
+                return Err(ServerError::ConfigValidation(format!(
+                    "secondary_zones `{origin}` references unknown view `{vname}`"
+                )));
+            }
+            None if !resolved_views.is_empty() && default_count == 0 => {
+                return Err(ServerError::ConfigValidation(format!(
+                    "secondary_zones `{origin}` omits view, but no view sets default = true"
+                )));
+            }
+            _ => {}
+        }
+        if !seen_secondary.insert((sz.view.clone(), origin.clone())) {
+            let view_desc = sz.view.as_deref().unwrap_or("<default>");
+            return Err(ServerError::ConfigValidation(format!(
+                "duplicate secondary_zones entry for view `{view_desc}` and origin `{origin}`"
+            )));
+        }
+        let tsig_key_name = match sz.tsig_key_name {
+            Some(ref raw_name) => {
+                let parsed = Name::from_presentation(raw_name).map_err(|err| {
+                    ServerError::ConfigValidation(format!(
+                        "secondary_zones `{origin}` has invalid tsig_key_name `{raw_name}`: {err}"
+                    ))
+                })?;
+                if sz.tsig_algorithm.is_none() {
+                    return Err(ServerError::ConfigValidation(format!(
+                        "secondary_zones `{origin}` requires tsig_algorithm when tsig_key_name is set"
+                    )));
+                }
+                if let Some(ref alg) = sz.tsig_algorithm {
+                    let norm = alg.trim().trim_end_matches('.').to_ascii_lowercase();
+                    if !matches!(norm.as_str(), "hmac-sha256" | "hmac-sha384" | "hmac-sha512") {
+                        return Err(ServerError::ConfigValidation(format!(
+                            "secondary_zones `{origin}` has unsupported tsig_algorithm `{alg}`"
+                        )));
+                    }
+                }
+                if let Some(ref b64) = sz.tsig_secret_b64 {
+                    let decoded = dnsr_zone::decode_base64(b64).map_err(|err| {
+                        ServerError::ConfigValidation(format!(
+                            "secondary_zones `{origin}` has invalid tsig_secret_b64: {err}"
+                        ))
+                    })?;
+                    if decoded.is_empty() {
+                        return Err(ServerError::ConfigValidation(format!(
+                            "secondary_zones `{origin}` tsig_secret_b64 must not be empty"
+                        )));
+                    }
+                }
+                Some(parsed)
+            }
+            None => {
+                if sz.tsig_algorithm.is_some() || sz.tsig_secret_b64.is_some() {
+                    return Err(ServerError::ConfigValidation(format!(
+                        "secondary_zones `{origin}` sets tsig_algorithm or tsig_secret_b64 without tsig_key_name"
+                    )));
+                }
+                None
+            }
+        };
+        let storage_dir = if sz.storage_dir.is_absolute() {
+            sz.storage_dir
+        } else {
+            base_dir.join(sz.storage_dir)
+        };
+        secondary_zones.push(ResolvedSecondaryZoneConfig {
+            origin,
+            primaries: sz.primaries,
+            view: sz.view,
+            tsig_key_name,
+            tsig_algorithm: sz.tsig_algorithm,
+            tsig_secret_b64: sz.tsig_secret_b64,
+            storage_dir,
+            refresh_override_secs: sz.refresh_override_secs,
+        });
+    }
+
     let lkg_state_path = raw
         .lkg_state_path
         .map(|p| if p.is_absolute() { p } else { base_dir.join(p) });
@@ -1487,6 +1686,7 @@ fn resolve_config(raw: ServerFileConfig, base_dir: &Path) -> Result<ResolvedConf
         serial_policy: raw.serial_policy,
         security,
         identity: raw.identity,
+        secondary_zones,
     })
 }
 
@@ -1540,6 +1740,7 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
         serial_policy: old_serial_policy,
         security: old_security,
         identity: old_identity,
+        secondary_zones: old_secondary_zones,
     } = old;
     let ResolvedConfig {
         schema_version: new_schema_version,
@@ -1553,6 +1754,7 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
         serial_policy: new_serial_policy,
         security: new_security,
         identity: new_identity,
+        secondary_zones: new_secondary_zones,
     } = new;
 
     let ListenersConfig {
@@ -1634,6 +1836,10 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
     let rebinding_changed = old_security.rebinding != new_security.rebinding;
     let ecs_changed = old_security.ecs != new_security.ecs;
     let identity_changed = old_identity != new_identity;
+    let secondary_zones_changed = old_secondary_zones != new_secondary_zones;
+    if secondary_zones_changed {
+        restart_required_fields.push("secondary_zones");
+    }
 
     let max_in_flight_changed = old_max_in_flight != new_max_in_flight;
     if max_in_flight_changed {
@@ -1743,6 +1949,7 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
         rebinding_changed,
         ecs_changed,
         identity_changed,
+        secondary_zones_changed,
         restart_required_fields,
         views_added,
         views_removed,
@@ -2685,5 +2892,96 @@ allow_cidrs = ["192.0.2.0/24"]
                 .restart_required_fields()
                 .contains(&"security.cookies")
         );
+    }
+
+    #[test]
+    fn secondary_zones_validation_rejects_invalid_entries() {
+        let base_header = r#"
+schema_version = 1
+
+[listeners]
+udp = ["127.0.0.1:5353"]
+tcp = ["127.0.0.1:5353"]
+
+[[views]]
+name = "default"
+default = true
+"#;
+
+        let valid = format!(
+            r#"{base_header}
+[[secondary_zones]]
+origin = "sec.example."
+primaries = ["127.0.0.1:5300"]
+storage_dir = "store"
+"#
+        );
+        assert!(parse_config_str(&valid, Path::new(".")).is_ok());
+
+        let empty_primaries = format!(
+            r#"{base_header}
+[[secondary_zones]]
+origin = "sec.example."
+primaries = []
+storage_dir = "store"
+"#
+        );
+        assert!(parse_config_str(&empty_primaries, Path::new(".")).is_err());
+
+        let unknown_view = format!(
+            r#"{base_header}
+[[secondary_zones]]
+origin = "sec.example."
+primaries = ["127.0.0.1:5300"]
+view = "nonexistent"
+storage_dir = "store"
+"#
+        );
+        assert!(parse_config_str(&unknown_view, Path::new(".")).is_err());
+
+        let tsig_no_alg = format!(
+            r#"{base_header}
+[[secondary_zones]]
+origin = "sec.example."
+primaries = ["127.0.0.1:5300"]
+tsig_key_name = "xfr.example."
+tsig_secret_b64 = "aGVsbG8="
+storage_dir = "store"
+"#
+        );
+        assert!(parse_config_str(&tsig_no_alg, Path::new(".")).is_err());
+
+        let dup_entry = format!(
+            r#"{base_header}
+[[secondary_zones]]
+origin = "sec.example."
+primaries = ["127.0.0.1:5300"]
+storage_dir = "store"
+
+[[secondary_zones]]
+origin = "sec.example."
+primaries = ["127.0.0.1:5301"]
+storage_dir = "store"
+"#
+        );
+        assert!(parse_config_str(&dup_entry, Path::new(".")).is_err());
+
+        let omitted_view_no_default = r#"
+schema_version = 1
+
+[listeners]
+udp = ["127.0.0.1:5353"]
+tcp = ["127.0.0.1:5353"]
+
+[[views]]
+name = "internal"
+match_clients = ["10.0.0.0/8"]
+
+[[secondary_zones]]
+origin = "sec.example."
+primaries = ["127.0.0.1:5300"]
+storage_dir = "store"
+"#;
+        assert!(parse_config_str(omitted_view_no_default, Path::new(".")).is_err());
     }
 }
