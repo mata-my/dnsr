@@ -1,0 +1,17 @@
+[package]
+name = "dnsr-bench"
+description = "Reproducible benchmark evidence schema, hardware profiles, and comparative performance calculations for dnsr."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

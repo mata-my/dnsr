@@ -1,0 +1,295 @@
+# DNS RFC obligation ledger for dnsr.
+#
+# Status values:
+#   planned | implemented | tested | interoperable | verified | unsupported | not_applicable | superseded
+#
+# Rules enforced by `cargo xtask check-ledger`:
+#   - Every obligation ID is unique.
+#   - Every `rfc` exists in `coverage/rfc/registry.toml`.
+#   - `tested`, `interoperable`, and `verified` require non-empty `implementation` and test lists.
+#   - `verified` requires non-empty `evidence`.
+
+[[obligation]]
+id = "DNSR-PROTO-001"
+category = "protocol"
+rfc = 1035
+section = "2.3.4"
+role = "protocol"
+level = "required"
+status = "tested"
+summary = "Enforce DNS label length limit (<= 63 octets) and total wire name length limit (<= 255 octets)."
+implementation = ["crates/dnsr-proto/src/label.rs", "crates/dnsr-proto/src/name.rs"]
+positive_tests = ["dnsr_proto::name::tests::accepts_max_valid_label_and_name"]
+negative_tests = ["dnsr_proto::name::tests::rejects_oversized_label_and_name"]
+interop_tests = []
+evidence = []
+
+[[obligation]]
+id = "DNSR-PROTO-002"
+category = "protocol"
+rfc = 1035
+section = "2.3.3"
+role = "protocol"
+level = "required"
+status = "tested"
+summary = "Compare DNS labels and names ASCII case-insensitively while preserving original octets and supporting binary labels."
+implementation = ["crates/dnsr-proto/src/label.rs", "crates/dnsr-proto/src/name.rs"]
+positive_tests = ["dnsr_proto::name::tests::case_insensitive_equality_and_hashing", "dnsr_proto::label::tests::preserves_binary_octets"]
+negative_tests = []
+interop_tests = []
+evidence = []
+
+[[obligation]]
+id = "DNSR-PROTO-003"
+category = "protocol"
+rfc = 1982
+section = "3.2"
+role = "protocol"
+level = "required"
+status = "tested"
+summary = "Implement 32-bit RFC 1982 serial number addition and partial ordering with wrap-around boundary checks."
+implementation = ["crates/dnsr-proto/src/serial.rs"]
+positive_tests = ["dnsr_proto::serial::tests::rfc1982_addition_and_ordering_boundaries"]
+negative_tests = ["dnsr_proto::serial::tests::rejects_undefined_half_space_comparison_and_overflow_add"]
+interop_tests = []
+evidence = []
+
+[[obligation]]
+id = "DNSR-PROTO-004"
+category = "protocol"
+rfc = 4034
+section = "6.1"
+role = "protocol"
+level = "required"
+status = "tested"
+summary = "Canonical DNS name ordering compares labels right-to-left using lowercase ASCII octet values."
+implementation = ["crates/dnsr-proto/src/name.rs"]
+positive_tests = ["dnsr_proto::name::tests::rfc4034_canonical_ordering"]
+negative_tests = []
+interop_tests = []
+evidence = []
+
+[[obligation]]
+id = "DNSR-PROTO-005"
+category = "protocol"
+rfc = 2181
+section = "8"
+role = "protocol"
+level = "required"
+status = "tested"
+summary = "Clamp or reject TTL values exceeding 2^31 - 1 per RFC 2181 section 8."
+implementation = ["crates/dnsr-proto/src/ttl.rs"]
+positive_tests = ["dnsr_proto::ttl::tests::valid_ttl_bounds"]
+negative_tests = ["dnsr_proto::ttl::tests::clamps_or_rejects_msb_ttl"]
+interop_tests = []
+evidence = []
+
+[[obligation]]
+id = "DNSR-PROTO-006"
+category = "protocol"
+rfc = 1035
+section = "4.1.4"
+role = "protocol"
+level = "required"
+status = "planned"
+summary = "Decode compressed wire names with strict pointer loop detection and hop limits."
+implementation = []
+positive_tests = []
+negative_tests = []
+interop_tests = []
+evidence = []
+
+[[obligation]]
+id = "DNSR-PROTO-007"
+category = "protocol"
+rfc = 3597
+section = "4"
+role = "protocol"
+level = "required"
+status = "planned"
+summary = "Preserve unknown resource record types and raw RDATA payloads losslessly during round-trip."
+implementation = []
+positive_tests = []
+negative_tests = []
+interop_tests = []
+evidence = []
+
+[[obligation]]
+id = "DNSR-PROTO-008"
+category = "protocol"
+rfc = 6891
+section = "6.1"
+role = "protocol"
+level = "required"
+status = "planned"
+summary = "Parse and emit EDNS(0) OPT pseudo-records with UDP payload size, extended RCODE, DO bit, and options."
+implementation = []
+positive_tests = []
+negative_tests = []
+interop_tests = []
+evidence = []
+
+[[obligation]]
+id = "DNSR-ZONE-001"
+category = "zone"
+rfc = 4592
+section = "2.2"
+role = "zone"
+level = "required"
+status = "planned"
+summary = "Apply RFC 4592 wildcard synthesis and empty non-terminal suppression semantics."
+implementation = []
+positive_tests = []
+negative_tests = []
+interop_tests = []
+evidence = []
+
+[[obligation]]
+id = "DNSR-ZONE-002"
+category = "zone"
+rfc = 9471
+section = "3"
+role = "zone"
+level = "required"
+status = "planned"
+summary = "Include required in-domain and sibling glue records in delegation referrals."
+implementation = []
+positive_tests = []
+negative_tests = []
+interop_tests = []
+evidence = []
+
+[[obligation]]
+id = "DNSR-AUTH-001"
+category = "authoritative"
+rfc = 1034
+section = "4.3.2"
+role = "authoritative"
+level = "required"
+status = "planned"
+summary = "Execute authoritative resolution algorithm without invoking recursion in authoritative-only mode."
+implementation = []
+positive_tests = []
+negative_tests = []
+interop_tests = []
+evidence = []
+
+[[obligation]]
+id = "DNSR-XFER-001"
+category = "transfers"
+rfc = 5936
+section = "2"
+role = "transfers"
+level = "required"
+status = "planned"
+summary = "Support standards-compliant AXFR full zone transfer framing, SOA bracketing, and atomic activation."
+implementation = []
+positive_tests = []
+negative_tests = []
+interop_tests = []
+evidence = []
+
+[[obligation]]
+id = "DNSR-REC-001"
+category = "recursive"
+rfc = 2308
+section = "5"
+role = "recursive"
+level = "required"
+status = "planned"
+summary = "Cache NXDOMAIN and NODATA negative responses with SOA-bounded TTLs separately from positive cache."
+implementation = []
+positive_tests = []
+negative_tests = []
+interop_tests = []
+evidence = []
+
+[[obligation]]
+id = "DNSR-REC-002"
+category = "recursive"
+rfc = 9520
+section = "3"
+role = "recursive"
+level = "required"
+status = "planned"
+summary = "Cache transient resolution failures with bounded duration to prevent upstream retry storms."
+implementation = []
+positive_tests = []
+negative_tests = []
+interop_tests = []
+evidence = []
+
+[[obligation]]
+id = "DNSR-DNSSEC-001"
+category = "dnssec"
+rfc = 4035
+section = "5"
+role = "dnssec"
+level = "required"
+status = "planned"
+summary = "Distinguish Secure, Insecure, Bogus, and Indeterminate DNSSEC outcomes without silent downgrade."
+implementation = []
+positive_tests = []
+negative_tests = []
+interop_tests = []
+evidence = []
+
+[[obligation]]
+id = "DNSR-DNSSEC-002"
+category = "dnssec"
+rfc = 8945
+section = "5"
+role = "dnssec"
+level = "required"
+status = "planned"
+summary = "Authenticate and verify TSIG transaction signatures using constant-time MAC comparisons."
+implementation = []
+positive_tests = []
+negative_tests = []
+interop_tests = []
+evidence = []
+
+[[obligation]]
+id = "DNSR-TRANS-001"
+category = "transport"
+rfc = 7766
+section = "6"
+role = "transport"
+level = "required"
+status = "planned"
+summary = "Support persistent TCP connections, 2-octet length framing, pipelining, and graceful idle closing."
+implementation = []
+positive_tests = []
+negative_tests = []
+interop_tests = []
+evidence = []
+
+[[obligation]]
+id = "DNSR-TRANS-002"
+category = "transport"
+rfc = 9715
+section = "3"
+role = "transport"
+level = "required"
+status = "planned"
+summary = "Apply IP fragmentation avoidance defaults for UDP EDNS buffer sizes and TCP fallback on truncation."
+implementation = []
+positive_tests = []
+negative_tests = []
+interop_tests = []
+evidence = []
+
+[[obligation]]
+id = "DNSR-POLICY-001"
+category = "policy"
+rfc = 8914
+section = "4"
+role = "policy"
+level = "optional"
+status = "planned"
+summary = "Attach structured Extended DNS Error codes for policy-blocked, forged, or censored answers when enabled."
+implementation = []
+positive_tests = []
+negative_tests = []
+interop_tests = []
+evidence = []

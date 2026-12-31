@@ -1,0 +1,183 @@
+# Manual distribution workflow for the dnsr workspace.
+# Push a v* tag first; `Release Prepare` validates the tag and runs the full suite.
+# Then dispatch this workflow with that tag to publish crates in topological order
+# and create the GitHub Release.
+#
+# Required secret: CARGO_REGISTRY_TOKEN, readable from environment `crates-io`.
+
+name: Release
+run-name: Release ${{ inputs.tag }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish, e.g. v0.1.0"
+        required: true
+        type: string
+      publish_crate:
+        description: "Publish dnsr workspace crates to crates.io"
+        type: boolean
+        default: true
+      github_release:
+        description: "Create or update the GitHub Release"
+        type: boolean
+        default: true
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  validate-version:
+    uses: ./.github/workflows/release-validate.yml
+    with:
+      ref: ${{ inputs.tag }}
+
+  publish-crate:
+    name: Publish workspace to crates.io
+    needs: validate-version
+    if: inputs.publish_crate
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    environment: crates-io
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag }}
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+
+      - name: Set version from tag
+        run: bash scripts/ci/stamp_version.sh "${{ needs.validate-version.outputs.version }}"
+
+      - name: Publish dnsr crates in topological order
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.validate-version.outputs.version }}"
+
+          is_published() {
+            curl -sf \
+              -H "User-Agent: dnsr-ci (github.com/mata-my/dnsr)" \
+              "https://crates.io/api/v1/crates/$1/$2" > /dev/null 2>&1
+          }
+
+          wait_indexed() {
+            local crate="$1"
+            for _ in $(seq 1 30); do
+              if is_published "$crate" "$VERSION"; then
+                return 0
+              fi
+              sleep 5
+            done
+            echo "::error::Timed out waiting for $crate@$VERSION on crates.io"
+            exit 1
+          }
+
+          publish_one() {
+            local crate="$1"
+            if is_published "$crate" "$VERSION"; then
+              echo "$crate@$VERSION already published, skipping"
+              return 0
+            fi
+            for attempt in $(seq 1 10); do
+              echo "Publishing $crate@$VERSION (attempt $attempt)..."
+              set +e
+              out=$(cargo publish -p "$crate" --allow-dirty 2>&1)
+              rc=$?
+              set -e
+              echo "$out"
+              if [[ "$rc" -eq 0 ]]; then
+                wait_indexed "$crate"
+                return 0
+              fi
+              if echo "$out" | grep -q "429 Too Many Requests"; then
+                retry_at=$(echo "$out" | sed -n 's/.*Please try again after \([^.]*GMT\).*/\1/p' | head -n 1)
+                wait_s=615
+                if [[ -n "$retry_at" ]]; then
+                  target_ts=$(date -u -d "$retry_at" +%s 2>/dev/null || echo 0)
+                  now_ts=$(date -u +%s)
+                  if (( target_ts > now_ts )); then
+                    wait_s=$(( target_ts - now_ts + 10 ))
+                  fi
+                fi
+                echo "Rate-limited by crates.io for $crate; sleeping ${wait_s}s until ${retry_at:-next window}..."
+                sleep "$wait_s"
+              else
+                echo "::error::Failed to publish $crate@$VERSION"
+                exit "$rc"
+              fi
+            done
+            echo "::error::Exceeded rate-limit retries for $crate@$VERSION"
+            exit 1
+          }
+
+          for crate in \
+            dnsr-proto \
+            dnsr \
+            dnsr-testkit
+          do
+            publish_one "$crate"
+          done
+
+  github-release:
+    name: Create GitHub Release
+    needs: [validate-version, publish-crate]
+    if: >-
+      always() &&
+      inputs.github_release &&
+      needs.validate-version.result == 'success' &&
+      (needs.publish-crate.result == 'success' || needs.publish-crate.result == 'skipped')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag }}
+          fetch-depth: 0
+
+      - name: Build release notes from CHANGELOG.md
+        env:
+          TAG: ${{ inputs.tag }}
+          BASE: ${{ needs.validate-version.outputs.base_version }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          PREVIOUS_TAG=$(git tag -l 'v*' --sort=-v:refname | grep -v "^${TAG}$" | head -n 1 || true)
+          bash scripts/ci/changelog_section.sh "$BASE" /tmp/changelog-section.md
+          {
+            cat /tmp/changelog-section.md
+            echo
+            if [[ -n "$PREVIOUS_TAG" ]]; then
+              echo "**Full diff:** https://github.com/${REPO}/compare/${PREVIOUS_TAG}...${TAG}"
+            else
+              echo "**Tree:** https://github.com/${REPO}/tree/${TAG}"
+            fi
+          } > /tmp/release-notes.md
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          IS_FULL: ${{ needs.validate-version.outputs.is_full_release }}
+        run: |
+          set -euo pipefail
+          FLAGS=()
+          if [[ "$IS_FULL" != "true" ]]; then
+            FLAGS+=(--prerelease)
+          fi
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release edit "$TAG" --notes-file /tmp/release-notes.md "${FLAGS[@]}"
+          else
+            gh release create "$TAG" --title "dnsr $TAG" --notes-file /tmp/release-notes.md "${FLAGS[@]}"
+          fi

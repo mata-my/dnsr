@@ -1,0 +1,113 @@
+# Standard benchmark suite and workload catalog for dnsr.
+
+[[suite]]
+id = "B01"
+name = "Name parsing and comparison"
+layer = "L0"
+references = ["domain", "hickory"]
+
+[[suite]]
+id = "B02"
+name = "Wire decoding"
+layer = "L1"
+references = ["domain", "hickory"]
+
+[[suite]]
+id = "B03"
+name = "Wire encoding"
+layer = "L1"
+references = ["domain", "hickory"]
+
+[[suite]]
+id = "B04"
+name = "Zone parsing"
+layer = "L3"
+references = ["bind", "domain"]
+
+[[suite]]
+id = "B05"
+name = "Zone compilation"
+layer = "L3"
+references = ["knot", "nsd"]
+
+[[suite]]
+id = "B06"
+name = "Zone memory footprint"
+layer = "L3"
+references = ["knot", "nsd"]
+
+[[suite]]
+id = "B07"
+name = "Indexed lookup"
+layer = "L3"
+references = ["knot"]
+
+[[suite]]
+id = "B08"
+name = "Authoritative UDP"
+layer = "L6"
+references = ["knot", "bind", "nsd"]
+
+[[suite]]
+id = "B09"
+name = "Authoritative TCP"
+layer = "L6"
+references = ["knot", "bind"]
+
+[[suite]]
+id = "B13"
+name = "Cached resolution"
+layer = "L6"
+references = ["unbound", "pdns-recursor"]
+
+[[suite]]
+id = "B17"
+name = "Policy matching"
+layer = "L5"
+references = ["pdns-recursor", "bind"]
+
+[[suite]]
+id = "B18"
+name = "DNS proxy"
+layer = "L6"
+references = ["dnsdist"]
+
+[[workload]]
+id = "W01"
+description = "100% positive A queries"
+
+[[workload]]
+id = "W02"
+description = "100% positive AAAA queries"
+
+[[workload]]
+id = "W03"
+description = "Mixed common record types"
+
+[[workload]]
+id = "W04"
+description = "50% positive, 50% NXDOMAIN"
+
+[[workload]]
+id = "W05"
+description = "DNSSEC-signed responses"
+
+[[workload]]
+id = "W06"
+description = "Zipf-skewed query popularity"
+
+[[workload]]
+id = "W07"
+description = "Uniform random existing names"
+
+[[workload]]
+id = "W08"
+description = "95% resolver cache hits"
+
+[[workload]]
+id = "W09"
+description = "50% resolver cache hits"
+
+[[workload]]
+id = "W10"
+description = "Cold iterative resolution against simulated hierarchy"

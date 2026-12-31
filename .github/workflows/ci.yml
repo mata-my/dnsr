@@ -1,0 +1,26 @@
+# CI: thin wrapper over the reusable test workflow.
+#
+# Runs on each non-draft pull request to main and on manual dispatch (on-demand).
+# Direct pushes to main do not trigger redundant CI runs.
+
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+  workflow_call:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    name: Test Suite
+    uses: ./.github/workflows/test.yml

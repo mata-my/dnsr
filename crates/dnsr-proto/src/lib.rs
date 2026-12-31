@@ -1,0 +1,48 @@
+//! Runtime-independent DNS fundamental types, resource limits, and wire contracts (`L0`/`L1`).
+//!
+//! This crate supports `no_std` with `alloc` when default features are disabled.
+//! It has zero dependencies on async runtimes, networking, filesystems, or management protocols.
+//!
+//! # Example
+//!
+//! ```
+//! use dnsr_proto::{Name, RecordClass, RecordType, Serial, Ttl};
+//!
+//! let a: Name = "Example.COM.".parse().expect("valid DNS name");
+//! let b: Name = "example.com".parse().expect("valid DNS name");
+//! assert_eq!(a, b);
+//! assert_eq!(a.label_count(), 2);
+//!
+//! let ttl = Ttl::from_wire(300);
+//! assert_eq!(ttl.as_seconds(), 300);
+//!
+//! let s1 = Serial::new(2026_1231_01);
+//! let s2 = s1.checked_add(1).expect("valid increment");
+//! assert!(s1 < s2);
+//!
+//! assert_eq!(RecordType::A.to_u16(), 1);
+//! assert_eq!(RecordClass::IN.to_u16(), 1);
+//! ```
+
+#![no_std]
+
+extern crate alloc;
+
+#[cfg(feature = "std")]
+extern crate std;
+
+pub mod codes;
+pub mod error;
+pub mod label;
+pub mod limits;
+pub mod name;
+pub mod serial;
+pub mod ttl;
+
+pub use codes::{OperationCode, RecordClass, RecordType, ResponseCode};
+pub use error::{DecodeError, EncodeError};
+pub use label::{Label, LabelRef, MAX_LABEL_LEN};
+pub use limits::ResourceLimits;
+pub use name::{LabelIter, MAX_NAME_LEN, Name, NameRef};
+pub use serial::{MAX_SERIAL_INCREMENT, Serial};
+pub use ttl::{MAX_TTL_SECONDS, Ttl};

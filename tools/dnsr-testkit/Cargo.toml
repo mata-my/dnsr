@@ -1,0 +1,15 @@
+[package]
+name = "dnsr-testkit"
+description = "Deterministic testing infrastructure for dnsr: virtual clock, seeded RNG, event recorder, and resource budgets."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords = ["dns", "testing", "simulation", "deterministic"]
+categories = ["development-tools::testing", "simulation"]
+
+[lints]
+workspace = true

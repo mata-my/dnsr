@@ -1,0 +1,18 @@
+[package]
+name = "dnsr-conformance"
+description = "RFC standards registry parser, obligation ledger validator, and conformance scoreboard generator for dnsr."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+serde = { workspace = true }
+thiserror = { workspace = true }
+toml = { workspace = true }
+
+[lints]
+workspace = true

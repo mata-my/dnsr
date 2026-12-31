@@ -1,0 +1,15 @@
+# Nextest profile configuration for dnsr.
+# Deterministic tests run in parallel by default.
+# Live interoperability and soak tests run serially in isolated groups.
+
+[test-groups]
+interop = { max-threads = 1 }
+soak = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = 'test(/::interop_/)'
+test-group = 'interop'
+
+[[profile.default.overrides]]
+filter = 'test(/::soak_/)'
+test-group = 'soak'

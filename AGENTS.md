@@ -1,0 +1,118 @@
+# AGENTS.md
+
+Binding contributor and AI-agent guide for **dnsr** (`mata-my/dnsr`).
+This file is the single source of truth for invariants, architecture rules, and verification commands. (`CLAUDE.md` imports this file.)
+
+Update this file in the same pull request whenever commands, workspace crates, or invariants change.
+
+## Project identity
+
+`dnsr` is a modular, high-performance DNS infrastructure framework written in Rust under Malaysia AI Technical Alliance (MATA), licensed under Apache-2.0.
+
+- Rust edition `2024`, workspace resolver `3`, MSRV `1.95`.
+- Strict layered architecture (`L0` through `L9`) with zero dependency cycles.
+- Empty placeholder crates are prohibited. Extract a crate only when real implementation and dependency boundaries justify it.
+- Keep local plans, scratch notes, and internal gap lists in `.agents/` (gitignored). Public repository files describe the software and its verifiable evidence only.
+
+## Standard commands
+
+```bash
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo nextest run --workspace --all-targets --no-fail-fast
+cargo test --workspace --doc
+cargo check -p dnsr-proto --no-default-features
+cargo xtask check-deps
+cargo xtask check-ledger
+cargo xtask scoreboard
+cargo xtask verify
+```
+
+## Workspace layout
+
+Active crates (expanded incrementally per phase; no empty placeholders):
+
+| Path | Layer | Role |
+|---|---|---|
+| `crates/dnsr-proto` | L0/L1 | Fundamental DNS types, limits, and wire protocol (`no_std + alloc`) |
+| `crates/dnsr` | L9 | Public facade crate with explicit feature gates |
+| `tools/dnsr-testkit` | Cross-cutting | Deterministic virtual clock, RNG, event recorder, resource budgets |
+| `tools/dnsr-conformance` | Cross-cutting | RFC registry and obligation ledger validator and scoreboard generator |
+| `tools/dnsr-bench` | Cross-cutting | Benchmark evidence metadata schema and comparative ratio calculations |
+| `tools/dnsr-xtask` | Cross-cutting | Dependency boundary enforcement and workspace verification automation |
+
+## Crate dependency rules
+
+Enforced automatically by `cargo xtask check-deps` against [docs/architecture/dependency-rules.md](docs/architecture/dependency-rules.md):
+
+| Crate | Allowed dependencies | Forbidden dependencies |
+|---|---|---|
+| `dnsr-proto` | Minimal foundational `no_std`-compatible libraries | `tokio`, filesystem, network, AXP, `serde_json` |
+| `dnsr-net` | `dnsr-proto`, transport libraries | Zones, engines, server |
+| `dnsr-zone` | `dnsr-proto`, indexing libraries | Async runtime, networking, database |
+| `dnsr-dnssec` | `dnsr-proto`, established cryptographic providers | Server, management |
+| `dnsr-cache` | `dnsr-proto`, clock contracts | Networking, server, database |
+| `dnsr-policy` | `dnsr-proto`, policy data types | Network fetching, management |
+| `dnsr-resolver` | `dnsr-net`, `dnsr-cache`, `dnsr-dnssec` | Authoritative server, AXP |
+| `dnsr-authoritative` | `dnsr-zone`, `dnsr-dnssec`, optional transfers | Recursive engine, management |
+| `dnsr-recursor` | `dnsr-net`, `dnsr-cache`, `dnsr-dnssec` | Authoritative server, database |
+| `dnsr-proxy` | `dnsr-net`, routing contracts | Enterprise management |
+| `dnsr-service` | Engine interfaces, policies | Concrete infrastructure management |
+| `dnsr-server` | Services, runtime, config | Commercial components |
+| `dnsr-axp` | Administrative contracts, AXP SDK | Direct engine internals |
+| `dnsr` | Public facade and selected library APIs | Daemon lifecycle |
+| `dnsrd` | Composition root | Business-specific logic |
+
+Dependency cycles are prohibited.
+
+## Rust engineering rules
+
+- `unsafe` is forbidden across workspace crates (`unsafe_code = "forbid"`). Any future exception requires an ADR, isolated module, and independent review.
+- `unwrap()`, `expect()`, `panic!()`, and unchecked indexing (`indexing_slicing`) are denied on production paths. Tests can use `#[allow(...)]` locally where appropriate.
+- Checked arithmetic is required for external wire lengths, offsets, and counters.
+- External inputs require explicit `ResourceLimits`.
+- Bounded iteration or explicit recursion depth limits are mandatory on wire and hierarchy parsers.
+- Global mutable state is prohibited unless justified by an ADR and isolated.
+- Blocking I/O is forbidden on query-processing hot paths.
+- Secrets require redacted `Debug` implementations and never enter logs or snapshots.
+- Every public item requires rustdoc (`missing_docs = "warn"`, checked with `RUSTDOCFLAGS="-D warnings"` in CI).
+
+## Non-negotiable engineering invariants
+
+1. DNS queries must continue without the management plane.
+2. DNS queries must continue without external databases.
+3. DNS queries must continue without AXP.
+4. DNS queries must continue without telemetry consumers.
+5. AI inference must never be mandatory for DNS resolution.
+6. No proprietary dependency in the open-source distribution.
+7. Protocol types must remain runtime-independent.
+8. Authoritative and recursive responsibilities must remain separable.
+9. Every configuration publication must be atomic within its declared scope.
+10. Every serving snapshot must be immutable to active readers.
+11. Every external input must have explicit processing limits.
+12. Every network operation must have bounded execution.
+13. Every queue must have bounded capacity.
+14. Every cache must have explicit expiration and memory semantics.
+15. Every DNS view and privacy context must preserve isolation.
+16. Every engine must be independently testable.
+17. Every supported protocol behaviour must have traceable evidence.
+18. Every performance claim must be reproducible.
+19. Every competitor comparison must use equivalent workloads.
+20. Unsupported functionality must remain visible in scoreboards.
+21. No fabricated conformance results.
+22. No benchmark-specific production shortcuts.
+23. No production behaviour implemented exclusively for acceptance tests.
+24. No unchecked production handling of arbitrary network data.
+25. No cryptographic implementation developed from scratch.
+26. No application interface bypassing shared administrative behaviour.
+27. No CLI-only or AXP-only privileged implementation.
+28. No mandatory cloud activation.
+29. No mandatory remote telemetry.
+30. No production readiness claim without role-specific qualification.
+
+## CI and release process
+
+- Pull requests and manual `workflow_dispatch` trigger `.github/workflows/ci.yml` (which delegates to `.github/workflows/test.yml`).
+- Pushing a `vX.Y.Z` or `vX.Y.Z-label.N` tag triggers `.github/workflows/release-prepare.yml`. It checks tag format, workspace crate versions, `CHANGELOG.md`, and the full test suite, and publishes nothing.
+- Publishing requires explicit manual dispatch of `.github/workflows/release.yml` with the validated tag.
+- Use Conventional Commits: `feat|fix|perf|refactor|test|docs|ci|chore(scope): summary`.

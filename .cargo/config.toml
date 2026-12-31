@@ -1,0 +1,5 @@
+# Workspace cargo aliases. Keep machine-specific paths and patches out of this file.
+
+[alias]
+xtask = "run --package dnsr-xtask --"
+check-all = "check --workspace --all-targets --all-features --locked"

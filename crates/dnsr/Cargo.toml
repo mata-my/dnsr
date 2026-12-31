@@ -1,0 +1,23 @@
+[package]
+name = "dnsr"
+description = "Public facade for the dnsr modular DNS infrastructure framework."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = ["proto"]
+proto = []
+std = ["dnsr-proto/std"]
+
+[dependencies]
+dnsr-proto = { workspace = true }
+
+[lints]
+workspace = true
