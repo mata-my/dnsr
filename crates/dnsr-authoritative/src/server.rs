@@ -77,17 +77,13 @@ impl DnsServerHandler for AuthoritativeHandler {
 
     fn handle_tcp(&self, peer: SocketAddr, query: &[u8], resp_buf: &mut [u8]) -> TcpQueryOutcome {
         let active_router = read_router(&self.router);
-        if let Some(frames) = handle_tcp_axfr_query(
+        if let Some(axfr) = handle_tcp_axfr_query(
             &active_router,
             self.axfr_policy.as_deref(),
             peer.ip(),
             query,
         ) {
-            return if frames.is_empty() {
-                TcpQueryOutcome::Close
-            } else {
-                TcpQueryOutcome::Stream(frames)
-            };
+            return TcpQueryOutcome::Stream(axfr.into_frames());
         }
         match active_router.handle_query_for(peer.ip(), query, resp_buf, true) {
             Ok(Some(resp_len)) => TcpQueryOutcome::Single(resp_len),

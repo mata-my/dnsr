@@ -70,17 +70,30 @@ impl Default for ServerListenerConfig {
     }
 }
 
+/// Lazy stream of framed DNS response messages yielded one TCP frame at a time.
+pub type TcpFrameStream = Box<dyn Iterator<Item = Vec<u8>> + Send>;
+
 /// Outcome returned by [`DnsServerHandler::handle_tcp`] for one received DNS query frame.
-#[derive(Debug)]
 pub enum TcpQueryOutcome {
     /// Single response message written into `resp_buf[..len]`.
     Single(usize),
-    /// Multi-message response stream (for example, RFC 5936 AXFR) sent sequentially.
-    Stream(Vec<Vec<u8>>),
+    /// Lazy multi-message response stream (for example, RFC 5936 AXFR) sent one frame at a time.
+    Stream(TcpFrameStream),
     /// No response written; keep the TCP connection open for subsequent queries.
     Drop,
     /// No response written; terminate the TCP connection immediately.
     Close,
+}
+
+impl std::fmt::Debug for TcpQueryOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Single(len) => f.debug_tuple("Single").field(len).finish(),
+            Self::Stream(_) => f.write_str("Stream(<frame-iter>)"),
+            Self::Drop => f.write_str("Drop"),
+            Self::Close => f.write_str("Close"),
+        }
+    }
 }
 
 /// Protocol dispatch hook invoked by [`RunningDnsServer`] for UDP datagrams and TCP frames.
@@ -535,10 +548,10 @@ async fn handle_tcp_connection(
             }
             TcpQueryOutcome::Stream(messages) => {
                 let mut ok = true;
-                for msg in &messages {
+                for msg in messages {
                     if !write_framed_message(
                         &mut stream,
-                        msg,
+                        &msg,
                         &mut frame_buf,
                         &limits,
                         read_timeout,
@@ -622,7 +635,9 @@ mod tests {
             match query {
                 b"drop" => TcpQueryOutcome::Drop,
                 b"close" => TcpQueryOutcome::Close,
-                b"stream" => TcpQueryOutcome::Stream(vec![b"m1".to_vec(), b"m2".to_vec()]),
+                b"stream" => {
+                    TcpQueryOutcome::Stream(Box::new([b"m1".to_vec(), b"m2".to_vec()].into_iter()))
+                }
                 other => {
                     let n = other.len().min(resp_buf.len());
                     resp_buf[..n].copy_from_slice(&other[..n]);

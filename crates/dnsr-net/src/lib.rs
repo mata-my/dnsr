@@ -2,6 +2,8 @@
 
 pub mod client;
 pub mod config;
+#[cfg(feature = "tokio")]
+pub mod dual;
 pub mod error;
 pub mod framing;
 pub mod memory;
@@ -15,6 +17,8 @@ pub mod udp;
 
 pub use client::{Client, ClientConfig, ClientStats, ClientStatsSnapshot, QueryMode};
 pub use config::{DEFAULT_TIMEOUT, DEFAULT_UDP_PAYLOAD_SIZE, TransportLimits, TransportProtocol};
+#[cfg(feature = "tokio")]
+pub use dual::DualTransport;
 pub use error::TransportError;
 pub use framing::{TCP_LEN_PREFIX_BYTES, decode_tcp_frame, encode_tcp_frame, read_tcp_frame_len};
 pub use memory::InMemoryTransport;
@@ -23,7 +27,7 @@ pub use server::{
     AsyncDnsServerHandler, BoundDnsServer, DEFAULT_MAX_IN_FLIGHT, DEFAULT_MAX_TCP_CONNECTIONS,
     DEFAULT_TCP_IDLE_TIMEOUT as DEFAULT_SERVER_TCP_IDLE_TIMEOUT, DEFAULT_TCP_READ_TIMEOUT,
     DEFAULT_UDP_BUF_BYTES, DnsServerHandler, RunningDnsServer, ServerHandlerFuture,
-    ServerListenerConfig, TcpQueryOutcome,
+    ServerListenerConfig, TcpFrameStream, TcpQueryOutcome,
 };
 #[cfg(feature = "tokio")]
 pub use tcp::{DEFAULT_TCP_IDLE_TIMEOUT, TcpTransport};

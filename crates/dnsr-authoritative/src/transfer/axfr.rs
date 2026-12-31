@@ -1,6 +1,8 @@
 //! RFC 5936 AXFR multi-message stream encoder, streaming receiver, serve policy, and TCP client.
 
+use std::collections::VecDeque;
 use std::net::IpAddr;
+use std::sync::Arc;
 
 use dnsr_dnssec::{TsigKey, sign_message, verify_message};
 use dnsr_proto::{
@@ -104,6 +106,307 @@ const fn tsig_wire_overhead(key_name_len: usize, algo_name_len: usize, mac_len: 
         .saturating_add(algo_name_len)
         .saturating_add(mac_len)
         .saturating_add(26)
+}
+
+#[derive(Debug, Clone)]
+struct OwnedTsigState {
+    key: TsigKey,
+    prev_mac: Option<Vec<u8>>,
+    now_epoch_secs: u64,
+    fudge: u16,
+}
+
+/// Lazy RFC 5936 AXFR message iterator emitting one TCP DNS message per [`Iterator::next`] call.
+///
+/// Holds an immutable [`Arc<ZoneSnapshot>`] and optional RFC 8945 section 5.3 TSIG chaining state
+/// so large zones stream incrementally under TCP backpressure without buffering every encoded
+/// message in memory.
+pub struct AxfrMessageIter {
+    snapshot: Arc<ZoneSnapshot>,
+    origin: Name,
+    qclass: RecordClass,
+    query_id: u16,
+    flags: HeaderFlags,
+    limits: AxfrLimits,
+    tsig: Option<OwnedTsigState>,
+    hard_cap: usize,
+    opening_soa: Option<ResourceRecord>,
+    closing_soa_pending: bool,
+    node_idx: usize,
+    rrset_idx: usize,
+    pending_rrs: VecDeque<ResourceRecord>,
+    messages_emitted: usize,
+    records_emitted: usize,
+    done: bool,
+    unsigned_buf: Vec<u8>,
+    signed_buf: Vec<u8>,
+}
+
+impl AxfrMessageIter {
+    /// Creates a lazy RFC 5936 AXFR stream encoder for `snapshot`.
+    pub fn new(
+        snapshot: Arc<ZoneSnapshot>,
+        query_id: u16,
+        qclass: RecordClass,
+        limits: AxfrLimits,
+        tsig: Option<TsigTransferParams<'_>>,
+    ) -> Result<Self, TransferError> {
+        let soa_records = snapshot.soa().to_records();
+        let Some(opening_soa) = soa_records.first().cloned() else {
+            return Err(TransferError::InvalidStream("snapshot is missing apex SOA"));
+        };
+        let hard_cap = limits.max_message_bytes.min(usize::from(u16::MAX));
+        let tsig_reserve = match tsig {
+            Some(p) => {
+                let algo_len = p.key.algorithm().as_wire_name().wire_len();
+                tsig_wire_overhead(
+                    p.key.name().wire_len(),
+                    algo_len,
+                    p.key.algorithm().mac_len(),
+                )
+            }
+            None => 0,
+        };
+        if hard_cap <= tsig_reserve.saturating_add(HEADER_LEN) {
+            return Err(TransferError::LimitExceeded {
+                limit: "max_message_bytes",
+            });
+        }
+        let body_cap = hard_cap.saturating_sub(tsig_reserve);
+        let owned_tsig = tsig.map(|p| OwnedTsigState {
+            key: p.key.clone(),
+            prev_mac: p.request_mac.map(<[u8]>::to_vec),
+            now_epoch_secs: p.now_epoch_secs,
+            fudge: p.fudge,
+        });
+        let signed_buf = if owned_tsig.is_some() {
+            vec![0u8; hard_cap]
+        } else {
+            Vec::new()
+        };
+        let mut flags =
+            HeaderFlags::response_from(HeaderFlags::query(false), ResponseCode::NOERROR);
+        flags.set_authoritative(true);
+        flags.set_recursion_available(false);
+        let origin = snapshot.origin().clone();
+
+        Ok(Self {
+            snapshot,
+            origin,
+            qclass,
+            query_id,
+            flags,
+            limits,
+            tsig: owned_tsig,
+            hard_cap,
+            opening_soa: Some(opening_soa),
+            closing_soa_pending: true,
+            node_idx: 0,
+            rrset_idx: 0,
+            pending_rrs: VecDeque::new(),
+            messages_emitted: 0,
+            records_emitted: 0,
+            done: false,
+            unsigned_buf: vec![0u8; body_cap],
+            signed_buf,
+        })
+    }
+
+    fn refill_pending(&mut self) {
+        if !self.pending_rrs.is_empty() {
+            return;
+        }
+        if let Some(soa) = self.opening_soa.take() {
+            self.pending_rrs.push_back(soa);
+            return;
+        }
+        let nodes = self.snapshot.nodes();
+        while let Some(node) = nodes.get(self.node_idx) {
+            if node.is_empty_non_terminal {
+                self.node_idx = self.node_idx.saturating_add(1);
+                self.rrset_idx = 0;
+                continue;
+            }
+            if let Some(rrset) = node.rrsets.get(self.rrset_idx) {
+                self.rrset_idx = self.rrset_idx.saturating_add(1);
+                if node.owner == self.origin && rrset.rtype() == RecordType::SOA {
+                    continue;
+                }
+                for rr in rrset.to_records() {
+                    self.pending_rrs.push_back(rr);
+                }
+                if !self.pending_rrs.is_empty() {
+                    return;
+                }
+            } else {
+                self.node_idx = self.node_idx.saturating_add(1);
+                self.rrset_idx = 0;
+            }
+        }
+        if self.closing_soa_pending {
+            self.closing_soa_pending = false;
+            if let Some(soa) = self.snapshot.soa().to_records().into_iter().next() {
+                self.pending_rrs.push_back(soa);
+            }
+        }
+    }
+
+    fn next_message(&mut self) -> Result<Option<Vec<u8>>, TransferError> {
+        if self.done {
+            return Ok(None);
+        }
+        self.refill_pending();
+        if self.pending_rrs.is_empty() {
+            self.done = true;
+            return Ok(None);
+        }
+        if self.messages_emitted >= self.limits.max_messages {
+            self.done = true;
+            return Err(TransferError::LimitExceeded {
+                limit: "max_messages",
+            });
+        }
+
+        let is_first = self.messages_emitted == 0;
+        let mut unsigned_buf = std::mem::take(&mut self.unsigned_buf);
+        let build_result: Result<usize, TransferError> = (|| {
+            let writer = WireWriter::new(&mut unsigned_buf, ResourceLimits::DEFAULT);
+            let mut builder = MessageBuilder::new(writer, self.query_id, self.flags, true)?;
+            if is_first {
+                builder.push_question(&Question::new(
+                    self.origin.clone(),
+                    RecordType::AXFR,
+                    self.qclass,
+                ))?;
+            }
+
+            let mut pushed_in_msg = 0usize;
+            loop {
+                self.refill_pending();
+                let Some(rr) = self.pending_rrs.front() else {
+                    break;
+                };
+                if self.records_emitted >= self.limits.max_records {
+                    self.done = true;
+                    return Err(TransferError::LimitExceeded {
+                        limit: "max_records",
+                    });
+                }
+                match builder.try_push_answer(rr) {
+                    Ok(true) => {
+                        let _ = self.pending_rrs.pop_front();
+                        pushed_in_msg = pushed_in_msg.saturating_add(1);
+                        self.records_emitted = self.records_emitted.saturating_add(1);
+                    }
+                    Ok(false) | Err(EncodeError::ResourceLimitExceeded { .. }) => break,
+                    Err(err) => {
+                        self.done = true;
+                        return Err(err.into());
+                    }
+                }
+            }
+
+            if pushed_in_msg == 0 {
+                self.done = true;
+                return Err(TransferError::LimitExceeded {
+                    limit: "max_message_bytes",
+                });
+            }
+            builder.set_truncated(false);
+            Ok(builder.finish()?)
+        })();
+        self.unsigned_buf = unsigned_buf;
+        let unsigned_len = build_result?;
+        let Some(unsigned_slice) = self.unsigned_buf.get(..unsigned_len) else {
+            self.done = true;
+            return Err(TransferError::InvalidStream(
+                "transfer buffer slice mismatch",
+            ));
+        };
+
+        let out = if let Some(ref mut tsig_state) = self.tsig {
+            let (signed_len, new_mac) = sign_message(
+                unsigned_slice,
+                &tsig_state.key,
+                tsig_state.now_epoch_secs,
+                tsig_state.fudge,
+                tsig_state.prev_mac.as_deref(),
+                &mut self.signed_buf,
+            )?;
+            if signed_len > self.hard_cap {
+                self.done = true;
+                return Err(TransferError::LimitExceeded {
+                    limit: "max_message_bytes",
+                });
+            }
+            let Some(final_slice) = self.signed_buf.get(..signed_len) else {
+                self.done = true;
+                return Err(TransferError::InvalidStream(
+                    "transfer signed slice mismatch",
+                ));
+            };
+            tsig_state.prev_mac = Some(new_mac);
+            final_slice.to_vec()
+        } else {
+            unsigned_slice.to_vec()
+        };
+
+        self.messages_emitted = self.messages_emitted.saturating_add(1);
+        Ok(Some(out))
+    }
+}
+
+impl Iterator for AxfrMessageIter {
+    type Item = Result<Vec<u8>, TransferError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self.next_message() {
+            Ok(Some(msg)) => Some(Ok(msg)),
+            Ok(None) => None,
+            Err(err) => Some(Err(err)),
+        }
+    }
+}
+
+/// Streaming response produced by [`handle_tcp_axfr_query`].
+pub enum AxfrQueryResponse {
+    /// Single error DNS message (`REFUSED`, `NOTAUTH`, or `SERVFAIL`).
+    Error(Vec<u8>),
+    /// Lazy RFC 5936 AXFR message stream holding a pinned zone snapshot.
+    Stream(Box<AxfrMessageIter>),
+}
+
+impl AxfrQueryResponse {
+    /// Returns the response code associated with this AXFR response.
+    #[must_use]
+    pub fn rcode(&self) -> ResponseCode {
+        match self {
+            Self::Error(msg) => dnsr_proto::MessageView::parse(msg, ResourceLimits::DEFAULT)
+                .ok()
+                .map_or(ResponseCode::SERVFAIL, |view| view.header().flags.rcode()),
+            Self::Stream(_) => ResponseCode::NOERROR,
+        }
+    }
+
+    /// Converts this response into a lazy frame iterator suitable for TCP streaming.
+    pub fn into_frames(self) -> Box<dyn Iterator<Item = Vec<u8>> + Send> {
+        match self {
+            Self::Error(msg) => Box::new(std::iter::once(msg)),
+            Self::Stream(iter) => Box::new(AxfrFrameAdapter { inner: iter }),
+        }
+    }
+}
+
+struct AxfrFrameAdapter {
+    inner: Box<AxfrMessageIter>,
+}
+
+impl Iterator for AxfrFrameAdapter {
+    type Item = Vec<u8>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.inner.next()?.ok()
+    }
 }
 
 /// Encodes an authoritative [`ZoneSnapshot`] into an RFC 5936 SOA-bracketed AXFR message stream.
@@ -464,18 +767,18 @@ fn build_axfr_error_message(
     Some(buf)
 }
 
-/// Detects and encodes RFC 5936 TCP AXFR responses against `router` and `policy`.
+/// Detects and prepares lazy RFC 5936 TCP AXFR responses against `router` and `policy`.
 ///
 /// Returns `None` when `query_wire` is not a single-question `QUERY`/`AXFR` message so callers
-/// fall back to ordinary DNS query handling. Returns `Some(messages)` with either the full
-/// AXFR stream or a single error response (`REFUSED`, `NOTAUTH`, or `SERVFAIL`).
+/// fall back to ordinary DNS query handling. Returns `Some(response)` with either a lazy
+/// [`AxfrMessageIter`] stream or a single error response (`REFUSED`, `NOTAUTH`, or `SERVFAIL`).
 #[must_use]
 pub fn handle_tcp_axfr_query(
     router: &ViewRouter,
     policy: Option<&AxfrServePolicy>,
     peer_ip: IpAddr,
     query_wire: &[u8],
-) -> Option<Vec<Vec<u8>>> {
+) -> Option<AxfrQueryResponse> {
     let view = dnsr_proto::MessageView::parse(query_wire, ResourceLimits::DEFAULT).ok()?;
     if view.header().flags.is_response()
         || view.header().flags.opcode() != OperationCode::QUERY
@@ -493,18 +796,12 @@ pub fn handle_tcp_axfr_query(
     let qflags = view.header().flags;
 
     let Some(policy) = policy else {
-        return Some(
-            build_axfr_error_message(query_id, qflags, &question, ResponseCode::REFUSED)
-                .into_iter()
-                .collect(),
-        );
+        return build_axfr_error_message(query_id, qflags, &question, ResponseCode::REFUSED)
+            .map(AxfrQueryResponse::Error);
     };
     if !policy.is_client_allowed(peer_ip) {
-        return Some(
-            build_axfr_error_message(query_id, qflags, &question, ResponseCode::REFUSED)
-                .into_iter()
-                .collect(),
-        );
+        return build_axfr_error_message(query_id, qflags, &question, ResponseCode::REFUSED)
+            .map(AxfrQueryResponse::Error);
     }
 
     let now = current_epoch_secs();
@@ -512,11 +809,13 @@ pub fn handle_tcp_axfr_query(
         match verify_message(query_wire, key, now, None) {
             Ok(verified) => Some(verified.mac),
             Err(_) => {
-                return Some(
-                    build_axfr_error_message(query_id, qflags, &question, ResponseCode::NOTAUTH)
-                        .into_iter()
-                        .collect(),
-                );
+                return build_axfr_error_message(
+                    query_id,
+                    qflags,
+                    &question,
+                    ResponseCode::NOTAUTH,
+                )
+                .map(AxfrQueryResponse::Error);
             }
         }
     } else {
@@ -528,11 +827,8 @@ pub fn handle_tcp_axfr_query(
             .catalog()
             .get_exact_for_class(&question.qname, question.qclass)
     }) else {
-        return Some(
-            build_axfr_error_message(query_id, qflags, &question, ResponseCode::REFUSED)
-                .into_iter()
-                .collect(),
-        );
+        return build_axfr_error_message(query_id, qflags, &question, ResponseCode::REFUSED)
+            .map(AxfrQueryResponse::Error);
     };
 
     let tsig_params = policy.tsig_key.as_ref().map(|key| TsigTransferParams {
@@ -541,19 +837,16 @@ pub fn handle_tcp_axfr_query(
         now_epoch_secs: now,
         fudge: policy.fudge,
     });
-    match encode_axfr_messages(
-        &snapshot,
+    match AxfrMessageIter::new(
+        snapshot,
         query_id,
         question.qclass,
-        &policy.limits,
+        policy.limits,
         tsig_params,
     ) {
-        Ok(messages) => Some(messages),
-        Err(_) => Some(
-            build_axfr_error_message(query_id, qflags, &question, ResponseCode::SERVFAIL)
-                .into_iter()
-                .collect(),
-        ),
+        Ok(iter) => Some(AxfrQueryResponse::Stream(Box::new(iter))),
+        Err(_) => build_axfr_error_message(query_id, qflags, &question, ResponseCode::SERVFAIL)
+            .map(AxfrQueryResponse::Error),
     }
 }
 
@@ -904,5 +1197,85 @@ mod tests {
                 limit: "max_records"
             })
         ));
+    }
+
+    #[test]
+    fn axfr_message_iter_streams_lazily_and_matches_batch_encoder_byte_for_byte() {
+        let origin = Name::from_presentation("example.my.").unwrap();
+        let snap = sample_snapshot(120, 2026123109);
+        let key = tsig_key();
+        let now = 1_700_000_000u64;
+        let req_mac = vec![0x5Au8; 32];
+        let tight = AxfrLimits {
+            max_message_bytes: 512,
+            ..AxfrLimits::default()
+        };
+
+        // Unsigned byte-for-byte parity.
+        let batch_unsigned =
+            encode_axfr_messages(&snap, 0x7777, RecordClass::IN, &tight, None).unwrap();
+        let iter_unsigned: Vec<Vec<u8>> =
+            AxfrMessageIter::new(Arc::clone(&snap), 0x7777, RecordClass::IN, tight, None)
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+        assert!(iter_unsigned.len() >= 3);
+        assert_eq!(iter_unsigned, batch_unsigned);
+
+        // Verify opening and closing SOA bracketing through AxfrReceiver.
+        let mut rx = AxfrReceiver::new(origin.clone(), RecordClass::IN, tight, None);
+        let mut done = None;
+        for msg in &iter_unsigned {
+            if let AxfrProgress::Complete(doc) = rx.push_message(msg).unwrap() {
+                done = Some(doc);
+            }
+        }
+        assert_eq!(done.unwrap().len(), 123);
+
+        // TSIG-chained byte-for-byte parity.
+        let batch_tsig = encode_axfr_messages(
+            &snap,
+            0x8888,
+            RecordClass::IN,
+            &tight,
+            Some(TsigTransferParams {
+                key: &key,
+                request_mac: Some(&req_mac),
+                now_epoch_secs: now,
+                fudge: 300,
+            }),
+        )
+        .unwrap();
+        let iter_tsig: Vec<Vec<u8>> = AxfrMessageIter::new(
+            snap,
+            0x8888,
+            RecordClass::IN,
+            tight,
+            Some(TsigTransferParams {
+                key: &key,
+                request_mac: Some(&req_mac),
+                now_epoch_secs: now,
+                fudge: 300,
+            }),
+        )
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+        assert!(iter_tsig.len() >= 3);
+        assert_eq!(iter_tsig, batch_tsig);
+
+        let mut rx_tsig = AxfrReceiver::new(
+            origin,
+            RecordClass::IN,
+            tight,
+            Some((key, Some(req_mac), now)),
+        );
+        let mut done_tsig = None;
+        for msg in &iter_tsig {
+            if let AxfrProgress::Complete(doc) = rx_tsig.push_message(msg).unwrap() {
+                done_tsig = Some(doc);
+            }
+        }
+        assert_eq!(done_tsig.unwrap().len(), 123);
     }
 }

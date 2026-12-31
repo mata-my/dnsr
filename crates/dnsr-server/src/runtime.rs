@@ -15,7 +15,7 @@ use dnsr_observe::{
     BoundedEventQueue, EventLevel, MetricsRegistry, MetricsSnapshot, NoopObserver,
     OperationalEvent, QueryObservation, TransportKind, render_prometheus,
 };
-use dnsr_proto::{MessageView, RecordType, ResourceLimits, ResponseCode};
+use dnsr_proto::RecordType;
 use dnsr_service::{AsyncQueryService, DecisionLog, DnsPipeline, PipelineConfig, QueryContext};
 
 use crate::config::{
@@ -130,30 +130,21 @@ impl DnsServerHandler for RuntimeHandler {
     fn handle_tcp(&self, peer: SocketAddr, query: &[u8], resp_buf: &mut [u8]) -> TcpQueryOutcome {
         let snap = self.current_snapshot();
         let started = Instant::now();
-        if let Some(frames) =
+        if let Some(axfr) =
             handle_tcp_axfr_query(&snap.router, self.axfr_policy.as_deref(), peer.ip(), query)
         {
             if self.observability_enabled {
                 let latency_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-                let total_bytes: usize = frames.iter().map(Vec::len).sum();
-                let rcode = frames
-                    .first()
-                    .and_then(|msg| MessageView::parse(msg, ResourceLimits::DEFAULT).ok())
-                    .map_or(ResponseCode::SERVFAIL, |view| view.header().flags.rcode());
                 self.metrics.record_query(&QueryObservation {
                     transport: TransportKind::Tcp,
                     qtype: Some(RecordType::AXFR),
-                    rcode,
+                    rcode: axfr.rcode(),
                     truncated: false,
                     latency_us,
-                    response_bytes: total_bytes,
+                    response_bytes: 0,
                 });
             }
-            return if frames.is_empty() {
-                TcpQueryOutcome::Close
-            } else {
-                TcpQueryOutcome::Stream(frames)
-            };
+            return TcpQueryOutcome::Stream(axfr.into_frames());
         }
 
         match snap
@@ -280,31 +271,22 @@ impl AsyncDnsServerHandler for AsyncRuntimeHandler {
         Box::pin(async move {
             let snap = self.current_snapshot();
             let started = Instant::now();
-            if let Some(frames) =
+            if let Some(axfr) =
                 handle_tcp_axfr_query(&snap.router, self.axfr_policy.as_deref(), peer.ip(), query)
             {
                 if self.observability_enabled {
                     let latency_us =
                         u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-                    let total_bytes: usize = frames.iter().map(Vec::len).sum();
-                    let rcode = frames
-                        .first()
-                        .and_then(|msg| MessageView::parse(msg, ResourceLimits::DEFAULT).ok())
-                        .map_or(ResponseCode::SERVFAIL, |view| view.header().flags.rcode());
                     self.metrics.record_query(&QueryObservation {
                         transport: TransportKind::Tcp,
                         qtype: Some(RecordType::AXFR),
-                        rcode,
+                        rcode: axfr.rcode(),
                         truncated: false,
                         latency_us,
-                        response_bytes: total_bytes,
+                        response_bytes: 0,
                     });
                 }
-                return if frames.is_empty() {
-                    TcpQueryOutcome::Close
-                } else {
-                    TcpQueryOutcome::Stream(frames)
-                };
+                return TcpQueryOutcome::Stream(axfr.into_frames());
             }
 
             if let Some(ref pipeline) = snap.pipeline {
@@ -784,7 +766,9 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use dnsr_net::{Client, ClientConfig, QueryMode};
-    use dnsr_proto::{MessageView, Name, RDataRef, RecordClass, RecordType, ResourceLimits};
+    use dnsr_proto::{
+        MessageView, Name, RDataRef, RecordClass, RecordType, ResourceLimits, ResponseCode,
+    };
 
     use super::*;
     use crate::config::{
