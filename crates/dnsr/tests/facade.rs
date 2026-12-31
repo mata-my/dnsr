@@ -45,3 +45,66 @@ fn facade_builds_and_parses_compressed_response_with_edns() {
     );
     assert_eq!(view.edns().unwrap(), opt);
 }
+
+#[cfg(feature = "net")]
+#[test]
+fn facade_net_client_runs_via_in_memory_transport() {
+    use core::future::Future;
+    use core::task::{Context, Poll, Waker};
+
+    use dnsr::net::{Client, ClientConfig, InMemoryTransport, QueryMode};
+
+    fn block_on_ready<F: Future>(fut: F) -> F::Output {
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut pinned = core::pin::pin!(fut);
+        match pinned.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => out,
+            Poll::Pending => unreachable!("InMemoryTransport is always immediately ready"),
+        }
+    }
+
+    let make_reply = |query: &[u8], truncated: bool| -> Vec<u8> {
+        let qv = MessageView::parse(query, ResourceLimits::DEFAULT).unwrap();
+        let q = qv.questions().next().unwrap().to_owned_question();
+        let mut flags = HeaderFlags::response_from(qv.header().flags, ResponseCode::NOERROR);
+        flags.set_truncated(truncated);
+        let mut buf = vec![0u8; 512];
+        let mut b = MessageBuilder::new(
+            WireWriter::new(&mut buf, ResourceLimits::DEFAULT),
+            qv.header().id,
+            flags,
+            true,
+        )
+        .unwrap();
+        b.push_question(&q).unwrap();
+        if !truncated {
+            assert!(
+                b.try_push_answer(&ResourceRecord::new(
+                    q.qname,
+                    RecordClass::IN,
+                    Ttl::from_wire(60),
+                    RData::A(Ipv4Addr::new(192, 0, 2, 99)),
+                ))
+                .unwrap()
+            );
+        }
+        let len = b.finish().unwrap();
+        buf.truncate(len);
+        buf
+    };
+
+    let mut cfg = ClientConfig::new("127.0.0.1:53".parse().unwrap());
+    cfg.mode = QueryMode::UdpWithTcpFallback;
+    let client = Client::with_transports(
+        cfg,
+        InMemoryTransport::from_handler(move |q| Ok(make_reply(q, true))),
+        InMemoryTransport::from_handler(move |q| Ok(make_reply(q, false))),
+    );
+    let qname = Name::from_presentation("facade.example.my.").unwrap();
+    let resp = block_on_ready(client.query_with_id(0x9999, &qname, RecordType::A, RecordClass::IN))
+        .unwrap();
+    let view = MessageView::parse(&resp.wire, ResourceLimits::DEFAULT).unwrap();
+    assert_eq!(view.answers().count(), 1);
+    assert_eq!(client.stats().tcp_fallbacks, 1);
+}

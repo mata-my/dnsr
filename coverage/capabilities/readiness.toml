@@ -21,9 +21,9 @@ notes = "Wire cursor/writer, RFC 1035 compression, header/question/record/messag
 id = "transport"
 name = "Transport & Client"
 crate = "dnsr-net"
-version = ""
-readiness = "R0"
-notes = "Planned for Phase 2 (v0.2): UDP, TCP, in-memory, deadlines, cancellation."
+version = "0.1.0"
+readiness = "R2"
+notes = "Deterministic InMemoryTransport, RFC 7766 pooled/pipelined TCP, RFC 9715 UDP with TC=1 TCP fallback, and dnsr-cli query/version suites pass. R3 requires independent interop against dig/BIND/Hickory."
 
 [[component]]
 id = "zone"

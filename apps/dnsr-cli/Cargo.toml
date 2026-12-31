@@ -11,6 +11,7 @@ repository.workspace = true
 [[bin]]
 name = "dnsr"
 path = "src/main.rs"
+doc = false
 
 [dependencies]
 dnsr = { workspace = true, features = ["proto", "net", "std"] }
