@@ -68,6 +68,7 @@ name = "dnsr"
 version = "0.1.0"
 dependencies = [
  "dnsr-authoritative",
+ "dnsr-axp",
  "dnsr-cache",
  "dnsr-dnssec",
  "dnsr-net",
@@ -91,6 +92,17 @@ dependencies = [
  "dnsr-proto",
  "dnsr-zone",
  "tokio",
+]
+
+[[package]]
+name = "dnsr-axp"
+version = "0.1.0"
+dependencies = [
+ "dnsr-observe",
+ "dnsr-proto",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]

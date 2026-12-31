@@ -577,3 +577,42 @@ fn facade_proxy_forwards_with_backend_pool() {
     assert_eq!(reply.backend_id, "primary");
     assert_eq!(proxy.active_in_flight(), 0);
 }
+
+#[cfg(feature = "axp")]
+#[test]
+fn facade_axp_inventory_and_permission_enforcement() {
+    use dnsr::axp::{
+        AdminCommand, AdminError, AdminHandler, AdminPayload, AdminRequest, AdminResponse,
+        AdminRole, AuthorizedDispatcher, CapabilityInventory,
+    };
+
+    struct Dummy;
+    impl AdminHandler for Dummy {
+        fn execute(&self, request: &AdminRequest) -> Result<AdminResponse, AdminError> {
+            Ok(AdminResponse::ok(
+                request.command,
+                request.dry_run,
+                AdminPayload::Capabilities(CapabilityInventory::default_dns_inventory()),
+            ))
+        }
+    }
+
+    let dispatcher = AuthorizedDispatcher::new(Dummy);
+    assert_eq!(
+        dispatcher.dispatch(&AdminRequest::new(
+            AdminCommand::Reload,
+            AdminRole::ReadOnly,
+            false
+        )),
+        Err(AdminError::ReadOnlyViolation("reload"))
+    );
+    let resp = dispatcher
+        .dispatch(&AdminRequest::new(
+            AdminCommand::Capabilities,
+            AdminRole::ReadOnly,
+            false,
+        ))
+        .unwrap();
+    assert_eq!(resp.schema_version, 1);
+    assert!(resp.ok);
+}

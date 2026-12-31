@@ -1,0 +1,283 @@
+//! Shared administrative command contract, roles, responses, and fail-closed authorization.
+
+use dnsr_observe::MetricsSnapshot;
+use serde::Serialize;
+
+use crate::diagnostics::RedactedDiagnostics;
+use crate::error::AdminError;
+use crate::inventory::CapabilityInventory;
+
+/// Schema version embedded in every [`AdminResponse`].
+pub const ADMIN_SCHEMA_VERSION: u32 = 1;
+
+/// Caller authorization role enforced before executing any [`AdminCommand`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AdminRole {
+    /// Read-only access (inspection, metrics, capabilities, redacted diagnostics).
+    ReadOnly,
+    /// Operational control including configuration/zone reloads.
+    Operator,
+    /// Full administrative authority.
+    Admin,
+}
+
+/// Administrative operations shared identically between CLI and AXP surfaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AdminCommand {
+    /// Return concise runtime status summary.
+    Status,
+    /// Return the static [`CapabilityInventory`].
+    Capabilities,
+    /// Return current readiness label.
+    Readiness,
+    /// Return fixed-cardinality [`MetricsSnapshot`].
+    Metrics,
+    /// Return [`RedactedDiagnostics`] including bounded operational events.
+    Diagnostics,
+    /// Trigger atomic configuration or zone reload (mutating operation).
+    Reload,
+}
+
+impl AdminCommand {
+    /// Returns `true` when this command can mutate runtime state.
+    #[must_use]
+    pub const fn is_mutating(self) -> bool {
+        matches!(self, Self::Reload)
+    }
+
+    /// Returns the canonical lowercase command name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Status => "status",
+            Self::Capabilities => "capabilities",
+            Self::Readiness => "readiness",
+            Self::Metrics => "metrics",
+            Self::Diagnostics => "diagnostics",
+            Self::Reload => "reload",
+        }
+    }
+}
+
+/// Caller request submitted to [`AdminHandler`] / [`AuthorizedDispatcher`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdminRequest {
+    /// Requested administrative operation.
+    pub command: AdminCommand,
+    /// Authorization role associated with the caller.
+    pub caller_role: AdminRole,
+    /// When `true`, validates and previews mutating actions without applying state changes.
+    pub dry_run: bool,
+}
+
+impl AdminRequest {
+    /// Creates a new `AdminRequest`.
+    #[must_use]
+    pub const fn new(command: AdminCommand, caller_role: AdminRole, dry_run: bool) -> Self {
+        Self {
+            command,
+            caller_role,
+            dry_run,
+        }
+    }
+}
+
+/// Structured payload returned inside an [`AdminResponse`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+pub enum AdminPayload {
+    /// Concise runtime status description.
+    Status(&'static str),
+    /// Static capability catalog.
+    Capabilities(CapabilityInventory),
+    /// Readiness state label.
+    Readiness(&'static str),
+    /// Metrics snapshot.
+    Metrics(MetricsSnapshot),
+    /// Redacted diagnostics snapshot.
+    Diagnostics(RedactedDiagnostics),
+    /// Reload outcome metadata.
+    Reload {
+        /// `true` when changes were applied (`false` on `dry_run`).
+        applied: bool,
+        /// Human-readable outcome summary.
+        message: String,
+    },
+}
+
+/// Versioned envelope returned for every completed administrative request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AdminResponse {
+    /// JSON contract schema version (`1`).
+    pub schema_version: u32,
+    /// Canonical executed command name.
+    pub command: &'static str,
+    /// Echoes whether the request executed in dry-run mode.
+    pub dry_run: bool,
+    /// `true` when execution succeeded.
+    pub ok: bool,
+    /// Structured operation payload.
+    pub payload: AdminPayload,
+}
+
+impl AdminResponse {
+    /// Wraps `payload` in a successful versioned `AdminResponse`.
+    #[must_use]
+    pub const fn ok(command: AdminCommand, dry_run: bool, payload: AdminPayload) -> Self {
+        Self {
+            schema_version: ADMIN_SCHEMA_VERSION,
+            command: command.as_str(),
+            dry_run,
+            ok: true,
+            payload,
+        }
+    }
+}
+
+/// Shared execution trait implemented behind both CLI and AXP administrative surfaces.
+pub trait AdminHandler: Send + Sync {
+    /// Executes an already-authorized administrative request.
+    fn execute(&self, request: &AdminRequest) -> Result<AdminResponse, AdminError>;
+}
+
+/// Fail-closed authorization wrapper enforcing [`AdminRole`] before calling `H`.
+#[derive(Debug, Clone)]
+pub struct AuthorizedDispatcher<H> {
+    handler: H,
+}
+
+impl<H: AdminHandler> AuthorizedDispatcher<H> {
+    /// Wraps `handler` with mandatory role checks.
+    #[must_use]
+    pub const fn new(handler: H) -> Self {
+        Self { handler }
+    }
+
+    /// Returns a reference to the wrapped handler.
+    #[must_use]
+    pub const fn inner(&self) -> &H {
+        &self.handler
+    }
+
+    /// Checks `request.caller_role` before delegating to the inner [`AdminHandler`].
+    ///
+    /// Returns [`AdminError::ReadOnlyViolation`] without invoking the handler when a
+    /// [`AdminRole::ReadOnly`] caller attempts a mutating command.
+    pub fn dispatch(&self, request: &AdminRequest) -> Result<AdminResponse, AdminError> {
+        if request.command.is_mutating() && request.caller_role == AdminRole::ReadOnly {
+            return Err(AdminError::ReadOnlyViolation(request.command.as_str()));
+        }
+        self.handler.execute(request)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use dnsr_observe::{BoundedEventQueue, MetricsRegistry};
+
+    use super::*;
+
+    struct TestHandler {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl AdminHandler for TestHandler {
+        fn execute(&self, request: &AdminRequest) -> Result<AdminResponse, AdminError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let payload = match request.command {
+                AdminCommand::Status => AdminPayload::Status("running"),
+                AdminCommand::Capabilities => {
+                    AdminPayload::Capabilities(CapabilityInventory::default_dns_inventory())
+                }
+                AdminCommand::Readiness => AdminPayload::Readiness("ready"),
+                AdminCommand::Metrics => AdminPayload::Metrics(MetricsRegistry::new().snapshot()),
+                AdminCommand::Diagnostics => {
+                    let reg = MetricsRegistry::new();
+                    let q = BoundedEventQueue::new(4);
+                    AdminPayload::Diagnostics(RedactedDiagnostics::from_sources("ready", &reg, &q))
+                }
+                AdminCommand::Reload => AdminPayload::Reload {
+                    applied: !request.dry_run,
+                    message: if request.dry_run {
+                        String::from("reload validated (dry-run)")
+                    } else {
+                        String::from("reload applied")
+                    },
+                },
+            };
+            Ok(AdminResponse::ok(request.command, request.dry_run, payload))
+        }
+    }
+
+    #[test]
+    fn enforces_read_only_deny_before_handler_and_allows_authorized_roles() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let dispatcher = AuthorizedDispatcher::new(TestHandler {
+            calls: Arc::clone(&calls),
+        });
+
+        // Counterfactual: ReadOnly cannot execute Reload, and inner handler is NEVER invoked.
+        let denied = dispatcher.dispatch(&AdminRequest::new(
+            AdminCommand::Reload,
+            AdminRole::ReadOnly,
+            false,
+        ));
+        assert_eq!(denied, Err(AdminError::ReadOnlyViolation("reload")));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // ReadOnly CAN execute every non-mutating command.
+        for cmd in [
+            AdminCommand::Status,
+            AdminCommand::Capabilities,
+            AdminCommand::Readiness,
+            AdminCommand::Metrics,
+            AdminCommand::Diagnostics,
+        ] {
+            let resp = dispatcher
+                .dispatch(&AdminRequest::new(cmd, AdminRole::ReadOnly, false))
+                .unwrap();
+            assert_eq!(resp.schema_version, 1);
+            assert!(resp.ok);
+            let json = serde_json::to_value(&resp).unwrap();
+            assert_eq!(json["schema_version"], 1);
+            assert_eq!(json["command"], cmd.as_str());
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
+
+        // Operator dry-run and Admin apply both succeed.
+        let dry = dispatcher
+            .dispatch(&AdminRequest::new(
+                AdminCommand::Reload,
+                AdminRole::Operator,
+                true,
+            ))
+            .unwrap();
+        assert_eq!(
+            dry.payload,
+            AdminPayload::Reload {
+                applied: false,
+                message: String::from("reload validated (dry-run)")
+            }
+        );
+
+        let applied = dispatcher
+            .dispatch(&AdminRequest::new(
+                AdminCommand::Reload,
+                AdminRole::Admin,
+                false,
+            ))
+            .unwrap();
+        assert_eq!(
+            applied.payload,
+            AdminPayload::Reload {
+                applied: true,
+                message: String::from("reload applied")
+            }
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 7);
+    }
+}

@@ -54,3 +54,6 @@ pub use dnsr_service as service;
 
 #[cfg(feature = "server")]
 pub use dnsr_server as server;
+
+#[cfg(feature = "axp")]
+pub use dnsr_axp as axp;

@@ -48,6 +48,7 @@ Active crates (expanded incrementally per phase; no empty placeholders):
 | `crates/dnsr-server` | L8 | Versioned TOML configuration, atomic reload, readiness, and server runtime |
 | `crates/dnsr-observe` | L8 | Lock-free metrics, bounded operational events, and Prometheus export |
 | `crates/dnsr` | L9 | Public facade crate with explicit feature gates |
+| `crates/dnsr-axp` | L9 | Shared administrative contracts, role enforcement, capability inventory, and redacted diagnostics |
 | `apps/dnsr-cli` | L9 | `dnsr` command-line query and version tool |
 | `apps/dnsrd` | L9 | Standalone DNS server daemon binary |
 | `tools/dnsr-testkit` | Cross-cutting | Deterministic virtual clock, RNG, event recorder, resource budgets |

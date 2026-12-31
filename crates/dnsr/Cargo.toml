@@ -35,6 +35,24 @@ server = [
     "observe",
     "std",
 ]
+axp = ["dep:dnsr-axp", "proto", "service", "observe", "std"]
+full = [
+    "proto",
+    "net",
+    "zone",
+    "cache",
+    "policy",
+    "resolver",
+    "recursor",
+    "proxy",
+    "authoritative",
+    "dnssec",
+    "observe",
+    "service",
+    "server",
+    "axp",
+    "std",
+]
 std = ["dnsr-proto?/std"]
 
 [dependencies]
@@ -51,6 +69,7 @@ dnsr-dnssec = { workspace = true, optional = true }
 dnsr-observe = { workspace = true, optional = true }
 dnsr-service = { workspace = true, optional = true }
 dnsr-server = { workspace = true, optional = true }
+dnsr-axp = { workspace = true, optional = true }
 
 [lints]
 workspace = true
