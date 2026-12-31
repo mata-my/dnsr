@@ -32,6 +32,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "dnsr-cli"
+version = "0.1.0"
+dependencies = [
+ "dnsr",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "dnsr-conformance"
 version = "0.1.0"
 dependencies = [

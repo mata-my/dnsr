@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "apps/dnsr-cli",
     "crates/dnsr",
     "crates/dnsr-net",
     "crates/dnsr-proto",
@@ -23,6 +24,7 @@ categories = ["network-programming", "parser-implementations"]
 
 [workspace.dependencies]
 # Internal workspace crates
+dnsr = { version = "0.1.0", path = "crates/dnsr", default-features = false }
 dnsr-proto = { version = "0.1.0", path = "crates/dnsr-proto", default-features = false }
 dnsr-net = { version = "0.1.0", path = "crates/dnsr-net" }
 dnsr-conformance = { version = "0.1.0", path = "tools/dnsr-conformance" }
