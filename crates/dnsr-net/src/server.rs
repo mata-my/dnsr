@@ -1,0 +1,604 @@
+//! Shared async dual-stack UDP and RFC 7766 TCP DNS server loop engine.
+//!
+//! Centralizes socket binding, bounded concurrency semaphores, TCP length-prefix framing,
+//! idle/read timeouts, multi-frame response streaming (e.g., AXFR), and lost-wakeup-safe
+//! graceful shutdown so higher-level servers do not duplicate transport lifecycle loops.
+
+use std::io;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::task::{JoinHandle, JoinSet};
+
+use crate::config::TransportLimits;
+use crate::framing::{TCP_LEN_PREFIX_BYTES, encode_tcp_frame, read_tcp_frame_len};
+
+/// Default UDP receive and response scratch buffer size in bytes.
+pub const DEFAULT_UDP_BUF_BYTES: usize = 4096;
+
+/// Default maximum concurrent in-flight queries across UDP and TCP listeners.
+pub const DEFAULT_MAX_IN_FLIGHT: usize = 1024;
+
+/// Default maximum concurrent active TCP connections.
+pub const DEFAULT_MAX_TCP_CONNECTIONS: usize = 256;
+
+/// Default TCP idle timeout between persistent queries (RFC 7766 section 6.2.3).
+pub const DEFAULT_TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Default TCP frame read/write timeout.
+pub const DEFAULT_TCP_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Listener bind addresses, concurrency limits, and timeouts for [`BoundDnsServer`].
+#[derive(Debug, Clone)]
+pub struct ServerListenerConfig {
+    /// UDP bind socket addresses (supports `:0` ephemeral ports).
+    pub udp_addrs: Vec<SocketAddr>,
+    /// TCP bind socket addresses (supports `:0` ephemeral ports).
+    pub tcp_addrs: Vec<SocketAddr>,
+    /// Maximum concurrent in-flight queries before shedding excess traffic.
+    pub max_in_flight: usize,
+    /// Maximum concurrent live TCP connections.
+    pub max_tcp_connections: usize,
+    /// Maximum idle duration waiting for the next TCP frame prefix.
+    pub tcp_idle_timeout: Duration,
+    /// Maximum duration reading a TCP payload or writing a framed response.
+    pub tcp_read_timeout: Duration,
+    /// RFC 7766 framing limits applied to incoming and outgoing TCP messages.
+    pub transport_limits: TransportLimits,
+    /// UDP receive and response buffer size in bytes.
+    pub udp_buf_bytes: usize,
+}
+
+impl Default for ServerListenerConfig {
+    fn default() -> Self {
+        Self {
+            udp_addrs: Vec::new(),
+            tcp_addrs: Vec::new(),
+            max_in_flight: DEFAULT_MAX_IN_FLIGHT,
+            max_tcp_connections: DEFAULT_MAX_TCP_CONNECTIONS,
+            tcp_idle_timeout: DEFAULT_TCP_IDLE_TIMEOUT,
+            tcp_read_timeout: DEFAULT_TCP_READ_TIMEOUT,
+            transport_limits: TransportLimits::DEFAULT,
+            udp_buf_bytes: DEFAULT_UDP_BUF_BYTES,
+        }
+    }
+}
+
+/// Outcome returned by [`DnsServerHandler::handle_tcp`] for one received DNS query frame.
+#[derive(Debug)]
+pub enum TcpQueryOutcome {
+    /// Single response message written into `resp_buf[..len]`.
+    Single(usize),
+    /// Multi-message response stream (for example, RFC 5936 AXFR) sent sequentially.
+    Stream(Vec<Vec<u8>>),
+    /// No response written; keep the TCP connection open for subsequent queries.
+    Drop,
+    /// No response written; terminate the TCP connection immediately.
+    Close,
+}
+
+/// Protocol dispatch hook invoked by [`RunningDnsServer`] for UDP datagrams and TCP frames.
+pub trait DnsServerHandler: Send + Sync + 'static {
+    /// Handles one incoming UDP DNS query datagram, writing any reply into `resp_buf`.
+    fn handle_udp(&self, peer: SocketAddr, query: &[u8], resp_buf: &mut [u8]) -> Option<usize>;
+
+    /// Handles one framed TCP DNS query message, optionally writing a single reply into `resp_buf`.
+    fn handle_tcp(&self, peer: SocketAddr, query: &[u8], resp_buf: &mut [u8]) -> TcpQueryOutcome;
+
+    /// Invoked when a query or TCP connection is shed due to semaphore saturation.
+    fn on_drop(&self) {}
+
+    /// Invoked when a framing or transport-level handler error occurs.
+    fn on_error(&self) {}
+}
+
+/// Bound dual-stack UDP/TCP server ready to spawn onto a Tokio runtime.
+#[derive(Debug)]
+pub struct BoundDnsServer {
+    config: ServerListenerConfig,
+    udp_sockets: Vec<Arc<UdpSocket>>,
+    tcp_listeners: Vec<TcpListener>,
+    local_udp_addrs: Vec<SocketAddr>,
+    local_tcp_addrs: Vec<SocketAddr>,
+    handler: Arc<dyn DnsServerHandler>,
+}
+
+impl std::fmt::Debug for dyn DnsServerHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DnsServerHandler")
+    }
+}
+
+impl BoundDnsServer {
+    /// Binds all configured UDP and TCP sockets and attaches `handler`.
+    pub async fn bind(
+        config: ServerListenerConfig,
+        handler: Arc<dyn DnsServerHandler>,
+    ) -> Result<Self, io::Error> {
+        let mut udp_sockets = Vec::with_capacity(config.udp_addrs.len());
+        let mut local_udp_addrs = Vec::with_capacity(config.udp_addrs.len());
+        for &addr in &config.udp_addrs {
+            let socket = UdpSocket::bind(addr).await?;
+            local_udp_addrs.push(socket.local_addr()?);
+            udp_sockets.push(Arc::new(socket));
+        }
+
+        let mut tcp_listeners = Vec::with_capacity(config.tcp_addrs.len());
+        let mut local_tcp_addrs = Vec::with_capacity(config.tcp_addrs.len());
+        for &addr in &config.tcp_addrs {
+            let listener = TcpListener::bind(addr).await?;
+            local_tcp_addrs.push(listener.local_addr()?);
+            tcp_listeners.push(listener);
+        }
+
+        Ok(Self {
+            config,
+            udp_sockets,
+            tcp_listeners,
+            local_udp_addrs,
+            local_tcp_addrs,
+            handler,
+        })
+    }
+
+    /// Returns the bound local UDP socket addresses.
+    #[must_use]
+    pub fn local_udp_addrs(&self) -> &[SocketAddr] {
+        &self.local_udp_addrs
+    }
+
+    /// Returns the bound local TCP listener addresses.
+    #[must_use]
+    pub fn local_tcp_addrs(&self) -> &[SocketAddr] {
+        &self.local_tcp_addrs
+    }
+
+    /// Spawns all UDP and TCP listener loops and returns a [`RunningDnsServer`] handle.
+    #[must_use]
+    pub fn spawn(self) -> RunningDnsServer {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let in_flight = Arc::new(Semaphore::new(self.config.max_in_flight.max(1)));
+        let tcp_conns = Arc::new(Semaphore::new(self.config.max_tcp_connections.max(1)));
+        let udp_buf_bytes = self.config.udp_buf_bytes.max(512);
+        let mut tasks = Vec::with_capacity(
+            self.udp_sockets
+                .len()
+                .saturating_add(self.tcp_listeners.len()),
+        );
+
+        for socket in self.udp_sockets {
+            tasks.push(tokio::spawn(run_udp_listener(
+                socket,
+                Arc::clone(&self.handler),
+                Arc::clone(&in_flight),
+                udp_buf_bytes,
+                shutdown_rx.clone(),
+            )));
+        }
+
+        for listener in self.tcp_listeners {
+            tasks.push(tokio::spawn(run_tcp_listener(
+                listener,
+                Arc::clone(&self.handler),
+                Arc::clone(&in_flight),
+                Arc::clone(&tcp_conns),
+                self.config.tcp_idle_timeout,
+                self.config.tcp_read_timeout,
+                self.config.transport_limits,
+                shutdown_rx.clone(),
+            )));
+        }
+
+        RunningDnsServer {
+            local_udp_addrs: self.local_udp_addrs,
+            local_tcp_addrs: self.local_tcp_addrs,
+            shutdown_tx,
+            tasks,
+        }
+    }
+}
+
+/// Control handle for a spawned [`BoundDnsServer`].
+#[derive(Debug)]
+pub struct RunningDnsServer {
+    local_udp_addrs: Vec<SocketAddr>,
+    local_tcp_addrs: Vec<SocketAddr>,
+    shutdown_tx: watch::Sender<bool>,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl RunningDnsServer {
+    /// Returns the bound local UDP socket addresses.
+    #[must_use]
+    pub fn local_udp_addrs(&self) -> &[SocketAddr] {
+        &self.local_udp_addrs
+    }
+
+    /// Returns the bound local TCP listener addresses.
+    #[must_use]
+    pub fn local_tcp_addrs(&self) -> &[SocketAddr] {
+        &self.local_tcp_addrs
+    }
+
+    /// Signals graceful shutdown and waits for every listener and connection task to exit.
+    pub async fn shutdown(self) {
+        let _ = self.shutdown_tx.send(true);
+        for task in self.tasks {
+            let _ = task.await;
+        }
+    }
+}
+
+async fn run_udp_listener(
+    socket: Arc<UdpSocket>,
+    handler: Arc<dyn DnsServerHandler>,
+    in_flight: Arc<Semaphore>,
+    udp_buf_bytes: usize,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut recv_buf = vec![0u8; udp_buf_bytes];
+    let mut resp_buf = vec![0u8; udp_buf_bytes];
+
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        let recv_res = tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            res = socket.recv_from(&mut recv_buf) => res,
+        };
+        let Ok((n, peer)) = recv_res else {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            continue;
+        };
+        let Ok(_permit) = in_flight.try_acquire() else {
+            handler.on_drop();
+            continue;
+        };
+        let Some(query_pkt) = recv_buf.get(..n) else {
+            continue;
+        };
+        if let Some(resp_len) = handler.handle_udp(peer, query_pkt, &mut resp_buf)
+            && let Some(resp_pkt) = resp_buf.get(..resp_len)
+        {
+            let _ = socket.send_to(resp_pkt, peer).await;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_tcp_listener(
+    listener: TcpListener,
+    handler: Arc<dyn DnsServerHandler>,
+    in_flight: Arc<Semaphore>,
+    tcp_conns: Arc<Semaphore>,
+    idle_timeout: Duration,
+    read_timeout: Duration,
+    limits: TransportLimits,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut conn_tasks: JoinSet<()> = JoinSet::new();
+
+    loop {
+        while conn_tasks.try_join_next().is_some() {}
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        let accepted = tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            res = listener.accept() => res,
+        };
+        let Ok((stream, peer)) = accepted else {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            continue;
+        };
+        let Ok(conn_permit) = Arc::clone(&tcp_conns).try_acquire_owned() else {
+            handler.on_drop();
+            drop(stream);
+            continue;
+        };
+        let _ = stream.set_nodelay(true);
+        conn_tasks.spawn(handle_tcp_connection(
+            stream,
+            peer,
+            Arc::clone(&handler),
+            Arc::clone(&in_flight),
+            idle_timeout,
+            read_timeout,
+            limits,
+            shutdown_rx.clone(),
+            conn_permit,
+        ));
+    }
+
+    while conn_tasks.join_next().await.is_some() {}
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_tcp_connection(
+    mut stream: TcpStream,
+    peer: SocketAddr,
+    handler: Arc<dyn DnsServerHandler>,
+    in_flight: Arc<Semaphore>,
+    idle_timeout: Duration,
+    read_timeout: Duration,
+    limits: TransportLimits,
+    mut shutdown_rx: watch::Receiver<bool>,
+    _conn_permit: OwnedSemaphorePermit,
+) {
+    let mut prefix = [0u8; TCP_LEN_PREFIX_BYTES];
+    let mut query_buf: Vec<u8> = Vec::new();
+    let mut resp_buf = vec![0u8; usize::from(u16::MAX)];
+    let mut frame_buf = vec![0u8; usize::from(u16::MAX).saturating_add(TCP_LEN_PREFIX_BYTES)];
+
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        let prefix_res = tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            res = tokio::time::timeout(idle_timeout, stream.read_exact(&mut prefix)) => res,
+        };
+        let Ok(Ok(_)) = prefix_res else {
+            break;
+        };
+        let Ok(frame_len) = read_tcp_frame_len(prefix, &limits) else {
+            handler.on_error();
+            break;
+        };
+        query_buf.resize(frame_len, 0);
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        let body_res = tokio::select! {
+            changed = shutdown_rx.changed() => {
+                let _ = changed;
+                break;
+            }
+            res = tokio::time::timeout(read_timeout, stream.read_exact(&mut query_buf)) => res,
+        };
+        let Ok(Ok(_)) = body_res else {
+            break;
+        };
+        let Ok(_permit) = in_flight.try_acquire() else {
+            handler.on_drop();
+            break;
+        };
+        match handler.handle_tcp(peer, &query_buf, &mut resp_buf) {
+            TcpQueryOutcome::Single(resp_len) => {
+                let Some(resp_slice) = resp_buf.get(..resp_len) else {
+                    handler.on_error();
+                    break;
+                };
+                if !write_framed_message(
+                    &mut stream,
+                    resp_slice,
+                    &mut frame_buf,
+                    &limits,
+                    read_timeout,
+                    &mut shutdown_rx,
+                )
+                .await
+                {
+                    break;
+                }
+            }
+            TcpQueryOutcome::Stream(messages) => {
+                let mut ok = true;
+                for msg in &messages {
+                    if !write_framed_message(
+                        &mut stream,
+                        msg,
+                        &mut frame_buf,
+                        &limits,
+                        read_timeout,
+                        &mut shutdown_rx,
+                    )
+                    .await
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    break;
+                }
+            }
+            TcpQueryOutcome::Drop => continue,
+            TcpQueryOutcome::Close => break,
+        }
+    }
+}
+
+async fn write_framed_message(
+    stream: &mut TcpStream,
+    payload: &[u8],
+    frame_buf: &mut [u8],
+    limits: &TransportLimits,
+    read_timeout: Duration,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    if *shutdown_rx.borrow() {
+        return false;
+    }
+    let Ok(frame_len_out) = encode_tcp_frame(payload, frame_buf, limits) else {
+        return false;
+    };
+    let Some(frame_slice) = frame_buf.get(..frame_len_out) else {
+        return false;
+    };
+    let write_res = tokio::select! {
+        changed = shutdown_rx.changed() => {
+            let _ = changed;
+            return false;
+        }
+        res = tokio::time::timeout(read_timeout, async {
+            stream.write_all(frame_slice).await?;
+            stream.flush().await
+        }) => res,
+    };
+    matches!(write_res, Ok(Ok(())))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    struct TestHandler {
+        drops: AtomicUsize,
+    }
+
+    impl DnsServerHandler for TestHandler {
+        fn handle_udp(
+            &self,
+            _peer: SocketAddr,
+            query: &[u8],
+            resp_buf: &mut [u8],
+        ) -> Option<usize> {
+            let n = query.len().min(resp_buf.len());
+            resp_buf[..n].copy_from_slice(&query[..n]);
+            Some(n)
+        }
+
+        fn handle_tcp(
+            &self,
+            _peer: SocketAddr,
+            query: &[u8],
+            resp_buf: &mut [u8],
+        ) -> TcpQueryOutcome {
+            match query {
+                b"drop" => TcpQueryOutcome::Drop,
+                b"close" => TcpQueryOutcome::Close,
+                b"stream" => TcpQueryOutcome::Stream(vec![b"m1".to_vec(), b"m2".to_vec()]),
+                other => {
+                    let n = other.len().min(resp_buf.len());
+                    resp_buf[..n].copy_from_slice(&other[..n]);
+                    TcpQueryOutcome::Single(n)
+                }
+            }
+        }
+
+        fn on_drop(&self) {
+            self.drops.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    async fn send_frame(stream: &mut TcpStream, payload: &[u8]) {
+        let mut frame = vec![0u8; payload.len() + TCP_LEN_PREFIX_BYTES];
+        let flen = encode_tcp_frame(payload, &mut frame, &TransportLimits::DEFAULT).unwrap();
+        stream.write_all(&frame[..flen]).await.unwrap();
+        stream.flush().await.unwrap();
+    }
+
+    async fn recv_frame(stream: &mut TcpStream) -> Vec<u8> {
+        let mut prefix = [0u8; TCP_LEN_PREFIX_BYTES];
+        stream.read_exact(&mut prefix).await.unwrap();
+        let len = read_tcp_frame_len(prefix, &TransportLimits::DEFAULT).unwrap();
+        let mut body = vec![0u8; len];
+        stream.read_exact(&mut body).await.unwrap();
+        body
+    }
+
+    #[tokio::test]
+    async fn server_handles_single_stream_drop_close_and_shutdown() {
+        let handler = Arc::new(TestHandler {
+            drops: AtomicUsize::new(0),
+        });
+        let cfg = ServerListenerConfig {
+            udp_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            tcp_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            tcp_idle_timeout: Duration::from_secs(2),
+            tcp_read_timeout: Duration::from_secs(2),
+            ..ServerListenerConfig::default()
+        };
+        let bound = BoundDnsServer::bind(cfg, handler).await.unwrap();
+        let running = bound.spawn();
+        let udp_addr = running.local_udp_addrs()[0];
+        let tcp_addr = running.local_tcp_addrs()[0];
+
+        // UDP echo.
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        sock.send_to(b"hello", udp_addr).await.unwrap();
+        let mut buf = [0u8; 64];
+        let (n, _) = sock.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"hello");
+
+        // TCP Single -> Drop (keeps open) -> Stream (2 frames) -> Single -> Close.
+        let mut stream = TcpStream::connect(tcp_addr).await.unwrap();
+        send_frame(&mut stream, b"one").await;
+        assert_eq!(recv_frame(&mut stream).await, b"one");
+
+        send_frame(&mut stream, b"drop").await;
+        send_frame(&mut stream, b"stream").await;
+        assert_eq!(recv_frame(&mut stream).await, b"m1");
+        assert_eq!(recv_frame(&mut stream).await, b"m2");
+
+        send_frame(&mut stream, b"close").await;
+        let mut prefix = [0u8; 2];
+        let eof = stream.read_exact(&mut prefix).await;
+        assert!(eof.is_err());
+
+        running.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn server_enforces_tcp_conn_cap_and_idle_timeout() {
+        let handler = Arc::new(TestHandler {
+            drops: AtomicUsize::new(0),
+        });
+        let cfg = ServerListenerConfig {
+            tcp_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            max_tcp_connections: 1,
+            tcp_idle_timeout: Duration::from_millis(80),
+            tcp_read_timeout: Duration::from_secs(1),
+            ..ServerListenerConfig::default()
+        };
+        let bound = BoundDnsServer::bind(cfg, Arc::clone(&handler) as Arc<dyn DnsServerHandler>)
+            .await
+            .unwrap();
+        let running = bound.spawn();
+        let tcp_addr = running.local_tcp_addrs()[0];
+
+        let mut c1 = TcpStream::connect(tcp_addr).await.unwrap();
+        send_frame(&mut c1, b"ok").await;
+        assert_eq!(recv_frame(&mut c1).await, b"ok");
+
+        // Second concurrent connection exceeds cap -> dropped & counted.
+        let mut c2 = TcpStream::connect(tcp_addr).await.unwrap();
+        let mut p = [0u8; 2];
+        let _ = tokio::time::timeout(Duration::from_secs(1), c2.read_exact(&mut p)).await;
+        assert!(handler.drops.load(Ordering::Relaxed) >= 1);
+
+        // Idle timeout closes quiet connection c1.
+        let res = tokio::time::timeout(Duration::from_secs(1), c1.read_exact(&mut p)).await;
+        assert!(matches!(res, Ok(Err(_))));
+
+        running.shutdown().await;
+    }
+}

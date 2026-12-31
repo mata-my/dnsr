@@ -5,34 +5,25 @@ use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use dnsr_dnssec::verify_message;
-use dnsr_net::{TCP_LEN_PREFIX_BYTES, TransportLimits, encode_tcp_frame, read_tcp_frame_len};
-use dnsr_proto::{
-    HeaderFlags, MessageBuilder, MessageView, OperationCode, RecordType, ResourceLimits,
-    ResponseCode, WireWriter,
+use dnsr_net::{
+    BoundDnsServer, DEFAULT_UDP_BUF_BYTES, DnsServerHandler, RunningDnsServer,
+    ServerListenerConfig, TcpQueryOutcome, TransportLimits,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{Semaphore, watch};
-use tokio::task::{JoinHandle, JoinSet};
 
-use crate::transfer::axfr::{AxfrServePolicy, TsigTransferParams, encode_axfr_messages};
+use crate::transfer::axfr::{AxfrServePolicy, handle_tcp_axfr_query};
 use crate::views::ViewRouter;
 
-/// Maximum UDP receive and response scratch buffer size in bytes.
-const MAX_UDP_BUF_BYTES: usize = 4096;
-
 /// Default maximum concurrent in-flight queries across UDP and TCP listeners.
-pub const DEFAULT_MAX_IN_FLIGHT: usize = 1024;
+pub const DEFAULT_MAX_IN_FLIGHT: usize = dnsr_net::DEFAULT_MAX_IN_FLIGHT;
 
 /// Default maximum concurrent active TCP connections.
-pub const DEFAULT_MAX_TCP_CONNECTIONS: usize = 256;
+pub const DEFAULT_MAX_TCP_CONNECTIONS: usize = dnsr_net::DEFAULT_MAX_TCP_CONNECTIONS;
 
 /// Default TCP idle timeout between persistent queries (RFC 7766 section 6.2.3).
-pub const DEFAULT_TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_TCP_IDLE_TIMEOUT: Duration = dnsr_net::DEFAULT_SERVER_TCP_IDLE_TIMEOUT;
 
 /// Default TCP frame read/write timeout.
-pub const DEFAULT_TCP_READ_TIMEOUT: Duration = Duration::from_secs(5);
+pub const DEFAULT_TCP_READ_TIMEOUT: Duration = dnsr_net::DEFAULT_TCP_READ_TIMEOUT;
 
 /// Listener addresses, concurrency caps, and timeout bounds for [`AuthoritativeServer`].
 #[derive(Debug, Clone)]
@@ -70,56 +61,80 @@ impl Default for ServerConfig {
     }
 }
 
+struct AuthoritativeHandler {
+    router: Arc<RwLock<Arc<ViewRouter>>>,
+    axfr_policy: Option<Arc<AxfrServePolicy>>,
+}
+
+impl DnsServerHandler for AuthoritativeHandler {
+    fn handle_udp(&self, peer: SocketAddr, query: &[u8], resp_buf: &mut [u8]) -> Option<usize> {
+        let active_router = read_router(&self.router);
+        active_router
+            .handle_query_for(peer.ip(), query, resp_buf, false)
+            .ok()
+            .flatten()
+    }
+
+    fn handle_tcp(&self, peer: SocketAddr, query: &[u8], resp_buf: &mut [u8]) -> TcpQueryOutcome {
+        let active_router = read_router(&self.router);
+        if let Some(frames) = handle_tcp_axfr_query(
+            &active_router,
+            self.axfr_policy.as_deref(),
+            peer.ip(),
+            query,
+        ) {
+            return if frames.is_empty() {
+                TcpQueryOutcome::Close
+            } else {
+                TcpQueryOutcome::Stream(frames)
+            };
+        }
+        match active_router.handle_query_for(peer.ip(), query, resp_buf, true) {
+            Ok(Some(resp_len)) => TcpQueryOutcome::Single(resp_len),
+            _ => TcpQueryOutcome::Drop,
+        }
+    }
+}
+
 /// Bound authoritative UDP/TCP DNS server ready to be spawned onto a Tokio runtime.
 #[derive(Debug)]
 pub struct AuthoritativeServer {
-    config: ServerConfig,
-    udp_sockets: Vec<Arc<UdpSocket>>,
-    tcp_listeners: Vec<TcpListener>,
-    local_udp_addrs: Vec<SocketAddr>,
-    local_tcp_addrs: Vec<SocketAddr>,
+    inner: BoundDnsServer,
     router: Arc<RwLock<Arc<ViewRouter>>>,
 }
 
 impl AuthoritativeServer {
     /// Binds all configured UDP and TCP sockets and initializes the active [`ViewRouter`].
     pub async fn bind(config: ServerConfig, router: ViewRouter) -> Result<Self, io::Error> {
-        let mut udp_sockets = Vec::with_capacity(config.udp_addrs.len());
-        let mut local_udp_addrs = Vec::with_capacity(config.udp_addrs.len());
-        for &addr in &config.udp_addrs {
-            let socket = UdpSocket::bind(addr).await?;
-            local_udp_addrs.push(socket.local_addr()?);
-            udp_sockets.push(Arc::new(socket));
-        }
-
-        let mut tcp_listeners = Vec::with_capacity(config.tcp_addrs.len());
-        let mut local_tcp_addrs = Vec::with_capacity(config.tcp_addrs.len());
-        for &addr in &config.tcp_addrs {
-            let listener = TcpListener::bind(addr).await?;
-            local_tcp_addrs.push(listener.local_addr()?);
-            tcp_listeners.push(listener);
-        }
-
-        Ok(Self {
-            config,
-            udp_sockets,
-            tcp_listeners,
-            local_udp_addrs,
-            local_tcp_addrs,
-            router: Arc::new(RwLock::new(Arc::new(router))),
-        })
+        let router = Arc::new(RwLock::new(Arc::new(router)));
+        let handler = Arc::new(AuthoritativeHandler {
+            router: Arc::clone(&router),
+            axfr_policy: config.axfr_policy.map(Arc::new),
+        });
+        let listener_cfg = ServerListenerConfig {
+            udp_addrs: config.udp_addrs,
+            tcp_addrs: config.tcp_addrs,
+            max_in_flight: config.max_in_flight,
+            max_tcp_connections: config.max_tcp_connections,
+            tcp_idle_timeout: config.tcp_idle_timeout,
+            tcp_read_timeout: config.tcp_read_timeout,
+            transport_limits: config.transport_limits,
+            udp_buf_bytes: DEFAULT_UDP_BUF_BYTES,
+        };
+        let inner = BoundDnsServer::bind(listener_cfg, handler).await?;
+        Ok(Self { inner, router })
     }
 
     /// Returns the bound local UDP socket addresses.
     #[must_use]
     pub fn local_udp_addrs(&self) -> &[SocketAddr] {
-        &self.local_udp_addrs
+        self.inner.local_udp_addrs()
     }
 
     /// Returns the bound local TCP listener addresses.
     #[must_use]
     pub fn local_tcp_addrs(&self) -> &[SocketAddr] {
-        &self.local_tcp_addrs
+        self.inner.local_tcp_addrs()
     }
 
     /// Returns a cloned handle to the currently active [`ViewRouter`].
@@ -136,51 +151,9 @@ impl AuthoritativeServer {
     /// Spawns all bound UDP and TCP listener loops and returns a [`ServerHandle`].
     #[must_use]
     pub fn spawn(self) -> ServerHandle {
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let in_flight = Arc::new(Semaphore::new(self.config.max_in_flight.max(1)));
-        let tcp_conns = Arc::new(Semaphore::new(self.config.max_tcp_connections.max(1)));
-        let mut tasks = Vec::with_capacity(
-            self.udp_sockets
-                .len()
-                .saturating_add(self.tcp_listeners.len()),
-        );
-
-        for socket in self.udp_sockets {
-            let rx = shutdown_rx.clone();
-            let router = Arc::clone(&self.router);
-            let sem = Arc::clone(&in_flight);
-            tasks.push(tokio::spawn(run_udp_listener(socket, router, sem, rx)));
-        }
-
-        let axfr_policy = self.config.axfr_policy.map(Arc::new);
-        for listener in self.tcp_listeners {
-            let rx = shutdown_rx.clone();
-            let router = Arc::clone(&self.router);
-            let sem = Arc::clone(&in_flight);
-            let conns = Arc::clone(&tcp_conns);
-            let idle_timeout = self.config.tcp_idle_timeout;
-            let read_timeout = self.config.tcp_read_timeout;
-            let limits = self.config.transport_limits;
-            let policy = axfr_policy.clone();
-            tasks.push(tokio::spawn(run_tcp_listener(
-                listener,
-                router,
-                sem,
-                conns,
-                idle_timeout,
-                read_timeout,
-                limits,
-                policy,
-                rx,
-            )));
-        }
-
         ServerHandle {
-            local_udp_addrs: self.local_udp_addrs,
-            local_tcp_addrs: self.local_tcp_addrs,
+            inner: self.inner.spawn(),
             router: self.router,
-            shutdown_tx,
-            tasks,
         }
     }
 }
@@ -188,24 +161,21 @@ impl AuthoritativeServer {
 /// Control handle for a running [`AuthoritativeServer`].
 #[derive(Debug)]
 pub struct ServerHandle {
-    local_udp_addrs: Vec<SocketAddr>,
-    local_tcp_addrs: Vec<SocketAddr>,
+    inner: RunningDnsServer,
     router: Arc<RwLock<Arc<ViewRouter>>>,
-    shutdown_tx: watch::Sender<bool>,
-    tasks: Vec<JoinHandle<()>>,
 }
 
 impl ServerHandle {
     /// Returns the bound local UDP socket addresses.
     #[must_use]
     pub fn local_udp_addrs(&self) -> &[SocketAddr] {
-        &self.local_udp_addrs
+        self.inner.local_udp_addrs()
     }
 
     /// Returns the bound local TCP listener addresses.
     #[must_use]
     pub fn local_tcp_addrs(&self) -> &[SocketAddr] {
-        &self.local_tcp_addrs
+        self.inner.local_tcp_addrs()
     }
 
     /// Returns a cloned handle to the currently active [`ViewRouter`].
@@ -221,10 +191,7 @@ impl ServerHandle {
 
     /// Signals graceful shutdown and waits for all listener and connection tasks to exit.
     pub async fn shutdown(self) {
-        let _ = self.shutdown_tx.send(true);
-        for task in self.tasks {
-            let _ = task.await;
-        }
+        self.inner.shutdown().await;
     }
 }
 
@@ -235,418 +202,6 @@ fn read_router(router: &Arc<RwLock<Arc<ViewRouter>>>) -> Arc<ViewRouter> {
 fn write_router(router: &Arc<RwLock<Arc<ViewRouter>>>, next: ViewRouter) {
     let mut guard = router.write().unwrap_or_else(|err| err.into_inner());
     *guard = Arc::new(next);
-}
-
-async fn run_udp_listener(
-    socket: Arc<UdpSocket>,
-    router: Arc<RwLock<Arc<ViewRouter>>>,
-    in_flight: Arc<Semaphore>,
-    mut shutdown_rx: watch::Receiver<bool>,
-) {
-    let mut recv_buf = vec![0u8; MAX_UDP_BUF_BYTES];
-    let mut resp_buf = vec![0u8; MAX_UDP_BUF_BYTES];
-
-    loop {
-        if *shutdown_rx.borrow() {
-            break;
-        }
-        let recv_res = tokio::select! {
-            changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() {
-                    break;
-                }
-                continue;
-            }
-            res = socket.recv_from(&mut recv_buf) => res,
-        };
-        let Ok((n, peer)) = recv_res else {
-            if *shutdown_rx.borrow() {
-                break;
-            }
-            continue;
-        };
-        let Ok(_permit) = in_flight.try_acquire() else {
-            continue;
-        };
-        let Some(query_pkt) = recv_buf.get(..n) else {
-            continue;
-        };
-        let active_router = read_router(&router);
-        if let Ok(Some(resp_len)) =
-            active_router.handle_query_for(peer.ip(), query_pkt, &mut resp_buf, false)
-            && let Some(resp_pkt) = resp_buf.get(..resp_len)
-        {
-            let _ = socket.send_to(resp_pkt, peer).await;
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_tcp_listener(
-    listener: TcpListener,
-    router: Arc<RwLock<Arc<ViewRouter>>>,
-    in_flight: Arc<Semaphore>,
-    tcp_conns: Arc<Semaphore>,
-    idle_timeout: Duration,
-    read_timeout: Duration,
-    limits: TransportLimits,
-    axfr_policy: Option<Arc<AxfrServePolicy>>,
-    mut shutdown_rx: watch::Receiver<bool>,
-) {
-    let mut conn_tasks: JoinSet<()> = JoinSet::new();
-
-    loop {
-        while conn_tasks.try_join_next().is_some() {}
-        if *shutdown_rx.borrow() {
-            break;
-        }
-        let accepted = tokio::select! {
-            changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() {
-                    break;
-                }
-                continue;
-            }
-            res = listener.accept() => res,
-        };
-        let Ok((stream, peer)) = accepted else {
-            if *shutdown_rx.borrow() {
-                break;
-            }
-            continue;
-        };
-        let Ok(conn_permit) = Arc::clone(&tcp_conns).try_acquire_owned() else {
-            drop(stream);
-            continue;
-        };
-        let _ = stream.set_nodelay(true);
-        conn_tasks.spawn(handle_tcp_connection(
-            stream,
-            peer,
-            Arc::clone(&router),
-            Arc::clone(&in_flight),
-            idle_timeout,
-            read_timeout,
-            limits,
-            axfr_policy.clone(),
-            shutdown_rx.clone(),
-            conn_permit,
-        ));
-    }
-
-    while conn_tasks.join_next().await.is_some() {}
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn handle_tcp_connection(
-    mut stream: TcpStream,
-    peer: SocketAddr,
-    router: Arc<RwLock<Arc<ViewRouter>>>,
-    in_flight: Arc<Semaphore>,
-    idle_timeout: Duration,
-    read_timeout: Duration,
-    limits: TransportLimits,
-    axfr_policy: Option<Arc<AxfrServePolicy>>,
-    mut shutdown_rx: watch::Receiver<bool>,
-    _conn_permit: tokio::sync::OwnedSemaphorePermit,
-) {
-    let mut prefix = [0u8; TCP_LEN_PREFIX_BYTES];
-    let mut query_buf: Vec<u8> = Vec::new();
-    let mut resp_buf = vec![0u8; usize::from(u16::MAX)];
-    let mut frame_buf = vec![0u8; usize::from(u16::MAX).saturating_add(TCP_LEN_PREFIX_BYTES)];
-
-    loop {
-        if *shutdown_rx.borrow() {
-            break;
-        }
-        let prefix_res = tokio::select! {
-            changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() {
-                    break;
-                }
-                continue;
-            }
-            res = tokio::time::timeout(idle_timeout, stream.read_exact(&mut prefix)) => res,
-        };
-        let Ok(Ok(_)) = prefix_res else {
-            break;
-        };
-        let Ok(frame_len) = read_tcp_frame_len(prefix, &limits) else {
-            break;
-        };
-        query_buf.resize(frame_len, 0);
-        let body_res = tokio::select! {
-            changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() {
-                    break;
-                }
-                break;
-            }
-            res = tokio::time::timeout(read_timeout, stream.read_exact(&mut query_buf)) => res,
-        };
-        let Ok(Ok(_)) = body_res else {
-            break;
-        };
-        let Ok(_permit) = in_flight.try_acquire() else {
-            break;
-        };
-        let active_router = read_router(&router);
-        if let Ok(view) = MessageView::parse(&query_buf, ResourceLimits::DEFAULT)
-            && !view.header().flags.is_response()
-            && view.header().flags.opcode() == OperationCode::QUERY
-            && view.header().qdcount == 1
-            && let Some(qref) = view.questions().next()
-            && qref.qtype() == RecordType::AXFR
-        {
-            let question = qref.to_owned_question();
-            let qid = view.header().id;
-            let qflags = view.header().flags;
-            let ok = serve_tcp_axfr(
-                &mut stream,
-                peer,
-                &active_router,
-                axfr_policy.as_deref(),
-                &query_buf,
-                qid,
-                qflags,
-                &question,
-                &mut resp_buf,
-                &mut frame_buf,
-                &limits,
-                read_timeout,
-                &mut shutdown_rx,
-            )
-            .await;
-            if !ok {
-                break;
-            }
-            continue;
-        }
-        let Ok(Some(resp_len)) =
-            active_router.handle_query_for(peer.ip(), &query_buf, &mut resp_buf, true)
-        else {
-            continue;
-        };
-        let Some(resp_slice) = resp_buf.get(..resp_len) else {
-            break;
-        };
-        let Ok(frame_len_out) = encode_tcp_frame(resp_slice, &mut frame_buf, &limits) else {
-            break;
-        };
-        let Some(frame_slice) = frame_buf.get(..frame_len_out) else {
-            break;
-        };
-        let write_res = tokio::select! {
-            changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() {
-                    break;
-                }
-                break;
-            }
-            res = tokio::time::timeout(read_timeout, async {
-                stream.write_all(frame_slice).await?;
-                stream.flush().await
-            }) => res,
-        };
-        if !matches!(write_res, Ok(Ok(()))) {
-            break;
-        }
-    }
-}
-
-fn current_epoch_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn write_framed_message(
-    stream: &mut TcpStream,
-    payload: &[u8],
-    frame_buf: &mut [u8],
-    limits: &TransportLimits,
-    read_timeout: Duration,
-    shutdown_rx: &mut watch::Receiver<bool>,
-) -> bool {
-    let Ok(frame_len_out) = encode_tcp_frame(payload, frame_buf, limits) else {
-        return false;
-    };
-    let Some(frame_slice) = frame_buf.get(..frame_len_out) else {
-        return false;
-    };
-    let write_res = tokio::select! {
-        changed = shutdown_rx.changed() => {
-            if changed.is_err() || *shutdown_rx.borrow() {
-                return false;
-            }
-            return false;
-        }
-        res = tokio::time::timeout(read_timeout, async {
-            stream.write_all(frame_slice).await?;
-            stream.flush().await
-        }) => res,
-    };
-    matches!(write_res, Ok(Ok(())))
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn write_axfr_error(
-    stream: &mut TcpStream,
-    id: u16,
-    qflags: HeaderFlags,
-    question: &dnsr_proto::Question,
-    rcode: ResponseCode,
-    resp_buf: &mut [u8],
-    frame_buf: &mut [u8],
-    limits: &TransportLimits,
-    read_timeout: Duration,
-    shutdown_rx: &mut watch::Receiver<bool>,
-) -> bool {
-    let mut flags = HeaderFlags::response_from(qflags, rcode);
-    flags.set_authoritative(false);
-    flags.set_recursion_available(false);
-    let writer = WireWriter::new(resp_buf, ResourceLimits::DEFAULT);
-    let Ok(mut b) = MessageBuilder::new(writer, id, flags, true) else {
-        return false;
-    };
-    if b.push_question(question).is_err() {
-        return false;
-    }
-    let Ok(len) = b.finish() else {
-        return false;
-    };
-    let Some(slice) = resp_buf.get(..len) else {
-        return false;
-    };
-    write_framed_message(stream, slice, frame_buf, limits, read_timeout, shutdown_rx).await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn serve_tcp_axfr(
-    stream: &mut TcpStream,
-    peer: SocketAddr,
-    router: &ViewRouter,
-    axfr_policy: Option<&AxfrServePolicy>,
-    query_wire: &[u8],
-    query_id: u16,
-    qflags: HeaderFlags,
-    question: &dnsr_proto::Question,
-    resp_buf: &mut [u8],
-    frame_buf: &mut [u8],
-    limits: &TransportLimits,
-    read_timeout: Duration,
-    shutdown_rx: &mut watch::Receiver<bool>,
-) -> bool {
-    let Some(policy) = axfr_policy else {
-        return write_axfr_error(
-            stream,
-            query_id,
-            qflags,
-            question,
-            ResponseCode::REFUSED,
-            resp_buf,
-            frame_buf,
-            limits,
-            read_timeout,
-            shutdown_rx,
-        )
-        .await;
-    };
-    if !policy.is_client_allowed(peer.ip()) {
-        return write_axfr_error(
-            stream,
-            query_id,
-            qflags,
-            question,
-            ResponseCode::REFUSED,
-            resp_buf,
-            frame_buf,
-            limits,
-            read_timeout,
-            shutdown_rx,
-        )
-        .await;
-    }
-
-    let now = current_epoch_secs();
-    let req_mac = if let Some(ref key) = policy.tsig_key {
-        match verify_message(query_wire, key, now, None) {
-            Ok(verified) => Some(verified.mac),
-            Err(_) => {
-                return write_axfr_error(
-                    stream,
-                    query_id,
-                    qflags,
-                    question,
-                    ResponseCode::NOTAUTH,
-                    resp_buf,
-                    frame_buf,
-                    limits,
-                    read_timeout,
-                    shutdown_rx,
-                )
-                .await;
-            }
-        }
-    } else {
-        None
-    };
-
-    let Some(snapshot) = router.select(peer.ip()).and_then(|v| {
-        v.engine()
-            .catalog()
-            .get_exact_for_class(&question.qname, question.qclass)
-    }) else {
-        return write_axfr_error(
-            stream,
-            query_id,
-            qflags,
-            question,
-            ResponseCode::REFUSED,
-            resp_buf,
-            frame_buf,
-            limits,
-            read_timeout,
-            shutdown_rx,
-        )
-        .await;
-    };
-
-    let tsig_params = policy.tsig_key.as_ref().map(|key| TsigTransferParams {
-        key,
-        request_mac: req_mac.as_deref(),
-        now_epoch_secs: now,
-        fudge: policy.fudge,
-    });
-    let Ok(messages) = encode_axfr_messages(
-        &snapshot,
-        query_id,
-        question.qclass,
-        &policy.limits,
-        tsig_params,
-    ) else {
-        return write_axfr_error(
-            stream,
-            query_id,
-            qflags,
-            question,
-            ResponseCode::SERVFAIL,
-            resp_buf,
-            frame_buf,
-            limits,
-            read_timeout,
-            shutdown_rx,
-        )
-        .await;
-    };
-
-    for msg in &messages {
-        if !write_framed_message(stream, msg, frame_buf, limits, read_timeout, shutdown_rx).await {
-            return false;
-        }
-    }
-    true
 }
 
 #[cfg(all(test, feature = "server"))]
@@ -661,13 +216,15 @@ mod tests {
 
     use dnsr_net::{Client, ClientConfig, QueryMode};
     use dnsr_proto::{
-        MessageView, Name, RDataRef, RecordClass, RecordType, ResourceLimits, Serial,
+        MessageView, Name, RDataRef, RecordClass, RecordType, ResourceLimits, ResponseCode, Serial,
     };
     use dnsr_zone::{ZoneCatalog, ZoneGeneration, ZoneLimits, compile_snapshot, parse_zone};
+    use tokio::net::TcpListener;
 
     use super::*;
     use crate::config::AuthoritativeConfig;
     use crate::engine::AuthoritativeEngine;
+    use crate::transfer::axfr::current_epoch_secs;
     use crate::views::DnsView;
 
     fn router_with_ip(ip: &str, extra_many_a: bool) -> ViewRouter {

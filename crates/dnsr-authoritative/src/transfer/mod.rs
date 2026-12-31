@@ -11,7 +11,7 @@ pub mod notify;
 pub use axfr::axfr_fetch;
 pub use axfr::{
     AxfrLimits, AxfrProgress, AxfrReceiver, AxfrServePolicy, TsigTransferParams,
-    encode_axfr_messages,
+    encode_axfr_messages, handle_tcp_axfr_query,
 };
 pub use error::TransferError;
 pub use ixfr::{IxfrOutcome, IxfrProgress, IxfrReceiver, IxfrResponseKind, encode_ixfr_messages};

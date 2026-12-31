@@ -11,7 +11,7 @@ use dnsr_proto::{
 use dnsr_zone::{ZoneDocument, ZoneLimits, ZoneSnapshot};
 
 use crate::transfer::error::TransferError;
-use crate::views::IpNet;
+use crate::views::{IpNet, ViewRouter};
 
 /// Default maximum number of TCP DNS messages permitted in one AXFR transfer.
 pub const DEFAULT_AXFR_MAX_MESSAGES: usize = 10_000;
@@ -437,6 +437,123 @@ impl AxfrReceiver {
                 "AXFR stream ended before closing SOA",
             ))
         }
+    }
+}
+
+pub(crate) fn current_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn build_axfr_error_message(
+    id: u16,
+    qflags: HeaderFlags,
+    question: &Question,
+    rcode: ResponseCode,
+) -> Option<Vec<u8>> {
+    let mut flags = HeaderFlags::response_from(qflags, rcode);
+    flags.set_authoritative(false);
+    flags.set_recursion_available(false);
+    let mut buf = vec![0u8; 512];
+    let writer = WireWriter::new(&mut buf, ResourceLimits::DEFAULT);
+    let mut b = MessageBuilder::new(writer, id, flags, true).ok()?;
+    b.push_question(question).ok()?;
+    let len = b.finish().ok()?;
+    buf.truncate(len);
+    Some(buf)
+}
+
+/// Detects and encodes RFC 5936 TCP AXFR responses against `router` and `policy`.
+///
+/// Returns `None` when `query_wire` is not a single-question `QUERY`/`AXFR` message so callers
+/// fall back to ordinary DNS query handling. Returns `Some(messages)` with either the full
+/// AXFR stream or a single error response (`REFUSED`, `NOTAUTH`, or `SERVFAIL`).
+#[must_use]
+pub fn handle_tcp_axfr_query(
+    router: &ViewRouter,
+    policy: Option<&AxfrServePolicy>,
+    peer_ip: IpAddr,
+    query_wire: &[u8],
+) -> Option<Vec<Vec<u8>>> {
+    let view = dnsr_proto::MessageView::parse(query_wire, ResourceLimits::DEFAULT).ok()?;
+    if view.header().flags.is_response()
+        || view.header().flags.opcode() != OperationCode::QUERY
+        || view.header().qdcount != 1
+    {
+        return None;
+    }
+    let qref = view.questions().next()?;
+    if qref.qtype() != RecordType::AXFR {
+        return None;
+    }
+
+    let question = qref.to_owned_question();
+    let query_id = view.header().id;
+    let qflags = view.header().flags;
+
+    let Some(policy) = policy else {
+        return Some(
+            build_axfr_error_message(query_id, qflags, &question, ResponseCode::REFUSED)
+                .into_iter()
+                .collect(),
+        );
+    };
+    if !policy.is_client_allowed(peer_ip) {
+        return Some(
+            build_axfr_error_message(query_id, qflags, &question, ResponseCode::REFUSED)
+                .into_iter()
+                .collect(),
+        );
+    }
+
+    let now = current_epoch_secs();
+    let req_mac = if let Some(ref key) = policy.tsig_key {
+        match verify_message(query_wire, key, now, None) {
+            Ok(verified) => Some(verified.mac),
+            Err(_) => {
+                return Some(
+                    build_axfr_error_message(query_id, qflags, &question, ResponseCode::NOTAUTH)
+                        .into_iter()
+                        .collect(),
+                );
+            }
+        }
+    } else {
+        None
+    };
+
+    let Some(snapshot) = router.select(peer_ip).and_then(|v| {
+        v.engine()
+            .catalog()
+            .get_exact_for_class(&question.qname, question.qclass)
+    }) else {
+        return Some(
+            build_axfr_error_message(query_id, qflags, &question, ResponseCode::REFUSED)
+                .into_iter()
+                .collect(),
+        );
+    };
+
+    let tsig_params = policy.tsig_key.as_ref().map(|key| TsigTransferParams {
+        key,
+        request_mac: req_mac.as_deref(),
+        now_epoch_secs: now,
+        fudge: policy.fudge,
+    });
+    match encode_axfr_messages(
+        &snapshot,
+        query_id,
+        question.qclass,
+        &policy.limits,
+        tsig_params,
+    ) {
+        Ok(messages) => Some(messages),
+        Err(_) => Some(
+            build_axfr_error_message(query_id, qflags, &question, ResponseCode::SERVFAIL)
+                .into_iter()
+                .collect(),
+        ),
     }
 }
 
