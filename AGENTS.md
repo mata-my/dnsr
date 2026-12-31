@@ -9,8 +9,8 @@ Update this file in the same pull request whenever commands, workspace crates, o
 
 `dnsr` is a modular, high-performance DNS infrastructure framework written in Rust under Malaysia AI Technical Alliance (MATA), licensed under Apache-2.0.
 
-- Rust edition `2024`, workspace resolver `3`, MSRV `1.95`.
-- Strict layered architecture (`L0` through `L9`) with zero dependency cycles.
+- Rust edition 2024, workspace resolver 3, MSRV 1.95.
+- Strict layered architecture (L0 through L9) with zero dependency cycles.
 - Empty placeholder crates are prohibited. Extract a crate only when real implementation and dependency boundaries justify it.
 - Keep local plans, scratch notes, and internal gap lists in `.agents/` (gitignored). Public repository files describe the software and its verifiable evidence only.
 
@@ -46,8 +46,8 @@ Active crates (expanded incrementally per phase; no empty placeholders):
 | `crates/dnsr-recursor` | L6 | Deterministic iterative DNS recursor with RFC 9156 minimisation and DNSSEC validation |
 | `crates/dnsr-proxy` | L6 | DNS traffic proxy with pools, routing policies, health checks, quotas, and draining |
 | `crates/dnsr-authoritative` | L6 | Runtime-independent authoritative DNS query engine |
-| `crates/dnsr-service` | L7 | Runtime-independent query service composition and engine adapters |
-| `crates/dnsr-server` | L8 | Versioned TOML configuration, atomic reload, readiness, and server runtime |
+| `crates/dnsr-service` | L7 | Runtime-independent request validation, frozen service pipelines, admission control, conditional forwarding, and privacy-aware decision logs |
+| `crates/dnsr-server` | L8 | Versioned TOML configuration, atomic reload, rollback, last-known-good persistence, named upstream groups, and opt-in HTTP endpoints |
 | `crates/dnsr-observe` | L8 | Lock-free metrics, bounded operational events, and Prometheus export |
 | `crates/dnsr` | L9 | Public facade crate with explicit feature gates |
 | `crates/dnsr-axp` | L9 | Shared administrative contracts, role enforcement, capability inventory, and redacted diagnostics |

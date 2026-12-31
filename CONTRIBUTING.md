@@ -4,7 +4,7 @@
 
 ## Prerequisites
 
-- Rust `1.95` or newer (edition `2024`).
+- Rust 1.95 or newer (edition 2024).
 - `cargo-nextest` for local test execution (`cargo install cargo-nextest --locked`).
 - `cargo-deny` for dependency audit checks (`cargo install cargo-deny --locked`).
 
