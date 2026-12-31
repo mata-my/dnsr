@@ -9,7 +9,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use dnsr_authoritative::ViewRouter;
 use dnsr_net::{DnsTransport, SyncFastPath};
 use dnsr_observe::{Observer, QueryObservation, TransportKind};
-use dnsr_policy::{ClientCidr, PolicyAction, PolicyDecision, PolicyQuery, PolicySnapshot};
+use dnsr_policy::{
+    ClientCidr, PolicyAction, PolicyDecision, PolicyQuery, PolicySnapshot, RebindingConfig,
+};
 use dnsr_proto::{
     DEFAULT_EDNS_UDP_PAYLOAD_SIZE, EdnsOption, EncodeError, ExtendedDnsError, ExtendedDnsErrorCode,
     HEADER_LEN, HeaderFlags, MAX_NAME_LEN, MessageBuilder, MessageView, Name, NameRef,
@@ -118,6 +120,8 @@ pub struct PipelineConfig {
     pub decision_log_capacity: usize,
     /// Client admission rules applied before authoritative or forwarding execution.
     pub access_control: AccessControl,
+    /// Optional response-phase DNS rebinding protection for external forwarded answers.
+    pub rebinding: Option<RebindingConfig>,
 }
 
 impl Default for PipelineConfig {
@@ -127,6 +131,7 @@ impl Default for PipelineConfig {
             max_udp_payload_size: DEFAULT_EDNS_UDP_PAYLOAD_SIZE,
             decision_log_capacity: 256,
             access_control: AccessControl::default(),
+            rebinding: None,
         }
     }
 }
@@ -150,6 +155,7 @@ pub struct DnsPipeline<U, T> {
     profiles: Arc<[ClientProfile]>,
     default_policy: Option<Arc<PolicySnapshot>>,
     access_control: AccessControl,
+    rebinding: Option<Arc<RebindingConfig>>,
     router: Arc<ViewRouter>,
     resolver: Option<Arc<EmbeddedResolver<U, T>>>,
     named_resolvers: Arc<HashMap<String, Arc<EmbeddedResolver<U, T>>>>,
@@ -252,6 +258,7 @@ where
             profiles: Arc::from(profiles),
             default_policy,
             access_control: config.access_control,
+            rebinding: config.rebinding.map(Arc::new),
             router,
             resolver,
             named_resolvers: Arc::new(named_resolvers),
@@ -670,6 +677,44 @@ where
                 return SyncFastPathMeta::NeedsAsync;
             };
 
+            if self
+                .rebinding
+                .as_ref()
+                .is_some_and(|r| r.any_blocked(qname_ref, &hit.records))
+            {
+                let question = Question::new(qname_ref.to_owned_name(), qtype, qclass);
+                let Ok(resp) = encode_policy_response(
+                    out_buf,
+                    budget,
+                    id,
+                    qflags,
+                    &question,
+                    ResponseCode::REFUSED,
+                    &[],
+                    client_has_edns,
+                    self.max_udp_payload_size,
+                    Some(ExtendedDnsErrorCode::BLOCKED),
+                    "DNS rebinding blocked",
+                ) else {
+                    return SyncFastPathMeta::NeedsAsync;
+                };
+                self.record_and_observe(
+                    ctx,
+                    0,
+                    resp,
+                    DecisionMeta {
+                        profile: "default",
+                        qname: Some(qname_ref),
+                        action: "refuse",
+                        matched_rule_id: None,
+                        ede_code: client_has_edns.then_some(ExtendedDnsErrorCode::BLOCKED.to_u16()),
+                        served_stale: false,
+                    },
+                    || String::from("rebinding_blocked"),
+                );
+                return SyncFastPathMeta::Handled(Some(resp));
+            }
+
             let (opt, opt_reserve) =
                 build_opt_and_reserve(client_has_edns, self.max_udp_payload_size, None, "");
             let Ok(resp) = encode_shared_positive_response(
@@ -1083,6 +1128,43 @@ where
         ) else {
             return SyncFastPathMeta::NeedsAsync;
         };
+
+        if self
+            .rebinding
+            .as_ref()
+            .is_some_and(|r| r.any_blocked(qname_ref, &hit.records))
+        {
+            let Ok(resp) = encode_policy_response(
+                out_buf,
+                budget,
+                id,
+                qflags,
+                &question,
+                ResponseCode::REFUSED,
+                &[],
+                client_has_edns,
+                self.max_udp_payload_size,
+                Some(ExtendedDnsErrorCode::BLOCKED),
+                "DNS rebinding blocked",
+            ) else {
+                return SyncFastPathMeta::NeedsAsync;
+            };
+            self.record_and_observe(
+                ctx,
+                0,
+                resp,
+                DecisionMeta {
+                    profile: profile_name,
+                    qname: Some(qname_ref),
+                    action: "refuse",
+                    matched_rule_id: policy_decision.and_then(|d| d.matched_rule_id),
+                    ede_code: client_has_edns.then_some(ExtendedDnsErrorCode::BLOCKED.to_u16()),
+                    served_stale: false,
+                },
+                || String::from("rebinding_blocked"),
+            );
+            return SyncFastPathMeta::Handled(Some(resp));
+        }
 
         let rule_id = policy_decision
             .as_ref()
@@ -1583,6 +1665,41 @@ where
                 } else {
                     (None, "")
                 };
+                if self
+                    .rebinding
+                    .as_ref()
+                    .is_some_and(|r| r.any_blocked(qname.as_name_ref(), &outcome.records))
+                {
+                    let resp = encode_policy_response(
+                        out_buf,
+                        budget,
+                        id,
+                        qflags,
+                        &question,
+                        ResponseCode::REFUSED,
+                        &[],
+                        client_has_edns,
+                        self.max_udp_payload_size,
+                        Some(ExtendedDnsErrorCode::BLOCKED),
+                        "DNS rebinding blocked",
+                    )?;
+                    self.record_and_observe(
+                        ctx,
+                        elapsed_us,
+                        resp,
+                        DecisionMeta {
+                            profile: profile_name,
+                            qname: Some(qname.as_name_ref()),
+                            action: "refuse",
+                            matched_rule_id: rule_id,
+                            ede_code: client_has_edns
+                                .then_some(ExtendedDnsErrorCode::BLOCKED.to_u16()),
+                            served_stale: false,
+                        },
+                        || String::from("rebinding_blocked"),
+                    );
+                    return Ok(Some(resp));
+                }
                 let (opt, opt_reserve) = build_opt_and_reserve(
                     client_has_edns,
                     self.max_udp_payload_size,
@@ -3473,5 +3590,96 @@ app IN A 192.0.2.50
         assert_eq!(fast_recs[0].qname, fast_recs[1].qname);
         assert_eq!(fast_recs[2].qname, "fast.example.");
         assert_eq!(fast_recs[2].qname, fast_recs[3].qname);
+    }
+
+    #[tokio::test]
+    async fn rebinding_protection_blocks_private_external_answers_on_async_and_sync_paths() {
+        let fail_mode = Arc::new(AtomicBool::new(false));
+        let hits = Arc::new(AtomicUsize::new(0));
+        // Upstream returns RFC 1918 IP 10.20.30.40 for external domains.
+        let upstream =
+            spawn_mock_upstream(Ipv4Addr::new(10, 20, 30, 40), 300, fail_mode, hits, 1).await;
+        let resolver =
+            Arc::new(EmbeddedResolver::new(ResolverConfig::new(vec![upstream])).unwrap());
+        let decisions = Arc::new(DecisionLog::with_config(
+            crate::decisions::DecisionLogConfig {
+                mode: crate::decisions::DecisionLogMode::Full,
+                redact_qname: false,
+                ..crate::decisions::DecisionLogConfig::default()
+            },
+        ));
+        let pipeline = DnsPipeline::with_shared_state(
+            PipelineConfig {
+                rebinding: Some(RebindingConfig {
+                    enabled: true,
+                    allow_domains: vec![Name::from_presentation("trusted.internal.").unwrap()],
+                    allow_cidrs: Vec::new(),
+                }),
+                ..PipelineConfig::default()
+            },
+            Arc::new(make_local_router()),
+            Some(resolver),
+            None,
+            Vec::new(),
+            Arc::new(dnsr_observe::NoopObserver),
+            Arc::clone(&decisions),
+        );
+        let ctx = QueryContext::new("203.0.113.10".parse().unwrap(), TransportKind::Udp, 1);
+        let mut out = [0u8; 4096];
+
+        // 1. External domain returning 10.20.30.40 is blocked on async miss path (with EDE).
+        let q_evil = build_query("evil.example.", RecordType::A, Some(1232));
+        let r_async = pipeline
+            .handle_async(&ctx, &q_evil, &mut out, 0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r_async.rcode, ResponseCode::REFUSED);
+        let view =
+            MessageView::parse(&out[..r_async.bytes_written], ResourceLimits::DEFAULT).unwrap();
+        let has_blocked_ede = view.edns().is_some_and(|opt| {
+            opt.options().any(|entry| {
+                matches!(
+                    entry,
+                    EdnsOptionRef::ExtendedDnsError(ede)
+                        if ede.info_code() == ExtendedDnsErrorCode::BLOCKED
+                )
+            })
+        });
+        assert!(has_blocked_ede);
+
+        // 2. Non-EDNS client gets REFUSED with no OPT record on warm-cache sync fast path.
+        let q_evil_no_edns = build_query("evil.example.", RecordType::A, None);
+        let sr = pipeline.try_handle_sync(&ctx, &q_evil_no_edns, &mut out);
+        assert!(matches!(sr, SyncFastPath::Handled(Some(_))));
+        let SyncFastPath::Handled(Some(sl)) = sr else {
+            return;
+        };
+        let view_no_edns = MessageView::parse(&out[..sl], ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(view_no_edns.header().flags.rcode(), ResponseCode::REFUSED);
+        assert!(view_no_edns.edns().is_none());
+
+        // 3. Allowlisted domain passes through cleanly.
+        let q_ok = build_query("app.trusted.internal.", RecordType::A, Some(1232));
+        let r_ok = pipeline
+            .handle_async(&ctx, &q_ok, &mut out, 0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r_ok.rcode, ResponseCode::NOERROR);
+
+        // 4. Local authoritative zone returning RFC 1918 / RFC 5737 is unaffected.
+        let q_local = build_query("app.local.test.", RecordType::A, Some(1232));
+        let sr_local = pipeline.try_handle_sync(&ctx, &q_local, &mut out);
+        assert!(matches!(sr_local, SyncFastPath::Handled(Some(_))));
+        let SyncFastPath::Handled(Some(ll)) = sr_local else {
+            return;
+        };
+        let view_local = MessageView::parse(&out[..ll], ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(view_local.header().flags.rcode(), ResponseCode::NOERROR);
+
+        let log = decisions.snapshot();
+        assert_eq!(log[0].reason, "rebinding_blocked");
+        assert_eq!(log[1].reason, "rebinding_blocked");
     }
 }

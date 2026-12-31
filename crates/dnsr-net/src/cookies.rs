@@ -1,0 +1,555 @@
+//! RFC 7873 DNS Cookies using SipHash-2-4 (Appendix A.1) with secret rotation and
+//! constant-time verification.
+
+use std::io;
+use std::net::IpAddr;
+use std::sync::Mutex;
+
+use dnsr_proto::{EdnsOptionCode, EdnsOptionRef, MessageView, ResourceLimits};
+
+/// Length of an RFC 7873 client cookie in bytes.
+pub const CLIENT_COOKIE_LEN: usize = 8;
+
+/// Length of the SipHash-2-4 RFC 7873 server cookie in bytes.
+pub const SERVER_COOKIE_LEN: usize = 8;
+
+/// Combined length of `[client_cookie(8) || server_cookie(8)]`.
+pub const COOKIE_OPTION_LEN: usize = CLIENT_COOKIE_LEN + SERVER_COOKIE_LEN;
+
+/// Wire size of an appended EDNS Cookie option (`code:2 + len:2 + data:16`).
+const COOKIE_WIRE_TLV_LEN: usize = 4 + COOKIE_OPTION_LEN;
+
+#[derive(Debug, Clone, Copy)]
+struct CookieSecrets {
+    current: [u8; 16],
+    previous: Option<[u8; 16]>,
+}
+
+/// Thread-safe RFC 7873 cookie generator and verifier supporting zero-downtime secret rotation.
+#[derive(Debug)]
+pub struct CookieEngine {
+    secrets: Mutex<CookieSecrets>,
+}
+
+impl CookieEngine {
+    /// Creates a `CookieEngine` initialized with a 16-byte SipHash-2-4 server secret.
+    #[must_use]
+    pub const fn new(secret: [u8; 16]) -> Self {
+        Self {
+            secrets: Mutex::new(CookieSecrets {
+                current: secret,
+                previous: None,
+            }),
+        }
+    }
+
+    /// Creates a `CookieEngine` with a cryptographically random 16-byte server secret.
+    pub fn generate() -> io::Result<Self> {
+        let mut secret = [0u8; 16];
+        getrandom::fill(&mut secret).map_err(|err| io::Error::other(err.to_string()))?;
+        Ok(Self::new(secret))
+    }
+
+    /// Rotates the active secret, keeping the prior secret valid during the rollover window.
+    pub fn rotate_secret(&self, new_secret: [u8; 16]) {
+        let mut guard = self.secrets.lock().unwrap_or_else(|err| err.into_inner());
+        guard.previous = Some(guard.current);
+        guard.current = new_secret;
+    }
+
+    /// Computes the 8-byte RFC 7873 server cookie for `(client_ip, client_cookie)`.
+    #[must_use]
+    pub fn compute_server_cookie(&self, client_ip: IpAddr, client_cookie: [u8; 8]) -> [u8; 8] {
+        let current = self
+            .secrets
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .current;
+        siphash_server_cookie(&current, client_ip, client_cookie)
+    }
+
+    /// Verifies `server_cookie` in constant time against both current and previous secrets.
+    #[must_use]
+    pub fn verify_cookie(
+        &self,
+        client_ip: IpAddr,
+        client_cookie: [u8; 8],
+        server_cookie: &[u8],
+    ) -> bool {
+        if server_cookie.len() != SERVER_COOKIE_LEN {
+            return false;
+        }
+        let secrets = *self.secrets.lock().unwrap_or_else(|err| err.into_inner());
+        let expected_curr = siphash_server_cookie(&secrets.current, client_ip, client_cookie);
+        let match_curr = ct_eq_8(&expected_curr, server_cookie);
+        let match_prev = match secrets.previous {
+            Some(prev) => {
+                let expected_prev = siphash_server_cookie(&prev, client_ip, client_cookie);
+                ct_eq_8(&expected_prev, server_cookie)
+            }
+            None => false,
+        };
+        match_curr || match_prev
+    }
+
+    /// Produces the 16-byte EDNS option code `10` payload `[client_cookie || server_cookie]`.
+    #[must_use]
+    pub fn make_cookie_option(&self, client_ip: IpAddr, client_cookie: [u8; 8]) -> [u8; 16] {
+        let server_cookie = self.compute_server_cookie(client_ip, client_cookie);
+        let mut out = [0u8; COOKIE_OPTION_LEN];
+        if let Some(dst_c) = out.get_mut(..CLIENT_COOKIE_LEN) {
+            dst_c.copy_from_slice(&client_cookie);
+        }
+        if let Some(dst_s) = out.get_mut(CLIENT_COOKIE_LEN..) {
+            dst_s.copy_from_slice(&server_cookie);
+        }
+        out
+    }
+}
+
+/// Echoes an RFC 7873 server cookie into an encoded DNS response's trailing `OPT` record when
+/// the client query carried a valid EDNS Cookie option (code `10`).
+///
+/// Returns the updated response length (unchanged if the client sent no cookie, the response has
+/// no trailing `OPT` record, already carries a cookie option, or lacks capacity).
+#[must_use]
+pub fn apply_cookie_echo(
+    engine: &CookieEngine,
+    client_ip: IpAddr,
+    query_wire: &[u8],
+    resp_buf: &mut [u8],
+    resp_len: usize,
+    max_cap: usize,
+) -> usize {
+    let Some((client_cookie, client_udp_size)) = extract_client_cookie_and_budget(query_wire)
+    else {
+        return resp_len;
+    };
+    let effective_cap = usize::from(client_udp_size.max(512))
+        .min(max_cap)
+        .min(resp_buf.len());
+    let Some(new_len) = resp_len.checked_add(COOKIE_WIRE_TLV_LEN) else {
+        return resp_len;
+    };
+    if new_len > effective_cap {
+        return resp_len;
+    }
+
+    // Only patch when the trailing additional record is an OPT pseudo-record (owner 0x00,
+    // type 41) and does not already contain a COOKIE option.
+    let Some(opt_info) = find_trailing_opt(resp_buf.get(..resp_len).unwrap_or(&[])) else {
+        return resp_len;
+    };
+    if opt_info.has_cookie {
+        return resp_len;
+    }
+    let Some(new_rdlen) = opt_info
+        .rdlen
+        .checked_add(u16::try_from(COOKIE_WIRE_TLV_LEN).unwrap_or(u16::MAX))
+    else {
+        return resp_len;
+    };
+    let cookie_payload = engine.make_cookie_option(client_ip, client_cookie);
+    let rdlen_pos = opt_info.rdlen_offset;
+    if let Some(rdlen_slot) = resp_buf.get_mut(rdlen_pos..rdlen_pos.saturating_add(2)) {
+        rdlen_slot.copy_from_slice(&new_rdlen.to_be_bytes());
+    } else {
+        return resp_len;
+    }
+    let Some(dst) = resp_buf.get_mut(resp_len..new_len) else {
+        return resp_len;
+    };
+    if let Some(code_slot) = dst.get_mut(..2) {
+        code_slot.copy_from_slice(&EdnsOptionCode::COOKIE.to_u16().to_be_bytes());
+    }
+    if let Some(len_slot) = dst.get_mut(2..4) {
+        len_slot.copy_from_slice(&(COOKIE_OPTION_LEN as u16).to_be_bytes());
+    }
+    if let Some(data_slot) = dst.get_mut(4..) {
+        data_slot.copy_from_slice(&cookie_payload);
+    }
+    new_len
+}
+
+fn extract_client_cookie_and_budget(query_wire: &[u8]) -> Option<([u8; 8], u16)> {
+    let view = MessageView::parse(query_wire, ResourceLimits::DEFAULT).ok()?;
+    let opt = view.edns()?;
+    let udp_size = opt.udp_payload_size();
+    for entry in opt.options() {
+        if let EdnsOptionRef::Cookie(raw) = entry
+            && (raw.len() == CLIENT_COOKIE_LEN || (COOKIE_OPTION_LEN..=40).contains(&raw.len()))
+            && let Some(slice) = raw.get(..CLIENT_COOKIE_LEN)
+            && let Ok(cc) = <[u8; 8]>::try_from(slice)
+        {
+            return Some((cc, udp_size));
+        }
+    }
+    None
+}
+
+struct TrailingOptInfo {
+    rdlen_offset: usize,
+    rdlen: u16,
+    has_cookie: bool,
+}
+
+fn find_trailing_opt(resp_wire: &[u8]) -> Option<TrailingOptInfo> {
+    let view = MessageView::parse(resp_wire, ResourceLimits::DEFAULT).ok()?;
+    let opt = view.edns()?;
+    let has_cookie = opt.options().any(|o| matches!(o, EdnsOptionRef::Cookie(_)));
+    let rdata_len = opt.raw_rdata().len();
+    let rdlen = u16::try_from(rdata_len).ok()?;
+    // Trailing OPT ends at `resp_wire.len()`: `[0x00][type:2][class:2][ttl:4][rdlen:2][rdata:rdlen]`.
+    let rdlen_offset = resp_wire.len().checked_sub(rdata_len)?.checked_sub(2)?;
+    let opt_start = rdlen_offset.checked_sub(9)?;
+    if resp_wire.get(opt_start).copied() != Some(0x00) {
+        return None;
+    }
+    let rr_type_hi = resp_wire.get(opt_start.saturating_add(1)).copied()?;
+    let rr_type_lo = resp_wire.get(opt_start.saturating_add(2)).copied()?;
+    if u16::from_be_bytes([rr_type_hi, rr_type_lo]) != 41 {
+        return None;
+    }
+    Some(TrailingOptInfo {
+        rdlen_offset,
+        rdlen,
+        has_cookie,
+    })
+}
+
+fn siphash_server_cookie(key: &[u8; 16], client_ip: IpAddr, client_cookie: [u8; 8]) -> [u8; 8] {
+    let mut msg = [0u8; CLIENT_COOKIE_LEN + 16];
+    let msg_len = match client_ip {
+        IpAddr::V4(v4) => {
+            if let Some(c) = msg.get_mut(..8) {
+                c.copy_from_slice(&client_cookie);
+            }
+            if let Some(ip) = msg.get_mut(8..12) {
+                ip.copy_from_slice(&v4.octets());
+            }
+            12
+        }
+        IpAddr::V6(v6) => {
+            if let Some(c) = msg.get_mut(..8) {
+                c.copy_from_slice(&client_cookie);
+            }
+            if let Some(ip) = msg.get_mut(8..24) {
+                ip.copy_from_slice(&v6.octets());
+            }
+            24
+        }
+    };
+    let slice = msg.get(..msg_len).unwrap_or(&[]);
+    siphash_2_4(key, slice).to_le_bytes()
+}
+
+fn ct_eq_8(expected: &[u8; 8], candidate: &[u8]) -> bool {
+    if candidate.len() != 8 {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (a, b) in expected.iter().zip(candidate.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+#[inline]
+const fn sip_round(mut v0: u64, mut v1: u64, mut v2: u64, mut v3: u64) -> (u64, u64, u64, u64) {
+    v0 = v0.wrapping_add(v1);
+    v1 = v1.rotate_left(13);
+    v1 ^= v0;
+    v0 = v0.rotate_left(32);
+    v2 = v2.wrapping_add(v3);
+    v3 = v3.rotate_left(16);
+    v3 ^= v2;
+    v0 = v0.wrapping_add(v3);
+    v3 = v3.rotate_left(21);
+    v3 ^= v0;
+    v2 = v2.wrapping_add(v1);
+    v1 = v1.rotate_left(17);
+    v1 ^= v2;
+    v2 = v2.rotate_left(32);
+    (v0, v1, v2, v3)
+}
+
+/// Pure safe SipHash-2-4 PRF (Aumasson & Bernstein; RFC 7873 Appendix A.1).
+fn siphash_2_4(key: &[u8; 16], data: &[u8]) -> u64 {
+    let k0 = read_u64_le(key, 0);
+    let k1 = read_u64_le(key, 8);
+    let mut v0 = 0x736f_6d65_7073_6575u64 ^ k0;
+    let mut v1 = 0x646f_7261_6e64_6f6du64 ^ k1;
+    let mut v2 = 0x6c79_6765_6e65_7261u64 ^ k0;
+    let mut v3 = 0x7465_6462_7974_6573u64 ^ k1;
+
+    let full_blocks = data.len() / 8;
+    for blk in 0..full_blocks {
+        let m = read_u64_le(data, blk.saturating_mul(8));
+        v3 ^= m;
+        (v0, v1, v2, v3) = sip_round(v0, v1, v2, v3);
+        (v0, v1, v2, v3) = sip_round(v0, v1, v2, v3);
+        v0 ^= m;
+    }
+
+    let rem_start = full_blocks.saturating_mul(8);
+    let mut last = ((data.len() & 0xff) as u64) << 56;
+    if let Some(tail) = data.get(rem_start..) {
+        for (i, &byte) in tail.iter().enumerate() {
+            last |= u64::from(byte) << (i.saturating_mul(8));
+        }
+    }
+    v3 ^= last;
+    (v0, v1, v2, v3) = sip_round(v0, v1, v2, v3);
+    (v0, v1, v2, v3) = sip_round(v0, v1, v2, v3);
+    v0 ^= last;
+
+    v2 ^= 0xff;
+    (v0, v1, v2, v3) = sip_round(v0, v1, v2, v3);
+    (v0, v1, v2, v3) = sip_round(v0, v1, v2, v3);
+    (v0, v1, v2, v3) = sip_round(v0, v1, v2, v3);
+    (v0, v1, v2, v3) = sip_round(v0, v1, v2, v3);
+    v0 ^ v1 ^ v2 ^ v3
+}
+
+fn read_u64_le(src: &[u8], offset: usize) -> u64 {
+    let mut b = [0u8; 8];
+    if let Some(slice) = src.get(offset..offset.saturating_add(8)) {
+        b.copy_from_slice(slice);
+    }
+    u64::from_le_bytes(b)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+mod tests {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    use dnsr_proto::{
+        EdnsOption, HeaderFlags, MessageBuilder, Name, OptRecord, Question, RecordClass,
+        RecordType, ResponseCode, WireWriter,
+    };
+
+    use super::*;
+
+    #[test]
+    fn siphash_2_4_matches_reference_test_vector() {
+        let key: [u8; 16] = [
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+            0x0e, 0x0f,
+        ];
+        let msg: [u8; 15] = [
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+            0x0e,
+        ];
+        assert_eq!(siphash_2_4(&key, &msg), 0xa129_ca61_49be_45e5);
+    }
+
+    #[test]
+    fn cookie_generation_rotation_ip_binding_and_rejection() {
+        let secret1 = [0x11u8; 16];
+        let secret2 = [0x22u8; 16];
+        let secret3 = [0x33u8; 16];
+        let engine = CookieEngine::new(secret1);
+
+        let ip_v4 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
+        let ip_other = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
+        let ip_v6 = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
+        let cc = [0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04];
+
+        let sc1 = engine.compute_server_cookie(ip_v4, cc);
+        assert!(engine.verify_cookie(ip_v4, cc, &sc1));
+        assert!(!engine.verify_cookie(ip_other, cc, &sc1));
+        assert!(!engine.verify_cookie(ip_v6, cc, &sc1));
+        assert!(!engine.verify_cookie(ip_v4, cc, &[0u8; 7]));
+        let mut tampered = sc1;
+        tampered[0] ^= 0x01;
+        assert!(!engine.verify_cookie(ip_v4, cc, &tampered));
+
+        let opt16 = engine.make_cookie_option(ip_v4, cc);
+        assert_eq!(opt16.get(..8), Some(cc.as_slice()));
+        assert_eq!(opt16.get(8..), Some(sc1.as_slice()));
+
+        // Rotation keeps previous secret valid, drops older secret after second rotation.
+        engine.rotate_secret(secret2);
+        let sc2 = engine.compute_server_cookie(ip_v4, cc);
+        assert_ne!(sc1, sc2);
+        assert!(engine.verify_cookie(ip_v4, cc, &sc1));
+        assert!(engine.verify_cookie(ip_v4, cc, &sc2));
+
+        engine.rotate_secret(secret3);
+        assert!(!engine.verify_cookie(ip_v4, cc, &sc1));
+        assert!(engine.verify_cookie(ip_v4, cc, &sc2));
+    }
+
+    #[test]
+    fn apply_cookie_echo_patches_response_opt_only_when_client_sent_cookie() {
+        let engine = CookieEngine::new([0x42u8; 16]);
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 5));
+        let cc = [1, 2, 3, 4, 5, 6, 7, 8];
+        let qname = Name::from_presentation("example.org.").unwrap();
+
+        let mut qbuf = [0u8; 512];
+        let mut qb = MessageBuilder::new(
+            WireWriter::new(&mut qbuf, ResourceLimits::DEFAULT),
+            0x1111,
+            HeaderFlags::query(true),
+            false,
+        )
+        .unwrap();
+        qb.push_question(&Question::new(
+            qname.clone(),
+            RecordType::A,
+            RecordClass::IN,
+        ))
+        .unwrap();
+        let mut qopt = OptRecord::new(1232);
+        qopt.push_option(EdnsOption::Cookie(Box::from(&cc[..])));
+        qb.set_edns(&qopt).unwrap();
+        let qlen = qb.finish().unwrap();
+
+        let mut rbuf = [0u8; 512];
+        let mut rb = MessageBuilder::new(
+            WireWriter::new(&mut rbuf, ResourceLimits::DEFAULT),
+            0x1111,
+            HeaderFlags::response_from(HeaderFlags::query(true), ResponseCode::NOERROR),
+            false,
+        )
+        .unwrap();
+        rb.push_question(&Question::new(qname, RecordType::A, RecordClass::IN))
+            .unwrap();
+        rb.set_edns(&OptRecord::new(1232)).unwrap();
+        let rlen = rb.finish().unwrap();
+
+        let new_len = apply_cookie_echo(
+            &engine,
+            ip,
+            qbuf.get(..qlen).unwrap_or(&[]),
+            &mut rbuf,
+            rlen,
+            512,
+        );
+        assert_eq!(new_len, rlen + COOKIE_WIRE_TLV_LEN);
+
+        let parsed =
+            MessageView::parse(rbuf.get(..new_len).unwrap_or(&[]), ResourceLimits::DEFAULT)
+                .unwrap();
+        let edns = parsed.edns().unwrap();
+        let mut found = false;
+        for entry in edns.options() {
+            if let EdnsOptionRef::Cookie(raw) = entry {
+                assert_eq!(raw.len(), 16);
+                assert!(engine.verify_cookie(ip, cc, raw.get(8..).unwrap_or(&[])));
+                found = true;
+            }
+        }
+        assert!(found);
+    }
+
+    #[test]
+    fn apply_cookie_echo_respects_client_edns_budget_and_valid_cookie_lengths() {
+        let engine = CookieEngine::new([0x55u8; 16]);
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9));
+        let cc = [9, 8, 7, 6, 5, 4, 3, 2];
+        let qname = Name::from_presentation("budget.example.").unwrap();
+
+        // Build query advertising minimum 512-byte UDP payload with valid 8-byte client cookie.
+        let mut qbuf = [0u8; 512];
+        let mut qb = MessageBuilder::new(
+            WireWriter::new(&mut qbuf, ResourceLimits::DEFAULT),
+            0x2222,
+            HeaderFlags::query(true),
+            false,
+        )
+        .unwrap();
+        qb.push_question(&Question::new(
+            qname.clone(),
+            RecordType::A,
+            RecordClass::IN,
+        ))
+        .unwrap();
+        let mut qopt = OptRecord::new(512);
+        qopt.push_option(EdnsOption::Cookie(Box::from(&cc[..])));
+        qb.set_edns(&qopt).unwrap();
+        let qlen = qb.finish().unwrap();
+
+        // Craft a 500-byte response ending in a valid empty OPT record (500 + 20 = 520 > 512).
+        let mut rbuf = [0u8; 1024];
+        let mut rb = MessageBuilder::new(
+            WireWriter::new(&mut rbuf, ResourceLimits::DEFAULT),
+            0x2222,
+            HeaderFlags::response_from(HeaderFlags::query(true), ResponseCode::NOERROR),
+            false,
+        )
+        .unwrap();
+        rb.push_question(&Question::new(
+            qname.clone(),
+            RecordType::A,
+            RecordClass::IN,
+        ))
+        .unwrap();
+        rb.set_edns(&OptRecord::new(512)).unwrap();
+        let rlen_base = rb.finish().unwrap();
+        // Rebuild with an Unknown EDNS option padding the response to exactly 500 bytes.
+        let pad_len = 500 - rlen_base;
+        let pad_data = vec![0u8; pad_len - 4];
+        let mut rb2 = MessageBuilder::new(
+            WireWriter::new(&mut rbuf, ResourceLimits::DEFAULT),
+            0x2222,
+            HeaderFlags::response_from(HeaderFlags::query(true), ResponseCode::NOERROR),
+            false,
+        )
+        .unwrap();
+        rb2.push_question(&Question::new(
+            qname.clone(),
+            RecordType::A,
+            RecordClass::IN,
+        ))
+        .unwrap();
+        let mut ropt = OptRecord::new(512);
+        ropt.push_option(EdnsOption::Unknown {
+            code: EdnsOptionCode::from_u16(65001),
+            data: pad_data.into_boxed_slice(),
+        });
+        rb2.set_edns(&ropt).unwrap();
+        let rlen_500 = rb2.finish().unwrap();
+        assert_eq!(rlen_500, 500);
+        assert!(rlen_base < 500);
+
+        // Even though resp_buf is 1024 bytes, client advertised 512 -> skip appending cookie.
+        let got = apply_cookie_echo(
+            &engine,
+            ip,
+            qbuf.get(..qlen).unwrap_or(&[]),
+            &mut rbuf,
+            rlen_500,
+            1024,
+        );
+        assert_eq!(got, 500);
+
+        // Malformed cookie lengths (7, 12, 41) are rejected by extract_client_cookie_and_budget.
+        for bad_len in [7usize, 12, 41] {
+            let mut bad_q = [0u8; 512];
+            let mut bb = MessageBuilder::new(
+                WireWriter::new(&mut bad_q, ResourceLimits::DEFAULT),
+                0x3333,
+                HeaderFlags::query(true),
+                false,
+            )
+            .unwrap();
+            bb.push_question(&Question::new(
+                qname.clone(),
+                RecordType::A,
+                RecordClass::IN,
+            ))
+            .unwrap();
+            let mut bopt = OptRecord::new(1232);
+            bopt.push_option(EdnsOption::Unknown {
+                code: EdnsOptionCode::COOKIE,
+                data: vec![0xaa; bad_len].into_boxed_slice(),
+            });
+            bb.set_edns(&bopt).unwrap();
+            let blen = bb.finish().unwrap();
+            assert!(extract_client_cookie_and_budget(bad_q.get(..blen).unwrap_or(&[])).is_none());
+        }
+    }
+}

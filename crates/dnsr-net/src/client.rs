@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use dnsr_proto::{
-    HeaderFlags, MessageBuilder, MessageView, Name, OptRecord, Question, RecordClass, RecordType,
-    WireWriter,
+    HeaderFlags, MAX_NAME_LEN, MessageBuilder, MessageView, Name, NameRef, OptRecord, Question,
+    RecordClass, RecordType, WireWriter,
 };
 
 use crate::config::{
@@ -49,6 +49,9 @@ pub struct ClientConfig {
     pub recursion_desired: bool,
     /// Sets the DNS header Checking Disabled (`CD`) flag (default: `false`).
     pub checking_disabled: bool,
+    /// Randomizes outbound query name ASCII case (bit `0x20`) and rejects responses whose echoed
+    /// question case differs.
+    pub verify_0x20: bool,
     /// Transport and protocol decode limits.
     pub limits: TransportLimits,
 }
@@ -66,6 +69,7 @@ impl ClientConfig {
             dnssec_ok: false,
             recursion_desired: true,
             checking_disabled: false,
+            verify_0x20: false,
             limits: TransportLimits::DEFAULT,
         }
     }
@@ -203,21 +207,27 @@ where
         qtype: RecordType,
         qclass: RecordClass,
     ) -> Result<ExchangeResponse, TransportError> {
-        let query_wire = build_query(&self.config, id, name, qtype, qclass)?;
+        let (query_wire, expected_qname_wire) = build_query(&self.config, id, name, qtype, qclass)?;
 
-        match self.config.mode {
-            QueryMode::TcpOnly => self.send_tcp(query_wire).await,
-            QueryMode::UdpOnly => self.send_udp_with_retries(query_wire).await,
+        let resp = match self.config.mode {
+            QueryMode::TcpOnly => self.send_tcp(query_wire).await?,
+            QueryMode::UdpOnly => self.send_udp_with_retries(query_wire).await?,
             QueryMode::UdpWithTcpFallback => {
                 let udp_resp = self.send_udp_with_retries(query_wire.clone()).await?;
                 let view = MessageView::parse(&udp_resp.wire, self.config.limits.decode_limits)?;
                 if view.header().flags.is_truncated() {
                     self.stats.tcp_fallbacks.fetch_add(1, Ordering::Relaxed);
-                    return self.send_tcp(query_wire).await;
+                    self.send_tcp(query_wire).await?
+                } else {
+                    udp_resp
                 }
-                Ok(udp_resp)
             }
+        };
+
+        if let Some(expected_wire) = expected_qname_wire {
+            verify_response_0x20(&resp.wire, &expected_wire, &self.config.limits)?;
         }
+        Ok(resp)
     }
 
     async fn send_udp_with_retries(
@@ -276,7 +286,7 @@ fn build_query(
     name: &Name,
     qtype: RecordType,
     qclass: RecordClass,
-) -> Result<Vec<u8>, TransportError> {
+) -> Result<(Vec<u8>, Option<Vec<u8>>), TransportError> {
     let mut buf = vec![0u8; usize::from(config.limits.max_udp_payload).max(512)];
     let mut flags = HeaderFlags::query(config.recursion_desired);
     flags.set_checking_disabled(config.checking_disabled);
@@ -286,14 +296,80 @@ fn build_query(
         flags,
         false,
     )?;
-    builder.push_question(&Question::new(name.clone(), qtype, qclass))?;
+
+    let expected_qname_wire = if config.verify_0x20 {
+        let mut wire = name.as_wire().to_vec();
+        randomize_0x20_wire(&mut wire)?;
+        let qname_ref = NameRef::from_wire_uncompressed(&wire)?;
+        builder.push_question_ref(qname_ref, qtype, qclass)?;
+        Some(wire)
+    } else {
+        builder.push_question(&Question::new(name.clone(), qtype, qclass))?;
+        None
+    };
+
     if let Some(udp_payload_size) = config.edns_udp_payload_size {
         let opt = OptRecord::new(udp_payload_size).with_dnssec_ok(config.dnssec_ok);
         builder.set_edns(&opt)?;
     }
     let len = builder.finish()?;
     buf.truncate(len);
-    Ok(buf)
+    Ok((buf, expected_qname_wire))
+}
+
+fn randomize_0x20_wire(wire: &mut [u8]) -> Result<(), TransportError> {
+    let mut rnd = [0u8; MAX_NAME_LEN];
+    let n = wire.len().min(rnd.len());
+    if let Some(slice) = rnd.get_mut(..n) {
+        getrandom::fill(slice)
+            .map_err(|err| TransportError::Io(io::Error::other(err.to_string())))?;
+    }
+    let mut pos = 0usize;
+    let mut r_idx = 0usize;
+    while pos < wire.len() {
+        let Some(&label_len) = wire.get(pos) else {
+            break;
+        };
+        pos = pos.saturating_add(1);
+        if label_len == 0 {
+            break;
+        }
+        let end = pos.saturating_add(usize::from(label_len)).min(wire.len());
+        if let Some(label) = wire.get_mut(pos..end) {
+            for b in label.iter_mut() {
+                if b.is_ascii_alphabetic() {
+                    let flip = rnd.get(r_idx).copied().unwrap_or(0) & 0x01;
+                    r_idx = r_idx.saturating_add(1);
+                    if flip == 1 {
+                        *b ^= 0x20;
+                    }
+                }
+            }
+        }
+        pos = end;
+    }
+    Ok(())
+}
+
+fn verify_response_0x20(
+    resp_wire: &[u8],
+    expected_qname_wire: &[u8],
+    limits: &TransportLimits,
+) -> Result<(), TransportError> {
+    let view = MessageView::parse(resp_wire, limits.decode_limits)?;
+    let Some(q) = view.questions().next() else {
+        return Err(TransportError::InvalidResponse(
+            "0x20 verification failed: response missing question",
+        ));
+    };
+    let mut echoed = [0u8; MAX_NAME_LEN];
+    let len = q.qname().write_uncompressed(&mut echoed)?;
+    if echoed.get(..len) != Some(expected_qname_wire) {
+        return Err(TransportError::InvalidResponse(
+            "0x20 query name case mismatch",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -580,5 +656,37 @@ mod tests {
         assert_eq!(client.stats().udp_attempts, 1);
         assert_eq!(client.stats().tcp_fallbacks, 1);
         assert_eq!(client.stats().tcp_attempts, 1);
+    }
+
+    #[test]
+    fn verify_0x20_accepts_exact_case_echo_and_rejects_mismatch() {
+        let name = Name::from_presentation("MixedCase.Example.Org.").unwrap();
+        let mut cfg = ClientConfig::new(server_addr());
+        cfg.verify_0x20 = true;
+
+        // Echoing exact query wire question passes 0x20 verification.
+        let udp_ok = InMemoryTransport::from_handler(|q| Ok(build_reply(q, false)));
+        let tcp_never = InMemoryTransport::from_handler(|_| Err(TransportError::Closed));
+        let client_ok = Client::with_transports(cfg, udp_ok, tcp_never);
+        let resp =
+            block_on_ready(client_ok.query_with_id(0x2020, &name, RecordType::A, RecordClass::IN))
+                .unwrap();
+        assert_eq!(resp.protocol, TransportProtocol::Udp);
+
+        // Altering a single ASCII case bit in the echoed question fails verification.
+        let udp_bad = InMemoryTransport::from_handler(|q| {
+            let mut reply = build_reply(q, false);
+            // Flip bit 0x20 of the first ASCII alpha byte in the echoed question name (offset 13).
+            if let Some(b) = reply.get_mut(13) {
+                *b ^= 0x20;
+            }
+            Ok(reply)
+        });
+        let tcp_never2 = InMemoryTransport::from_handler(|_| Err(TransportError::Closed));
+        let client_bad = Client::with_transports(cfg, udp_bad, tcp_never2);
+        let err =
+            block_on_ready(client_bad.query_with_id(0x2021, &name, RecordType::A, RecordClass::IN))
+                .unwrap_err();
+        assert!(matches!(err, TransportError::InvalidResponse(_)));
     }
 }

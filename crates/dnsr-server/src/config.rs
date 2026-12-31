@@ -10,10 +10,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dnsr_authoritative::{AuthoritativeConfig, AuthoritativeEngine, DnsView, IpNet, ViewRouter};
 use dnsr_cache::{DnsCache, MonotonicSystemClock};
-use dnsr_net::{TcpTransport, UdpTransport};
+use dnsr_net::{
+    DEFAULT_RRL_BURST, DEFAULT_RRL_IPV4_PREFIX, DEFAULT_RRL_IPV6_PREFIX, DEFAULT_RRL_MAX_BUCKETS,
+    DEFAULT_RRL_RPS, DEFAULT_RRL_SLIP, RrlConfig, TcpTransport, UdpTransport,
+};
 use dnsr_policy::{
     ClientCidr, DEFAULT_RPZ_MAX_FILE_BYTES, DomainMatch, PolicyAction, PolicyRule, PolicySnapshot,
-    RpzLimits, parse_rpz,
+    RebindingConfig, RpzLimits, parse_rpz,
 };
 use dnsr_proto::{ExtendedDnsErrorCode, Name, RData, RecordClass, RecordType, Serial};
 use dnsr_resolver::{EmbeddedResolver, ResolverConfig};
@@ -154,6 +157,140 @@ pub struct ServerFileConfig {
     /// SOA serial policy applied during reloads and rollbacks.
     #[serde(default)]
     pub serial_policy: SerialPolicy,
+    /// Optional transport and response security controls (`[security]`).
+    #[serde(default)]
+    pub security: SecurityConfig,
+}
+
+/// Optional TOML security controls (`[security]`).
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct SecurityConfig {
+    /// Per-subnet UDP Response Rate Limiting configuration (`[security.rrl]`).
+    #[serde(default)]
+    pub rrl: TomlRrlConfig,
+    /// RFC 7873 EDNS Cookie configuration (`[security.cookies]`).
+    #[serde(default)]
+    pub cookies: TomlCookieConfig,
+    /// Response-phase DNS rebinding protection (`[security.rebinding]`).
+    #[serde(default)]
+    pub rebinding: TomlRebindingConfig,
+}
+
+/// Serde representation of [`RrlConfig`] under `[security.rrl]`.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TomlRrlConfig {
+    /// Enables response rate limiting when `true`.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Sustained responses per second per subnet.
+    #[serde(default = "default_rrl_rps")]
+    pub responses_per_second: u32,
+    /// Maximum burst tokens per subnet.
+    #[serde(default = "default_rrl_burst")]
+    pub burst: u32,
+    /// IPv4 aggregation prefix length (`0..=32`).
+    #[serde(default = "default_rrl_v4_prefix")]
+    pub ipv4_prefix: u8,
+    /// IPv6 aggregation prefix length (`0..=128`).
+    #[serde(default = "default_rrl_v6_prefix")]
+    pub ipv6_prefix: u8,
+    /// Every Nth limited response emits `TC=1` (`0` drops all limited responses).
+    #[serde(default = "default_rrl_slip")]
+    pub slip: u32,
+    /// Maximum simultaneously tracked subnet buckets.
+    #[serde(default = "default_rrl_max_buckets")]
+    pub max_buckets: usize,
+}
+
+const fn default_rrl_rps() -> u32 {
+    DEFAULT_RRL_RPS
+}
+
+const fn default_rrl_burst() -> u32 {
+    DEFAULT_RRL_BURST
+}
+
+const fn default_rrl_v4_prefix() -> u8 {
+    DEFAULT_RRL_IPV4_PREFIX
+}
+
+const fn default_rrl_v6_prefix() -> u8 {
+    DEFAULT_RRL_IPV6_PREFIX
+}
+
+const fn default_rrl_slip() -> u32 {
+    DEFAULT_RRL_SLIP
+}
+
+const fn default_rrl_max_buckets() -> usize {
+    DEFAULT_RRL_MAX_BUCKETS
+}
+
+impl Default for TomlRrlConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            responses_per_second: DEFAULT_RRL_RPS,
+            burst: DEFAULT_RRL_BURST,
+            ipv4_prefix: DEFAULT_RRL_IPV4_PREFIX,
+            ipv6_prefix: DEFAULT_RRL_IPV6_PREFIX,
+            slip: DEFAULT_RRL_SLIP,
+            max_buckets: DEFAULT_RRL_MAX_BUCKETS,
+        }
+    }
+}
+
+impl TomlRrlConfig {
+    /// Converts this TOML representation into a runtime [`RrlConfig`].
+    #[must_use]
+    pub const fn to_net_config(self) -> RrlConfig {
+        RrlConfig {
+            enabled: self.enabled,
+            responses_per_second: self.responses_per_second,
+            burst: self.burst,
+            ipv4_prefix: self.ipv4_prefix,
+            ipv6_prefix: self.ipv6_prefix,
+            slip: self.slip,
+            max_buckets: self.max_buckets,
+        }
+    }
+}
+
+/// Serde representation of RFC 7873 EDNS Cookie support under `[security.cookies]`.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct TomlCookieConfig {
+    /// Enables RFC 7873 EDNS Cookie echoing when `true`.
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+/// Serde representation of response-phase DNS rebinding protection under `[security.rebinding]`.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct TomlRebindingConfig {
+    /// Enables DNS rebinding protection on external forwarded answers when `true`.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Domain suffixes exempt from rebinding blocking.
+    #[serde(default)]
+    pub allow_domains: Vec<String>,
+    /// Specific destination IP CIDRs exempt from rebinding blocking.
+    #[serde(default)]
+    pub allow_cidrs: Vec<String>,
+}
+
+/// Validated security controls attached to [`ResolvedConfig`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ResolvedSecurityConfig {
+    /// Per-subnet UDP RRL configuration (`RestartRequired`).
+    pub rrl: TomlRrlConfig,
+    /// RFC 7873 EDNS Cookie configuration (`RestartRequired`).
+    pub cookies: TomlCookieConfig,
+    /// Response-phase DNS rebinding protection (`HotReload`).
+    pub rebinding: RebindingConfig,
 }
 
 /// Serde representation of the unmatched client disposition in TOML configuration.
@@ -513,6 +650,8 @@ pub struct ResolvedConfig {
     pub lkg_state_path: Option<PathBuf>,
     /// SOA serial policy applied during reloads and rollbacks.
     pub serial_policy: SerialPolicy,
+    /// Validated transport and response security controls.
+    pub security: ResolvedSecurityConfig,
 }
 
 impl ResolvedConfig {
@@ -582,6 +721,27 @@ impl ResolvedConfig {
             },
             lkg_state_path: self.lkg_state_path.clone(),
             serial_policy: self.serial_policy,
+            security: SecurityConfig {
+                rrl: self.security.rrl,
+                cookies: self.security.cookies,
+                rebinding: TomlRebindingConfig {
+                    enabled: self.security.rebinding.enabled,
+                    allow_domains: self
+                        .security
+                        .rebinding
+                        .allow_domains
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect(),
+                    allow_cidrs: self
+                        .security
+                        .rebinding
+                        .allow_cidrs
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect(),
+                },
+            },
         };
         toml::to_string_pretty(&raw)
             .map_err(|err| ServerError::ConfigValidation(format!("failed to serialize LKG: {err}")))
@@ -647,6 +807,8 @@ pub struct ConfigDiff {
     pub lkg_state_path_changed: bool,
     /// `true` when `serial_policy` changed (hot-reloadable).
     pub serial_policy_changed: bool,
+    /// `true` when `security.rebinding` changed (hot-reloadable).
+    pub rebinding_changed: bool,
     /// Exact field names requiring a full restart before taking effect.
     pub restart_required_fields: Vec<&'static str>,
     /// View names added in the new configuration.
@@ -673,6 +835,7 @@ impl ConfigDiff {
             && !self.access_control_changed
             && !self.lkg_state_path_changed
             && !self.serial_policy_changed
+            && !self.rebinding_changed
             && self.restart_required_fields.is_empty()
             && self.views_added.is_empty()
             && self.views_removed.is_empty()
@@ -1127,6 +1290,50 @@ fn resolve_config(raw: ServerFileConfig, base_dir: &Path) -> Result<ResolvedConf
         )));
     }
 
+    if raw.security.rrl.ipv4_prefix > 32 {
+        return Err(ServerError::ConfigValidation(String::from(
+            "security.rrl.ipv4_prefix must be between 0 and 32",
+        )));
+    }
+    if raw.security.rrl.ipv6_prefix > 128 {
+        return Err(ServerError::ConfigValidation(String::from(
+            "security.rrl.ipv6_prefix must be between 0 and 128",
+        )));
+    }
+    if raw.security.rrl.max_buckets == 0 {
+        return Err(ServerError::ConfigValidation(String::from(
+            "security.rrl.max_buckets must be greater than zero",
+        )));
+    }
+    let mut rebinding_allow_domains =
+        Vec::with_capacity(raw.security.rebinding.allow_domains.len());
+    for raw_domain in raw.security.rebinding.allow_domains {
+        let parsed = Name::from_presentation(&raw_domain).map_err(|err| {
+            ServerError::ConfigValidation(format!(
+                "security.rebinding.allow_domains has invalid domain `{raw_domain}`: {err}"
+            ))
+        })?;
+        rebinding_allow_domains.push(parsed);
+    }
+    let mut rebinding_allow_cidrs = Vec::with_capacity(raw.security.rebinding.allow_cidrs.len());
+    for raw_cidr in raw.security.rebinding.allow_cidrs {
+        let parsed: ClientCidr = raw_cidr.parse().map_err(|err| {
+            ServerError::ConfigValidation(format!(
+                "security.rebinding.allow_cidrs has invalid CIDR `{raw_cidr}`: {err}"
+            ))
+        })?;
+        rebinding_allow_cidrs.push(parsed);
+    }
+    let security = ResolvedSecurityConfig {
+        rrl: raw.security.rrl,
+        cookies: raw.security.cookies,
+        rebinding: RebindingConfig {
+            enabled: raw.security.rebinding.enabled,
+            allow_domains: rebinding_allow_domains,
+            allow_cidrs: rebinding_allow_cidrs,
+        },
+    };
+
     let lkg_state_path = raw
         .lkg_state_path
         .map(|p| if p.is_absolute() { p } else { base_dir.join(p) });
@@ -1141,6 +1348,7 @@ fn resolve_config(raw: ServerFileConfig, base_dir: &Path) -> Result<ResolvedConf
         access_control,
         lkg_state_path,
         serial_policy: raw.serial_policy,
+        security,
     })
 }
 
@@ -1192,6 +1400,7 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
         access_control: old_access_control,
         lkg_state_path: old_lkg_state_path,
         serial_policy: old_serial_policy,
+        security: old_security,
     } = old;
     let ResolvedConfig {
         schema_version: new_schema_version,
@@ -1203,6 +1412,7 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
         access_control: new_access_control,
         lkg_state_path: new_lkg_state_path,
         serial_policy: new_serial_policy,
+        security: new_security,
     } = new;
 
     let ListenersConfig {
@@ -1275,6 +1485,13 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
     let access_control_changed = old_access_control != new_access_control;
     let lkg_state_path_changed = old_lkg_state_path != new_lkg_state_path;
     let serial_policy_changed = old_serial_policy != new_serial_policy;
+    if old_security.rrl != new_security.rrl {
+        restart_required_fields.push("security.rrl");
+    }
+    if old_security.cookies != new_security.cookies {
+        restart_required_fields.push("security.cookies");
+    }
+    let rebinding_changed = old_security.rebinding != new_security.rebinding;
 
     let max_in_flight_changed = old_max_in_flight != new_max_in_flight;
     if max_in_flight_changed {
@@ -1381,6 +1598,7 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
         access_control_changed,
         lkg_state_path_changed,
         serial_policy_changed,
+        rebinding_changed,
         restart_required_fields,
         views_added,
         views_removed,
@@ -2242,4 +2460,80 @@ fn extract_soa_serial(doc: &ZoneDocument) -> Option<Serial> {
             None
         }
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod security_config_tests {
+    use super::*;
+
+    #[test]
+    fn security_config_parses_validates_roundtrips_and_diffs() {
+        let base_toml = r#"
+schema_version = 1
+
+[listeners]
+udp = ["127.0.0.1:5353"]
+tcp = ["127.0.0.1:5353"]
+
+[security.rrl]
+enabled = true
+responses_per_second = 50
+burst = 100
+ipv4_prefix = 24
+ipv6_prefix = 56
+slip = 2
+max_buckets = 4096
+
+[security.cookies]
+enabled = true
+
+[security.rebinding]
+enabled = true
+allow_domains = ["internal.example."]
+allow_cidrs = ["192.0.2.0/24"]
+"#;
+        let base = parse_config_str(base_toml, Path::new(".")).unwrap();
+        assert!(base.security.rrl.enabled);
+        assert!(base.security.cookies.enabled);
+        assert!(base.security.rebinding.enabled);
+        assert_eq!(base.security.rebinding.allow_domains.len(), 1);
+        assert_eq!(base.security.rebinding.allow_cidrs.len(), 1);
+
+        // Round-trip through to_toml_string preserves exact semantics.
+        let serialized = base.to_toml_string().unwrap();
+        let reparsed = parse_config_str(&serialized, Path::new(".")).unwrap();
+        assert_eq!(base, reparsed);
+
+        // Validation rejections.
+        let bad_v4 = base_toml.replace("ipv4_prefix = 24", "ipv4_prefix = 33");
+        assert!(parse_config_str(&bad_v4, Path::new(".")).is_err());
+        let bad_v6 = base_toml.replace("ipv6_prefix = 56", "ipv6_prefix = 129");
+        assert!(parse_config_str(&bad_v6, Path::new(".")).is_err());
+        let bad_buckets = base_toml.replace("max_buckets = 4096", "max_buckets = 0");
+        assert!(parse_config_str(&bad_buckets, Path::new(".")).is_err());
+
+        // Diff classification: rebinding -> HotReload; rrl/cookies -> RestartRequired.
+        let mut rebind_only = base.clone();
+        rebind_only.security.rebinding.enabled = false;
+        let diff_rebind = diff_configs(&base, &rebind_only);
+        assert!(diff_rebind.rebinding_changed);
+        assert_eq!(diff_rebind.classification(), ReloadClass::HotReload);
+
+        let mut rrl_changed = base.clone();
+        rrl_changed.security.rrl.burst = 200;
+        let diff_rrl = diff_configs(&base, &rrl_changed);
+        assert_eq!(diff_rrl.classification(), ReloadClass::RestartRequired);
+        assert!(diff_rrl.restart_required_fields().contains(&"security.rrl"));
+
+        let mut cookies_changed = base.clone();
+        cookies_changed.security.cookies.enabled = false;
+        let diff_cookies = diff_configs(&base, &cookies_changed);
+        assert_eq!(diff_cookies.classification(), ReloadClass::RestartRequired);
+        assert!(
+            diff_cookies
+                .restart_required_fields()
+                .contains(&"security.cookies")
+        );
+    }
 }

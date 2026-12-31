@@ -18,6 +18,7 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use crate::config::TransportLimits;
 use crate::framing::{TCP_LEN_PREFIX_BYTES, encode_tcp_frame, read_tcp_frame_len};
+use crate::rrl::{ResponseRateLimiter, RrlConfig, RrlDecision};
 
 /// Default UDP receive and response scratch buffer size in bytes.
 pub const DEFAULT_UDP_BUF_BYTES: usize = 4096;
@@ -75,6 +76,8 @@ pub struct ServerListenerConfig {
     /// On Unix with an explicit non-zero port, each worker binds its own `SO_REUSEPORT` socket.
     /// On ephemeral `:0` ports or non-Unix platforms, workers share a single bound `UdpSocket`.
     pub udp_workers: usize,
+    /// Optional per-subnet UDP Response Rate Limiting with `SLIP` truncation.
+    pub rrl: RrlConfig,
 }
 
 impl Default for ServerListenerConfig {
@@ -89,6 +92,7 @@ impl Default for ServerListenerConfig {
             transport_limits: TransportLimits::DEFAULT,
             udp_buf_bytes: DEFAULT_UDP_BUF_BYTES,
             udp_workers: DEFAULT_UDP_WORKERS,
+            rrl: RrlConfig::default(),
         }
     }
 }
@@ -318,6 +322,11 @@ impl BoundDnsServer {
             udp_buf_bytes,
             self.config.max_in_flight.min(MAX_BUFFER_POOL_CAP),
         ));
+        let rrl = if self.config.rrl.enabled {
+            Some(Arc::new(ResponseRateLimiter::new(self.config.rrl)))
+        } else {
+            None
+        };
         let mut tasks = Vec::with_capacity(
             self.udp_sockets
                 .len()
@@ -331,6 +340,7 @@ impl BoundDnsServer {
                 Arc::clone(&in_flight),
                 Arc::clone(&buf_pool),
                 udp_buf_bytes,
+                rrl.clone(),
                 shutdown_rx.clone(),
             )));
         }
@@ -479,16 +489,104 @@ async fn send_udp_fast(socket: &UdpSocket, pkt: &[u8], peer: SocketAddr) {
     }
 }
 
+async fn send_udp_checked(
+    socket: &UdpSocket,
+    pkt: &[u8],
+    query_pkt: &[u8],
+    peer: SocketAddr,
+    handler: &HandlerKind,
+    rrl: Option<&ResponseRateLimiter>,
+    slip_buf: &mut [u8],
+) {
+    if let Some(limiter) = rrl {
+        match limiter.check(peer.ip()) {
+            RrlDecision::Allow => {}
+            RrlDecision::Drop => {
+                handler.on_drop();
+                return;
+            }
+            RrlDecision::Slip => {
+                if let Some(slip_len) = build_truncated_slip(query_pkt, slip_buf)
+                    && let Some(slip_pkt) = slip_buf.get(..slip_len)
+                {
+                    send_udp_fast(socket, slip_pkt, peer).await;
+                }
+                return;
+            }
+        }
+    }
+    send_udp_fast(socket, pkt, peer).await;
+}
+
+fn build_truncated_slip(query: &[u8], out: &mut [u8]) -> Option<usize> {
+    if query.len() < dnsr_proto::HEADER_LEN || out.len() < dnsr_proto::HEADER_LEN {
+        return None;
+    }
+    let id_hi = *query.first()?;
+    let id_lo = *query.get(1)?;
+    let qflags_hi = *query.get(2)?;
+    let qflags_lo = *query.get(3)?;
+    let qflags = dnsr_proto::HeaderFlags::from_u16(u16::from_be_bytes([qflags_hi, qflags_lo]));
+    let mut rflags =
+        dnsr_proto::HeaderFlags::response_from(qflags, dnsr_proto::ResponseCode::NOERROR);
+    rflags.set_truncated(true);
+    let rflags_be = rflags.to_u16().to_be_bytes();
+
+    if let Some(hdr) = out.get_mut(..dnsr_proto::HEADER_LEN) {
+        hdr.fill(0);
+        if let Some(slot) = hdr.get_mut(..2) {
+            slot.copy_from_slice(&[id_hi, id_lo]);
+        }
+        if let Some(slot) = hdr.get_mut(2..4) {
+            slot.copy_from_slice(&rflags_be);
+        }
+    }
+    // Echo the single uncompressed question section when cleanly parseable (helps TCP retry).
+    if let Ok(view) = dnsr_proto::MessageView::parse(query, dnsr_proto::ResourceLimits::DEFAULT)
+        && view.header().qdcount == 1
+        && let Some(q) = view.questions().next()
+    {
+        let mut qstack = [0u8; dnsr_proto::MAX_NAME_LEN];
+        if let Ok(qname_len) = q.qname().write_uncompressed(&mut qstack) {
+            let q_end = dnsr_proto::HEADER_LEN
+                .saturating_add(qname_len)
+                .saturating_add(4);
+            if q_end <= out.len()
+                && let Some(qname_src) = qstack.get(..qname_len)
+                && let Some(qname_dst) = out.get_mut(
+                    dnsr_proto::HEADER_LEN..dnsr_proto::HEADER_LEN.saturating_add(qname_len),
+                )
+            {
+                qname_dst.copy_from_slice(qname_src);
+                let tail_start = dnsr_proto::HEADER_LEN.saturating_add(qname_len);
+                if let Some(t_dst) = out.get_mut(tail_start..tail_start.saturating_add(2)) {
+                    t_dst.copy_from_slice(&q.qtype().to_u16().to_be_bytes());
+                }
+                if let Some(c_dst) = out.get_mut(tail_start.saturating_add(2)..q_end) {
+                    c_dst.copy_from_slice(&q.qclass().to_u16().to_be_bytes());
+                }
+                if let Some(qd_dst) = out.get_mut(4..6) {
+                    qd_dst.copy_from_slice(&1u16.to_be_bytes());
+                }
+                return Some(q_end);
+            }
+        }
+    }
+    Some(dnsr_proto::HEADER_LEN)
+}
+
 async fn run_udp_listener(
     socket: Arc<UdpSocket>,
     handler: HandlerKind,
     in_flight: Arc<Semaphore>,
     buf_pool: Arc<BufferPool>,
     udp_buf_bytes: usize,
+    rrl: Option<Arc<ResponseRateLimiter>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let mut recv_buf = vec![0u8; udp_buf_bytes];
     let mut resp_buf = vec![0u8; udp_buf_bytes];
+    let mut slip_buf = [0u8; 512];
     let mut udp_tasks: JoinSet<()> = JoinSet::new();
 
     'outer: loop {
@@ -533,14 +631,32 @@ async fn run_udp_listener(
                     if let Some(resp_len) = sync_handler.handle_udp(peer, query_pkt, &mut resp_buf)
                         && let Some(resp_pkt) = resp_buf.get(..resp_len)
                     {
-                        send_udp_fast(&socket, resp_pkt, peer).await;
+                        send_udp_checked(
+                            &socket,
+                            resp_pkt,
+                            query_pkt,
+                            peer,
+                            &handler,
+                            rrl.as_deref(),
+                            &mut slip_buf,
+                        )
+                        .await;
                     }
                 }
                 HandlerKind::Async(async_handler) => {
                     match async_handler.try_handle_udp_sync(peer, query_pkt, &mut resp_buf) {
                         SyncFastPath::Handled(Some(resp_len)) => {
                             if let Some(resp_pkt) = resp_buf.get(..resp_len) {
-                                send_udp_fast(&socket, resp_pkt, peer).await;
+                                send_udp_checked(
+                                    &socket,
+                                    resp_pkt,
+                                    query_pkt,
+                                    peer,
+                                    &handler,
+                                    rrl.as_deref(),
+                                    &mut slip_buf,
+                                )
+                                .await;
                             }
                             continue;
                         }
@@ -555,6 +671,8 @@ async fn run_udp_listener(
                     let task_pool = Arc::clone(&buf_pool);
                     let task_sock = Arc::clone(&socket);
                     let task_handler = Arc::clone(async_handler);
+                    let task_handler_kind = handler.clone();
+                    let task_rrl = rrl.clone();
                     let mut task_shutdown = shutdown_rx.clone();
                     udp_tasks.spawn(async move {
                         let _permit = permit;
@@ -572,7 +690,17 @@ async fn run_udp_listener(
                         if let Some(resp_len) = handled
                             && let Some(resp_pkt) = task_resp_pooled.buf.get(..resp_len)
                         {
-                            send_udp_fast(&task_sock, resp_pkt, peer).await;
+                            let mut task_slip_buf = [0u8; 512];
+                            send_udp_checked(
+                                &task_sock,
+                                resp_pkt,
+                                &query_pooled.buf,
+                                peer,
+                                &task_handler_kind,
+                                task_rrl.as_deref(),
+                                &mut task_slip_buf,
+                            )
+                            .await;
                         }
                     });
                 }

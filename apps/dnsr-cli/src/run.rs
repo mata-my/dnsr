@@ -33,6 +33,7 @@ pub async fn execute_query(args: &QueryArgs) -> Result<QueryOutcome, String> {
         dnssec_ok: args.dnssec_ok,
         recursion_desired: true,
         checking_disabled: false,
+        verify_0x20: false,
         limits: TransportLimits::DEFAULT,
     };
     let client = Client::new(config);

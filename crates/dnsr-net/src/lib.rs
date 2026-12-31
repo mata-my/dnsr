@@ -2,11 +2,13 @@
 
 pub mod client;
 pub mod config;
+pub mod cookies;
 #[cfg(feature = "tokio")]
 pub mod dual;
 pub mod error;
 pub mod framing;
 pub mod memory;
+pub mod rrl;
 #[cfg(feature = "tokio")]
 pub mod server;
 #[cfg(feature = "tokio")]
@@ -17,11 +19,18 @@ pub mod udp;
 
 pub use client::{Client, ClientConfig, ClientStats, ClientStatsSnapshot, QueryMode};
 pub use config::{DEFAULT_TIMEOUT, DEFAULT_UDP_PAYLOAD_SIZE, TransportLimits, TransportProtocol};
+pub use cookies::{
+    CLIENT_COOKIE_LEN, COOKIE_OPTION_LEN, CookieEngine, SERVER_COOKIE_LEN, apply_cookie_echo,
+};
 #[cfg(feature = "tokio")]
 pub use dual::DualTransport;
 pub use error::TransportError;
 pub use framing::{TCP_LEN_PREFIX_BYTES, decode_tcp_frame, encode_tcp_frame, read_tcp_frame_len};
 pub use memory::InMemoryTransport;
+pub use rrl::{
+    DEFAULT_RRL_BURST, DEFAULT_RRL_IPV4_PREFIX, DEFAULT_RRL_IPV6_PREFIX, DEFAULT_RRL_MAX_BUCKETS,
+    DEFAULT_RRL_RPS, DEFAULT_RRL_SLIP, ResponseRateLimiter, RrlConfig, RrlDecision,
+};
 #[cfg(feature = "tokio")]
 pub use server::{
     AsyncDnsServerHandler, BoundDnsServer, DEFAULT_MAX_IN_FLIGHT, DEFAULT_MAX_TCP_CONNECTIONS,

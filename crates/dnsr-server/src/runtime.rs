@@ -9,9 +9,9 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use dnsr_authoritative::{AxfrServePolicy, ViewRouter, handle_tcp_axfr_query};
 use dnsr_net::{
-    AsyncDnsServerHandler, BoundDnsServer, DEFAULT_UDP_BUF_BYTES, DnsServerHandler,
+    AsyncDnsServerHandler, BoundDnsServer, CookieEngine, DEFAULT_UDP_BUF_BYTES, DnsServerHandler,
     RunningDnsServer, ServerHandlerFuture, ServerListenerConfig, SyncFastPath, TcpQueryOutcome,
-    TcpTransport, TransportLimits, UdpTransport,
+    TcpTransport, TransportLimits, UdpTransport, apply_cookie_echo,
 };
 use dnsr_observe::{
     BoundedEventQueue, EventLevel, MetricsRegistry, MetricsSnapshot, NoopObserver,
@@ -162,6 +162,7 @@ struct RuntimeHandler {
     metrics: Arc<MetricsRegistry>,
     observability_enabled: bool,
     axfr_policy: Option<Arc<AxfrServePolicy>>,
+    cookies: Option<Arc<CookieEngine>>,
 }
 
 impl DnsServerHandler for RuntimeHandler {
@@ -178,6 +179,13 @@ impl DnsServerHandler for RuntimeHandler {
         );
         match result {
             Ok(Some(meta)) => {
+                let len = match self.cookies.as_deref() {
+                    Some(engine) => {
+                        let cap = resp_buf.len();
+                        apply_cookie_echo(engine, peer.ip(), query, resp_buf, meta.len, cap)
+                    }
+                    None => meta.len,
+                };
                 if let Some(started) = started {
                     let latency_us =
                         u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -187,10 +195,10 @@ impl DnsServerHandler for RuntimeHandler {
                         rcode: meta.rcode,
                         truncated: meta.truncated,
                         latency_us,
-                        response_bytes: meta.len,
+                        response_bytes: len,
                     });
                 }
-                Some(meta.len)
+                Some(len)
             }
             Ok(None) => None,
             Err(_) => {
@@ -283,6 +291,7 @@ struct AsyncRuntimeHandler {
     metrics: Arc<MetricsRegistry>,
     observability_enabled: bool,
     axfr_policy: Option<Arc<AxfrServePolicy>>,
+    cookies: Option<Arc<CookieEngine>>,
 }
 
 impl AsyncRuntimeHandler {
@@ -336,6 +345,20 @@ impl AsyncDnsServerHandler for AsyncRuntimeHandler {
         );
         match outcome {
             SyncFastPathMeta::Handled(Some(resp)) => {
+                let len = match self.cookies.as_deref() {
+                    Some(engine) => {
+                        let cap = resp_buf.len();
+                        apply_cookie_echo(
+                            engine,
+                            peer.ip(),
+                            query,
+                            resp_buf,
+                            resp.bytes_written,
+                            cap,
+                        )
+                    }
+                    None => resp.bytes_written,
+                };
                 if let Some(started) = started {
                     let latency_us =
                         u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -345,10 +368,10 @@ impl AsyncDnsServerHandler for AsyncRuntimeHandler {
                         rcode: resp.rcode,
                         truncated: resp.truncated,
                         latency_us,
-                        response_bytes: resp.bytes_written,
+                        response_bytes: len,
                     });
                 }
-                SyncFastPath::Handled(Some(resp.bytes_written))
+                SyncFastPath::Handled(Some(len))
             }
             SyncFastPathMeta::Handled(None) => SyncFastPath::Handled(None),
             SyncFastPathMeta::NeedsAsync => SyncFastPath::NeedsAsync,
@@ -369,6 +392,20 @@ impl AsyncDnsServerHandler for AsyncRuntimeHandler {
                 let ctx = QueryContext::new(peer.ip(), TransportKind::Udp, received_at_us);
                 match pipeline.handle_async(&ctx, query, resp_buf, 0).await {
                     Ok(Some(resp)) => {
+                        let len = match self.cookies.as_deref() {
+                            Some(engine) => {
+                                let cap = resp_buf.len();
+                                apply_cookie_echo(
+                                    engine,
+                                    peer.ip(),
+                                    query,
+                                    resp_buf,
+                                    resp.bytes_written,
+                                    cap,
+                                )
+                            }
+                            None => resp.bytes_written,
+                        };
                         if let Some(started) = started {
                             let latency_us =
                                 u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -378,10 +415,10 @@ impl AsyncDnsServerHandler for AsyncRuntimeHandler {
                                 rcode: resp.rcode,
                                 truncated: resp.truncated,
                                 latency_us,
-                                response_bytes: resp.bytes_written,
+                                response_bytes: len,
                             });
                         }
-                        Some(resp.bytes_written)
+                        Some(len)
                     }
                     Ok(None) => None,
                     Err(_) => {
@@ -395,6 +432,13 @@ impl AsyncDnsServerHandler for AsyncRuntimeHandler {
                     .handle_query_for_with_meta(peer.ip(), query, resp_buf, false)
                 {
                     Ok(Some(meta)) => {
+                        let len = match self.cookies.as_deref() {
+                            Some(engine) => {
+                                let cap = resp_buf.len();
+                                apply_cookie_echo(engine, peer.ip(), query, resp_buf, meta.len, cap)
+                            }
+                            None => meta.len,
+                        };
                         if let Some(started) = started {
                             let latency_us =
                                 u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -404,10 +448,10 @@ impl AsyncDnsServerHandler for AsyncRuntimeHandler {
                                 rcode: meta.rcode,
                                 truncated: meta.truncated,
                                 latency_us,
-                                response_bytes: meta.len,
+                                response_bytes: len,
                             });
                         }
-                        Some(meta.len)
+                        Some(len)
                     }
                     Ok(None) => None,
                     Err(_) => {
@@ -535,10 +579,16 @@ fn build_pipeline(
         unmatched_client_policy: cfg.access_control.unmatched_client_policy,
         default_profile: cfg.access_control.default_profile.clone(),
     };
+    let rebinding = cfg
+        .security
+        .rebinding
+        .enabled
+        .then(|| cfg.security.rebinding.clone());
     let pipeline = DnsPipeline::with_named_resolvers(
         PipelineConfig {
             decision_log_capacity: DEFAULT_DECISION_LOG_CAPACITY,
             access_control,
+            rebinding,
             ..PipelineConfig::default()
         },
         router,
@@ -726,6 +776,12 @@ impl DnsRuntime {
             transport_limits: TransportLimits::DEFAULT,
             udp_buf_bytes: DEFAULT_UDP_BUF_BYTES,
             udp_workers: cfg.listeners.udp_workers,
+            rrl: cfg.security.rrl.to_net_config(),
+        };
+        let cookies = if cfg.security.cookies.enabled {
+            Some(Arc::new(CookieEngine::generate()?))
+        } else {
+            None
         };
         let cfg_arc = Arc::new(cfg);
         let initial_snapshot = Arc::new(ServingSnapshot {
@@ -753,6 +809,7 @@ impl DnsRuntime {
                 metrics: Arc::clone(&metrics),
                 observability_enabled,
                 axfr_policy,
+                cookies,
             });
             BoundDnsServer::bind_async(listener_cfg, handler)
                 .await?
@@ -765,6 +822,7 @@ impl DnsRuntime {
                 metrics: Arc::clone(&metrics),
                 observability_enabled,
                 axfr_policy,
+                cookies,
             });
             BoundDnsServer::bind(listener_cfg, handler).await?.spawn()
         };
