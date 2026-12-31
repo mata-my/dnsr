@@ -25,6 +25,7 @@ dnsr-resolver = { workspace = true, optional = true }
 dnsr-net = { workspace = true, optional = true }
 
 [dev-dependencies]
+dnsr-cache = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "net"] }
 
 [lints]

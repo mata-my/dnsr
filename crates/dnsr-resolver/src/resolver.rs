@@ -13,7 +13,7 @@ use std::time::Instant;
 use dnsr_cache::MonotonicSystemClock;
 use dnsr_cache::{
     CacheClock, CacheKey, CacheLookup, CacheValidationMeta, CachedValidation, DnsCache,
-    FailureKind, NegativeKind,
+    FailureKind, NegativeKind, SharedPositiveHit,
 };
 use dnsr_net::{
     Client, ClientConfig, DnsTransport, ExchangeRequest, ExchangeResponse, QueryMode,
@@ -22,7 +22,8 @@ use dnsr_net::{
 #[cfg(feature = "tokio")]
 use dnsr_net::{TcpTransport, UdpTransport};
 use dnsr_proto::{
-    MessageView, Name, RData, RecordClass, RecordType, ResourceLimits, ResourceRecord, ResponseCode,
+    MessageView, Name, NameRef, RData, RecordClass, RecordType, ResourceLimits, ResourceRecord,
+    ResponseCode,
 };
 #[cfg(feature = "tokio")]
 use tokio::sync::watch;
@@ -197,6 +198,29 @@ where
     #[must_use]
     pub fn cache(&self) -> &DnsCache {
         &self.cache
+    }
+
+    /// Attempts a synchronous, zero-allocation fresh positive cache lookup for borrowed query
+    /// parameters, matching [`Self::resolve_request`] partition isolation for `CD` and `DO`.
+    #[must_use]
+    pub fn try_resolve_cached_shared(
+        &self,
+        profile: &str,
+        qname: NameRef<'_>,
+        qtype: RecordType,
+        qclass: RecordClass,
+        checking_disabled: bool,
+        dnssec_ok: bool,
+    ) -> Option<SharedPositiveHit> {
+        let isolate_do = dnssec_ok && !self.config.dnssec_ok;
+        if !checking_disabled && !isolate_do {
+            self.cache
+                .lookup_positive_shared(profile, qname, qtype, qclass)
+        } else {
+            let partition = cache_partition(profile, checking_disabled, isolate_do);
+            self.cache
+                .lookup_positive_shared(&partition, qname, qtype, qclass)
+        }
     }
 
     /// Returns a reference to the active [`ResolverConfig`].

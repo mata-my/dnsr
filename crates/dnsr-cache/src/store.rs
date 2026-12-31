@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use dnsr_proto::{
-    Name, RData, RecordClass, RecordType, ResourceLimits, ResourceRecord, Ttl, WireWriter,
+    MAX_NAME_LEN, Name, NameRef, RData, RecordClass, RecordType, ResourceLimits, ResourceRecord,
+    Ttl, WireWriter,
 };
 
 use crate::clock::CacheClock;
@@ -114,6 +115,26 @@ pub struct PositiveHit {
     pub validation: CacheValidationMeta,
 }
 
+/// Shared zero-allocation positive RRset hit returned by [`DnsCache::lookup_positive_shared`].
+///
+/// Callers decrement answer and supporting record TTLs using `elapsed_secs` and clamp answers
+/// to `remaining_ttl` while omitting supporting records whose original TTL is `<= elapsed_secs`.
+#[derive(Debug, Clone)]
+pub struct SharedPositiveHit {
+    /// Cached answer records (original insertion TTLs).
+    pub records: Arc<[ResourceRecord]>,
+    /// Cached authority section records (original insertion TTLs; zero-TTL already stripped).
+    pub authority: Arc<[ResourceRecord]>,
+    /// Cached non-`OPT` additional section records (original insertion TTLs; zero-TTL stripped).
+    pub additionals: Arc<[ResourceRecord]>,
+    /// Whole seconds elapsed since insertion.
+    pub elapsed_secs: u32,
+    /// Remaining entry lifetime cap.
+    pub remaining_ttl: Ttl,
+    /// DNSSEC validation metadata recorded when this entry was inserted.
+    pub validation: CacheValidationMeta,
+}
+
 /// Negative response returned by [`DnsCache::lookup`] (RFC 2308).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NegativeHit {
@@ -180,6 +201,130 @@ struct FailureValue {
     validation: CacheValidationMeta,
 }
 
+const CANONICAL_KEY_STACK_BYTES: usize = 320;
+const CANONICAL_KEY_HEADER_BYTES: usize = 8; // [qtype:2B][qclass:2B][partition_len:4B]
+
+#[allow(clippy::large_enum_variant)] // Keep common short-key lookup strictly stack-allocated (zero heap alloc).
+enum CanonicalKeyBuf {
+    Stack([u8; CANONICAL_KEY_STACK_BYTES], usize),
+    Heap(Vec<u8>),
+}
+
+impl CanonicalKeyBuf {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Stack(buf, len) => buf.get(..*len).unwrap_or(&[]),
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+
+    fn into_boxed(self) -> Box<[u8]> {
+        match self {
+            Self::Stack(buf, len) => Box::from(buf.get(..len).unwrap_or(&[])),
+            Self::Heap(vec) => vec.into_boxed_slice(),
+        }
+    }
+}
+
+fn lowercase_wire_into_slice(name: NameRef<'_>, dst: &mut [u8]) -> usize {
+    let raw = name.as_wire();
+    let len = raw.len().min(dst.len());
+    let mut pos = 0usize;
+    while pos < len {
+        let Some(&label_len) = raw.get(pos) else {
+            break;
+        };
+        if let Some(slot) = dst.get_mut(pos) {
+            *slot = label_len;
+        }
+        pos = pos.saturating_add(1);
+        if label_len == 0 {
+            break;
+        }
+        let end = pos.saturating_add(usize::from(label_len)).min(len);
+        if let (Some(src_slice), Some(dst_slice)) = (raw.get(pos..end), dst.get_mut(pos..end)) {
+            for (d, &s) in dst_slice.iter_mut().zip(src_slice.iter()) {
+                *d = s.to_ascii_lowercase();
+            }
+        }
+        pos = end;
+    }
+    pos
+}
+
+fn encode_canonical_key(
+    partition: &str,
+    qname: NameRef<'_>,
+    qtype: RecordType,
+    qclass: RecordClass,
+) -> CanonicalKeyBuf {
+    let p_bytes = partition.as_bytes();
+    let name_len = qname.wire_len();
+    let total = CANONICAL_KEY_HEADER_BYTES
+        .saturating_add(p_bytes.len())
+        .saturating_add(name_len);
+    let qtype_be = qtype.to_u16().to_be_bytes();
+    let qclass_be = qclass.to_u16().to_be_bytes();
+    let plen_be = u32::try_from(p_bytes.len())
+        .unwrap_or(u32::MAX)
+        .to_be_bytes();
+
+    if total <= CANONICAL_KEY_STACK_BYTES {
+        let mut buf = [0u8; CANONICAL_KEY_STACK_BYTES];
+        if let Some(hdr) = buf.get_mut(..2) {
+            hdr.copy_from_slice(&qtype_be);
+        }
+        if let Some(hdr) = buf.get_mut(2..4) {
+            hdr.copy_from_slice(&qclass_be);
+        }
+        if let Some(hdr) = buf.get_mut(4..8) {
+            hdr.copy_from_slice(&plen_be);
+        }
+        let p_end = CANONICAL_KEY_HEADER_BYTES.saturating_add(p_bytes.len());
+        if let Some(dst) = buf.get_mut(CANONICAL_KEY_HEADER_BYTES..p_end) {
+            dst.copy_from_slice(p_bytes);
+        }
+        let written_name = buf
+            .get_mut(p_end..total)
+            .map_or(0, |dst| lowercase_wire_into_slice(qname, dst));
+        return CanonicalKeyBuf::Stack(buf, p_end.saturating_add(written_name));
+    }
+
+    let mut vec = vec![0u8; total];
+    if let Some(hdr) = vec.get_mut(..2) {
+        hdr.copy_from_slice(&qtype_be);
+    }
+    if let Some(hdr) = vec.get_mut(2..4) {
+        hdr.copy_from_slice(&qclass_be);
+    }
+    if let Some(hdr) = vec.get_mut(4..8) {
+        hdr.copy_from_slice(&plen_be);
+    }
+    let p_end = CANONICAL_KEY_HEADER_BYTES.saturating_add(p_bytes.len());
+    if let Some(dst) = vec.get_mut(CANONICAL_KEY_HEADER_BYTES..p_end) {
+        dst.copy_from_slice(p_bytes);
+    }
+    let written_name = vec
+        .get_mut(p_end..total)
+        .map_or(0, |dst| lowercase_wire_into_slice(qname, dst));
+    vec.truncate(p_end.saturating_add(written_name));
+    CanonicalKeyBuf::Heap(vec)
+}
+
+fn canonical_key_partition(key: &[u8]) -> Option<&[u8]> {
+    let plen_slice = key.get(4..8)?;
+    let plen = usize::try_from(u32::from_be_bytes(<[u8; 4]>::try_from(plen_slice).ok()?)).ok()?;
+    let end = CANONICAL_KEY_HEADER_BYTES.checked_add(plen)?;
+    key.get(CANONICAL_KEY_HEADER_BYTES..end)
+}
+
+fn canonical_key_qname(key: &[u8]) -> Option<&[u8]> {
+    let plen_slice = key.get(4..8)?;
+    let plen = usize::try_from(u32::from_be_bytes(<[u8; 4]>::try_from(plen_slice).ok()?)).ok()?;
+    let start = CANONICAL_KEY_HEADER_BYTES.checked_add(plen)?;
+    key.get(start..)
+}
+
 struct LruEntry<V> {
     seq: u64,
     approx_bytes: usize,
@@ -187,8 +332,8 @@ struct LruEntry<V> {
 }
 
 struct LruStore<V> {
-    map: HashMap<CacheKey, LruEntry<V>>,
-    order: BTreeMap<u64, CacheKey>,
+    map: HashMap<Box<[u8]>, LruEntry<V>>,
+    order: BTreeMap<u64, Box<[u8]>>,
     approx_bytes: usize,
 }
 
@@ -211,8 +356,8 @@ impl<V> LruStore<V> {
         self.order.keys().next().copied()
     }
 
-    fn insert(&mut self, key: CacheKey, value: V, approx_bytes: usize, seq: u64) {
-        if let Some(prev) = self.map.remove(&key) {
+    fn insert(&mut self, key: Box<[u8]>, value: V, approx_bytes: usize, seq: u64) {
+        if let Some(prev) = self.map.remove(key.as_ref()) {
             let _ = self.order.remove(&prev.seq);
             self.approx_bytes = self.approx_bytes.saturating_sub(prev.approx_bytes);
         }
@@ -228,20 +373,20 @@ impl<V> LruStore<V> {
         self.approx_bytes = self.approx_bytes.saturating_add(approx_bytes);
     }
 
-    fn touch(&mut self, key: &CacheKey, next_seq: u64) -> Option<&V> {
+    fn touch(&mut self, key: &[u8], next_seq: u64) -> Option<&V> {
         let entry = self.map.get_mut(key)?;
         let old_seq = entry.seq;
         entry.seq = next_seq;
         let _ = self.order.remove(&old_seq);
-        let _ = self.order.insert(next_seq, key.clone());
+        let _ = self.order.insert(next_seq, Box::from(key));
         Some(&entry.value)
     }
 
-    fn peek(&self, key: &CacheKey) -> Option<&V> {
+    fn peek(&self, key: &[u8]) -> Option<&V> {
         self.map.get(key).map(|entry| &entry.value)
     }
 
-    fn remove(&mut self, key: &CacheKey) -> bool {
+    fn remove(&mut self, key: &[u8]) -> bool {
         if let Some(prev) = self.map.remove(key) {
             let _ = self.order.remove(&prev.seq);
             self.approx_bytes = self.approx_bytes.saturating_sub(prev.approx_bytes);
@@ -255,7 +400,7 @@ impl<V> LruStore<V> {
         let Some((_, key)) = self.order.pop_first() else {
             return false;
         };
-        if let Some(prev) = self.map.remove(&key) {
+        if let Some(prev) = self.map.remove(key.as_ref()) {
             self.approx_bytes = self.approx_bytes.saturating_sub(prev.approx_bytes);
             true
         } else {
@@ -265,16 +410,16 @@ impl<V> LruStore<V> {
 
     fn retain<F>(&mut self, mut keep: F)
     where
-        F: FnMut(&CacheKey) -> bool,
+        F: FnMut(&[u8]) -> bool,
     {
-        let removed: Vec<(CacheKey, u64, usize)> = self
+        let removed: Vec<(Box<[u8]>, u64, usize)> = self
             .map
             .iter()
-            .filter(|(k, _)| !keep(k))
+            .filter(|(k, _)| !keep(k.as_ref()))
             .map(|(k, e)| (k.clone(), e.seq, e.approx_bytes))
             .collect();
         for (key, seq, bytes) in removed {
-            let _ = self.map.remove(&key);
+            let _ = self.map.remove(key.as_ref());
             let _ = self.order.remove(&seq);
             self.approx_bytes = self.approx_bytes.saturating_sub(bytes);
         }
@@ -312,7 +457,7 @@ impl CacheInner {
             Negative,
             Failure,
         }
-        let mut all: Vec<(u64, StoreKind, CacheKey)> = Vec::with_capacity(
+        let mut all: Vec<(u64, StoreKind, Box<[u8]>)> = Vec::with_capacity(
             self.positive
                 .len()
                 .saturating_add(self.negative.len())
@@ -337,19 +482,19 @@ impl CacheInner {
             seq = seq.saturating_add(1);
             match kind {
                 StoreKind::Positive => {
-                    if let Some(entry) = self.positive.map.get_mut(&key) {
+                    if let Some(entry) = self.positive.map.get_mut(key.as_ref()) {
                         entry.seq = seq;
                         let _ = self.positive.order.insert(seq, key);
                     }
                 }
                 StoreKind::Negative => {
-                    if let Some(entry) = self.negative.map.get_mut(&key) {
+                    if let Some(entry) = self.negative.map.get_mut(key.as_ref()) {
                         entry.seq = seq;
                         let _ = self.negative.order.insert(seq, key);
                     }
                 }
                 StoreKind::Failure => {
-                    if let Some(entry) = self.failure.map.get_mut(&key) {
+                    if let Some(entry) = self.failure.map.get_mut(key.as_ref()) {
                         entry.seq = seq;
                         let _ = self.failure.order.insert(seq, key);
                     }
@@ -443,9 +588,9 @@ fn shard_cap(total: usize, shard_count: usize, shard_idx: usize) -> usize {
     base.saturating_add(usize::from(shard_idx < rem))
 }
 
-fn hash_shard_index(key: &CacheKey, mask: usize) -> usize {
+fn hash_shard_index(key_bytes: &[u8], mask: usize) -> usize {
     let mut hasher = DefaultHasher::new();
-    key.hash(&mut hasher);
+    key_bytes.hash(&mut hasher);
     usize::try_from(hasher.finish()).unwrap_or(0) & mask
 }
 
@@ -483,8 +628,8 @@ impl DnsCache {
         }
     }
 
-    fn shard_for(&self, key: &CacheKey) -> Option<&CacheShard> {
-        let idx = hash_shard_index(key, self.shard_mask);
+    fn shard_for_bytes(&self, key_bytes: &[u8]) -> Option<&CacheShard> {
+        let idx = hash_shard_index(key_bytes, self.shard_mask);
         // `self.shards.len()` is a non-zero power of two and `shard_mask == len - 1`.
         self.shards.get(idx).or_else(|| self.shards.first())
     }
@@ -572,7 +717,13 @@ impl DnsCache {
         ttl_override: Option<u32>,
         validation: CacheValidationMeta,
     ) -> bool {
-        let Some(shard) = self.shard_for(&key) else {
+        let key_buf = encode_canonical_key(
+            &key.partition,
+            key.qname.as_name_ref(),
+            key.qtype,
+            key.qclass,
+        );
+        let Some(shard) = self.shard_for_bytes(key_buf.as_slice()) else {
             return false;
         };
         if self.config.max_positive_entries == 0 || records.is_empty() {
@@ -612,11 +763,12 @@ impl DnsCache {
             validation,
         };
 
+        let key_bytes = key_buf.as_slice();
         let mut guard = shard.lock();
-        let _ = guard.negative.remove(&key);
-        let _ = guard.failure.remove(&key);
+        let _ = guard.negative.remove(key_bytes);
+        let _ = guard.failure.remove(key_bytes);
 
-        let replacing = guard.positive.peek(&key).is_some();
+        let replacing = guard.positive.peek(key_bytes).is_some();
         if !replacing {
             let local_cap = shard.max_positive_entries.max(1);
             while guard.positive.len() >= local_cap {
@@ -628,7 +780,9 @@ impl DnsCache {
             }
         }
         let seq = guard.alloc_seq();
-        guard.positive.insert(key, value, approx_bytes, seq);
+        guard
+            .positive
+            .insert(key_buf.into_boxed(), value, approx_bytes, seq);
         if shard.max_memory_bytes > 0 {
             guard.evict_for_memory(shard.max_memory_bytes, &self.stats);
         }
@@ -671,7 +825,13 @@ impl DnsCache {
         ttl_secs: u32,
         validation: CacheValidationMeta,
     ) -> bool {
-        let Some(shard) = self.shard_for(&key) else {
+        let key_buf = encode_canonical_key(
+            &key.partition,
+            key.qname.as_name_ref(),
+            key.qtype,
+            key.qclass,
+        );
+        let Some(shard) = self.shard_for_bytes(key_buf.as_slice()) else {
             return false;
         };
         if self.config.max_negative_entries == 0 {
@@ -709,11 +869,12 @@ impl DnsCache {
             validation,
         };
 
+        let key_bytes = key_buf.as_slice();
         let mut guard = shard.lock();
-        let _ = guard.positive.remove(&key);
-        let _ = guard.failure.remove(&key);
+        let _ = guard.positive.remove(key_bytes);
+        let _ = guard.failure.remove(key_bytes);
 
-        let replacing = guard.negative.peek(&key).is_some();
+        let replacing = guard.negative.peek(key_bytes).is_some();
         if !replacing {
             let local_cap = shard.max_negative_entries.max(1);
             while guard.negative.len() >= local_cap {
@@ -725,7 +886,9 @@ impl DnsCache {
             }
         }
         let seq = guard.alloc_seq();
-        guard.negative.insert(key, value, approx_bytes, seq);
+        guard
+            .negative
+            .insert(key_buf.into_boxed(), value, approx_bytes, seq);
         if shard.max_memory_bytes > 0 {
             guard.evict_for_memory(shard.max_memory_bytes, &self.stats);
         }
@@ -761,7 +924,13 @@ impl DnsCache {
         ttl_secs: u32,
         validation: CacheValidationMeta,
     ) -> bool {
-        let Some(shard) = self.shard_for(&key) else {
+        let key_buf = encode_canonical_key(
+            &key.partition,
+            key.qname.as_name_ref(),
+            key.qtype,
+            key.qclass,
+        );
+        let Some(shard) = self.shard_for_bytes(key_buf.as_slice()) else {
             return false;
         };
         if self.config.max_failure_entries == 0 {
@@ -785,8 +954,9 @@ impl DnsCache {
             validation,
         };
 
+        let key_bytes = key_buf.as_slice();
         let mut guard = shard.lock();
-        let replacing = guard.failure.peek(&key).is_some();
+        let replacing = guard.failure.peek(key_bytes).is_some();
         if !replacing {
             let local_cap = shard.max_failure_entries.max(1);
             while guard.failure.len() >= local_cap {
@@ -798,7 +968,9 @@ impl DnsCache {
             }
         }
         let seq = guard.alloc_seq();
-        guard.failure.insert(key, value, approx_bytes, seq);
+        guard
+            .failure
+            .insert(key_buf.into_boxed(), value, approx_bytes, seq);
         if shard.max_memory_bytes > 0 {
             guard.evict_for_memory(shard.max_memory_bytes, &self.stats);
         }
@@ -813,6 +985,59 @@ impl DnsCache {
         true
     }
 
+    /// Zero-allocation borrowed lookup for a fresh positive cache entry.
+    ///
+    /// Probes the target shard using a canonical stack key without allocating `String`, `Name`,
+    /// or `Vec<ResourceRecord>`. When the shard is below 50% positive capacity, skips `BTreeMap`
+    /// LRU reordering churn. Returns `None` on miss, stale, or expired entries (leaving cleanup
+    /// and miss accounting to [`Self::lookup`]).
+    #[must_use]
+    pub fn lookup_positive_shared(
+        &self,
+        partition: &str,
+        qname: NameRef<'_>,
+        qtype: RecordType,
+        qclass: RecordClass,
+    ) -> Option<SharedPositiveHit> {
+        let now_ms = self.clock.now_ms();
+        let key_buf = encode_canonical_key(partition, qname, qtype, qclass);
+        let key_bytes = key_buf.as_slice();
+        let shard = self.shard_for_bytes(key_bytes)?;
+        let mut guard = shard.lock();
+        let local_cap = shard.max_positive_entries.max(1);
+        let skip_touch = guard.positive.len().saturating_mul(2) < local_cap;
+
+        let remaining_ms =
+            match classify_expiry(now_ms, guard.positive.peek(key_bytes)?.expires_at_ms, 0) {
+                ExpiryStatus::Fresh(rem) => rem,
+                ExpiryStatus::StaleEligible | ExpiryStatus::Expired => return None,
+            };
+
+        let val = if skip_touch {
+            guard.positive.peek(key_bytes)?
+        } else {
+            let next_seq = guard.alloc_seq();
+            guard.positive.touch(key_bytes, next_seq)?
+        };
+        let records = Arc::clone(&val.records);
+        let authority = Arc::clone(&val.authority);
+        let additionals = Arc::clone(&val.additionals);
+        let elapsed_secs =
+            u32::try_from(now_ms.saturating_sub(val.inserted_at_ms) / 1_000).unwrap_or(u32::MAX);
+        let remaining_ttl = ms_to_ttl_floor(remaining_ms);
+        let validation = val.validation;
+        drop(guard);
+        self.stats.record_positive_hit();
+        Some(SharedPositiveHit {
+            records,
+            authority,
+            additionals,
+            elapsed_secs,
+            remaining_ttl,
+            validation,
+        })
+    }
+
     /// Looks up `key`, checking positive, then negative, then failure stores in order.
     ///
     /// Returned TTLs are decremented to remaining lifetime and never extended. When
@@ -821,7 +1046,14 @@ impl DnsCache {
     pub fn lookup(&self, key: &CacheKey, allow_stale: bool) -> CacheLookup {
         let now_ms = self.clock.now_ms();
         let max_stale_ms = u64::from(self.config.max_stale_secs).saturating_mul(1_000);
-        let Some(shard) = self.shard_for(key) else {
+        let key_buf = encode_canonical_key(
+            &key.partition,
+            key.qname.as_name_ref(),
+            key.qtype,
+            key.qclass,
+        );
+        let key_bytes = key_buf.as_slice();
+        let Some(shard) = self.shard_for_bytes(key_bytes) else {
             return CacheLookup::Miss;
         };
         let mut guard = shard.lock();
@@ -829,12 +1061,12 @@ impl DnsCache {
         // 1. Positive store.
         let pos_status = guard
             .positive
-            .peek(key)
+            .peek(key_bytes)
             .map(|val| classify_expiry(now_ms, val.expires_at_ms, max_stale_ms));
         match pos_status {
             Some(ExpiryStatus::Fresh(remaining_ms)) => {
                 let next_seq = guard.alloc_seq();
-                if let Some(val) = guard.positive.touch(key, next_seq) {
+                if let Some(val) = guard.positive.touch(key_bytes, next_seq) {
                     let records_arc = Arc::clone(&val.records);
                     let authority_arc = Arc::clone(&val.authority);
                     let additionals_arc = Arc::clone(&val.additionals);
@@ -867,7 +1099,7 @@ impl DnsCache {
             Some(ExpiryStatus::StaleEligible) => {
                 if allow_stale {
                     let next_seq = guard.alloc_seq();
-                    if let Some(val) = guard.positive.touch(key, next_seq) {
+                    if let Some(val) = guard.positive.touch(key_bytes, next_seq) {
                         let records_arc = Arc::clone(&val.records);
                         let authority_arc = Arc::clone(&val.authority);
                         let additionals_arc = Arc::clone(&val.additionals);
@@ -899,7 +1131,7 @@ impl DnsCache {
                 self.stats.record_positive_miss();
             }
             Some(ExpiryStatus::Expired) => {
-                if guard.positive.remove(key) {
+                if guard.positive.remove(key_bytes) {
                     self.stats.record_positive_expiration();
                     guard.sync_occupancy(&shard.occupancy);
                 }
@@ -913,12 +1145,12 @@ impl DnsCache {
         // 2. Negative store (RFC 2308).
         let neg_status = guard
             .negative
-            .peek(key)
+            .peek(key_bytes)
             .map(|val| classify_expiry(now_ms, val.expires_at_ms, max_stale_ms));
         match neg_status {
             Some(ExpiryStatus::Fresh(remaining_ms)) => {
                 let next_seq = guard.alloc_seq();
-                if let Some(val) = guard.negative.touch(key, next_seq) {
+                if let Some(val) = guard.negative.touch(key_bytes, next_seq) {
                     let remaining_ttl = ms_to_ttl_floor(remaining_ms);
                     let kind = val.kind;
                     let soa_raw = val.soa.clone();
@@ -940,7 +1172,7 @@ impl DnsCache {
             Some(ExpiryStatus::StaleEligible) => {
                 if allow_stale {
                     let next_seq = guard.alloc_seq();
-                    if let Some(val) = guard.negative.touch(key, next_seq) {
+                    if let Some(val) = guard.negative.touch(key_bytes, next_seq) {
                         let stale_ttl = Ttl::from_wire(self.config.stale_ttl_secs);
                         let kind = val.kind;
                         let soa_raw = val.soa.clone();
@@ -960,7 +1192,7 @@ impl DnsCache {
                 self.stats.record_negative_miss();
             }
             Some(ExpiryStatus::Expired) => {
-                if guard.negative.remove(key) {
+                if guard.negative.remove(key_bytes) {
                     self.stats.record_negative_expiration();
                     guard.sync_occupancy(&shard.occupancy);
                 }
@@ -974,12 +1206,12 @@ impl DnsCache {
         // 3. Failure store (RFC 9520 — never served stale).
         let fail_status = guard
             .failure
-            .peek(key)
+            .peek(key_bytes)
             .map(|val| classify_expiry(now_ms, val.expires_at_ms, 0));
         match fail_status {
             Some(ExpiryStatus::Fresh(remaining_ms)) => {
                 let next_seq = guard.alloc_seq();
-                if let Some(val) = guard.failure.touch(key, next_seq) {
+                if let Some(val) = guard.failure.touch(key_bytes, next_seq) {
                     let hit = FailureHit {
                         kind: val.kind,
                         remaining_ttl: ms_to_ttl_floor(remaining_ms),
@@ -991,7 +1223,7 @@ impl DnsCache {
                 }
             }
             Some(ExpiryStatus::StaleEligible | ExpiryStatus::Expired) => {
-                if guard.failure.remove(key) {
+                if guard.failure.remove(key_bytes) {
                     self.stats.record_failure_expiration();
                     guard.sync_occupancy(&shard.occupancy);
                 }
@@ -1007,28 +1239,37 @@ impl DnsCache {
 
     /// Removes all entries belonging to `partition` across all shards and stores.
     pub fn invalidate_partition(&self, partition: &str) {
+        let p_bytes = partition.as_bytes();
         for shard in &self.shards {
             let mut guard = shard.lock();
-            guard.positive.retain(|k| k.partition != partition);
-            guard.negative.retain(|k| k.partition != partition);
-            guard.failure.retain(|k| k.partition != partition);
+            guard
+                .positive
+                .retain(|k| canonical_key_partition(k) != Some(p_bytes));
+            guard
+                .negative
+                .retain(|k| canonical_key_partition(k) != Some(p_bytes));
+            guard
+                .failure
+                .retain(|k| canonical_key_partition(k) != Some(p_bytes));
             guard.sync_occupancy(&shard.occupancy);
         }
     }
 
     /// Removes all entries matching `(partition, name)` across all shards and stores.
     pub fn invalidate_name(&self, partition: &str, name: &Name) {
+        let p_bytes = partition.as_bytes();
+        let mut lower_buf = [0u8; MAX_NAME_LEN];
+        let lower_len = lowercase_wire_into_slice(name.as_name_ref(), &mut lower_buf);
+        let lower_name = lower_buf.get(..lower_len).unwrap_or(&[]);
         for shard in &self.shards {
             let mut guard = shard.lock();
-            guard
-                .positive
-                .retain(|k| !(k.partition == partition && k.qname == *name));
-            guard
-                .negative
-                .retain(|k| !(k.partition == partition && k.qname == *name));
-            guard
-                .failure
-                .retain(|k| !(k.partition == partition && k.qname == *name));
+            let keep = |k: &[u8]| {
+                !(canonical_key_partition(k) == Some(p_bytes)
+                    && canonical_key_qname(k) == Some(lower_name))
+            };
+            guard.positive.retain(keep);
+            guard.negative.retain(keep);
+            guard.failure.retain(keep);
             guard.sync_occupancy(&shard.occupancy);
         }
     }
@@ -1931,5 +2172,102 @@ mod tests {
         assert_eq!(stale.records[0].ttl.as_seconds(), 0);
         assert!(stale.authority.is_empty());
         assert!(stale.additionals.is_empty());
+    }
+
+    #[test]
+    fn lookup_positive_shared_matches_owned_lookup_and_respects_expiry_and_case() {
+        let clock = Arc::new(ManualClock::new(10_000));
+        let cache = DnsCache::new(CacheConfig::default(), clock.clone());
+        let name_lower = Name::from_presentation("shared.example.").unwrap();
+        let name_mixed = Name::from_presentation("ShArEd.ExAmPlE.").unwrap();
+        let ns_rr = ResourceRecord::new(
+            Name::from_presentation("example.").unwrap(),
+            RecordClass::IN,
+            Ttl::from_wire(60),
+            RData::NS(Name::from_presentation("ns1.example.").unwrap()),
+        );
+        let glue_rr = a_rr("ns1.example.", Ipv4Addr::new(192, 0, 2, 2), 30);
+        let key = CacheKey::new("corp", name_lower.clone(), RecordType::A, RecordClass::IN);
+        assert!(cache.insert_positive_with_sections(
+            key.clone(),
+            vec![a_rr("shared.example.", Ipv4Addr::new(192, 0, 2, 9), 300)],
+            vec![ns_rr],
+            vec![glue_rr],
+            None,
+            CacheValidationMeta {
+                status: CachedValidation::Secure,
+                trust_anchor_gen: 2,
+                sig_expires_at: None,
+            },
+        ));
+
+        // Mixed-case lookup matches and preserves original records/sections/elapsed.
+        clock.advance_secs(10);
+        let shared = cache
+            .lookup_positive_shared(
+                "corp",
+                name_mixed.as_name_ref(),
+                RecordType::A,
+                RecordClass::IN,
+            )
+            .unwrap();
+        assert_eq!(shared.elapsed_secs, 10);
+        assert_eq!(shared.remaining_ttl.as_seconds(), 290);
+        assert_eq!(shared.records.len(), 1);
+        assert_eq!(shared.authority.len(), 1);
+        assert_eq!(shared.additionals.len(), 1);
+        assert_eq!(shared.validation.status, CachedValidation::Secure);
+
+        let owned_lookup = cache.lookup(&key, false);
+        assert!(matches!(owned_lookup, CacheLookup::Positive(_)));
+        let CacheLookup::Positive(owned) = owned_lookup else {
+            return;
+        };
+        assert_eq!(
+            owned.records[0].ttl.as_seconds(),
+            shared.records[0]
+                .ttl
+                .as_seconds()
+                .saturating_sub(shared.elapsed_secs)
+        );
+        assert_eq!(owned.remaining_ttl, shared.remaining_ttl);
+        assert_eq!(owned.validation, shared.validation);
+
+        // Long partition (> 57 bytes) triggers heap key path cleanly.
+        let long_part = "p".repeat(80);
+        let long_key = CacheKey::new(
+            long_part.as_str(),
+            name_lower,
+            RecordType::A,
+            RecordClass::IN,
+        );
+        assert!(cache.insert_positive(
+            long_key,
+            vec![a_rr("shared.example.", Ipv4Addr::new(192, 0, 2, 77), 120)],
+            None,
+        ));
+        assert!(
+            cache
+                .lookup_positive_shared(
+                    &long_part,
+                    name_mixed.as_name_ref(),
+                    RecordType::A,
+                    RecordClass::IN
+                )
+                .is_some()
+        );
+
+        // Expired entry returns None from shared lookup.
+        clock.advance_secs(400);
+        assert!(
+            cache
+                .lookup_positive_shared(
+                    "corp",
+                    name_mixed.as_name_ref(),
+                    RecordType::A,
+                    RecordClass::IN
+                )
+                .is_none()
+        );
     }
 }

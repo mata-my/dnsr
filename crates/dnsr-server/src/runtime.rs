@@ -10,8 +10,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use dnsr_authoritative::{AxfrServePolicy, ViewRouter, handle_tcp_axfr_query};
 use dnsr_net::{
     AsyncDnsServerHandler, BoundDnsServer, DEFAULT_UDP_BUF_BYTES, DnsServerHandler,
-    RunningDnsServer, ServerHandlerFuture, ServerListenerConfig, TcpQueryOutcome, TcpTransport,
-    TransportLimits, UdpTransport,
+    RunningDnsServer, ServerHandlerFuture, ServerListenerConfig, SyncFastPath, TcpQueryOutcome,
+    TcpTransport, TransportLimits, UdpTransport,
 };
 use dnsr_observe::{
     BoundedEventQueue, EventLevel, MetricsRegistry, MetricsSnapshot, NoopObserver,
@@ -20,7 +20,7 @@ use dnsr_observe::{
 use dnsr_proto::{RData, RecordClass, RecordType, ResourceRecord, ResponseCode, Serial};
 use dnsr_service::{
     AccessControl, AsyncQueryService, ClientProfile, DecisionLog, DnsPipeline, PipelineConfig,
-    QueryContext,
+    QueryContext, SyncFastPathMeta,
 };
 use dnsr_zone::{ZoneDocument, ZoneGeneration, ZoneLimits, format_zone, parse_zone};
 
@@ -292,6 +292,69 @@ impl AsyncRuntimeHandler {
 }
 
 impl AsyncDnsServerHandler for AsyncRuntimeHandler {
+    fn try_handle_udp_sync(
+        &self,
+        peer: SocketAddr,
+        query: &[u8],
+        resp_buf: &mut [u8],
+    ) -> SyncFastPath {
+        let started = self.observability_enabled.then(Instant::now);
+        let outcome = with_current_snapshot(
+            self.runtime_id,
+            &self.snapshot_epoch,
+            &self.snapshot,
+            |snap| {
+                if let Some(ref pipeline) = snap.pipeline {
+                    let received_at_us = if self.observability_enabled {
+                        current_epoch_secs().saturating_mul(1_000_000)
+                    } else {
+                        0
+                    };
+                    let ctx = QueryContext::new(peer.ip(), TransportKind::Udp, received_at_us);
+                    pipeline.try_handle_sync_with_meta(&ctx, query, resp_buf)
+                } else {
+                    match snap
+                        .router
+                        .handle_query_for_with_meta(peer.ip(), query, resp_buf, false)
+                    {
+                        Ok(Some(meta)) => {
+                            SyncFastPathMeta::Handled(Some(dnsr_service::ServiceResponse {
+                                bytes_written: meta.len,
+                                rcode: meta.rcode,
+                                truncated: meta.truncated,
+                                qtype: meta.qtype,
+                            }))
+                        }
+                        Ok(None) => SyncFastPathMeta::Handled(None),
+                        Err(_) => {
+                            self.metrics.record_error();
+                            SyncFastPathMeta::Handled(None)
+                        }
+                    }
+                }
+            },
+        );
+        match outcome {
+            SyncFastPathMeta::Handled(Some(resp)) => {
+                if let Some(started) = started {
+                    let latency_us =
+                        u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                    self.metrics.record_query(&QueryObservation {
+                        transport: TransportKind::Udp,
+                        qtype: resp.qtype,
+                        rcode: resp.rcode,
+                        truncated: resp.truncated,
+                        latency_us,
+                        response_bytes: resp.bytes_written,
+                    });
+                }
+                SyncFastPath::Handled(Some(resp.bytes_written))
+            }
+            SyncFastPathMeta::Handled(None) => SyncFastPath::Handled(None),
+            SyncFastPathMeta::NeedsAsync => SyncFastPath::NeedsAsync,
+        }
+    }
+
     fn handle_udp<'a>(
         &'a self,
         peer: SocketAddr,

@@ -4,7 +4,7 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
-use dnsr_proto::{EncodeError, Name, RecordClass, ResourceLimits};
+use dnsr_proto::{EncodeError, Name, NameRef, RecordClass, ResourceLimits};
 
 use crate::config::DEFAULT_UDP_PAYLOAD_SIZE;
 use crate::engine::{AuthoritativeEngine, QueryResponseMeta, write_refused_query_with_meta};
@@ -301,10 +301,20 @@ impl ViewRouter {
         qname: &Name,
         qclass: RecordClass,
     ) -> Option<usize> {
-        self.select(client_ip).and_then(|view| {
-            view.engine()
-                .find_zone_label_count(qname.as_name_ref(), qclass)
-        })
+        self.matched_authoritative_zone_label_count_ref(client_ip, qname.as_name_ref(), qclass)
+    }
+
+    /// Returns the label count of the most specific authoritative zone covering borrowed
+    /// `(qname, qclass)` in the view selected for `client_ip`, if any.
+    #[must_use]
+    pub fn matched_authoritative_zone_label_count_ref(
+        &self,
+        client_ip: IpAddr,
+        qname: NameRef<'_>,
+        qclass: RecordClass,
+    ) -> Option<usize> {
+        self.select(client_ip)
+            .and_then(|view| view.engine().find_zone_label_count(qname, qclass))
     }
 
     /// Dispatches `query_wire` to the isolated view matching `client_ip`.

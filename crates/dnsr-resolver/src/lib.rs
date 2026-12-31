@@ -11,6 +11,7 @@ pub use config::{
     DEFAULT_MAX_UDP_RETRIES, DEFAULT_NDOTS, DEFAULT_RESOLVER_TIMEOUT,
     DEFAULT_RESOLVER_UDP_PAYLOAD_SIZE, ResolverConfig,
 };
+pub use dnsr_cache::{CacheValidationMeta, CachedValidation, SharedPositiveHit};
 pub use error::ResolverError;
 pub use outcome::{ResolveOutcome, ResolveStatus};
 pub use resolver::{EmbeddedResolver, ResolveRequest};

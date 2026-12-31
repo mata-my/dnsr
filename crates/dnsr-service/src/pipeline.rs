@@ -7,13 +7,14 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dnsr_authoritative::ViewRouter;
-use dnsr_net::DnsTransport;
+use dnsr_net::{DnsTransport, SyncFastPath};
 use dnsr_observe::{Observer, QueryObservation, TransportKind};
 use dnsr_policy::{ClientCidr, PolicyAction, PolicyDecision, PolicyQuery, PolicySnapshot};
 use dnsr_proto::{
     DEFAULT_EDNS_UDP_PAYLOAD_SIZE, EdnsOption, EncodeError, ExtendedDnsError, ExtendedDnsErrorCode,
-    HEADER_LEN, HeaderFlags, MessageBuilder, Name, OptRecord, Question, RecordType, ResourceLimits,
-    ResourceRecord, ResponseCode, Ttl, WireWriter,
+    HEADER_LEN, HeaderFlags, MAX_NAME_LEN, MessageBuilder, MessageView, Name, NameRef,
+    OperationCode, OptRecord, Question, RecordClass, RecordType, ResourceLimits, ResourceRecord,
+    ResponseCode, Ttl, WireWriter,
 };
 use dnsr_resolver::{EmbeddedResolver, ResolveRequest, ResolveStatus};
 
@@ -159,9 +160,19 @@ pub struct DnsPipeline<U, T> {
     max_udp_payload_size: u16,
 }
 
+/// Outcome of [`DnsPipeline::try_handle_sync_with_meta`], carrying response metadata for
+/// exact telemetry without reparsing the encoded wire packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncFastPathMeta {
+    /// Query was handled synchronously without async I/O or task spawning.
+    Handled(Option<ServiceResponse>),
+    /// Query requires async execution (cache miss, stale/negative check, or upstream I/O).
+    NeedsAsync,
+}
+
 struct DecisionMeta<'a> {
     profile: &'a str,
-    qname: Option<&'a Name>,
+    qname: Option<NameRef<'a>>,
     action: &'static str,
     matched_rule_id: Option<String>,
     ede_code: Option<u16>,
@@ -325,7 +336,9 @@ where
             let qname = if cfg.redact_qname {
                 String::from("[redacted]")
             } else {
-                meta.qname.map_or_else(String::new, ToString::to_string)
+                meta.qname
+                    .as_ref()
+                    .map_or_else(String::new, ToString::to_string)
             };
             let matched_rule_id = if cfg.redact_qname {
                 meta.matched_rule_id.map(|_| String::from("[redacted]"))
@@ -354,6 +367,757 @@ where
             latency_us: elapsed_us,
             response_bytes: resp.bytes_written,
         });
+    }
+
+    /// Attempts to answer `query_wire` synchronously without spawning a task or allocating
+    /// per-query `Vec<ResourceRecord>` buffers on warm positive cache hits.
+    pub fn try_handle_sync(
+        &self,
+        ctx: &QueryContext,
+        query_wire: &[u8],
+        out_buf: &mut [u8],
+    ) -> SyncFastPath {
+        match self.try_handle_sync_with_meta(ctx, query_wire, out_buf) {
+            SyncFastPathMeta::Handled(Some(resp)) => {
+                SyncFastPath::Handled(Some(resp.bytes_written))
+            }
+            SyncFastPathMeta::Handled(None) => SyncFastPath::Handled(None),
+            SyncFastPathMeta::NeedsAsync => SyncFastPath::NeedsAsync,
+        }
+    }
+
+    /// Attempts to answer `query_wire` synchronously, returning encoded [`ServiceResponse`]
+    /// metadata for exact metrics reporting.
+    pub fn try_handle_sync_with_meta(
+        &self,
+        ctx: &QueryContext,
+        query_wire: &[u8],
+        out_buf: &mut [u8],
+    ) -> SyncFastPathMeta {
+        let is_tcp = ctx.transport == TransportKind::Tcp;
+        if query_wire.len() < HEADER_LEN {
+            return SyncFastPathMeta::Handled(None);
+        }
+        let qview = match MessageView::parse(query_wire, ResourceLimits::DEFAULT) {
+            Ok(v) => v,
+            Err(_) => {
+                let id = read_u16_be_sync(query_wire, 0).unwrap_or(0);
+                let flags = HeaderFlags::from_u16(read_u16_be_sync(query_wire, 2).unwrap_or(0));
+                let Ok(resp) = encode_error_only(out_buf, id, flags, ResponseCode::FORMERR, None)
+                else {
+                    return SyncFastPathMeta::NeedsAsync;
+                };
+                self.record_and_observe(
+                    ctx,
+                    0,
+                    resp,
+                    DecisionMeta {
+                        profile: "default",
+                        qname: None,
+                        action: "local_error",
+                        matched_rule_id: None,
+                        ede_code: None,
+                        served_stale: false,
+                    },
+                    || String::from("malformed_query"),
+                );
+                return SyncFastPathMeta::Handled(Some(resp));
+            }
+        };
+
+        let header = qview.header();
+        let id = header.id;
+        let qflags = header.flags;
+        if qflags.is_response() {
+            return SyncFastPathMeta::Handled(None);
+        }
+        if qflags.opcode() != OperationCode::QUERY {
+            let Ok(resp) = encode_error_only(out_buf, id, qflags, ResponseCode::NOTIMP, None)
+            else {
+                return SyncFastPathMeta::NeedsAsync;
+            };
+            self.record_and_observe(
+                ctx,
+                0,
+                resp,
+                DecisionMeta {
+                    profile: "default",
+                    qname: None,
+                    action: "local_error",
+                    matched_rule_id: None,
+                    ede_code: None,
+                    served_stale: false,
+                },
+                || String::from("unsupported_opcode"),
+            );
+            return SyncFastPathMeta::Handled(Some(resp));
+        }
+        if header.qdcount != 1 {
+            let Ok(resp) = encode_error_only(out_buf, id, qflags, ResponseCode::FORMERR, None)
+            else {
+                return SyncFastPathMeta::NeedsAsync;
+            };
+            self.record_and_observe(
+                ctx,
+                0,
+                resp,
+                DecisionMeta {
+                    profile: "default",
+                    qname: None,
+                    action: "local_error",
+                    matched_rule_id: None,
+                    ede_code: None,
+                    served_stale: false,
+                },
+                || String::from("malformed_query"),
+            );
+            return SyncFastPathMeta::Handled(Some(resp));
+        }
+
+        let client_edns = qview.edns();
+        if let Some(opt) = client_edns
+            && opt.version() > 0
+        {
+            let Ok(resp) = encode_badvers(out_buf, id, qflags, self.max_udp_payload_size) else {
+                return SyncFastPathMeta::NeedsAsync;
+            };
+            self.record_and_observe(
+                ctx,
+                0,
+                resp,
+                DecisionMeta {
+                    profile: "default",
+                    qname: None,
+                    action: "local_error",
+                    matched_rule_id: None,
+                    ede_code: None,
+                    served_stale: false,
+                },
+                || String::from("unsupported_edns_version"),
+            );
+            return SyncFastPathMeta::Handled(Some(resp));
+        }
+
+        let Some(qref) = qview.questions().next() else {
+            let Ok(resp) = encode_error_only(out_buf, id, qflags, ResponseCode::FORMERR, None)
+            else {
+                return SyncFastPathMeta::NeedsAsync;
+            };
+            self.record_and_observe(
+                ctx,
+                0,
+                resp,
+                DecisionMeta {
+                    profile: "default",
+                    qname: None,
+                    action: "local_error",
+                    matched_rule_id: None,
+                    ede_code: None,
+                    served_stale: false,
+                },
+                || String::from("malformed_query"),
+            );
+            return SyncFastPathMeta::Handled(Some(resp));
+        };
+
+        let mut qname_stack = [0u8; MAX_NAME_LEN];
+        let Ok(qname_len) = qref.qname().write_uncompressed(&mut qname_stack) else {
+            return SyncFastPathMeta::NeedsAsync;
+        };
+        let Some(qname_bytes) = qname_stack.get(..qname_len) else {
+            return SyncFastPathMeta::NeedsAsync;
+        };
+        let Ok(qname_ref) = NameRef::from_wire_uncompressed(qname_bytes) else {
+            return SyncFastPathMeta::NeedsAsync;
+        };
+        let qtype = qref.qtype();
+        let qclass = qref.qclass();
+        let cd = qflags.checking_disabled();
+        let do_bit = client_edns.is_some_and(|opt| opt.dnssec_ok());
+        let client_edns_udp_size = client_edns.map(|opt| opt.udp_payload_size());
+        let client_has_edns = client_edns_udp_size.is_some();
+        let budget = effective_payload_budget(
+            is_tcp,
+            client_edns_udp_size,
+            self.max_udp_payload_size,
+            out_buf.len(),
+        );
+
+        // Zero-allocation fast path when no profiles, policy snapshots, or conditional rules exist.
+        if self.profiles.is_empty()
+            && self.default_policy.is_none()
+            && self.conditional_rules.is_empty()
+            && self.access_control.unmatched_client_policy != UnmatchedClientPolicy::Refuse
+        {
+            let auth_label_count = self.router.matched_authoritative_zone_label_count_ref(
+                ctx.client_ip,
+                qname_ref,
+                qclass,
+            );
+            if auth_label_count.is_some() {
+                if !self.is_authoritative_permitted(ctx.client_ip) {
+                    let Ok(resp) =
+                        encode_error_only(out_buf, id, qflags, ResponseCode::REFUSED, Some(qtype))
+                    else {
+                        return SyncFastPathMeta::NeedsAsync;
+                    };
+                    self.record_and_observe(
+                        ctx,
+                        0,
+                        resp,
+                        DecisionMeta {
+                            profile: "default",
+                            qname: Some(qname_ref),
+                            action: "refuse",
+                            matched_rule_id: None,
+                            ede_code: None,
+                            served_stale: false,
+                        },
+                        || String::from("admission_refused"),
+                    );
+                    return SyncFastPathMeta::Handled(Some(resp));
+                }
+                return match self.router.handle_query_for_with_meta(
+                    ctx.client_ip,
+                    query_wire,
+                    out_buf,
+                    is_tcp,
+                ) {
+                    Ok(Some(meta)) => {
+                        let resp = ServiceResponse {
+                            bytes_written: meta.len,
+                            rcode: meta.rcode,
+                            truncated: meta.truncated,
+                            qtype: meta.qtype,
+                        };
+                        self.record_and_observe(
+                            ctx,
+                            0,
+                            resp,
+                            DecisionMeta {
+                                profile: "default",
+                                qname: Some(qname_ref),
+                                action: "authoritative",
+                                matched_rule_id: None,
+                                ede_code: None,
+                                served_stale: false,
+                            },
+                            || String::from("authoritative_answer"),
+                        );
+                        SyncFastPathMeta::Handled(Some(resp))
+                    }
+                    Ok(None) => SyncFastPathMeta::Handled(None),
+                    Err(_) => SyncFastPathMeta::NeedsAsync,
+                };
+            }
+
+            let unmatched_disallows_forward = self.access_control.unmatched_client_policy
+                == UnmatchedClientPolicy::AuthoritativeOnly;
+            if unmatched_disallows_forward || !self.is_recursive_permitted(ctx.client_ip) {
+                let Ok(resp) =
+                    encode_error_only(out_buf, id, qflags, ResponseCode::REFUSED, Some(qtype))
+                else {
+                    return SyncFastPathMeta::NeedsAsync;
+                };
+                self.record_and_observe(
+                    ctx,
+                    0,
+                    resp,
+                    DecisionMeta {
+                        profile: "default",
+                        qname: Some(qname_ref),
+                        action: "refuse",
+                        matched_rule_id: None,
+                        ede_code: None,
+                        served_stale: false,
+                    },
+                    || String::from("admission_refused"),
+                );
+                return SyncFastPathMeta::Handled(Some(resp));
+            }
+
+            let Some(resolver) = self.resolver.as_ref() else {
+                let Ok(resp) =
+                    encode_error_only(out_buf, id, qflags, ResponseCode::REFUSED, Some(qtype))
+                else {
+                    return SyncFastPathMeta::NeedsAsync;
+                };
+                self.record_and_observe(
+                    ctx,
+                    0,
+                    resp,
+                    DecisionMeta {
+                        profile: "default",
+                        qname: Some(qname_ref),
+                        action: "refuse",
+                        matched_rule_id: None,
+                        ede_code: None,
+                        served_stale: false,
+                    },
+                    || String::from("no_forwarding_resolver"),
+                );
+                return SyncFastPathMeta::Handled(Some(resp));
+            };
+
+            let Some(hit) = resolver.try_resolve_cached_shared(
+                self.default_resolver_profile.as_str(),
+                qname_ref,
+                qtype,
+                qclass,
+                cd,
+                do_bit,
+            ) else {
+                return SyncFastPathMeta::NeedsAsync;
+            };
+
+            let (opt, opt_reserve) =
+                build_opt_and_reserve(client_has_edns, self.max_udp_payload_size, None, "");
+            let Ok(resp) = encode_shared_positive_response(
+                out_buf,
+                budget,
+                id,
+                qflags,
+                qname_ref,
+                qtype,
+                qclass,
+                &hit,
+                opt.as_ref(),
+                opt_reserve,
+            ) else {
+                return SyncFastPathMeta::NeedsAsync;
+            };
+            self.record_and_observe(
+                ctx,
+                0,
+                resp,
+                DecisionMeta {
+                    profile: "default",
+                    qname: Some(qname_ref),
+                    action: "forward",
+                    matched_rule_id: None,
+                    ede_code: None,
+                    served_stale: false,
+                },
+                || String::from("cache_hit"),
+            );
+            return SyncFastPathMeta::Handled(Some(resp));
+        }
+
+        // General path with profiles, policy/RPZ, conditional forwarding, or Refuse admission.
+        let qname = qref.qname().to_owned_name();
+        let question = Question::new(qname.clone(), qtype, qclass);
+
+        let matched_profile = self.select_profile(ctx.client_ip);
+        if matched_profile.is_none()
+            && self.access_control.unmatched_client_policy == UnmatchedClientPolicy::Refuse
+        {
+            let Ok(resp) =
+                encode_error_only(out_buf, id, qflags, ResponseCode::REFUSED, Some(qtype))
+            else {
+                return SyncFastPathMeta::NeedsAsync;
+            };
+            self.record_and_observe(
+                ctx,
+                0,
+                resp,
+                DecisionMeta {
+                    profile: "unmatched",
+                    qname: Some(qname.as_name_ref()),
+                    action: "refuse",
+                    matched_rule_id: None,
+                    ede_code: None,
+                    served_stale: false,
+                },
+                || String::from("admission_refused"),
+            );
+            return SyncFastPathMeta::Handled(Some(resp));
+        }
+
+        let profile_name = matched_profile.map_or("default", |p| p.name.as_str());
+        let policy = matched_profile
+            .and_then(|p| p.policy.clone())
+            .or_else(|| self.active_default_policy());
+        let cache_partition = matched_profile.map_or(
+            self.default_resolver_profile.as_str(),
+            ClientProfile::effective_cache_partition,
+        );
+
+        let mut policy_decision: Option<PolicyDecision> = None;
+        let mut policy_forward_group: Option<String> = None;
+        let mut force_forward = false;
+
+        if let Some(snapshot) = policy {
+            let decision = snapshot.evaluate(&PolicyQuery {
+                client_ip: ctx.client_ip,
+                qname: qname.clone(),
+                qtype,
+            });
+            match &decision.action {
+                PolicyAction::Allow | PolicyAction::Observe | PolicyAction::Tag(_) => {
+                    policy_decision = Some(decision);
+                }
+                PolicyAction::Forward(group) => {
+                    policy_forward_group = Some(group.clone());
+                    force_forward = true;
+                    policy_decision = Some(decision);
+                }
+                PolicyAction::Refuse => {
+                    let Ok(resp) = encode_policy_response(
+                        out_buf,
+                        budget,
+                        id,
+                        qflags,
+                        &question,
+                        ResponseCode::REFUSED,
+                        &[],
+                        client_has_edns,
+                        self.max_udp_payload_size,
+                        decision.ede,
+                        &decision.reason,
+                    ) else {
+                        return SyncFastPathMeta::NeedsAsync;
+                    };
+                    self.record_and_observe(
+                        ctx,
+                        0,
+                        resp,
+                        DecisionMeta {
+                            profile: profile_name,
+                            qname: Some(qname.as_name_ref()),
+                            action: "refuse",
+                            matched_rule_id: decision.matched_rule_id,
+                            ede_code: decision.ede.map(ExtendedDnsErrorCode::to_u16),
+                            served_stale: false,
+                        },
+                        || String::from("policy_refused"),
+                    );
+                    return SyncFastPathMeta::Handled(Some(resp));
+                }
+                PolicyAction::NxDomain => {
+                    let Ok(resp) = encode_policy_response(
+                        out_buf,
+                        budget,
+                        id,
+                        qflags,
+                        &question,
+                        ResponseCode::NXDOMAIN,
+                        &[],
+                        client_has_edns,
+                        self.max_udp_payload_size,
+                        decision.ede,
+                        &decision.reason,
+                    ) else {
+                        return SyncFastPathMeta::NeedsAsync;
+                    };
+                    self.record_and_observe(
+                        ctx,
+                        0,
+                        resp,
+                        DecisionMeta {
+                            profile: profile_name,
+                            qname: Some(qname.as_name_ref()),
+                            action: "nxdomain",
+                            matched_rule_id: decision.matched_rule_id,
+                            ede_code: decision.ede.map(ExtendedDnsErrorCode::to_u16),
+                            served_stale: false,
+                        },
+                        || String::from("policy_blocked"),
+                    );
+                    return SyncFastPathMeta::Handled(Some(resp));
+                }
+                PolicyAction::NoData => {
+                    let Ok(resp) = encode_policy_response(
+                        out_buf,
+                        budget,
+                        id,
+                        qflags,
+                        &question,
+                        ResponseCode::NOERROR,
+                        &[],
+                        client_has_edns,
+                        self.max_udp_payload_size,
+                        decision.ede,
+                        &decision.reason,
+                    ) else {
+                        return SyncFastPathMeta::NeedsAsync;
+                    };
+                    self.record_and_observe(
+                        ctx,
+                        0,
+                        resp,
+                        DecisionMeta {
+                            profile: profile_name,
+                            qname: Some(qname.as_name_ref()),
+                            action: "nodata",
+                            matched_rule_id: decision.matched_rule_id,
+                            ede_code: decision.ede.map(ExtendedDnsErrorCode::to_u16),
+                            served_stale: false,
+                        },
+                        || String::from("policy_blocked"),
+                    );
+                    return SyncFastPathMeta::Handled(Some(resp));
+                }
+                PolicyAction::Redirect(rdatas) => {
+                    let answers: Vec<ResourceRecord> = rdatas
+                        .iter()
+                        .cloned()
+                        .map(|rdata| {
+                            ResourceRecord::new(
+                                qname.clone(),
+                                qclass,
+                                Ttl::from_wire(REDIRECT_TTL_SECS),
+                                rdata,
+                            )
+                        })
+                        .collect();
+                    let Ok(resp) = encode_policy_response(
+                        out_buf,
+                        budget,
+                        id,
+                        qflags,
+                        &question,
+                        ResponseCode::NOERROR,
+                        &answers,
+                        client_has_edns,
+                        self.max_udp_payload_size,
+                        decision.ede,
+                        &decision.reason,
+                    ) else {
+                        return SyncFastPathMeta::NeedsAsync;
+                    };
+                    self.record_and_observe(
+                        ctx,
+                        0,
+                        resp,
+                        DecisionMeta {
+                            profile: profile_name,
+                            qname: Some(qname.as_name_ref()),
+                            action: "redirect",
+                            matched_rule_id: decision.matched_rule_id,
+                            ede_code: decision.ede.map(ExtendedDnsErrorCode::to_u16),
+                            served_stale: false,
+                        },
+                        || String::from("policy_redirected"),
+                    );
+                    return SyncFastPathMeta::Handled(Some(resp));
+                }
+            }
+        }
+
+        let matched_conditional = if force_forward {
+            None
+        } else {
+            self.conditional_rules
+                .iter()
+                .find(|r| qname.is_subdomain_of(&r.suffix))
+        };
+        let auth_label_count = if force_forward {
+            None
+        } else {
+            self.router
+                .matched_authoritative_zone_label_count_ref(ctx.client_ip, qname_ref, qclass)
+        };
+        let conditional_overrides_auth = matched_conditional
+            .zip(auth_label_count)
+            .is_some_and(|(rule, auth_labels)| rule.suffix.label_count() > auth_labels);
+
+        if !force_forward && !conditional_overrides_auth && auth_label_count.is_some() {
+            if !self.is_authoritative_permitted(ctx.client_ip) {
+                let Ok(resp) =
+                    encode_error_only(out_buf, id, qflags, ResponseCode::REFUSED, Some(qtype))
+                else {
+                    return SyncFastPathMeta::NeedsAsync;
+                };
+                self.record_and_observe(
+                    ctx,
+                    0,
+                    resp,
+                    DecisionMeta {
+                        profile: profile_name,
+                        qname: Some(qname.as_name_ref()),
+                        action: "refuse",
+                        matched_rule_id: policy_decision.and_then(|d| d.matched_rule_id),
+                        ede_code: None,
+                        served_stale: false,
+                    },
+                    || String::from("admission_refused"),
+                );
+                return SyncFastPathMeta::Handled(Some(resp));
+            }
+            return match self.router.handle_query_for_with_meta(
+                ctx.client_ip,
+                query_wire,
+                out_buf,
+                is_tcp,
+            ) {
+                Ok(Some(meta)) => {
+                    let resp = ServiceResponse {
+                        bytes_written: meta.len,
+                        rcode: meta.rcode,
+                        truncated: meta.truncated,
+                        qtype: meta.qtype,
+                    };
+                    let rule_id = policy_decision
+                        .as_ref()
+                        .and_then(|d| d.matched_rule_id.clone());
+                    let has_policy = policy_decision.is_some();
+                    self.record_and_observe(
+                        ctx,
+                        0,
+                        resp,
+                        DecisionMeta {
+                            profile: profile_name,
+                            qname: Some(qname.as_name_ref()),
+                            action: "authoritative",
+                            matched_rule_id: rule_id,
+                            ede_code: None,
+                            served_stale: false,
+                        },
+                        || {
+                            if has_policy {
+                                String::from("policy_allowed")
+                            } else {
+                                String::from("authoritative_answer")
+                            }
+                        },
+                    );
+                    SyncFastPathMeta::Handled(Some(resp))
+                }
+                Ok(None) => SyncFastPathMeta::Handled(None),
+                Err(_) => SyncFastPathMeta::NeedsAsync,
+            };
+        }
+
+        let unmatched_disallows_forward = matched_profile.is_none()
+            && self.access_control.unmatched_client_policy
+                == UnmatchedClientPolicy::AuthoritativeOnly;
+        if unmatched_disallows_forward || !self.is_recursive_permitted(ctx.client_ip) {
+            let Ok(resp) =
+                encode_error_only(out_buf, id, qflags, ResponseCode::REFUSED, Some(qtype))
+            else {
+                return SyncFastPathMeta::NeedsAsync;
+            };
+            self.record_and_observe(
+                ctx,
+                0,
+                resp,
+                DecisionMeta {
+                    profile: profile_name,
+                    qname: Some(qname.as_name_ref()),
+                    action: "refuse",
+                    matched_rule_id: policy_decision.and_then(|d| d.matched_rule_id),
+                    ede_code: None,
+                    served_stale: false,
+                },
+                || String::from("admission_refused"),
+            );
+            return SyncFastPathMeta::Handled(Some(resp));
+        }
+
+        let explicit_group: Option<&str> = policy_forward_group
+            .as_deref()
+            .or_else(|| matched_conditional.map(|r| r.group.as_str()))
+            .or_else(|| matched_profile.and_then(ClientProfile::effective_resolver_group));
+
+        let selected_resolver: Option<&EmbeddedResolver<U, T>> = if let Some(group) = explicit_group
+        {
+            match self.named_resolvers.get(group) {
+                Some(r) => Some(r.as_ref()),
+                None => {
+                    let Ok(resp) =
+                        encode_error_only(out_buf, id, qflags, ResponseCode::SERVFAIL, Some(qtype))
+                    else {
+                        return SyncFastPathMeta::NeedsAsync;
+                    };
+                    self.record_and_observe(
+                        ctx,
+                        0,
+                        resp,
+                        DecisionMeta {
+                            profile: profile_name,
+                            qname: Some(qname.as_name_ref()),
+                            action: "servfail",
+                            matched_rule_id: policy_decision.and_then(|d| d.matched_rule_id),
+                            ede_code: None,
+                            served_stale: false,
+                        },
+                        || String::from("missing_resolver_group"),
+                    );
+                    return SyncFastPathMeta::Handled(Some(resp));
+                }
+            }
+        } else {
+            self.resolver.as_ref().map(Arc::as_ref)
+        };
+
+        let Some(resolver) = selected_resolver else {
+            let Ok(resp) =
+                encode_error_only(out_buf, id, qflags, ResponseCode::REFUSED, Some(qtype))
+            else {
+                return SyncFastPathMeta::NeedsAsync;
+            };
+            self.record_and_observe(
+                ctx,
+                0,
+                resp,
+                DecisionMeta {
+                    profile: profile_name,
+                    qname: Some(qname.as_name_ref()),
+                    action: "refuse",
+                    matched_rule_id: policy_decision.and_then(|d| d.matched_rule_id),
+                    ede_code: None,
+                    served_stale: false,
+                },
+                || String::from("no_forwarding_resolver"),
+            );
+            return SyncFastPathMeta::Handled(Some(resp));
+        };
+
+        let Some(hit) = resolver.try_resolve_cached_shared(
+            cache_partition,
+            qname_ref,
+            qtype,
+            qclass,
+            cd,
+            do_bit,
+        ) else {
+            return SyncFastPathMeta::NeedsAsync;
+        };
+
+        let rule_id = policy_decision
+            .as_ref()
+            .and_then(|d| d.matched_rule_id.clone());
+        let (opt, opt_reserve) =
+            build_opt_and_reserve(client_has_edns, self.max_udp_payload_size, None, "");
+        let Ok(resp) = encode_shared_positive_response(
+            out_buf,
+            budget,
+            id,
+            qflags,
+            qname_ref,
+            qtype,
+            qclass,
+            &hit,
+            opt.as_ref(),
+            opt_reserve,
+        ) else {
+            return SyncFastPathMeta::NeedsAsync;
+        };
+        self.record_and_observe(
+            ctx,
+            0,
+            resp,
+            DecisionMeta {
+                profile: profile_name,
+                qname: Some(qname.as_name_ref()),
+                action: "forward",
+                matched_rule_id: rule_id,
+                ede_code: None,
+                served_stale: false,
+            },
+            || String::from("cache_hit"),
+        );
+        SyncFastPathMeta::Handled(Some(resp))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -450,7 +1214,7 @@ where
                 resp,
                 DecisionMeta {
                     profile: "unmatched",
-                    qname: Some(&qname),
+                    qname: Some(qname.as_name_ref()),
                     action: "refuse",
                     matched_rule_id: None,
                     ede_code: None,
@@ -509,7 +1273,7 @@ where
                         resp,
                         DecisionMeta {
                             profile: profile_name,
-                            qname: Some(&qname),
+                            qname: Some(qname.as_name_ref()),
                             action: "refuse",
                             matched_rule_id: decision.matched_rule_id,
                             ede_code: decision.ede.map(ExtendedDnsErrorCode::to_u16),
@@ -539,7 +1303,7 @@ where
                         resp,
                         DecisionMeta {
                             profile: profile_name,
-                            qname: Some(&qname),
+                            qname: Some(qname.as_name_ref()),
                             action: "nxdomain",
                             matched_rule_id: decision.matched_rule_id,
                             ede_code: decision.ede.map(ExtendedDnsErrorCode::to_u16),
@@ -569,7 +1333,7 @@ where
                         resp,
                         DecisionMeta {
                             profile: profile_name,
-                            qname: Some(&qname),
+                            qname: Some(qname.as_name_ref()),
                             action: "nodata",
                             matched_rule_id: decision.matched_rule_id,
                             ede_code: decision.ede.map(ExtendedDnsErrorCode::to_u16),
@@ -611,7 +1375,7 @@ where
                         resp,
                         DecisionMeta {
                             profile: profile_name,
-                            qname: Some(&qname),
+                            qname: Some(qname.as_name_ref()),
                             action: "redirect",
                             matched_rule_id: decision.matched_rule_id,
                             ede_code: decision.ede.map(ExtendedDnsErrorCode::to_u16),
@@ -653,7 +1417,7 @@ where
                     resp,
                     DecisionMeta {
                         profile: profile_name,
-                        qname: Some(&qname),
+                        qname: Some(qname.as_name_ref()),
                         action: "refuse",
                         matched_rule_id: policy_decision.and_then(|d| d.matched_rule_id),
                         ede_code: None,
@@ -685,7 +1449,7 @@ where
                     resp,
                     DecisionMeta {
                         profile: profile_name,
-                        qname: Some(&qname),
+                        qname: Some(qname.as_name_ref()),
                         action: "authoritative",
                         matched_rule_id: rule_id,
                         ede_code: None,
@@ -716,7 +1480,7 @@ where
                 resp,
                 DecisionMeta {
                     profile: profile_name,
-                    qname: Some(&qname),
+                    qname: Some(qname.as_name_ref()),
                     action: "refuse",
                     matched_rule_id: policy_decision.and_then(|d| d.matched_rule_id),
                     ede_code: None,
@@ -755,7 +1519,7 @@ where
                         resp,
                         DecisionMeta {
                             profile: profile_name,
-                            qname: Some(&qname),
+                            qname: Some(qname.as_name_ref()),
                             action: "servfail",
                             matched_rule_id: policy_decision.and_then(|d| d.matched_rule_id),
                             ede_code: None,
@@ -778,7 +1542,7 @@ where
                 resp,
                 DecisionMeta {
                     profile: profile_name,
-                    qname: Some(&qname),
+                    qname: Some(qname.as_name_ref()),
                     action: "refuse",
                     matched_rule_id: policy_decision.and_then(|d| d.matched_rule_id),
                     ede_code: None,
@@ -847,7 +1611,7 @@ where
                     resp,
                     DecisionMeta {
                         profile: profile_name,
-                        qname: Some(&qname),
+                        qname: Some(qname.as_name_ref()),
                         action: "forward",
                         matched_rule_id: rule_id,
                         ede_code: ede_code.map(ExtendedDnsErrorCode::to_u16),
@@ -874,7 +1638,7 @@ where
                     resp,
                     DecisionMeta {
                         profile: profile_name,
-                        qname: Some(&qname),
+                        qname: Some(qname.as_name_ref()),
                         action: "forward",
                         matched_rule_id: rule_id,
                         ede_code: None,
@@ -902,6 +1666,152 @@ where
     ) -> ServiceFuture<'a, Result<Option<ServiceResponse>, EncodeError>> {
         Box::pin(self.execute(ctx, query_wire, out_buf, elapsed_us))
     }
+}
+
+fn read_u16_be_sync(buf: &[u8], offset: usize) -> Option<u16> {
+    let hi = *buf.get(offset)?;
+    let lo = *buf.get(offset.checked_add(1)?)?;
+    Some(u16::from_be_bytes([hi, lo]))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_shared_positive_response(
+    out_buf: &mut [u8],
+    budget: usize,
+    id: u16,
+    qflags: HeaderFlags,
+    qname_ref: NameRef<'_>,
+    qtype: RecordType,
+    qclass: RecordClass,
+    hit: &dnsr_resolver::SharedPositiveHit,
+    opt: Option<&OptRecord>,
+    opt_reserve: usize,
+) -> Result<ServiceResponse, EncodeError> {
+    let available = out_buf.len();
+    let max_msg = budget.min(available);
+    let body_cap = if opt.is_some() {
+        max_msg.saturating_sub(opt_reserve)
+    } else {
+        max_msg
+    };
+    let authentic_data = hit.validation.status == dnsr_resolver::CachedValidation::Secure;
+    let mut flags = HeaderFlags::response_from(qflags, ResponseCode::NOERROR);
+    flags.set_authoritative(false);
+    flags.set_recursion_available(true);
+    flags.set_authentic_data(authentic_data);
+
+    let elapsed_secs = hit.elapsed_secs;
+    let rem_cap = hit.remaining_ttl.as_seconds();
+
+    let (body_len, truncated) = {
+        let body_slice = out_buf
+            .get_mut(..body_cap)
+            .ok_or(EncodeError::BufferTooSmall {
+                required: body_cap,
+                available,
+            })?;
+        let mut builder = MessageBuilder::new(
+            WireWriter::new(body_slice, ResourceLimits::DEFAULT),
+            id,
+            flags,
+            true,
+        )?;
+        builder.push_question_ref(qname_ref, qtype, qclass)?;
+        let mut tc = false;
+        for rr in hit.records.iter() {
+            let rem = rr
+                .ttl
+                .as_seconds()
+                .saturating_sub(elapsed_secs)
+                .min(rem_cap);
+            if !builder.try_push_answer_ref(
+                rr.name.as_name_ref(),
+                rr.rclass,
+                Ttl::from_wire(rem),
+                &rr.rdata,
+            )? {
+                tc = true;
+                break;
+            }
+        }
+        if !tc {
+            for rr in hit.authority.iter() {
+                let orig = rr.ttl.as_seconds();
+                if orig <= elapsed_secs {
+                    continue;
+                }
+                let rem = orig.saturating_sub(elapsed_secs);
+                if !builder.try_push_authority_ref(
+                    rr.name.as_name_ref(),
+                    rr.rclass,
+                    Ttl::from_wire(rem),
+                    &rr.rdata,
+                )? {
+                    tc = true;
+                    break;
+                }
+            }
+        }
+        if !tc {
+            for rr in hit.additionals.iter() {
+                let orig = rr.ttl.as_seconds();
+                if orig <= elapsed_secs {
+                    continue;
+                }
+                let rem = orig.saturating_sub(elapsed_secs);
+                if !builder.try_push_additional_ref(
+                    rr.name.as_name_ref(),
+                    rr.rclass,
+                    Ttl::from_wire(rem),
+                    &rr.rdata,
+                )? {
+                    tc = true;
+                    break;
+                }
+            }
+        }
+        let len = builder.finish()?;
+        (len, tc)
+    };
+
+    let bytes_written = if let Some(opt_rec) = opt {
+        let tail = out_buf
+            .get_mut(body_len..max_msg)
+            .ok_or(EncodeError::BufferTooSmall {
+                required: max_msg,
+                available,
+            })?;
+        let mut tw = WireWriter::new(tail, ResourceLimits::DEFAULT);
+        opt_rec.encode(&mut tw)?;
+        let opt_len = tw.position();
+        let ar_slice = out_buf.get_mut(10..12).ok_or(EncodeError::BufferTooSmall {
+            required: HEADER_LEN,
+            available,
+        })?;
+        let (hi, lo) = match ar_slice {
+            [a, b] => (*a, *b),
+            _ => {
+                return Err(EncodeError::BufferTooSmall {
+                    required: HEADER_LEN,
+                    available,
+                });
+            }
+        };
+        let next_ar = u16::from_be_bytes([hi, lo])
+            .checked_add(1)
+            .ok_or(EncodeError::ResourceLimitExceeded { limit: "arcount" })?;
+        ar_slice.copy_from_slice(&next_ar.to_be_bytes());
+        body_len.saturating_add(opt_len)
+    } else {
+        body_len
+    };
+
+    Ok(ServiceResponse {
+        bytes_written,
+        rcode: ResponseCode::NOERROR,
+        truncated,
+        qtype: Some(qtype),
+    })
 }
 
 fn current_epoch_secs() -> u64 {
@@ -2302,5 +3212,266 @@ app IN A 192.0.2.50
         assert_eq!(recs[1].reason, "cache_hit");
         assert_eq!(recs[2].reason, "forwarded_upstream");
         assert_eq!(recs[3].reason, "missing_resolver_group");
+    }
+
+    #[tokio::test]
+    async fn try_handle_sync_matches_handle_async_wire_bytes_across_all_paths() {
+        let clock = Arc::new(dnsr_cache::ManualClock::new(10_000));
+        let cache = Arc::new(dnsr_cache::DnsCache::new(
+            dnsr_cache::CacheConfig::default(),
+            clock.clone(),
+        ));
+        let fail_mode = Arc::new(AtomicBool::new(false));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let upstream = spawn_mock_upstream(
+            Ipv4Addr::new(192, 0, 2, 44),
+            300,
+            fail_mode,
+            hits.clone(),
+            1,
+        )
+        .await;
+        let resolver_cfg = ResolverConfig::new(vec![upstream]);
+        let resolver = Arc::new(
+            EmbeddedResolver::with_shared_cache(
+                resolver_cfg,
+                Arc::clone(&cache),
+                dnsr_net::UdpTransport::new(dnsr_net::TransportLimits::DEFAULT),
+                dnsr_net::TcpTransport::new(dnsr_net::TransportLimits::DEFAULT),
+            )
+            .unwrap(),
+        );
+
+        let blocked_name = Name::from_presentation("blocked.example.").unwrap();
+        let policy = PolicySnapshot::compile(
+            1,
+            vec![PolicyRule {
+                id: String::from("rpz-0001"),
+                priority: 1,
+                is_exception: false,
+                domain: Some(DomainMatch::Exact(blocked_name.clone())),
+                client_cidr: None,
+                qtype: None,
+                action: PolicyAction::NxDomain,
+                ede: Some(ExtendedDnsErrorCode::BLOCKED),
+                tags: Vec::new(),
+            }],
+        );
+        let profile = ClientProfile {
+            name: String::from("corp"),
+            networks: vec!["10.0.0.0/8".parse().unwrap()],
+            policy: Some(policy),
+            resolver_group: None,
+            cache_partition: Some(String::from("corp")),
+            resolver_profile: None,
+        };
+        let pipeline = DnsPipeline::new(
+            PipelineConfig {
+                access_control: AccessControl {
+                    unmatched_client_policy: UnmatchedClientPolicy::Refuse,
+                    ..AccessControl::default()
+                },
+                ..PipelineConfig::default()
+            },
+            make_local_router(),
+            Some(Arc::clone(&resolver)),
+            None,
+            vec![profile],
+            Arc::new(dnsr_observe::NoopObserver),
+        );
+
+        let corp_ctx = QueryContext::new("10.0.0.10".parse().unwrap(), TransportKind::Udp, 1);
+        let denied_ctx = QueryContext::new("203.0.113.5".parse().unwrap(), TransportKind::Udp, 1);
+        let mut sync_buf = [0u8; 4096];
+        let mut async_buf = [0u8; 4096];
+
+        // 1. Validation: runt, QR=1 drop, NOTIMP, FORMERR, BADVERS.
+        assert_eq!(
+            pipeline.try_handle_sync(&corp_ctx, &[1, 2, 3], &mut sync_buf),
+            SyncFastPath::Handled(None)
+        );
+        let mut qr_resp = build_query("www.example.", RecordType::A, None);
+        qr_resp[2] |= 0x80;
+        assert_eq!(
+            pipeline.try_handle_sync(&corp_ctx, &qr_resp, &mut sync_buf),
+            SyncFastPath::Handled(None)
+        );
+
+        let mut notimp = build_query("www.example.", RecordType::A, None);
+        notimp[2] = (OperationCode::UPDATE.to_u8()) << 3;
+        let bad_form = [
+            0x11, 0x22, 0x01, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let mut badvers = vec![0u8; 512];
+        {
+            let mut b = MessageBuilder::new(
+                WireWriter::new(&mut badvers, ResourceLimits::DEFAULT),
+                0x4444,
+                HeaderFlags::query(true),
+                false,
+            )
+            .unwrap();
+            b.push_question(&Question::new(
+                Name::from_presentation("www.example.").unwrap(),
+                RecordType::A,
+                RecordClass::IN,
+            ))
+            .unwrap();
+            b.set_edns(&OptRecord::new(1232).with_version(1)).unwrap();
+            let n = b.finish().unwrap();
+            badvers.truncate(n);
+        }
+        for wire in [notimp.as_slice(), bad_form.as_slice(), badvers.as_slice()] {
+            let sr = pipeline.try_handle_sync(&corp_ctx, wire, &mut sync_buf);
+            assert!(matches!(sr, SyncFastPath::Handled(Some(_))));
+            let SyncFastPath::Handled(Some(sl)) = sr else {
+                return;
+            };
+            let al = pipeline
+                .handle_async(&corp_ctx, wire, &mut async_buf, 0)
+                .await
+                .unwrap()
+                .unwrap()
+                .bytes_written;
+            assert_eq!(&sync_buf[..sl], &async_buf[..al]);
+        }
+
+        // 2. Admission refusal, RPZ block, local authoritative hit.
+        let q_local = build_query("app.local.test.", RecordType::A, Some(1232));
+        let q_block = build_query("blocked.example.", RecordType::A, Some(1232));
+        for (ctx, wire) in [
+            (&denied_ctx, q_local.as_slice()),
+            (&corp_ctx, q_block.as_slice()),
+            (&corp_ctx, q_local.as_slice()),
+        ] {
+            let sr = pipeline.try_handle_sync(ctx, wire, &mut sync_buf);
+            assert!(matches!(sr, SyncFastPath::Handled(Some(_))));
+            let SyncFastPath::Handled(Some(sl)) = sr else {
+                return;
+            };
+            let al = pipeline
+                .handle_async(ctx, wire, &mut async_buf, 0)
+                .await
+                .unwrap()
+                .unwrap()
+                .bytes_written;
+            assert_eq!(&sync_buf[..sl], &async_buf[..al]);
+        }
+
+        // 3. Cache miss returns NeedsAsync.
+        let q_ext = build_query("cached.example.", RecordType::A, Some(1232));
+        let q_ext_no_edns = build_query("cached.example.", RecordType::A, None);
+        assert_eq!(
+            pipeline.try_handle_sync(&corp_ctx, &q_ext, &mut sync_buf),
+            SyncFastPath::NeedsAsync
+        );
+
+        // 4. Warm positive cache hit with mixed-TTL authority/additionals matches byte-for-byte.
+        let cached_name = Name::from_presentation("cached.example.").unwrap();
+        let k = dnsr_cache::CacheKey::new("corp", cached_name, RecordType::A, RecordClass::IN);
+        assert!(cache.insert_positive_with_sections(
+            k,
+            vec![ResourceRecord::new(
+                Name::from_presentation("cached.example.").unwrap(),
+                RecordClass::IN,
+                Ttl::from_wire(300),
+                RData::A(Ipv4Addr::new(192, 0, 2, 99)),
+            )],
+            vec![ResourceRecord::new(
+                Name::from_presentation("example.").unwrap(),
+                RecordClass::IN,
+                Ttl::from_wire(60),
+                RData::NS(Name::from_presentation("ns1.example.").unwrap()),
+            )],
+            vec![ResourceRecord::new(
+                Name::from_presentation("ns1.example.").unwrap(),
+                RecordClass::IN,
+                Ttl::from_wire(20),
+                RData::A(Ipv4Addr::new(192, 0, 2, 2)),
+            )],
+            None,
+            dnsr_cache::CacheValidationMeta {
+                status: dnsr_cache::CachedValidation::Secure,
+                trust_anchor_gen: 1,
+                sig_expires_at: None,
+            },
+        ));
+        // Advance past additional TTL (20s) while keeping authority (60s) and answer (300s) fresh.
+        clock.advance_secs(25);
+        for wire in [q_ext.as_slice(), q_ext_no_edns.as_slice()] {
+            let sr = pipeline.try_handle_sync(&corp_ctx, wire, &mut sync_buf);
+            assert!(matches!(sr, SyncFastPath::Handled(Some(_))));
+            let SyncFastPath::Handled(Some(sl)) = sr else {
+                return;
+            };
+            let al = pipeline
+                .handle_async(&corp_ctx, wire, &mut async_buf, 0)
+                .await
+                .unwrap()
+                .unwrap()
+                .bytes_written;
+            assert_eq!(&sync_buf[..sl], &async_buf[..al]);
+            let parsed = MessageView::parse(&sync_buf[..sl], ResourceLimits::DEFAULT).unwrap();
+            assert!(parsed.header().flags.authentic_data());
+            assert_eq!(parsed.header().ancount, 1);
+            assert_eq!(parsed.header().nscount, 1);
+            // Expired additional record omitted; OPT only present when client advertised EDNS.
+            assert_eq!(parsed.edns().is_some(), wire == q_ext.as_slice());
+        }
+
+        // 5. Zero-profile fast path preserves DecisionRecord::qname when redact_qname = false.
+        let unredacted_log = Arc::new(DecisionLog::with_config(
+            crate::decisions::DecisionLogConfig {
+                mode: crate::decisions::DecisionLogMode::Full,
+                redact_qname: false,
+                ..crate::decisions::DecisionLogConfig::default()
+            },
+        ));
+        let default_key = dnsr_cache::CacheKey::new(
+            "default",
+            Name::from_presentation("fast.example.").unwrap(),
+            RecordType::A,
+            RecordClass::IN,
+        );
+        assert!(cache.insert_positive(
+            default_key,
+            vec![ResourceRecord::new(
+                Name::from_presentation("fast.example.").unwrap(),
+                RecordClass::IN,
+                Ttl::from_wire(300),
+                RData::A(Ipv4Addr::new(192, 0, 2, 123)),
+            )],
+            None,
+        ));
+        let zero_profile_pipeline = DnsPipeline::with_shared_state(
+            PipelineConfig::default(),
+            Arc::new(make_local_router()),
+            Some(Arc::clone(&resolver)),
+            None,
+            Vec::new(),
+            Arc::new(dnsr_observe::NoopObserver),
+            Arc::clone(&unredacted_log),
+        );
+        let q_fast = build_query("fast.example.", RecordType::A, Some(1232));
+        for wire in [q_local.as_slice(), q_fast.as_slice()] {
+            let sr = zero_profile_pipeline.try_handle_sync(&corp_ctx, wire, &mut sync_buf);
+            assert!(matches!(sr, SyncFastPath::Handled(Some(_))));
+            let al = zero_profile_pipeline
+                .handle_async(&corp_ctx, wire, &mut async_buf, 0)
+                .await
+                .unwrap()
+                .unwrap()
+                .bytes_written;
+            let SyncFastPath::Handled(Some(sl)) = sr else {
+                return;
+            };
+            assert_eq!(&sync_buf[..sl], &async_buf[..al]);
+        }
+        let fast_recs = unredacted_log.snapshot();
+        assert_eq!(fast_recs.len(), 4);
+        assert_eq!(fast_recs[0].qname, "app.local.test.");
+        assert_eq!(fast_recs[0].qname, fast_recs[1].qname);
+        assert_eq!(fast_recs[2].qname, "fast.example.");
+        assert_eq!(fast_recs[2].qname, fast_recs[3].qname);
     }
 }

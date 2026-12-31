@@ -280,6 +280,7 @@ name = "dnsr-service"
 version = "0.1.0"
 dependencies = [
  "dnsr-authoritative",
+ "dnsr-cache",
  "dnsr-net",
  "dnsr-observe",
  "dnsr-policy",

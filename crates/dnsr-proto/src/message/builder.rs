@@ -211,24 +211,76 @@ impl<'a> MessageBuilder<'a> {
         ttl: Ttl,
         rdatas: &[RData],
     ) -> Result<bool, EncodeError> {
-        if self.section > Section::Answers {
+        self.try_push_rrset_ref(Section::Answers, name, rclass, ttl, rdatas)
+    }
+
+    /// Attempts to append one borrowed Authority record atomically, setting `TC = 1` and rolling
+    /// back on [`EncodeError::BufferTooSmall`].
+    pub fn try_push_authority_ref(
+        &mut self,
+        name: NameRef<'_>,
+        rclass: RecordClass,
+        ttl: Ttl,
+        rdata: &RData,
+    ) -> Result<bool, EncodeError> {
+        self.try_push_rrset_ref(
+            Section::Authorities,
+            name,
+            rclass,
+            ttl,
+            core::slice::from_ref(rdata),
+        )
+    }
+
+    /// Attempts to append one borrowed Additional record atomically, setting `TC = 1` and rolling
+    /// back on [`EncodeError::BufferTooSmall`].
+    pub fn try_push_additional_ref(
+        &mut self,
+        name: NameRef<'_>,
+        rclass: RecordClass,
+        ttl: Ttl,
+        rdata: &RData,
+    ) -> Result<bool, EncodeError> {
+        self.try_push_rrset_ref(
+            Section::Additionals,
+            name,
+            rclass,
+            ttl,
+            core::slice::from_ref(rdata),
+        )
+    }
+
+    fn try_push_rrset_ref(
+        &mut self,
+        target: Section,
+        name: NameRef<'_>,
+        rclass: RecordClass,
+        ttl: Ttl,
+        rdatas: &[RData],
+    ) -> Result<bool, EncodeError> {
+        if self.section > target {
             return Err(EncodeError::InvalidSectionOrder);
         }
         if rdatas.is_empty() {
-            self.section = Section::Answers;
+            self.section = target;
             return Ok(true);
         }
 
+        let current_count = match target {
+            Section::Answers => self.ancount,
+            Section::Authorities => self.nscount,
+            Section::Additionals => self.arcount,
+            _ => return Err(EncodeError::InvalidSectionOrder),
+        };
         let add_u16 =
             u16::try_from(rdatas.len()).map_err(|_| EncodeError::ResourceLimitExceeded {
                 limit: "max_section_records",
             })?;
-        let next_count =
-            self.ancount
-                .checked_add(add_u16)
-                .ok_or(EncodeError::ResourceLimitExceeded {
-                    limit: "max_section_records",
-                })?;
+        let next_count = current_count.checked_add(add_u16).ok_or({
+            EncodeError::ResourceLimitExceeded {
+                limit: "max_section_records",
+            }
+        })?;
         if let Err(DecodeError::ResourceLimitExceeded { limit }) = self
             .writer
             .limits()
@@ -238,7 +290,7 @@ impl<'a> MessageBuilder<'a> {
         }
         self.check_total_rrs(rdatas.len())?;
 
-        self.section = Section::Answers;
+        self.section = target;
         let saved_pos = self.writer.position();
         let saved_table = if rdatas.len() == 1 {
             rdatas
@@ -276,7 +328,12 @@ impl<'a> MessageBuilder<'a> {
             }
         }
 
-        self.ancount = next_count;
+        match target {
+            Section::Answers => self.ancount = next_count,
+            Section::Authorities => self.nscount = next_count,
+            Section::Additionals => self.arcount = next_count,
+            _ => return Err(EncodeError::InvalidSectionOrder),
+        }
         Ok(true)
     }
 
