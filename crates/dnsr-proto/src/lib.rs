@@ -38,6 +38,7 @@ pub mod limits;
 pub mod name;
 pub mod serial;
 pub mod ttl;
+pub mod wire;
 
 pub use codes::{OperationCode, RecordClass, RecordType, ResponseCode};
 pub use error::{DecodeError, EncodeError};
@@ -46,3 +47,4 @@ pub use limits::ResourceLimits;
 pub use name::{LabelIter, MAX_NAME_LEN, Name, NameRef};
 pub use serial::{MAX_SERIAL_INCREMENT, Serial};
 pub use ttl::{MAX_TTL_SECONDS, Ttl};
+pub use wire::{CompressedNameRef, CompressionLabelIter, CompressionTable, WireCursor, WireWriter};

@@ -17,7 +17,7 @@ use crate::label::{LabelRef, MAX_LABEL_LEN, write_presentation_label};
 pub const MAX_NAME_LEN: usize = 255;
 
 /// Maximum number of non-root labels in a valid 255-octet DNS name (`(255 - 1) / 2 = 127`).
-const MAX_LABEL_COUNT: usize = 127;
+pub(crate) const MAX_LABEL_COUNT: usize = 127;
 
 /// Static root domain wire representation (`"."`).
 const ROOT_WIRE: [u8; 1] = [0];
@@ -318,6 +318,11 @@ impl Name {
     /// Parses an uncompressed wire-format DNS name into an owned `Name`.
     pub fn from_wire_uncompressed(bytes: &[u8]) -> Result<Self, DecodeError> {
         Ok(NameRef::from_wire_uncompressed(bytes)?.to_owned_name())
+    }
+
+    /// Wraps an already-validated uncompressed wire-format byte vector.
+    pub(crate) fn from_validated_wire(wire: Vec<u8>) -> Self {
+        Self { wire }
     }
 
     /// Parses a presentation domain name (with optional trailing `.` and RFC 1035 escapes).

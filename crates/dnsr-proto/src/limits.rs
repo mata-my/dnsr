@@ -74,6 +74,36 @@ impl ResourceLimits {
         }
         Ok(())
     }
+
+    /// Checks whether `records` is within `max_total_records`.
+    pub const fn check_total_records(&self, records: usize) -> Result<(), DecodeError> {
+        if records > self.max_total_records {
+            return Err(DecodeError::ResourceLimitExceeded {
+                limit: "max_total_records",
+            });
+        }
+        Ok(())
+    }
+
+    /// Checks whether `name_bytes` is within `max_name_bytes`.
+    pub const fn check_name_len(&self, name_bytes: usize) -> Result<(), DecodeError> {
+        if name_bytes > self.max_name_bytes {
+            return Err(DecodeError::ResourceLimitExceeded {
+                limit: "max_name_bytes",
+            });
+        }
+        Ok(())
+    }
+
+    /// Checks whether `label_bytes` is within `max_label_bytes`.
+    pub const fn check_label_len(&self, label_bytes: usize) -> Result<(), DecodeError> {
+        if label_bytes > self.max_label_bytes {
+            return Err(DecodeError::ResourceLimitExceeded {
+                limit: "max_label_bytes",
+            });
+        }
+        Ok(())
+    }
 }
 
 impl Default for ResourceLimits {
@@ -107,6 +137,27 @@ mod tests {
             ResourceLimits::STRICT_UDP.check_section_records(257),
             Err(DecodeError::ResourceLimitExceeded {
                 limit: "max_section_records",
+            })
+        );
+        assert!(ResourceLimits::STRICT_UDP.check_total_records(512).is_ok());
+        assert_eq!(
+            ResourceLimits::STRICT_UDP.check_total_records(513),
+            Err(DecodeError::ResourceLimitExceeded {
+                limit: "max_total_records",
+            })
+        );
+        assert!(ResourceLimits::DEFAULT.check_name_len(255).is_ok());
+        assert_eq!(
+            ResourceLimits::DEFAULT.check_name_len(256),
+            Err(DecodeError::ResourceLimitExceeded {
+                limit: "max_name_bytes",
+            })
+        );
+        assert!(ResourceLimits::DEFAULT.check_label_len(63).is_ok());
+        assert_eq!(
+            ResourceLimits::DEFAULT.check_label_len(64),
+            Err(DecodeError::ResourceLimitExceeded {
+                limit: "max_label_bytes",
             })
         );
     }

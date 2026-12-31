@@ -29,6 +29,20 @@ pub enum DecodeError {
         /// Leading octet of the disallowed label length/tag.
         tag: u8,
     },
+    /// A compression pointer formed a cycle or referenced itself.
+    CompressionLoop,
+    /// A compression pointer targeted an offset outside the message bounds.
+    InvalidCompressionPointer {
+        /// Decoded 14-bit target offset.
+        offset: u16,
+    },
+    /// A compression pointer targeted an offset ahead of the pointer itself.
+    ForwardCompressionPointer {
+        /// Byte offset of the pointer in the message.
+        from: usize,
+        /// Decoded 14-bit target offset.
+        target: u16,
+    },
     /// A reserved label type tag (`0b01xxxxxx` or `0b10xxxxxx`) was encountered.
     InvalidLabelTag {
         /// Raw tag octet.
@@ -72,6 +86,19 @@ impl fmt::Display for DecodeError {
                 write!(
                     f,
                     "DNS compression pointer (0x{tag:02x}) not allowed in uncompressed name"
+                )
+            }
+            Self::CompressionLoop => f.write_str("DNS compression pointer loop detected"),
+            Self::InvalidCompressionPointer { offset } => {
+                write!(
+                    f,
+                    "invalid DNS compression pointer target offset {offset} (out of bounds)"
+                )
+            }
+            Self::ForwardCompressionPointer { from, target } => {
+                write!(
+                    f,
+                    "forward DNS compression pointer from offset {from} to {target}"
                 )
             }
             Self::InvalidLabelTag { tag } => {
