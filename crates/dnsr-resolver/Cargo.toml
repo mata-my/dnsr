@@ -1,0 +1,26 @@
+[package]
+name = "dnsr-resolver"
+description = "Embedded stub/forwarding DNS resolver with profile isolation, upstream failover, search domains, and in-flight coalescing."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[features]
+default = ["tokio"]
+tokio = ["dep:tokio", "dnsr-net/tokio"]
+
+[dependencies]
+dnsr-proto = { workspace = true, features = ["std"] }
+dnsr-net = { workspace = true, default-features = false }
+dnsr-cache = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["sync", "rt", "macros"], optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true

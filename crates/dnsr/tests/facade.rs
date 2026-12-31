@@ -338,3 +338,68 @@ fn facade_cache_positive_and_negative_isolation() {
         CacheLookup::Negative(ref hit) if hit.kind == NegativeKind::NxDomain
     ));
 }
+
+#[cfg(feature = "resolver")]
+#[test]
+fn facade_resolver_runs_deterministically() {
+    use core::future::Future;
+    use core::task::{Context, Poll, Waker};
+    use std::sync::Arc;
+
+    use dnsr::cache::ManualClock;
+    use dnsr::net::InMemoryTransport;
+    use dnsr::resolver::{EmbeddedResolver, ResolveStatus, ResolverConfig};
+
+    fn block_on_ready<F: Future>(fut: F) -> F::Output {
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut pinned = core::pin::pin!(fut);
+        match pinned.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => out,
+            Poll::Pending => unreachable!("InMemoryTransport is always immediately ready"),
+        }
+    }
+
+    let transport = InMemoryTransport::from_handler(|q| {
+        let qv = MessageView::parse(q, ResourceLimits::DEFAULT).unwrap();
+        let qref = qv.questions().next().unwrap().to_owned_question();
+        let flags = HeaderFlags::response_from(qv.header().flags, ResponseCode::NOERROR);
+        let mut buf = vec![0u8; 512];
+        let mut b = MessageBuilder::new(
+            WireWriter::new(&mut buf, ResourceLimits::DEFAULT),
+            qv.header().id,
+            flags,
+            true,
+        )
+        .unwrap();
+        b.push_question(&qref).unwrap();
+        assert!(
+            b.try_push_answer(&ResourceRecord::new(
+                qref.qname,
+                RecordClass::IN,
+                Ttl::from_wire(60),
+                RData::A(Ipv4Addr::new(192, 0, 2, 88)),
+            ))
+            .unwrap()
+        );
+        let len = b.finish().unwrap();
+        buf.truncate(len);
+        Ok(buf)
+    });
+
+    let mut cfg = ResolverConfig::new(vec!["192.0.2.53:53".parse().unwrap()]);
+    cfg.coalesce_in_flight = false;
+    let resolver = EmbeddedResolver::with_transports(
+        cfg,
+        transport.clone(),
+        transport,
+        Arc::new(ManualClock::new(0)),
+    )
+    .unwrap();
+    let name = Name::from_presentation("res.example.my.").unwrap();
+    let out1 = block_on_ready(resolver.resolve("default", &name, RecordType::A)).unwrap();
+    assert_eq!(out1.status, ResolveStatus::Answer);
+    assert!(!out1.from_cache);
+    let out2 = block_on_ready(resolver.resolve("default", &name, RecordType::A)).unwrap();
+    assert!(out2.from_cache);
+}

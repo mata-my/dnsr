@@ -1,0 +1,17 @@
+//! Runtime-independent embedded DNS resolver (`L6`) with profile-isolated caching, upstream
+//! failover, POSIX `ndots` search-domain expansion, and optional Tokio in-flight coalescing.
+
+pub mod config;
+pub mod error;
+pub mod outcome;
+pub mod resolver;
+pub mod trace;
+
+pub use config::{
+    DEFAULT_MAX_UDP_RETRIES, DEFAULT_NDOTS, DEFAULT_RESOLVER_TIMEOUT,
+    DEFAULT_RESOLVER_UDP_PAYLOAD_SIZE, ResolverConfig,
+};
+pub use error::ResolverError;
+pub use outcome::{ResolveOutcome, ResolveStatus};
+pub use resolver::EmbeddedResolver;
+pub use trace::{CacheTraceStatus, ResolutionTrace};

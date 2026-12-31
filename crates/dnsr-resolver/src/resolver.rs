@@ -1,0 +1,1060 @@
+//! Embedded stub/forwarding DNS resolver generic over UDP and TCP [`DnsTransport`]s.
+
+#[cfg(feature = "tokio")]
+use std::collections::HashMap;
+use std::future::Future;
+use std::net::IpAddr;
+use std::sync::Arc;
+#[cfg(feature = "tokio")]
+use std::sync::Mutex;
+use std::time::Instant;
+
+#[cfg(feature = "tokio")]
+use dnsr_cache::MonotonicSystemClock;
+use dnsr_cache::{CacheClock, CacheKey, CacheLookup, DnsCache, FailureKind, NegativeKind};
+use dnsr_net::{
+    Client, ClientConfig, DnsTransport, ExchangeRequest, ExchangeResponse, QueryMode,
+    TransportError,
+};
+#[cfg(feature = "tokio")]
+use dnsr_net::{TcpTransport, UdpTransport};
+use dnsr_proto::{
+    MessageView, Name, RData, RecordClass, RecordType, ResourceLimits, ResourceRecord, ResponseCode,
+};
+#[cfg(feature = "tokio")]
+use tokio::sync::watch;
+
+use crate::config::ResolverConfig;
+use crate::error::ResolverError;
+use crate::outcome::{ResolveOutcome, ResolveStatus};
+use crate::trace::{CacheTraceStatus, ResolutionTrace};
+
+/// Zero-cost adapter letting [`Client::with_transports`] borrow `&X` without requiring `X: Clone`.
+struct RefTransport<'a, X>(&'a X);
+
+impl<X: DnsTransport> DnsTransport for RefTransport<'_, X> {
+    fn exchange<'a>(
+        &'a self,
+        req: &'a ExchangeRequest,
+    ) -> impl Future<Output = Result<ExchangeResponse, TransportError>> + Send + 'a {
+        self.0.exchange(req)
+    }
+}
+
+#[cfg(feature = "tokio")]
+type SharedInFlightMap =
+    Arc<Mutex<HashMap<CacheKey, watch::Receiver<Option<Result<ResolveOutcome, String>>>>>>;
+
+#[cfg(feature = "tokio")]
+struct CoalesceGuard {
+    key: CacheKey,
+    map: SharedInFlightMap,
+    sender: Option<watch::Sender<Option<Result<ResolveOutcome, String>>>>,
+}
+
+#[cfg(feature = "tokio")]
+impl CoalesceGuard {
+    fn finish(mut self, result: Result<ResolveOutcome, String>) {
+        if let Some(sender) = self.sender.take() {
+            let _ = sender.send(Some(result));
+        }
+    }
+}
+
+#[cfg(feature = "tokio")]
+impl Drop for CoalesceGuard {
+    fn drop(&mut self) {
+        let mut guard = self.map.lock().unwrap_or_else(|err| err.into_inner());
+        let _ = guard.remove(&self.key);
+    }
+}
+
+/// Embedded DNS resolver composing profile-isolated [`DnsCache`], upstream failover, POSIX
+/// `ndots` search-domain expansion, and optional Tokio in-flight request coalescing.
+pub struct EmbeddedResolver<U, T> {
+    config: ResolverConfig,
+    udp: U,
+    tcp: T,
+    cache: DnsCache,
+    #[cfg(feature = "tokio")]
+    in_flight: SharedInFlightMap,
+}
+
+#[cfg(feature = "tokio")]
+impl EmbeddedResolver<UdpTransport, TcpTransport> {
+    /// Creates a production `EmbeddedResolver` backed by [`UdpTransport`], [`TcpTransport`], and
+    /// [`MonotonicSystemClock`].
+    pub fn new(config: ResolverConfig) -> Result<Self, ResolverError> {
+        let limits = dnsr_net::TransportLimits::DEFAULT;
+        let udp = UdpTransport::new(limits);
+        let tcp = TcpTransport::new(limits);
+        let clock = Arc::new(MonotonicSystemClock::new());
+        Self::with_transports(config, udp, tcp, clock)
+    }
+}
+
+impl<U, T> EmbeddedResolver<U, T>
+where
+    U: DnsTransport,
+    T: DnsTransport,
+{
+    /// Creates an `EmbeddedResolver` with caller-supplied transports and clock for deterministic
+    /// testing.
+    ///
+    /// Returns [`ResolverError::NoUpstreams`] when `config.upstreams` is empty.
+    pub fn with_transports(
+        config: ResolverConfig,
+        udp: U,
+        tcp: T,
+        clock: Arc<dyn CacheClock>,
+    ) -> Result<Self, ResolverError> {
+        if config.upstreams.is_empty() {
+            return Err(ResolverError::NoUpstreams);
+        }
+        let cache = DnsCache::new(config.cache_config, clock);
+        Ok(Self {
+            config,
+            udp,
+            tcp,
+            cache,
+            #[cfg(feature = "tokio")]
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
+
+    /// Returns a reference to the backing [`DnsCache`].
+    #[must_use]
+    pub const fn cache(&self) -> &DnsCache {
+        &self.cache
+    }
+
+    /// Returns a reference to the active [`ResolverConfig`].
+    #[must_use]
+    pub const fn config(&self) -> &ResolverConfig {
+        &self.config
+    }
+
+    /// Resolves `(name, qtype)` within the isolated `profile` namespace.
+    pub async fn resolve(
+        &self,
+        profile: &str,
+        name: &Name,
+        qtype: RecordType,
+    ) -> Result<ResolveOutcome, ResolverError> {
+        let started = Instant::now();
+        let key = CacheKey::new(profile, name.clone(), qtype, RecordClass::IN);
+
+        if let Some(hit) = self.check_fresh_cache(&key, started) {
+            return Ok(hit);
+        }
+
+        #[cfg(feature = "tokio")]
+        if self.config.coalesce_in_flight {
+            return self.resolve_coalesced(key, started).await;
+        }
+
+        self.resolve_uncached(&key, started).await
+    }
+
+    /// Resolves both `A` and `AAAA` records for `name` within `profile`, returning collected IP
+    /// addresses.
+    ///
+    /// Returns `Ok` whenever at least one family yields addresses or neither fails with a
+    /// transport/resolver error.
+    pub async fn lookup_ips(
+        &self,
+        profile: &str,
+        name: &Name,
+    ) -> Result<Vec<IpAddr>, ResolverError> {
+        let v4_res = self.resolve(profile, name, RecordType::A).await;
+        let v6_res = self.resolve(profile, name, RecordType::AAAA).await;
+        let mut ips = Vec::new();
+        let mut first_err: Option<ResolverError> = None;
+
+        for res in [v4_res, v6_res] {
+            match res {
+                Ok(outcome) => {
+                    for rr in outcome.records {
+                        match rr.rdata {
+                            RData::A(ip) => ips.push(IpAddr::V4(ip)),
+                            RData::AAAA(ip) => ips.push(IpAddr::V6(ip)),
+                            _ => {}
+                        }
+                    }
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        if ips.is_empty()
+            && let Some(err) = first_err
+        {
+            return Err(err);
+        }
+        Ok(ips)
+    }
+
+    /// Resolves `input` applying POSIX `ndots` search-domain expansion when `input` lacks a
+    /// trailing dot.
+    pub async fn resolve_with_search(
+        &self,
+        profile: &str,
+        input: &str,
+        qtype: RecordType,
+    ) -> Result<ResolveOutcome, ResolverError> {
+        let candidates = self.expand_search_candidates(input);
+        if candidates.is_empty() {
+            let err = Name::from_presentation(input)
+                .err()
+                .unwrap_or(dnsr_proto::DecodeError::EmptyLabel);
+            return Err(ResolverError::InvalidName(err));
+        }
+
+        let mut last_outcome: Option<ResolveOutcome> = None;
+        for candidate in candidates {
+            let outcome = self.resolve(profile, &candidate, qtype).await?;
+            if outcome.status != ResolveStatus::NxDomain {
+                return Ok(outcome);
+            }
+            last_outcome = Some(outcome);
+        }
+
+        last_outcome.ok_or(ResolverError::ExhaustedUpstreams)
+    }
+
+    fn expand_search_candidates(&self, input: &str) -> Vec<Name> {
+        let mut out = Vec::new();
+        if input.ends_with('.') {
+            if let Ok(name) = Name::from_presentation(input) {
+                out.push(name);
+            }
+            return out;
+        }
+
+        let dots = input.bytes().filter(|&b| b == b'.').count();
+        let abs_name = Name::from_presentation(&format!("{input}.")).ok();
+        let mut searched = Vec::with_capacity(self.config.search_domains.len());
+        for domain in &self.config.search_domains {
+            let candidate_str = format!("{input}.{domain}");
+            if let Ok(name) = Name::from_presentation(&candidate_str) {
+                searched.push(name);
+            }
+        }
+
+        if dots >= self.config.ndots {
+            if let Some(name) = abs_name {
+                out.push(name);
+            }
+            out.extend(searched);
+        } else {
+            out.extend(searched);
+            if let Some(name) = abs_name {
+                out.push(name);
+            }
+        }
+        out
+    }
+
+    fn check_fresh_cache(&self, key: &CacheKey, started: Instant) -> Option<ResolveOutcome> {
+        match self.cache.lookup(key, false) {
+            CacheLookup::Positive(hit) => Some(ResolveOutcome {
+                status: ResolveStatus::Answer,
+                records: hit.records,
+                authority: Vec::new(),
+                from_cache: true,
+                is_stale: false,
+                coalesced: false,
+                trace: ResolutionTrace {
+                    profile: key.partition.clone(),
+                    qname: key.qname.clone(),
+                    qtype: key.qtype,
+                    cache_status: CacheTraceStatus::PositiveHit,
+                    upstreams_tried: Vec::new(),
+                    coalesced: false,
+                    elapsed_us: elapsed_us(started),
+                },
+            }),
+            CacheLookup::Negative(hit) => {
+                let status = match hit.kind {
+                    NegativeKind::NxDomain => ResolveStatus::NxDomain,
+                    NegativeKind::NoData => ResolveStatus::NoData,
+                };
+                let authority = hit.soa.into_iter().collect();
+                Some(ResolveOutcome {
+                    status,
+                    records: Vec::new(),
+                    authority,
+                    from_cache: true,
+                    is_stale: false,
+                    coalesced: false,
+                    trace: ResolutionTrace {
+                        profile: key.partition.clone(),
+                        qname: key.qname.clone(),
+                        qtype: key.qtype,
+                        cache_status: CacheTraceStatus::NegativeHit,
+                        upstreams_tried: Vec::new(),
+                        coalesced: false,
+                        elapsed_us: elapsed_us(started),
+                    },
+                })
+            }
+            CacheLookup::Failure(_) => Some(ResolveOutcome {
+                status: ResolveStatus::ServFail,
+                records: Vec::new(),
+                authority: Vec::new(),
+                from_cache: true,
+                is_stale: false,
+                coalesced: false,
+                trace: ResolutionTrace {
+                    profile: key.partition.clone(),
+                    qname: key.qname.clone(),
+                    qtype: key.qtype,
+                    cache_status: CacheTraceStatus::FailureHit,
+                    upstreams_tried: Vec::new(),
+                    coalesced: false,
+                    elapsed_us: elapsed_us(started),
+                },
+            }),
+            CacheLookup::Miss => None,
+        }
+    }
+
+    fn check_stale_cache(
+        &self,
+        key: &CacheKey,
+        upstreams_tried: Vec<std::net::SocketAddr>,
+        started: Instant,
+    ) -> Option<ResolveOutcome> {
+        if !self.config.allow_stale_on_error {
+            return None;
+        }
+        match self.cache.lookup(key, true) {
+            CacheLookup::Positive(hit) if hit.is_stale => Some(ResolveOutcome {
+                status: ResolveStatus::Answer,
+                records: hit.records,
+                authority: Vec::new(),
+                from_cache: true,
+                is_stale: true,
+                coalesced: false,
+                trace: ResolutionTrace {
+                    profile: key.partition.clone(),
+                    qname: key.qname.clone(),
+                    qtype: key.qtype,
+                    cache_status: CacheTraceStatus::StaleHit,
+                    upstreams_tried,
+                    coalesced: false,
+                    elapsed_us: elapsed_us(started),
+                },
+            }),
+            CacheLookup::Negative(hit) if hit.is_stale => {
+                let status = match hit.kind {
+                    NegativeKind::NxDomain => ResolveStatus::NxDomain,
+                    NegativeKind::NoData => ResolveStatus::NoData,
+                };
+                Some(ResolveOutcome {
+                    status,
+                    records: Vec::new(),
+                    authority: hit.soa.into_iter().collect(),
+                    from_cache: true,
+                    is_stale: true,
+                    coalesced: false,
+                    trace: ResolutionTrace {
+                        profile: key.partition.clone(),
+                        qname: key.qname.clone(),
+                        qtype: key.qtype,
+                        cache_status: CacheTraceStatus::StaleHit,
+                        upstreams_tried,
+                        coalesced: false,
+                        elapsed_us: elapsed_us(started),
+                    },
+                })
+            }
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "tokio")]
+    async fn resolve_coalesced(
+        &self,
+        key: CacheKey,
+        started: Instant,
+    ) -> Result<ResolveOutcome, ResolverError> {
+        enum Role {
+            Leader(CoalesceGuard),
+            Waiter(watch::Receiver<Option<Result<ResolveOutcome, String>>>),
+        }
+
+        let role = {
+            let mut guard = self.in_flight.lock().unwrap_or_else(|err| err.into_inner());
+            if let Some(rx) = guard.get(&key) {
+                Role::Waiter(rx.clone())
+            } else {
+                let (tx, rx) = watch::channel(None);
+                let _ = guard.insert(key.clone(), rx);
+                Role::Leader(CoalesceGuard {
+                    key: key.clone(),
+                    map: Arc::clone(&self.in_flight),
+                    sender: Some(tx),
+                })
+            }
+        };
+
+        match role {
+            Role::Leader(coalesce_guard) => {
+                let result = self.resolve_uncached(&key, started).await;
+                let broadcast = match &result {
+                    Ok(outcome) => Ok(outcome.clone()),
+                    Err(err) => Err(err.to_string()),
+                };
+                coalesce_guard.finish(broadcast);
+                result
+            }
+            Role::Waiter(mut rx) => loop {
+                if let Some(res) = rx.borrow_and_update().clone() {
+                    return match res {
+                        Ok(mut outcome) => {
+                            outcome.coalesced = true;
+                            outcome.trace.coalesced = true;
+                            outcome.trace.elapsed_us = elapsed_us(started);
+                            Ok(outcome)
+                        }
+                        Err(msg) => Err(ResolverError::Coalesced(msg)),
+                    };
+                }
+                if rx.changed().await.is_err() {
+                    // Leader dropped before completing; execute independently to avoid stalling.
+                    return self.resolve_uncached(&key, started).await;
+                }
+            },
+        }
+    }
+
+    async fn resolve_uncached(
+        &self,
+        key: &CacheKey,
+        started: Instant,
+    ) -> Result<ResolveOutcome, ResolverError> {
+        let mut upstreams_tried = Vec::with_capacity(self.config.upstreams.len());
+        let mut saw_timeout = false;
+
+        for &upstream in &self.config.upstreams {
+            upstreams_tried.push(upstream);
+            let mut client_cfg = ClientConfig::new(upstream);
+            client_cfg.mode = QueryMode::UdpWithTcpFallback;
+            client_cfg.timeout = self.config.timeout;
+            client_cfg.max_udp_retries = self.config.max_udp_retries;
+            client_cfg.edns_udp_payload_size = self.config.edns_udp_payload_size;
+            client_cfg.dnssec_ok = self.config.dnssec_ok;
+            client_cfg.recursion_desired = true;
+
+            let client = Client::with_transports(
+                client_cfg,
+                RefTransport(&self.udp),
+                RefTransport(&self.tcp),
+            );
+            let resp = match client.query(&key.qname, key.qtype, key.qclass).await {
+                Ok(r) => r,
+                Err(TransportError::Timeout) => {
+                    saw_timeout = true;
+                    continue;
+                }
+                Err(_) => continue,
+            };
+
+            let view = MessageView::parse(&resp.wire, ResourceLimits::DEFAULT)?;
+            let rcode = view.header().flags.rcode();
+            let answers: Vec<ResourceRecord> =
+                view.answers().map(|rr| rr.to_owned_record()).collect();
+            let authority: Vec<ResourceRecord> =
+                view.authorities().map(|rr| rr.to_owned_record()).collect();
+
+            let (status, is_stale) = match rcode {
+                ResponseCode::NOERROR if !answers.is_empty() => {
+                    let _ = self
+                        .cache
+                        .insert_positive(key.clone(), answers.clone(), None);
+                    (ResolveStatus::Answer, false)
+                }
+                ResponseCode::NOERROR => {
+                    if let Some(soa) = find_soa(&authority) {
+                        let _ = self.cache.insert_negative(
+                            key.clone(),
+                            NegativeKind::NoData,
+                            Some(soa.clone()),
+                            soa.ttl.as_seconds(),
+                        );
+                    }
+                    (ResolveStatus::NoData, false)
+                }
+                ResponseCode::NXDOMAIN => {
+                    if let Some(soa) = find_soa(&authority) {
+                        let _ = self.cache.insert_negative(
+                            key.clone(),
+                            NegativeKind::NxDomain,
+                            Some(soa.clone()),
+                            soa.ttl.as_seconds(),
+                        );
+                    }
+                    (ResolveStatus::NxDomain, false)
+                }
+                ResponseCode::SERVFAIL => {
+                    if let Some(stale) =
+                        self.check_stale_cache(key, upstreams_tried.clone(), started)
+                    {
+                        return Ok(stale);
+                    }
+                    let _ = self.cache.insert_failure(
+                        key.clone(),
+                        FailureKind::ServFail,
+                        self.config.cache_config.max_failure_ttl_secs,
+                    );
+                    (ResolveStatus::ServFail, false)
+                }
+                ResponseCode::REFUSED => (ResolveStatus::Refused, false),
+                _ => (ResolveStatus::ServFail, false),
+            };
+
+            return Ok(ResolveOutcome {
+                status,
+                records: answers,
+                authority,
+                from_cache: false,
+                is_stale,
+                coalesced: false,
+                trace: ResolutionTrace {
+                    profile: key.partition.clone(),
+                    qname: key.qname.clone(),
+                    qtype: key.qtype,
+                    cache_status: CacheTraceStatus::Miss,
+                    upstreams_tried,
+                    coalesced: false,
+                    elapsed_us: elapsed_us(started),
+                },
+            });
+        }
+
+        if let Some(stale) = self.check_stale_cache(key, upstreams_tried, started) {
+            return Ok(stale);
+        }
+
+        let failure_kind = if saw_timeout {
+            FailureKind::Timeout
+        } else {
+            FailureKind::UpstreamUnavailable
+        };
+        let _ = self.cache.insert_failure(
+            key.clone(),
+            failure_kind,
+            self.config.cache_config.max_failure_ttl_secs,
+        );
+        Err(ResolverError::ExhaustedUpstreams)
+    }
+}
+
+fn find_soa(authority: &[ResourceRecord]) -> Option<&ResourceRecord> {
+    authority.iter().find(|rr| rr.rtype() == RecordType::SOA)
+}
+
+fn elapsed_us(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
+mod tests {
+    use std::future::Future;
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll, Waker};
+
+    use dnsr_cache::{CacheConfig, ManualClock};
+    use dnsr_net::InMemoryTransport;
+    use dnsr_proto::{HeaderFlags, MessageBuilder, Serial, Soa, Ttl, WireWriter};
+
+    use super::*;
+
+    fn block_on_ready<F: Future>(fut: F) -> F::Output {
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut pinned = std::pin::pin!(fut);
+        match pinned.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => out,
+            Poll::Pending => panic!("InMemoryTransport future must complete immediately"),
+        }
+    }
+
+    fn build_response(
+        query: &[u8],
+        rcode: ResponseCode,
+        answers: &[ResourceRecord],
+        authority: &[ResourceRecord],
+    ) -> Vec<u8> {
+        let qv = MessageView::parse(query, ResourceLimits::DEFAULT).unwrap();
+        let q = qv.questions().next().unwrap().to_owned_question();
+        let flags = HeaderFlags::response_from(qv.header().flags, rcode);
+        let mut buf = vec![0u8; 512];
+        let mut b = MessageBuilder::new(
+            WireWriter::new(&mut buf, ResourceLimits::DEFAULT),
+            qv.header().id,
+            flags,
+            true,
+        )
+        .unwrap();
+        b.push_question(&q).unwrap();
+        for rr in answers {
+            assert!(b.try_push_answer(rr).unwrap());
+        }
+        for rr in authority {
+            assert!(b.try_push_authority(rr).unwrap());
+        }
+        let len = b.finish().unwrap();
+        buf.truncate(len);
+        buf
+    }
+
+    fn a_rr(name: &str, ip: Ipv4Addr, ttl: u32) -> ResourceRecord {
+        ResourceRecord::new(
+            Name::from_presentation(name).unwrap(),
+            RecordClass::IN,
+            Ttl::from_wire(ttl),
+            RData::A(ip),
+        )
+    }
+
+    fn aaaa_rr(name: &str, ip: Ipv6Addr, ttl: u32) -> ResourceRecord {
+        ResourceRecord::new(
+            Name::from_presentation(name).unwrap(),
+            RecordClass::IN,
+            Ttl::from_wire(ttl),
+            RData::AAAA(ip),
+        )
+    }
+
+    fn soa_rr(origin: &str, ttl: u32, minimum: u32) -> ResourceRecord {
+        ResourceRecord::new(
+            Name::from_presentation(origin).unwrap(),
+            RecordClass::IN,
+            Ttl::from_wire(ttl),
+            RData::SOA(Soa {
+                mname: Name::from_presentation("ns1.example.my.").unwrap(),
+                rname: Name::from_presentation("hm.example.my.").unwrap(),
+                serial: Serial::new(1),
+                refresh: 3_600,
+                retry: 600,
+                expire: 7_200,
+                minimum,
+            }),
+        )
+    }
+
+    #[test]
+    fn rejects_empty_upstreams() {
+        let clock = Arc::new(ManualClock::new(0));
+        let t = InMemoryTransport::from_handler(|_| Err(TransportError::Timeout));
+        let res =
+            EmbeddedResolver::with_transports(ResolverConfig::new(Vec::new()), t.clone(), t, clock);
+        assert!(matches!(res, Err(ResolverError::NoUpstreams)));
+    }
+
+    #[test]
+    fn positive_negative_failure_caching_and_profile_isolation() {
+        let upstream: SocketAddr = "192.0.2.53:53".parse().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+
+        let transport = InMemoryTransport::from_handler(move |q| {
+            calls_ref.fetch_add(1, Ordering::Relaxed);
+            let qv = MessageView::parse(q, ResourceLimits::DEFAULT).unwrap();
+            let qref = qv.questions().next().unwrap();
+            let qname = qref.qname().to_owned_name();
+            let qtype = qref.qtype();
+            if qname == Name::from_presentation("ok.example.my.").unwrap() && qtype == RecordType::A
+            {
+                Ok(build_response(
+                    q,
+                    ResponseCode::NOERROR,
+                    &[a_rr("ok.example.my.", Ipv4Addr::new(192, 0, 2, 10), 60)],
+                    &[],
+                ))
+            } else if qname == Name::from_presentation("nx.example.my.").unwrap() {
+                Ok(build_response(
+                    q,
+                    ResponseCode::NXDOMAIN,
+                    &[],
+                    &[soa_rr("example.my.", 120, 40)],
+                ))
+            } else {
+                Ok(build_response(q, ResponseCode::SERVFAIL, &[], &[]))
+            }
+        });
+
+        let clock = Arc::new(ManualClock::new(0));
+        let mut cfg = ResolverConfig::new(vec![upstream]);
+        cfg.coalesce_in_flight = false;
+        let resolver =
+            EmbeddedResolver::with_transports(cfg, transport.clone(), transport, clock.clone())
+                .unwrap();
+
+        let ok_name = Name::from_presentation("ok.example.my.").unwrap();
+        // Profile A miss -> upstream call 1.
+        let r1 = block_on_ready(resolver.resolve("profile-a", &ok_name, RecordType::A)).unwrap();
+        assert_eq!(r1.status, ResolveStatus::Answer);
+        assert!(!r1.from_cache);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        // Profile A hit after 15s -> decremented TTL = 45s, zero new upstream calls.
+        clock.advance_secs(15);
+        let r2 = block_on_ready(resolver.resolve("profile-a", &ok_name, RecordType::A)).unwrap();
+        assert!(r2.from_cache);
+        assert_eq!(r2.trace.cache_status, CacheTraceStatus::PositiveHit);
+        assert_eq!(r2.records[0].ttl.as_seconds(), 45);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        // Profile B misses (strict isolation!) -> upstream call 2.
+        let rb = block_on_ready(resolver.resolve("profile-b", &ok_name, RecordType::A)).unwrap();
+        assert!(!rb.from_cache);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+        // NXDOMAIN negative cached per RFC 2308.
+        let nx_name = Name::from_presentation("nx.example.my.").unwrap();
+        let n1 = block_on_ready(resolver.resolve("profile-a", &nx_name, RecordType::A)).unwrap();
+        assert_eq!(n1.status, ResolveStatus::NxDomain);
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        let n2 = block_on_ready(resolver.resolve("profile-a", &nx_name, RecordType::A)).unwrap();
+        assert_eq!(n2.status, ResolveStatus::NxDomain);
+        assert!(n2.from_cache);
+        assert_eq!(n2.trace.cache_status, CacheTraceStatus::NegativeHit);
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+
+        // SERVFAIL failure cached per RFC 9520.
+        let sf_name = Name::from_presentation("sf.example.my.").unwrap();
+        let f1 = block_on_ready(resolver.resolve("profile-a", &sf_name, RecordType::A)).unwrap();
+        assert_eq!(f1.status, ResolveStatus::ServFail);
+        assert_eq!(calls.load(Ordering::Relaxed), 4);
+        let f2 = block_on_ready(resolver.resolve("profile-a", &sf_name, RecordType::A)).unwrap();
+        assert_eq!(f2.status, ResolveStatus::ServFail);
+        assert!(f2.from_cache);
+        assert_eq!(f2.trace.cache_status, CacheTraceStatus::FailureHit);
+        assert_eq!(calls.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn upstream_failover_and_allow_stale_on_error() {
+        let u1: SocketAddr = "192.0.2.1:53".parse().unwrap();
+        let u2: SocketAddr = "192.0.2.2:53".parse().unwrap();
+        let up1_down = Arc::new(AtomicUsize::new(1));
+        let up2_down = Arc::new(AtomicUsize::new(0));
+        let u1d = Arc::clone(&up1_down);
+        let u2d = Arc::clone(&up2_down);
+
+        #[derive(Clone)]
+        struct RoutingTransport {
+            u1: SocketAddr,
+            u1_down: Arc<AtomicUsize>,
+            u2_down: Arc<AtomicUsize>,
+        }
+        impl DnsTransport for RoutingTransport {
+            fn exchange<'a>(
+                &'a self,
+                req: &'a ExchangeRequest,
+            ) -> impl Future<Output = Result<ExchangeResponse, TransportError>> + Send + 'a
+            {
+                let is_down = (req.server == self.u1 && self.u1_down.load(Ordering::Relaxed) == 1)
+                    || (req.server != self.u1 && self.u2_down.load(Ordering::Relaxed) == 1);
+                let res = if is_down {
+                    Err(TransportError::Timeout)
+                } else {
+                    Ok(ExchangeResponse {
+                        wire: build_response(
+                            &req.query_wire,
+                            ResponseCode::NOERROR,
+                            &[a_rr("app.example.my.", Ipv4Addr::new(198, 51, 100, 7), 30)],
+                            &[],
+                        ),
+                        protocol: req.protocol,
+                        elapsed: std::time::Duration::ZERO,
+                    })
+                };
+                std::future::ready(res)
+            }
+        }
+
+        let transport = RoutingTransport {
+            u1,
+            u1_down: u1d,
+            u2_down: u2d,
+        };
+        let clock = Arc::new(ManualClock::new(0));
+        let mut cfg = ResolverConfig::new(vec![u1, u2]);
+        cfg.max_udp_retries = 0;
+        cfg.coalesce_in_flight = false;
+        cfg.allow_stale_on_error = true;
+        cfg.cache_config = CacheConfig {
+            max_stale_secs: 120,
+            stale_ttl_secs: 10,
+            ..CacheConfig::default()
+        };
+        let resolver =
+            EmbeddedResolver::with_transports(cfg, transport.clone(), transport, clock.clone())
+                .unwrap();
+
+        let name = Name::from_presentation("app.example.my.").unwrap();
+        // u1 times out, u2 succeeds.
+        let r1 = block_on_ready(resolver.resolve("default", &name, RecordType::A)).unwrap();
+        assert_eq!(r1.status, ResolveStatus::Answer);
+        assert_eq!(r1.trace.upstreams_tried, vec![u1, u2]);
+
+        // Expire entry (45s > 30s) and take BOTH upstreams down -> serve stale!
+        clock.advance_secs(45);
+        up2_down.store(1, Ordering::Relaxed);
+        let r2 = block_on_ready(resolver.resolve("default", &name, RecordType::A)).unwrap();
+        assert_eq!(r2.status, ResolveStatus::Answer);
+        assert!(r2.from_cache);
+        assert!(r2.is_stale);
+        assert_eq!(r2.trace.cache_status, CacheTraceStatus::StaleHit);
+        assert_eq!(r2.records[0].ttl.as_seconds(), 10);
+    }
+
+    #[test]
+    fn lookup_ips_and_search_domain_expansion() {
+        let upstream: SocketAddr = "192.0.2.53:53".parse().unwrap();
+        let transport = InMemoryTransport::from_handler(|q| {
+            let qv = MessageView::parse(q, ResourceLimits::DEFAULT).unwrap();
+            let qref = qv.questions().next().unwrap();
+            let qname = qref.qname().to_owned_name();
+            let qtype = qref.qtype();
+            let target = Name::from_presentation("api.svc.example.my.").unwrap();
+            if qname == target && qtype == RecordType::A {
+                Ok(build_response(
+                    q,
+                    ResponseCode::NOERROR,
+                    &[a_rr("api.svc.example.my.", Ipv4Addr::new(10, 0, 0, 5), 60)],
+                    &[],
+                ))
+            } else if qname == target && qtype == RecordType::AAAA {
+                Ok(build_response(
+                    q,
+                    ResponseCode::NOERROR,
+                    &[aaaa_rr(
+                        "api.svc.example.my.",
+                        Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 5),
+                        60,
+                    )],
+                    &[],
+                ))
+            } else {
+                Ok(build_response(
+                    q,
+                    ResponseCode::NXDOMAIN,
+                    &[],
+                    &[soa_rr("example.my.", 60, 30)],
+                ))
+            }
+        });
+
+        let clock = Arc::new(ManualClock::new(0));
+        let mut cfg = ResolverConfig::new(vec![upstream]);
+        cfg.search_domains = vec![Name::from_presentation("svc.example.my.").unwrap()];
+        cfg.ndots = 1;
+        cfg.coalesce_in_flight = false;
+        let resolver =
+            EmbeddedResolver::with_transports(cfg, transport.clone(), transport, clock).unwrap();
+
+        let searched =
+            block_on_ready(resolver.resolve_with_search("p", "api", RecordType::A)).unwrap();
+        assert_eq!(searched.status, ResolveStatus::Answer);
+        assert_eq!(
+            searched.trace.qname,
+            Name::from_presentation("api.svc.example.my.").unwrap()
+        );
+
+        let ips = block_on_ready(resolver.lookup_ips(
+            "p",
+            &Name::from_presentation("api.svc.example.my.").unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(
+            ips,
+            vec![
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)),
+                IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 5)),
+            ]
+        );
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn coalesces_concurrent_misses_and_survives_waiter_cancellation() {
+        use tokio::sync::Notify;
+
+        #[derive(Clone)]
+        struct GatedTransport {
+            calls: Arc<AtomicUsize>,
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+        impl DnsTransport for GatedTransport {
+            fn exchange<'a>(
+                &'a self,
+                req: &'a ExchangeRequest,
+            ) -> impl Future<Output = Result<ExchangeResponse, TransportError>> + Send + 'a
+            {
+                let calls = Arc::clone(&self.calls);
+                let entered = Arc::clone(&self.entered);
+                let release = Arc::clone(&self.release);
+                let query = req.query_wire.clone();
+                let proto = req.protocol;
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    entered.notify_waiters();
+                    release.notified().await;
+                    Ok(ExchangeResponse {
+                        wire: build_response(
+                            &query,
+                            ResponseCode::NOERROR,
+                            &[a_rr("coal.example.my.", Ipv4Addr::new(192, 0, 2, 42), 60)],
+                            &[],
+                        ),
+                        protocol: proto,
+                        elapsed: std::time::Duration::ZERO,
+                    })
+                }
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let transport = GatedTransport {
+            calls: Arc::clone(&calls),
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        };
+        let clock = Arc::new(ManualClock::new(0));
+        let cfg = ResolverConfig::new(vec!["192.0.2.53:53".parse().unwrap()]);
+        let resolver = Arc::new(
+            EmbeddedResolver::with_transports(cfg, transport.clone(), transport, clock).unwrap(),
+        );
+        let qname = Name::from_presentation("coal.example.my.").unwrap();
+
+        let r_leader = Arc::clone(&resolver);
+        let q_leader = qname.clone();
+        let leader =
+            tokio::spawn(async move { r_leader.resolve("p", &q_leader, RecordType::A).await });
+        entered.notified().await;
+
+        let r_waiter = Arc::clone(&resolver);
+        let q_waiter = qname.clone();
+        let waiter =
+            tokio::spawn(async move { r_waiter.resolve("p", &q_waiter, RecordType::A).await });
+
+        let r_cancelled = Arc::clone(&resolver);
+        let q_cancelled = qname.clone();
+        let cancelled =
+            tokio::spawn(
+                async move { r_cancelled.resolve("p", &q_cancelled, RecordType::A).await },
+            );
+
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        cancelled.abort();
+        let _ = cancelled.await;
+
+        release.notify_waiters();
+        let out_leader = leader.await.unwrap().unwrap();
+        let out_waiter = waiter.await.unwrap().unwrap();
+        assert_eq!(out_leader.status, ResolveStatus::Answer);
+        assert_eq!(out_waiter.status, ResolveStatus::Answer);
+        assert!(!out_leader.coalesced);
+        assert!(out_waiter.coalesced);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn waiter_falls_back_cleanly_when_leader_is_aborted() {
+        use tokio::sync::Notify;
+
+        #[derive(Clone)]
+        struct FirstHangsTransport {
+            calls: Arc<AtomicUsize>,
+            entered: Arc<Notify>,
+            gate: Arc<Notify>,
+        }
+        impl DnsTransport for FirstHangsTransport {
+            fn exchange<'a>(
+                &'a self,
+                req: &'a ExchangeRequest,
+            ) -> impl Future<Output = Result<ExchangeResponse, TransportError>> + Send + 'a
+            {
+                let calls = Arc::clone(&self.calls);
+                let entered = Arc::clone(&self.entered);
+                let gate = Arc::clone(&self.gate);
+                let query = req.query_wire.clone();
+                let proto = req.protocol;
+                async move {
+                    let n = calls.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        entered.notify_waiters();
+                        gate.notified().await;
+                    }
+                    Ok(ExchangeResponse {
+                        wire: build_response(
+                            &query,
+                            ResponseCode::NOERROR,
+                            &[a_rr("lead.example.my.", Ipv4Addr::new(192, 0, 2, 77), 60)],
+                            &[],
+                        ),
+                        protocol: proto,
+                        elapsed: std::time::Duration::ZERO,
+                    })
+                }
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(Notify::new());
+        let gate = Arc::new(Notify::new());
+        let transport = FirstHangsTransport {
+            calls: Arc::clone(&calls),
+            entered: Arc::clone(&entered),
+            gate,
+        };
+        let clock = Arc::new(ManualClock::new(0));
+        let cfg = ResolverConfig::new(vec!["192.0.2.53:53".parse().unwrap()]);
+        let resolver = Arc::new(
+            EmbeddedResolver::with_transports(cfg, transport.clone(), transport, clock).unwrap(),
+        );
+        let qname = Name::from_presentation("lead.example.my.").unwrap();
+
+        let r_leader = Arc::clone(&resolver);
+        let q_leader = qname.clone();
+        let leader =
+            tokio::spawn(async move { r_leader.resolve("p", &q_leader, RecordType::A).await });
+        entered.notified().await;
+
+        let r_waiter = Arc::clone(&resolver);
+        let q_waiter = qname.clone();
+        let waiter =
+            tokio::spawn(async move { r_waiter.resolve("p", &q_waiter, RecordType::A).await });
+
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        leader.abort();
+        let _ = leader.await;
+
+        let out = waiter.await.unwrap().unwrap();
+        assert_eq!(out.status, ResolveStatus::Answer);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+}
