@@ -74,39 +74,15 @@ impl AuthoritativeEngine {
         let qflags = qheader.flags;
         let server_udp_size = self.config.clamped_udp_payload_size();
 
-        let client_opt = query.edns();
-        let dnssec_ok = client_opt.is_some_and(|opt| opt.dnssec_ok());
-
-        let (response_opt, udp_cap) = match client_opt {
-            Some(opt) => {
-                if opt.version() > 0 {
-                    let badvers_opt = OptRecord::default()
-                        .with_udp_payload_size(server_udp_size)
-                        .with_extended_rcode(ResponseCode::BADVERS.extended_part())
-                        .with_dnssec_ok(dnssec_ok);
-                    let question = if qheader.qdcount == 1 {
-                        query.questions().next().map(|q| q.to_owned_question())
-                    } else {
-                        None
-                    };
-                    return write_badvers(
-                        out_buf,
-                        qheader.id,
-                        qflags,
-                        question.as_ref(),
-                        &badvers_opt,
-                    );
-                }
-                let negotiated = opt
-                    .udp_payload_size()
-                    .clamp(MIN_UDP_PAYLOAD_SIZE, server_udp_size);
-                let resp_opt = OptRecord::default()
-                    .with_udp_payload_size(server_udp_size)
-                    .with_dnssec_ok(dnssec_ok);
-                (Some(resp_opt), usize::from(negotiated))
-            }
-            None => (None, usize::from(MIN_UDP_PAYLOAD_SIZE)),
-        };
+        let (response_opt, udp_cap, dnssec_ok) =
+            match negotiate_edns(query, out_buf, server_udp_size)? {
+                EdnsDecision::Ready {
+                    response_opt,
+                    udp_cap,
+                    dnssec_ok,
+                } => (response_opt, udp_cap, dnssec_ok),
+                EdnsDecision::BadVers(len) => return Ok(len),
+            };
 
         let effective_cap = if is_tcp {
             out_buf.len().min(usize::from(u16::MAX))
@@ -388,6 +364,123 @@ fn substitute_dname(qname: &Name, dname_owner: &Name, dname_target: &Name) -> Op
     wire.extend_from_slice(prefix);
     wire.extend_from_slice(target_wire);
     Name::from_wire_uncompressed(&wire).ok()
+}
+
+/// Handles a query when no DNS view matches the client IP.
+///
+/// Drops runt packets shorter than 12 bytes (`Ok(None)`). Otherwise emits `REFUSED`
+/// (`QR=1, AA=0, RA=0`), echoing the query ID, question (when decodable), and EDNS(0)
+/// `OPT` / `BADVERS` when applicable.
+pub(crate) fn write_refused_query(
+    query_wire: &[u8],
+    out_buf: &mut [u8],
+    is_tcp: bool,
+    limits: ResourceLimits,
+    server_udp_size: u16,
+) -> Result<Option<usize>, EncodeError> {
+    if query_wire.len() < HEADER_LEN {
+        return Ok(None);
+    }
+    let view = match MessageView::parse(query_wire, limits) {
+        Ok(v) => v,
+        Err(_) => {
+            let id = read_u16_be(query_wire, 0).unwrap_or(0);
+            let qflags = HeaderFlags::from_u16(read_u16_be(query_wire, 2).unwrap_or(0));
+            let len = write_simple_error(out_buf, id, qflags, ResponseCode::REFUSED, None)?;
+            return Ok(Some(len));
+        }
+    };
+    let qheader = view.header();
+    let qflags = qheader.flags;
+    let (response_opt, udp_cap) = match negotiate_edns(&view, out_buf, server_udp_size)? {
+        EdnsDecision::Ready {
+            response_opt,
+            udp_cap,
+            ..
+        } => (response_opt, udp_cap),
+        EdnsDecision::BadVers(len) => return Ok(Some(len)),
+    };
+    let effective_cap = if is_tcp {
+        out_buf.len().min(usize::from(u16::MAX))
+    } else {
+        out_buf.len().min(udp_cap)
+    };
+    let available = out_buf.len();
+    let effective_buf = out_buf
+        .get_mut(..effective_cap)
+        .ok_or(EncodeError::BufferTooSmall {
+            required: effective_cap,
+            available,
+        })?;
+    let question = if qheader.qdcount == 1 {
+        view.questions().next().map(|q| q.to_owned_question())
+    } else {
+        None
+    };
+    let len = write_simple_error_with_opt(
+        effective_buf,
+        qheader.id,
+        qflags,
+        ResponseCode::REFUSED,
+        question.as_ref(),
+        response_opt.as_ref(),
+    )?;
+    Ok(Some(len))
+}
+
+enum EdnsDecision {
+    Ready {
+        response_opt: Option<OptRecord>,
+        udp_cap: usize,
+        dnssec_ok: bool,
+    },
+    BadVers(usize),
+}
+
+fn negotiate_edns(
+    query: &MessageView<'_>,
+    out_buf: &mut [u8],
+    server_udp_size: u16,
+) -> Result<EdnsDecision, EncodeError> {
+    let qheader = query.header();
+    let qflags = qheader.flags;
+    let client_opt = query.edns();
+    let dnssec_ok = client_opt.is_some_and(|opt| opt.dnssec_ok());
+
+    match client_opt {
+        Some(opt) => {
+            if opt.version() > 0 {
+                let badvers_opt = OptRecord::default()
+                    .with_udp_payload_size(server_udp_size)
+                    .with_extended_rcode(ResponseCode::BADVERS.extended_part())
+                    .with_dnssec_ok(dnssec_ok);
+                let question = if qheader.qdcount == 1 {
+                    query.questions().next().map(|q| q.to_owned_question())
+                } else {
+                    None
+                };
+                let len =
+                    write_badvers(out_buf, qheader.id, qflags, question.as_ref(), &badvers_opt)?;
+                return Ok(EdnsDecision::BadVers(len));
+            }
+            let negotiated = opt
+                .udp_payload_size()
+                .clamp(MIN_UDP_PAYLOAD_SIZE, server_udp_size);
+            let resp_opt = OptRecord::default()
+                .with_udp_payload_size(server_udp_size)
+                .with_dnssec_ok(dnssec_ok);
+            Ok(EdnsDecision::Ready {
+                response_opt: Some(resp_opt),
+                udp_cap: usize::from(negotiated),
+                dnssec_ok,
+            })
+        }
+        None => Ok(EdnsDecision::Ready {
+            response_opt: None,
+            udp_cap: usize::from(MIN_UDP_PAYLOAD_SIZE),
+            dnssec_ok,
+        }),
+    }
 }
 
 fn write_simple_error(

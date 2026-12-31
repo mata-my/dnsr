@@ -1,0 +1,510 @@
+//! Isolated DNS views and client-subnet routing (`IpNet`, `DnsView`, `ViewRouter`).
+
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::str::FromStr;
+
+use dnsr_proto::{EncodeError, ResourceLimits};
+
+use crate::config::DEFAULT_UDP_PAYLOAD_SIZE;
+use crate::engine::{AuthoritativeEngine, write_refused_query};
+
+/// Error returned when parsing or constructing an [`IpNet`] CIDR prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IpNetError {
+    /// Input was missing `/` or contained multiple `/` separators.
+    InvalidFormat,
+    /// Network IP address failed to parse.
+    InvalidAddress,
+    /// Prefix length was not a valid unsigned integer.
+    InvalidPrefixSyntax,
+    /// Prefix length exceeded the address family maximum (`32` or `128`).
+    PrefixOutOfRange {
+        /// Supplied prefix length.
+        value: u8,
+        /// Maximum valid prefix length for the address family.
+        max: u8,
+    },
+}
+
+impl fmt::Display for IpNetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidFormat => f.write_str("invalid CIDR format (expected <addr>/<prefix>)"),
+            Self::InvalidAddress => f.write_str("invalid IP address in CIDR prefix"),
+            Self::InvalidPrefixSyntax => f.write_str("invalid prefix length syntax in CIDR prefix"),
+            Self::PrefixOutOfRange { value, max } => {
+                write!(f, "CIDR prefix length {value} exceeds maximum {max}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for IpNetError {}
+
+/// Normalized IPv4 or IPv6 CIDR prefix with strict address-family containment matching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IpNet {
+    /// IPv4 network prefix (`0..=32`) with host bits masked to zero.
+    V4 {
+        /// Masked network address.
+        addr: Ipv4Addr,
+        /// Prefix length in bits (`0..=32`).
+        prefix: u8,
+    },
+    /// IPv6 network prefix (`0..=128`) with host bits masked to zero.
+    V6 {
+        /// Masked network address.
+        addr: Ipv6Addr,
+        /// Prefix length in bits (`0..=128`).
+        prefix: u8,
+    },
+}
+
+impl IpNet {
+    /// Constructs a normalized IPv4 CIDR prefix, rejecting `prefix > 32`.
+    pub const fn new_v4(addr: Ipv4Addr, prefix: u8) -> Result<Self, IpNetError> {
+        if prefix > 32 {
+            return Err(IpNetError::PrefixOutOfRange {
+                value: prefix,
+                max: 32,
+            });
+        }
+        let masked = u32::from_be_bytes(addr.octets()) & v4_mask(prefix);
+        Ok(Self::V4 {
+            addr: Ipv4Addr::from_bits(masked),
+            prefix,
+        })
+    }
+
+    /// Constructs a normalized IPv6 CIDR prefix, rejecting `prefix > 128`.
+    pub const fn new_v6(addr: Ipv6Addr, prefix: u8) -> Result<Self, IpNetError> {
+        if prefix > 128 {
+            return Err(IpNetError::PrefixOutOfRange {
+                value: prefix,
+                max: 128,
+            });
+        }
+        let masked = u128::from_be_bytes(addr.octets()) & v6_mask(prefix);
+        Ok(Self::V6 {
+            addr: Ipv6Addr::from_bits(masked),
+            prefix,
+        })
+    }
+
+    /// Returns `true` when `ip` matches this prefix within the exact same address family.
+    ///
+    /// IPv4-mapped IPv6 addresses are never implicitly matched against IPv4 prefixes.
+    #[must_use]
+    pub const fn contains(&self, ip: IpAddr) -> bool {
+        match (*self, ip) {
+            (Self::V4 { addr, prefix }, IpAddr::V4(candidate)) => {
+                let mask = v4_mask(prefix);
+                (u32::from_be_bytes(candidate.octets()) & mask) == u32::from_be_bytes(addr.octets())
+            }
+            (Self::V6 { addr, prefix }, IpAddr::V6(candidate)) => {
+                let mask = v6_mask(prefix);
+                (u128::from_be_bytes(candidate.octets()) & mask)
+                    == u128::from_be_bytes(addr.octets())
+            }
+            _ => false,
+        }
+    }
+}
+
+const fn v4_mask(prefix: u8) -> u32 {
+    if prefix == 0 {
+        0
+    } else if prefix >= 32 {
+        u32::MAX
+    } else {
+        (!0u32) << (32 - prefix)
+    }
+}
+
+const fn v6_mask(prefix: u8) -> u128 {
+    if prefix == 0 {
+        0
+    } else if prefix >= 128 {
+        u128::MAX
+    } else {
+        (!0u128) << (128 - prefix)
+    }
+}
+
+impl fmt::Display for IpNet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::V4 { addr, prefix } => write!(f, "{addr}/{prefix}"),
+            Self::V6 { addr, prefix } => write!(f, "{addr}/{prefix}"),
+        }
+    }
+}
+
+impl FromStr for IpNet {
+    type Err = IpNetError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let Some((addr_str, prefix_str)) = s.split_once('/') else {
+            return Err(IpNetError::InvalidFormat);
+        };
+        if prefix_str.contains('/') {
+            return Err(IpNetError::InvalidFormat);
+        }
+        let addr: IpAddr = addr_str.parse().map_err(|_| IpNetError::InvalidAddress)?;
+        let prefix: u8 = prefix_str
+            .parse()
+            .map_err(|_| IpNetError::InvalidPrefixSyntax)?;
+        match addr {
+            IpAddr::V4(v4) => Self::new_v4(v4, prefix),
+            IpAddr::V6(v6) => Self::new_v6(v6, prefix),
+        }
+    }
+}
+
+/// Named DNS view pairing client CIDR selectors with an isolated [`AuthoritativeEngine`].
+#[derive(Debug, Clone)]
+pub struct DnsView {
+    name: String,
+    match_clients: Vec<IpNet>,
+    engine: AuthoritativeEngine,
+}
+
+impl DnsView {
+    /// Creates a new `DnsView` with its own isolated [`AuthoritativeEngine`].
+    #[must_use]
+    pub fn new(
+        name: impl Into<String>,
+        match_clients: Vec<IpNet>,
+        engine: AuthoritativeEngine,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            match_clients,
+            engine,
+        }
+    }
+
+    /// Returns the view identifier.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Returns the client CIDR prefixes matched by this view.
+    #[must_use]
+    pub fn match_clients(&self) -> &[IpNet] {
+        &self.match_clients
+    }
+
+    /// Returns the view's isolated [`AuthoritativeEngine`].
+    #[must_use]
+    pub const fn engine(&self) -> &AuthoritativeEngine {
+        &self.engine
+    }
+
+    /// Returns `true` when `client_ip` matches any CIDR prefix in this view.
+    #[must_use]
+    pub fn matches(&self, client_ip: IpAddr) -> bool {
+        self.match_clients.iter().any(|net| net.contains(client_ip))
+    }
+}
+
+/// Ordered multi-view router dispatching queries to isolated [`DnsView`] engines.
+///
+/// Views are evaluated in insertion order (first match wins), falling back to `default_view`
+/// when configured. Queries from unmatched clients receive `REFUSED` (`AA=0, RA=0`).
+#[derive(Debug, Clone)]
+pub struct ViewRouter {
+    views: Vec<DnsView>,
+    default_view: Option<DnsView>,
+}
+
+impl ViewRouter {
+    /// Constructs a `ViewRouter` with ordered `views` and an optional `default_view`.
+    #[must_use]
+    pub const fn new(views: Vec<DnsView>, default_view: Option<DnsView>) -> Self {
+        Self {
+            views,
+            default_view,
+        }
+    }
+
+    /// Wraps a single [`AuthoritativeEngine`] as the default view for all clients.
+    #[must_use]
+    pub fn single(engine: AuthoritativeEngine) -> Self {
+        Self {
+            views: Vec::new(),
+            default_view: Some(DnsView::new("default", Vec::new(), engine)),
+        }
+    }
+
+    /// Returns the ordered slice of named views.
+    #[must_use]
+    pub fn views(&self) -> &[DnsView] {
+        &self.views
+    }
+
+    /// Returns the fallback default view, if configured.
+    #[must_use]
+    pub const fn default_view(&self) -> Option<&DnsView> {
+        self.default_view.as_ref()
+    }
+
+    /// Selects the first matching [`DnsView`] for `client_ip`, or `default_view` if none match.
+    #[must_use]
+    pub fn select(&self, client_ip: IpAddr) -> Option<&DnsView> {
+        self.views
+            .iter()
+            .find(|view| view.matches(client_ip))
+            .or(self.default_view.as_ref())
+    }
+
+    /// Dispatches `query_wire` to the isolated view matching `client_ip`.
+    ///
+    /// Returns `Ok(None)` for runt packets shorter than 12 bytes. When no view matches, emits
+    /// `REFUSED` (`QR=1, AA=0, RA=0`) without querying any other view's zones.
+    pub fn handle_query_for(
+        &self,
+        client_ip: IpAddr,
+        query_wire: &[u8],
+        out_buf: &mut [u8],
+        is_tcp: bool,
+    ) -> Result<Option<usize>, EncodeError> {
+        if let Some(view) = self.select(client_ip) {
+            view.engine().handle_query(query_wire, out_buf, is_tcp)
+        } else {
+            write_refused_query(
+                query_wire,
+                out_buf,
+                is_tcp,
+                ResourceLimits::DEFAULT,
+                DEFAULT_UDP_PAYLOAD_SIZE,
+            )
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+mod tests {
+    use dnsr_proto::{
+        HeaderFlags, MessageBuilder, MessageView, Name, OptRecord, Question, RDataRef, RecordClass,
+        RecordType, ResponseCode, Serial, WireWriter,
+    };
+    use dnsr_zone::{ZoneCatalog, ZoneGeneration, ZoneLimits, compile_snapshot, parse_zone};
+
+    use super::*;
+    use crate::config::AuthoritativeConfig;
+
+    fn make_engine_with_zones(zones: &[(&str, &str)]) -> AuthoritativeEngine {
+        let catalog = ZoneCatalog::new();
+        for &(origin_str, body) in zones {
+            let origin = Name::from_presentation(origin_str).unwrap();
+            let doc = parse_zone(body, &origin, RecordClass::IN, ZoneLimits::DEFAULT).unwrap();
+            let snap = compile_snapshot(
+                &doc,
+                ZoneGeneration::new(0, Serial::new(1), 1_700_000_000),
+                ZoneLimits::DEFAULT,
+            )
+            .unwrap();
+            catalog.insert_or_publish(snap).unwrap();
+        }
+        AuthoritativeEngine::new(catalog, AuthoritativeConfig::default())
+    }
+
+    fn build_query(qname: &str, opt: Option<OptRecord>) -> Vec<u8> {
+        let mut buf = vec![0u8; 512];
+        let mut b = MessageBuilder::new(
+            WireWriter::new(&mut buf, ResourceLimits::DEFAULT),
+            0x2026,
+            HeaderFlags::query(true),
+            false,
+        )
+        .unwrap();
+        b.push_question(&Question::new(
+            Name::from_presentation(qname).unwrap(),
+            RecordType::A,
+            RecordClass::IN,
+        ))
+        .unwrap();
+        if let Some(o) = opt {
+            b.set_edns(&o).unwrap();
+        }
+        let len = b.finish().unwrap();
+        buf.truncate(len);
+        buf
+    }
+
+    #[test]
+    fn ip_net_normalization_bounds_and_family_isolation() {
+        let v4_0: IpNet = "192.0.2.55/0".parse().unwrap();
+        assert_eq!(v4_0.to_string(), "0.0.0.0/0");
+        assert!(v4_0.contains("203.0.113.9".parse().unwrap()));
+        assert!(!v4_0.contains("2001:db8::1".parse().unwrap()));
+
+        let v4_24: IpNet = "10.20.30.40/24".parse().unwrap();
+        assert_eq!(v4_24.to_string(), "10.20.30.0/24");
+        assert!(v4_24.contains("10.20.30.255".parse().unwrap()));
+        assert!(!v4_24.contains("10.20.31.1".parse().unwrap()));
+        // IPv4-mapped IPv6 must not match an IPv4 prefix.
+        assert!(!v4_24.contains("::ffff:10.20.30.1".parse().unwrap()));
+
+        let v4_32: IpNet = "192.0.2.1/32".parse().unwrap();
+        assert!(v4_32.contains("192.0.2.1".parse().unwrap()));
+        assert!(!v4_32.contains("192.0.2.2".parse().unwrap()));
+
+        let v6_0: IpNet = "2001:db8::1/0".parse().unwrap();
+        assert_eq!(v6_0.to_string(), "::/0");
+        assert!(v6_0.contains("fe80::1".parse().unwrap()));
+        assert!(!v6_0.contains("127.0.0.1".parse().unwrap()));
+
+        let v6_48: IpNet = "2001:db8:abcd:1234::1/48".parse().unwrap();
+        assert_eq!(v6_48.to_string(), "2001:db8:abcd::/48");
+        assert!(v6_48.contains("2001:db8:abcd:ffff::9".parse().unwrap()));
+        assert!(!v6_48.contains("2001:db8:abce::1".parse().unwrap()));
+
+        let v6_128: IpNet = "2001:db8::42/128".parse().unwrap();
+        assert!(v6_128.contains("2001:db8::42".parse().unwrap()));
+        assert!(!v6_128.contains("2001:db8::43".parse().unwrap()));
+
+        assert!(matches!(
+            "10.0.0.1/33".parse::<IpNet>(),
+            Err(IpNetError::PrefixOutOfRange { value: 33, max: 32 })
+        ));
+        assert!(matches!(
+            "2001:db8::/129".parse::<IpNet>(),
+            Err(IpNetError::PrefixOutOfRange {
+                value: 129,
+                max: 128
+            })
+        ));
+        assert_eq!("10.0.0.1".parse::<IpNet>(), Err(IpNetError::InvalidFormat));
+        assert_eq!(
+            "10.0.0.1/8/1".parse::<IpNet>(),
+            Err(IpNetError::InvalidFormat)
+        );
+        assert_eq!(
+            "not-an-ip/24".parse::<IpNet>(),
+            Err(IpNetError::InvalidAddress)
+        );
+        assert_eq!(
+            "10.0.0.1/abc".parse::<IpNet>(),
+            Err(IpNetError::InvalidPrefixSyntax)
+        );
+    }
+
+    #[test]
+    fn split_horizon_views_isolate_zones_and_refuse_unmatched_clients() {
+        let internal_engine = make_engine_with_zones(&[
+            (
+                "example.my.",
+                "$TTL 300\n@ IN SOA ns1. hm. 1 3600 900 1209600 300\n@ IN NS ns1.\napp IN A 10.0.0.10\n",
+            ),
+            (
+                "corp.internal.",
+                "$TTL 300\n@ IN SOA ns1. hm. 1 3600 900 1209600 300\n@ IN NS ns1.\nsecret IN A 10.0.0.99\n",
+            ),
+        ]);
+        let narrow_engine = make_engine_with_zones(&[(
+            "example.my.",
+            "$TTL 300\n@ IN SOA ns1. hm. 1 3600 900 1209600 300\n@ IN NS ns1.\napp IN A 10.1.0.10\n",
+        )]);
+        let external_engine = make_engine_with_zones(&[(
+            "example.my.",
+            "$TTL 300\n@ IN SOA ns1. hm. 1 3600 900 1209600 300\n@ IN NS ns1.\napp IN A 198.51.100.10\n",
+        )]);
+
+        // Narrow view precedes broad 10.0.0.0/8 view -> first match wins.
+        let router = ViewRouter::new(
+            vec![
+                DnsView::new("ops", vec!["10.1.0.0/16".parse().unwrap()], narrow_engine),
+                DnsView::new(
+                    "internal",
+                    vec!["10.0.0.0/8".parse().unwrap()],
+                    internal_engine,
+                ),
+            ],
+            Some(DnsView::new("external", Vec::new(), external_engine)),
+        );
+
+        let q_app = build_query("app.example.my.", None);
+        let q_secret = build_query("secret.corp.internal.", None);
+        let mut out = [0u8; 512];
+
+        // 10.1.0.5 matches "ops" first.
+        let len = router
+            .handle_query_for("10.1.0.5".parse().unwrap(), &q_app, &mut out, false)
+            .unwrap()
+            .unwrap();
+        let v_ops = MessageView::parse(&out[..len], ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(
+            v_ops.answers().next().unwrap().rdata(),
+            RDataRef::A("10.1.0.10".parse().unwrap())
+        );
+
+        // 10.2.0.5 matches "internal".
+        let len = router
+            .handle_query_for("10.2.0.5".parse().unwrap(), &q_app, &mut out, false)
+            .unwrap()
+            .unwrap();
+        let v_int = MessageView::parse(&out[..len], ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(
+            v_int.answers().next().unwrap().rdata(),
+            RDataRef::A("10.0.0.10".parse().unwrap())
+        );
+
+        // External client sees external IP and gets REFUSED for internal-only zone.
+        let len = router
+            .handle_query_for("203.0.113.5".parse().unwrap(), &q_app, &mut out, false)
+            .unwrap()
+            .unwrap();
+        let v_ext = MessageView::parse(&out[..len], ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(
+            v_ext.answers().next().unwrap().rdata(),
+            RDataRef::A("198.51.100.10".parse().unwrap())
+        );
+
+        let len = router
+            .handle_query_for("203.0.113.5".parse().unwrap(), &q_secret, &mut out, false)
+            .unwrap()
+            .unwrap();
+        let v_ref = MessageView::parse(&out[..len], ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(v_ref.header().flags.rcode(), ResponseCode::REFUSED);
+        assert!(!v_ref.header().flags.is_authoritative());
+        assert!(!v_ref.header().flags.recursion_available());
+
+        // Router without default_view refuses unmatched clients, drops runts, and answers BADVERS.
+        let closed_router = ViewRouter::new(Vec::new(), None);
+        assert_eq!(
+            closed_router.handle_query_for("192.0.2.1".parse().unwrap(), &[1, 2], &mut out, false),
+            Ok(None)
+        );
+        let q_edns = build_query(
+            "app.example.my.",
+            Some(OptRecord::default().with_dnssec_ok(true)),
+        );
+        let len = closed_router
+            .handle_query_for("192.0.2.1".parse().unwrap(), &q_edns, &mut out, false)
+            .unwrap()
+            .unwrap();
+        let v_closed = MessageView::parse(&out[..len], ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(v_closed.header().flags.rcode(), ResponseCode::REFUSED);
+        assert!(v_closed.edns().is_some());
+
+        let q_bv = build_query(
+            "app.example.my.",
+            Some(OptRecord::default().with_version(1)),
+        );
+        let len = closed_router
+            .handle_query_for("192.0.2.1".parse().unwrap(), &q_bv, &mut out, false)
+            .unwrap()
+            .unwrap();
+        let v_bv = MessageView::parse(&out[..len], ResourceLimits::DEFAULT).unwrap();
+        let opt = v_bv.edns().unwrap();
+        assert_eq!(
+            v_bv.header().extended_rcode(opt.extended_rcode()),
+            ResponseCode::BADVERS
+        );
+    }
+}

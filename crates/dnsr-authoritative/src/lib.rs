@@ -6,9 +6,11 @@
 
 pub mod config;
 pub mod engine;
+pub mod views;
 
 pub use config::{
     AuthoritativeConfig, DEFAULT_MAX_CNAME_DEPTH, DEFAULT_UDP_PAYLOAD_SIZE, MAX_UDP_PAYLOAD_SIZE,
     MIN_UDP_PAYLOAD_SIZE,
 };
 pub use engine::AuthoritativeEngine;
+pub use views::{DnsView, IpNet, IpNetError, ViewRouter};
