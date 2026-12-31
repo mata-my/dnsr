@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dnsr_authoritative::{AuthoritativeConfig, AuthoritativeEngine, DnsView, IpNet, ViewRouter};
+use dnsr_cache::{DnsCache, MonotonicSystemClock};
 use dnsr_net::{TcpTransport, UdpTransport};
 use dnsr_policy::{
     ClientCidr, DEFAULT_RPZ_MAX_FILE_BYTES, DomainMatch, PolicyAction, PolicyRule, PolicySnapshot,
@@ -16,10 +17,10 @@ use dnsr_policy::{
 };
 use dnsr_proto::{ExtendedDnsErrorCode, Name, RData, RecordClass, RecordType, Serial};
 use dnsr_resolver::{EmbeddedResolver, ResolverConfig};
-use dnsr_service::ClientProfile;
+use dnsr_service::{ClientProfile, UnmatchedClientPolicy};
 use dnsr_zone::{
-    ZoneCatalog, ZoneDocument, ZoneGeneration, ZoneLimits, compile_snapshot, parse_record_class,
-    parse_zone, validate_zone,
+    ZoneCatalog, ZoneDocument, ZoneGeneration, ZoneLimits, ZoneSnapshot, compile_snapshot,
+    parse_record_class, parse_zone, validate_zone,
 };
 use serde::Deserialize;
 
@@ -87,6 +88,53 @@ pub struct ServerFileConfig {
     /// Ordered CIDR-scoped protective policy profiles.
     #[serde(default)]
     pub profiles: Vec<ProfileConfig>,
+    /// Explicit client admission rules (`[access_control]`).
+    #[serde(default)]
+    pub access_control: AccessControlConfig,
+}
+
+/// Serde representation of the unmatched client disposition in TOML configuration.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TomlUnmatchedClientPolicy {
+    /// Refuse all queries from unmatched clients (`REFUSED`).
+    Refuse,
+    /// Answer local authoritative zones while refusing forwarding.
+    #[default]
+    AuthoritativeOnly,
+    /// Permit both local authoritative queries and forwarding.
+    AllowForwarding,
+}
+
+/// Explicit client admission control configuration (`[access_control]`).
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct AccessControlConfig {
+    /// Optional CIDRs permitted to query local authoritative zones (`empty` = allow all).
+    #[serde(default)]
+    pub permitted_authoritative_clients: Vec<String>,
+    /// Optional CIDRs permitted to use forwarding resolution (`empty` = allow all).
+    #[serde(default)]
+    pub permitted_recursive_clients: Vec<String>,
+    /// Disposition for clients matching no configured `[[profiles]]` entry.
+    #[serde(default)]
+    pub unmatched_client_policy: Option<TomlUnmatchedClientPolicy>,
+    /// Optional fallback profile name selected when no profile CIDR matches.
+    #[serde(default)]
+    pub default_profile: Option<String>,
+}
+
+/// Validated client admission rules with parsed CIDRs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedAccessControl {
+    /// Validated CIDRs permitted for local authoritative queries (`empty` = allow all).
+    pub permitted_authoritative_clients: Vec<ClientCidr>,
+    /// Validated CIDRs permitted for forwarding resolution (`empty` = allow all).
+    pub permitted_recursive_clients: Vec<ClientCidr>,
+    /// Disposition for clients matching no configured profile.
+    pub unmatched_client_policy: UnmatchedClientPolicy,
+    /// Optional fallback profile name when no profile CIDR matches.
+    pub default_profile: Option<String>,
 }
 
 /// Listener bind addresses and bounded concurrency parameters.
@@ -271,6 +319,8 @@ pub struct ResolvedConfig {
     pub forwarding: Option<ForwardingConfig>,
     /// Validated ordered protective policy profiles.
     pub profiles: Vec<ResolvedProfileConfig>,
+    /// Validated client admission rules.
+    pub access_control: ResolvedAccessControl,
 }
 
 impl ResolvedConfig {
@@ -286,10 +336,18 @@ impl ResolvedConfig {
         Duration::from_millis(self.listeners.tcp_read_timeout_ms)
     }
 
-    /// Returns `true` when forwarding or protective profiles require the async pipeline runtime.
+    /// Returns `true` when forwarding, protective profiles, or access control rules require the
+    /// async pipeline runtime.
     #[must_use]
     pub fn uses_async_pipeline(&self) -> bool {
-        self.forwarding.is_some() || !self.profiles.is_empty()
+        self.forwarding.is_some()
+            || !self.profiles.is_empty()
+            || !self
+                .access_control
+                .permitted_authoritative_clients
+                .is_empty()
+            || !self.access_control.permitted_recursive_clients.is_empty()
+            || self.access_control.unmatched_client_policy == UnmatchedClientPolicy::Refuse
     }
 }
 
@@ -321,6 +379,8 @@ pub struct ConfigDiff {
     pub forwarding_changed: bool,
     /// `true` when protective policy profiles changed (hot-reloadable).
     pub profiles_changed: bool,
+    /// `true` when client admission rules changed (hot-reloadable).
+    pub access_control_changed: bool,
     /// Exact field names requiring a full restart before taking effect.
     pub restart_required_fields: Vec<&'static str>,
     /// View names added in the new configuration.
@@ -344,6 +404,7 @@ impl ConfigDiff {
             && !self.observability_changed
             && !self.forwarding_changed
             && !self.profiles_changed
+            && !self.access_control_changed
             && self.restart_required_fields.is_empty()
             && self.views_added.is_empty()
             && self.views_removed.is_empty()
@@ -569,6 +630,68 @@ fn resolve_config(raw: ServerFileConfig, base_dir: &Path) -> Result<ResolvedConf
         });
     }
 
+    // Validate shadowed/unreachable profiles (every network covered by earlier profiles).
+    let mut prior_networks: Vec<ClientCidr> = Vec::new();
+    for profile in &resolved_profiles {
+        let effective = effective_profile_networks(&profile.networks)?;
+        if !prior_networks.is_empty()
+            && effective.iter().all(|inner| {
+                prior_networks
+                    .iter()
+                    .any(|outer| cidr_covers(*outer, *inner))
+            })
+        {
+            return Err(ServerError::ConfigValidation(format!(
+                "profile `{}` is shadowed by earlier profiles and unreachable",
+                profile.name
+            )));
+        }
+        prior_networks.extend(effective);
+    }
+
+    let mut permitted_authoritative_clients =
+        Vec::with_capacity(raw.access_control.permitted_authoritative_clients.len());
+    for raw_cidr in raw.access_control.permitted_authoritative_clients {
+        let parsed: ClientCidr = raw_cidr.parse().map_err(|err| {
+            ServerError::ConfigValidation(format!(
+                "access_control.permitted_authoritative_clients has invalid CIDR `{raw_cidr}`: {err}"
+            ))
+        })?;
+        permitted_authoritative_clients.push(parsed);
+    }
+    let mut permitted_recursive_clients =
+        Vec::with_capacity(raw.access_control.permitted_recursive_clients.len());
+    for raw_cidr in raw.access_control.permitted_recursive_clients {
+        let parsed: ClientCidr = raw_cidr.parse().map_err(|err| {
+            ServerError::ConfigValidation(format!(
+                "access_control.permitted_recursive_clients has invalid CIDR `{raw_cidr}`: {err}"
+            ))
+        })?;
+        permitted_recursive_clients.push(parsed);
+    }
+    if let Some(ref default_name) = raw.access_control.default_profile
+        && !seen_profiles.contains(default_name)
+    {
+        return Err(ServerError::ConfigValidation(format!(
+            "access_control.default_profile `{default_name}` does not match any configured profile"
+        )));
+    }
+    let unmatched_client_policy = match raw.access_control.unmatched_client_policy {
+        Some(TomlUnmatchedClientPolicy::Refuse) => UnmatchedClientPolicy::Refuse,
+        Some(TomlUnmatchedClientPolicy::AuthoritativeOnly) => {
+            UnmatchedClientPolicy::AuthoritativeOnly
+        }
+        Some(TomlUnmatchedClientPolicy::AllowForwarding) => UnmatchedClientPolicy::AllowForwarding,
+        None if resolved_profiles.is_empty() => UnmatchedClientPolicy::AllowForwarding,
+        None => UnmatchedClientPolicy::AuthoritativeOnly,
+    };
+    let access_control = ResolvedAccessControl {
+        permitted_authoritative_clients,
+        permitted_recursive_clients,
+        unmatched_client_policy,
+        default_profile: raw.access_control.default_profile,
+    };
+
     Ok(ResolvedConfig {
         schema_version: raw.schema_version,
         listeners: raw.listeners,
@@ -576,7 +699,43 @@ fn resolve_config(raw: ServerFileConfig, base_dir: &Path) -> Result<ResolvedConf
         observability: raw.observability,
         forwarding: raw.forwarding,
         profiles: resolved_profiles,
+        access_control,
     })
+}
+
+fn effective_profile_networks(networks: &[ClientCidr]) -> Result<Vec<ClientCidr>, ServerError> {
+    if networks.is_empty() {
+        Ok(vec![
+            "0.0.0.0/0".parse().map_err(|err| {
+                ServerError::ConfigValidation(format!("internal IPv4 wildcard CIDR: {err}"))
+            })?,
+            "::/0".parse().map_err(|err| {
+                ServerError::ConfigValidation(format!("internal IPv6 wildcard CIDR: {err}"))
+            })?,
+        ])
+    } else {
+        Ok(networks.to_vec())
+    }
+}
+
+fn cidr_covers(outer: ClientCidr, inner: ClientCidr) -> bool {
+    match (outer, inner) {
+        (
+            ClientCidr::V4 { prefix: out_p, .. },
+            ClientCidr::V4 {
+                addr: in_addr,
+                prefix: in_p,
+            },
+        ) => out_p <= in_p && outer.contains(std::net::IpAddr::V4(in_addr)),
+        (
+            ClientCidr::V6 { prefix: out_p, .. },
+            ClientCidr::V6 {
+                addr: in_addr,
+                prefix: in_p,
+            },
+        ) => out_p <= in_p && outer.contains(std::net::IpAddr::V6(in_addr)),
+        _ => false,
+    }
 }
 
 /// Computes a semantic diff between two validated configurations.
@@ -589,6 +748,7 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
         observability: old_observability,
         forwarding: old_forwarding,
         profiles: old_profiles,
+        access_control: old_access_control,
     } = old;
     let ResolvedConfig {
         schema_version: new_schema_version,
@@ -597,6 +757,7 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
         observability: new_observability,
         forwarding: new_forwarding,
         profiles: new_profiles,
+        access_control: new_access_control,
     } = new;
 
     let ListenersConfig {
@@ -647,13 +808,12 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
     }
     let listeners_changed = udp_changed || tcp_changed || admin_http_changed;
 
-    let old_async = old_forwarding.is_some() || !old_profiles.is_empty();
-    let new_async = new_forwarding.is_some() || !new_profiles.is_empty();
-    if old_async != new_async {
+    if old.uses_async_pipeline() != new.uses_async_pipeline() {
         restart_required_fields.push("pipeline_mode");
     }
     let forwarding_changed = old_forwarding != new_forwarding;
     let profiles_changed = old_profiles != new_profiles;
+    let access_control_changed = old_access_control != new_access_control;
 
     let max_in_flight_changed = old_max_in_flight != new_max_in_flight;
     if max_in_flight_changed {
@@ -722,6 +882,7 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
         observability_changed,
         forwarding_changed,
         profiles_changed,
+        access_control_changed,
         restart_required_fields,
         views_added,
         views_removed,
@@ -733,11 +894,154 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
 /// Per-zone generation tracking map keyed by `(view_name, origin, class)`.
 pub type ZoneGenMap = HashMap<(String, Name, RecordClass), ZoneGeneration>;
 
+/// Cached compiled zone state enabling unchanged zone reuse across hot reloads.
+#[derive(Debug, Clone)]
+pub struct CompiledZoneState {
+    /// Exact zone file source used to detect unchanged zones without recompiling.
+    pub content: Arc<str>,
+    /// Active publication generation metadata for this zone.
+    pub generation: ZoneGeneration,
+    /// Immutable compiled zone snapshot (reused by `Arc` when source is unchanged).
+    pub snapshot: Arc<ZoneSnapshot>,
+}
+
+/// Map of compiled zone states keyed by `(view_name, origin, class)`.
+pub type ZoneStateMap = HashMap<(String, Name, RecordClass), CompiledZoneState>;
+
+/// Compatibility key governing whether a warm [`DnsCache`] survives a hot reload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ForwardingCacheKey {
+    pub upstreams: Vec<SocketAddr>,
+    pub cache_max_entries: usize,
+    pub serve_stale: bool,
+    pub serve_stale_max_secs: u32,
+}
+
+impl ForwardingCacheKey {
+    pub(crate) fn from_config(fwd: &ForwardingConfig) -> Self {
+        Self {
+            upstreams: fwd.upstreams.clone(),
+            cache_max_entries: fwd.cache_max_entries,
+            serve_stale: fwd.serve_stale,
+            serve_stale_max_secs: if fwd.serve_stale {
+                fwd.serve_stale_max_secs
+            } else {
+                0
+            },
+        }
+    }
+}
+
 pub(crate) fn current_epoch_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+/// Loads, validates, and compiles every configured zone while reusing unchanged [`Arc<ZoneSnapshot>`]
+/// instances and preserving their existing [`ZoneGeneration`] metadata.
+pub fn dry_run_validate_with_state(
+    cfg: &ResolvedConfig,
+    prev: Option<&ZoneStateMap>,
+    now_epoch_secs: u64,
+) -> Result<(ViewRouter, ZoneStateMap, ZoneGenMap), ServerError> {
+    let limits = ZoneLimits::DEFAULT;
+    let mut named_views: Vec<DnsView> = Vec::new();
+    let mut default_view: Option<DnsView> = None;
+    let mut next_states: ZoneStateMap = HashMap::new();
+    let mut next_gens: ZoneGenMap = HashMap::new();
+
+    for view_cfg in &cfg.views {
+        let catalog = ZoneCatalog::new();
+        for zone_entry in &view_cfg.zones {
+            let content =
+                read_bounded_utf8(&zone_entry.file, limits.max_file_bytes).map_err(|message| {
+                    ServerError::ZoneLoad {
+                        path: zone_entry.file.clone(),
+                        message,
+                    }
+                })?;
+            let key = (
+                view_cfg.name.clone(),
+                zone_entry.origin.clone(),
+                zone_entry.class,
+            );
+            let (snapshot, generation, stored_content) = if let Some(prev_entry) =
+                prev.and_then(|map| map.get(&key))
+                && prev_entry.content.as_ref() == content.as_str()
+            {
+                (
+                    Arc::clone(&prev_entry.snapshot),
+                    prev_entry.generation,
+                    Arc::clone(&prev_entry.content),
+                )
+            } else {
+                let doc = parse_zone(&content, &zone_entry.origin, zone_entry.class, limits)
+                    .map_err(|err| ServerError::ZoneLoad {
+                        path: zone_entry.file.clone(),
+                        message: err.to_string(),
+                    })?;
+                let validation = validate_zone(&doc, limits);
+                if !validation.is_valid() {
+                    let first_msg = validation
+                        .errors()
+                        .next()
+                        .map_or("validation failed", |d| d.message.as_str());
+                    return Err(ServerError::ZoneLoad {
+                        path: zone_entry.file.clone(),
+                        message: format!("invalid zone: {first_msg}"),
+                    });
+                }
+                let serial = extract_soa_serial(&doc).unwrap_or(Serial::new(0));
+                let next_id = prev
+                    .and_then(|map| map.get(&key))
+                    .map_or(1, |entry| entry.generation.id.saturating_add(1));
+                let generation = ZoneGeneration::new(next_id, serial, now_epoch_secs);
+                let snapshot = compile_snapshot(&doc, generation, limits).map_err(|err| {
+                    ServerError::ZoneLoad {
+                        path: zone_entry.file.clone(),
+                        message: err.to_string(),
+                    }
+                })?;
+                (snapshot, generation, Arc::<str>::from(content))
+            };
+            catalog
+                .insert_or_publish(Arc::clone(&snapshot))
+                .map_err(|err| ServerError::ZoneLoad {
+                    path: zone_entry.file.clone(),
+                    message: err.to_string(),
+                })?;
+            next_gens.insert(key.clone(), generation);
+            next_states.insert(
+                key,
+                CompiledZoneState {
+                    content: stored_content,
+                    generation,
+                    snapshot,
+                },
+            );
+        }
+
+        let engine = AuthoritativeEngine::new(catalog, AuthoritativeConfig::default());
+        let dns_view = DnsView::new(
+            view_cfg.name.clone(),
+            view_cfg.match_clients.clone(),
+            engine,
+        );
+        if view_cfg.is_default {
+            default_view = Some(dns_view);
+        } else {
+            named_views.push(dns_view);
+        }
+    }
+
+    let _ = compile_profiles(cfg, 1)?;
+    Ok((
+        ViewRouter::new(named_views, default_view),
+        next_states,
+        next_gens,
+    ))
 }
 
 /// Loads, parses, validates, and compiles every configured zone into a candidate [`ViewRouter`]
@@ -880,18 +1184,7 @@ pub(crate) fn compile_profiles(
                 tags: vec![String::from("config-allow")],
             });
         }
-        let networks = if profile.networks.is_empty() {
-            vec![
-                "0.0.0.0/0".parse().map_err(|err| {
-                    ServerError::ConfigValidation(format!("internal IPv4 wildcard CIDR: {err}"))
-                })?,
-                "::/0".parse().map_err(|err| {
-                    ServerError::ConfigValidation(format!("internal IPv6 wildcard CIDR: {err}"))
-                })?,
-            ]
-        } else {
-            profile.networks.clone()
-        };
+        let networks = effective_profile_networks(&profile.networks)?;
         let policy = if rules.is_empty() {
             None
         } else {
@@ -908,13 +1201,23 @@ pub(crate) fn compile_profiles(
     Ok(compiled)
 }
 
-/// Builds an [`EmbeddedResolver`] when `cfg.forwarding` is configured.
-pub(crate) fn build_resolver(
+/// Builds an [`EmbeddedResolver`] when `cfg.forwarding` is configured, reusing `cached` when its
+/// [`ForwardingCacheKey`] matches.
+#[allow(clippy::type_complexity)]
+pub(crate) fn build_resolver_with_cache(
     cfg: &ResolvedConfig,
-) -> Result<Option<Arc<EmbeddedResolver<UdpTransport, TcpTransport>>>, ServerError> {
+    cached: Option<&(ForwardingCacheKey, Arc<DnsCache>)>,
+) -> Result<
+    (
+        Option<Arc<EmbeddedResolver<UdpTransport, TcpTransport>>>,
+        Option<(ForwardingCacheKey, Arc<DnsCache>)>,
+    ),
+    ServerError,
+> {
     let Some(ref fwd) = cfg.forwarding else {
-        return Ok(None);
+        return Ok((None, None));
     };
+    let key = ForwardingCacheKey::from_config(fwd);
     let mut rcfg = ResolverConfig::new(fwd.upstreams.clone());
     rcfg.timeout = Duration::from_millis(fwd.timeout_ms);
     rcfg.failover_on_servfail = fwd.failover_on_servfail;
@@ -925,9 +1228,16 @@ pub(crate) fn build_resolver(
     } else {
         0
     };
-    let resolver = EmbeddedResolver::new(rcfg)
+    let cache = match cached {
+        Some((existing_key, existing_cache)) if *existing_key == key => Arc::clone(existing_cache),
+        _ => Arc::new(DnsCache::new(
+            rcfg.cache_config,
+            Arc::new(MonotonicSystemClock::new()),
+        )),
+    };
+    let resolver = EmbeddedResolver::new_with_shared_cache(rcfg, Arc::clone(&cache))
         .map_err(|err| ServerError::ConfigValidation(err.to_string()))?;
-    Ok(Some(Arc::new(resolver)))
+    Ok((Some(Arc::new(resolver)), Some((key, cache))))
 }
 
 /// Loads, parses, validates, and compiles every configured zone into a candidate [`ViewRouter`].

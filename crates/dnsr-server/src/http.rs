@@ -231,8 +231,11 @@ fn route_request(
                 "200 OK",
                 "application/json",
                 format!(
-                    "{{\"status\":\"ok\",\"revision\":{},\"published_at_epoch_secs\":{}}}",
-                    snap.revision, snap.published_at_epoch_secs
+                    "{{\"status\":\"ok\",\"revision\":{},\"publication_revision\":{},\"content_revision\":{},\"published_at_epoch_secs\":{}}}",
+                    snap.revision,
+                    snap.publication_revision,
+                    snap.content_revision,
+                    snap.published_at_epoch_secs
                 ),
             )
         }

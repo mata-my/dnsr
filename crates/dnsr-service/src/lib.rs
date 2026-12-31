@@ -17,6 +17,8 @@ pub mod validated;
 pub use authoritative::AuthoritativeService;
 pub use decisions::{DecisionLog, DecisionRecord};
 #[cfg(feature = "pipeline")]
-pub use pipeline::{ClientProfile, DnsPipeline, PipelineConfig};
+pub use pipeline::{
+    AccessControl, ClientProfile, DnsPipeline, PipelineConfig, UnmatchedClientPolicy,
+};
 pub use service::{AsyncQueryService, QueryContext, QueryService, ServiceFuture, ServiceResponse};
 pub use validated::{QueryValidationError, ValidatedQuery};

@@ -2,7 +2,7 @@
 //! authoritative zones, forwarding resolution, [`DecisionLog`], and [`Observer`] telemetry.
 
 use std::net::IpAddr;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dnsr_authoritative::ViewRouter;
@@ -47,6 +47,42 @@ impl ClientProfile {
     }
 }
 
+/// Disposition applied to clients that do not match any configured [`ClientProfile`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UnmatchedClientPolicy {
+    /// Refuse all queries from unmatched clients (`REFUSED`).
+    Refuse,
+    /// Answer local authoritative zones for unmatched clients while refusing forwarding.
+    #[default]
+    AuthoritativeOnly,
+    /// Permit both local authoritative queries and forwarding for unmatched clients.
+    AllowForwarding,
+}
+
+/// Explicit client admission rules enforced by [`DnsPipeline`] before engine dispatch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccessControl {
+    /// Optional CIDRs permitted to query local authoritative zones (`empty` = allow all).
+    pub permitted_authoritative_clients: Vec<ClientCidr>,
+    /// Optional CIDRs permitted to trigger forwarding resolution (`empty` = allow all).
+    pub permitted_recursive_clients: Vec<ClientCidr>,
+    /// Disposition applied when no [`ClientProfile`] matches `client_ip`.
+    pub unmatched_client_policy: UnmatchedClientPolicy,
+    /// Optional fallback profile name selected when no profile CIDR matches.
+    pub default_profile: Option<String>,
+}
+
+impl Default for AccessControl {
+    fn default() -> Self {
+        Self {
+            permitted_authoritative_clients: Vec::new(),
+            permitted_recursive_clients: Vec::new(),
+            unmatched_client_policy: UnmatchedClientPolicy::AllowForwarding,
+            default_profile: None,
+        }
+    }
+}
+
 /// Configuration knobs controlling [`DnsPipeline`] defaults and bounds.
 #[derive(Debug, Clone)]
 pub struct PipelineConfig {
@@ -56,6 +92,8 @@ pub struct PipelineConfig {
     pub max_udp_payload_size: u16,
     /// Capacity of the bounded [`DecisionLog`] ring buffer.
     pub decision_log_capacity: usize,
+    /// Client admission rules applied before authoritative or forwarding execution.
+    pub access_control: AccessControl,
 }
 
 impl Default for PipelineConfig {
@@ -64,16 +102,22 @@ impl Default for PipelineConfig {
             default_resolver_profile: String::from("default"),
             max_udp_payload_size: DEFAULT_EDNS_UDP_PAYLOAD_SIZE,
             decision_log_capacity: 256,
+            access_control: AccessControl::default(),
         }
     }
 }
 
-/// Composed L7 async DNS query pipeline supporting protective policy/RPZ, authoritative zones,
-/// forwarding resolution with caching and serve-stale, structured decision logs, and telemetry.
+/// Frozen immutable L7 async DNS query pipeline uniting client admission, protective policy/RPZ,
+/// authoritative zones, forwarding resolution with caching and serve-stale, structured decision
+/// logs, and telemetry.
+///
+/// Contains no interior mutability on routing, profiles, policy, or admission state so published
+/// execution always matches its owning snapshot revision.
 pub struct DnsPipeline<U, T> {
-    profiles: RwLock<Arc<Vec<ClientProfile>>>,
-    default_policy: RwLock<Option<Arc<PolicySnapshot>>>,
-    router: Arc<RwLock<Arc<ViewRouter>>>,
+    profiles: Arc<[ClientProfile]>,
+    default_policy: Option<Arc<PolicySnapshot>>,
+    access_control: AccessControl,
+    router: Arc<ViewRouter>,
     resolver: Option<Arc<EmbeddedResolver<U, T>>>,
     observer: Arc<dyn Observer>,
     decisions: Arc<DecisionLog>,
@@ -132,9 +176,10 @@ where
         decisions: Arc<DecisionLog>,
     ) -> Self {
         Self {
-            profiles: RwLock::new(Arc::new(profiles)),
-            default_policy: RwLock::new(default_policy),
-            router: Arc::new(RwLock::new(router)),
+            profiles: Arc::from(profiles),
+            default_policy,
+            access_control: config.access_control,
+            router,
             resolver,
             observer,
             decisions,
@@ -143,34 +188,10 @@ where
         }
     }
 
-    /// Returns a cloned handle to the currently active [`ViewRouter`].
+    /// Returns a cloned handle to the frozen [`ViewRouter`].
     #[must_use]
     pub fn router(&self) -> Arc<ViewRouter> {
-        self.router
-            .read()
-            .unwrap_or_else(|err| err.into_inner())
-            .clone()
-    }
-
-    /// Atomically replaces the active [`ViewRouter`].
-    pub fn reload_router(&self, next: ViewRouter) {
-        let mut guard = self.router.write().unwrap_or_else(|err| err.into_inner());
-        *guard = Arc::new(next);
-    }
-
-    /// Atomically replaces the default [`PolicySnapshot`].
-    pub fn reload_default_policy(&self, next: Option<Arc<PolicySnapshot>>) {
-        let mut guard = self
-            .default_policy
-            .write()
-            .unwrap_or_else(|err| err.into_inner());
-        *guard = next;
-    }
-
-    /// Atomically replaces the ordered [`ClientProfile`] list.
-    pub fn reload_profiles(&self, next: Vec<ClientProfile>) {
-        let mut guard = self.profiles.write().unwrap_or_else(|err| err.into_inner());
-        *guard = Arc::new(next);
+        Arc::clone(&self.router)
     }
 
     /// Returns a reference to the bounded [`DecisionLog`].
@@ -185,20 +206,40 @@ where
         &self.observer
     }
 
-    fn select_profile(&self, client_ip: IpAddr) -> Option<ClientProfile> {
-        let profiles = self
-            .profiles
-            .read()
-            .unwrap_or_else(|err| err.into_inner())
-            .clone();
-        profiles.iter().find(|p| p.matches(client_ip)).cloned()
+    fn select_profile(&self, client_ip: IpAddr) -> Option<&ClientProfile> {
+        self.profiles
+            .iter()
+            .find(|p| p.matches(client_ip))
+            .or_else(|| {
+                self.access_control
+                    .default_profile
+                    .as_deref()
+                    .and_then(|name| self.profiles.iter().find(|p| p.name == name))
+            })
     }
 
     fn active_default_policy(&self) -> Option<Arc<PolicySnapshot>> {
-        self.default_policy
-            .read()
-            .unwrap_or_else(|err| err.into_inner())
-            .clone()
+        self.default_policy.clone()
+    }
+
+    fn is_authoritative_permitted(&self, client_ip: IpAddr) -> bool {
+        self.access_control
+            .permitted_authoritative_clients
+            .is_empty()
+            || self
+                .access_control
+                .permitted_authoritative_clients
+                .iter()
+                .any(|cidr| cidr.contains(client_ip))
+    }
+
+    fn is_recursive_permitted(&self, client_ip: IpAddr) -> bool {
+        self.access_control.permitted_recursive_clients.is_empty()
+            || self
+                .access_control
+                .permitted_recursive_clients
+                .iter()
+                .any(|cidr| cidr.contains(client_ip))
     }
 
     fn record_and_observe(
@@ -321,15 +362,33 @@ where
         let question = Question::new(qname.clone(), qtype, qclass);
 
         let matched_profile = self.select_profile(ctx.client_ip);
-        let profile_name = matched_profile
-            .as_ref()
-            .map_or("default", |p| p.name.as_str());
+        if matched_profile.is_none()
+            && !self.profiles.is_empty()
+            && self.access_control.unmatched_client_policy == UnmatchedClientPolicy::Refuse
+        {
+            let resp = encode_error_only(out_buf, id, qflags, ResponseCode::REFUSED, Some(qtype))?;
+            self.record_and_observe(
+                ctx,
+                elapsed_us,
+                resp,
+                DecisionMeta {
+                    profile: "unmatched",
+                    qname: qname_str,
+                    action: "refuse",
+                    matched_rule_id: None,
+                    ede_code: None,
+                    served_stale: false,
+                    reason: String::from("unmatched client refused by admission policy"),
+                },
+            );
+            return Ok(Some(resp));
+        }
+
+        let profile_name = matched_profile.map_or("default", |p| p.name.as_str());
         let policy = matched_profile
-            .as_ref()
             .and_then(|p| p.policy.clone())
             .or_else(|| self.active_default_policy());
         let mut target_resolver_profile = matched_profile
-            .as_ref()
             .and_then(|p| p.resolver_profile.as_deref())
             .unwrap_or(&self.default_resolver_profile)
             .to_owned();
@@ -488,16 +547,36 @@ where
         }
 
         // Local authoritative zone resolution (unless a policy explicitly forced forwarding).
-        if !force_forward {
-            let active_router = self.router();
-            if active_router.has_authoritative_zone(ctx.client_ip, &qname, qclass)
-                && let Some(meta) = active_router.handle_query_for_with_meta(
-                    ctx.client_ip,
-                    query_wire,
-                    out_buf,
-                    is_tcp,
-                )?
-            {
+        if !force_forward
+            && self
+                .router
+                .has_authoritative_zone(ctx.client_ip, &qname, qclass)
+        {
+            if !self.is_authoritative_permitted(ctx.client_ip) {
+                let resp =
+                    encode_error_only(out_buf, id, qflags, ResponseCode::REFUSED, Some(qtype))?;
+                self.record_and_observe(
+                    ctx,
+                    elapsed_us,
+                    resp,
+                    DecisionMeta {
+                        profile: profile_name,
+                        qname: qname_str,
+                        action: "refuse",
+                        matched_rule_id: policy_decision.and_then(|d| d.matched_rule_id),
+                        ede_code: None,
+                        served_stale: false,
+                        reason: String::from("client not permitted for authoritative queries"),
+                    },
+                );
+                return Ok(Some(resp));
+            }
+            if let Some(meta) = self.router.handle_query_for_with_meta(
+                ctx.client_ip,
+                query_wire,
+                out_buf,
+                is_tcp,
+            )? {
                 let resp = ServiceResponse {
                     bytes_written: meta.len,
                     rcode: meta.rcode,
@@ -529,6 +608,36 @@ where
                 );
                 return Ok(Some(resp));
             }
+        }
+
+        // Admission check for forwarding resolution (never silently forward unmatched clients
+        // when AuthoritativeOnly is active, or clients outside permitted_recursive_clients).
+        let unmatched_disallows_forward = matched_profile.is_none()
+            && !self.profiles.is_empty()
+            && self.access_control.unmatched_client_policy
+                == UnmatchedClientPolicy::AuthoritativeOnly;
+        if unmatched_disallows_forward || !self.is_recursive_permitted(ctx.client_ip) {
+            let reason = if unmatched_disallows_forward {
+                "unmatched client not permitted for forwarding"
+            } else {
+                "client not permitted for recursive forwarding"
+            };
+            let resp = encode_error_only(out_buf, id, qflags, ResponseCode::REFUSED, Some(qtype))?;
+            self.record_and_observe(
+                ctx,
+                elapsed_us,
+                resp,
+                DecisionMeta {
+                    profile: profile_name,
+                    qname: qname_str,
+                    action: "refuse",
+                    matched_rule_id: policy_decision.and_then(|d| d.matched_rule_id),
+                    ede_code: None,
+                    served_stale: false,
+                    reason: String::from(reason),
+                },
+            );
+            return Ok(Some(resp));
         }
 
         // Forwarding resolution path for non-local domains or explicit Forward policy actions.
@@ -1575,5 +1684,82 @@ app IN A 192.0.2.50
             v_bv.header().extended_rcode(opt.extended_rcode()),
             ResponseCode::BADVERS
         );
+    }
+
+    #[tokio::test]
+    async fn pipeline_enforces_unmatched_authoritative_only_and_recursive_allowlist() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let upstream = spawn_mock_upstream(
+            Ipv4Addr::new(203, 0, 113, 88),
+            60,
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&hits),
+            1,
+        )
+        .await;
+        let resolver =
+            Arc::new(EmbeddedResolver::new(ResolverConfig::new(vec![upstream])).unwrap());
+
+        let profiles = vec![ClientProfile {
+            name: String::from("staff"),
+            networks: vec!["10.20.0.0/16".parse().unwrap()],
+            policy: None,
+            resolver_profile: None,
+        }];
+        let cfg = PipelineConfig {
+            access_control: AccessControl {
+                permitted_authoritative_clients: Vec::new(),
+                permitted_recursive_clients: vec!["10.20.0.0/24".parse().unwrap()],
+                unmatched_client_policy: UnmatchedClientPolicy::AuthoritativeOnly,
+                default_profile: None,
+            },
+            ..PipelineConfig::default()
+        };
+        let pipeline = DnsPipeline::new(
+            cfg,
+            make_local_router(),
+            Some(resolver),
+            None,
+            profiles,
+            Arc::new(MetricsObserver::new(Arc::new(MetricsRegistry::new()))),
+        );
+
+        let mut out = [0u8; 4096];
+        let q_local = build_query("app.local.test.", RecordType::A, Some(1232));
+        let q_ext = build_query("ext.test.", RecordType::A, Some(1232));
+
+        // Unmatched client can query local authoritative zone, but forwarding is refused.
+        let unmatched = QueryContext::new("192.168.1.5".parse().unwrap(), TransportKind::Udp, 10);
+        let r_ul = pipeline
+            .handle_async(&unmatched, &q_local, &mut out, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r_ul.rcode, ResponseCode::NOERROR);
+        let r_ue = pipeline
+            .handle_async(&unmatched, &q_ext, &mut out, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r_ue.rcode, ResponseCode::REFUSED);
+
+        // Matched staff client outside permitted_recursive_clients is refused forwarding.
+        let staff_denied = QueryContext::new("10.20.9.5".parse().unwrap(), TransportKind::Udp, 10);
+        let r_sd = pipeline
+            .handle_async(&staff_denied, &q_ext, &mut out, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r_sd.rcode, ResponseCode::REFUSED);
+
+        // Matched staff client inside permitted_recursive_clients forwards cleanly.
+        let staff_ok = QueryContext::new("10.20.0.5".parse().unwrap(), TransportKind::Udp, 10);
+        let r_ok = pipeline
+            .handle_async(&staff_ok, &q_ext, &mut out, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r_ok.rcode, ResponseCode::NOERROR);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
     }
 }

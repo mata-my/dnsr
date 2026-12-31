@@ -116,7 +116,7 @@ pub struct EmbeddedResolver<U, T> {
     config: ResolverConfig,
     udp: U,
     tcp: T,
-    cache: DnsCache,
+    cache: Arc<DnsCache>,
     #[cfg(feature = "tokio")]
     in_flight: SharedInFlightMap,
 }
@@ -126,11 +126,20 @@ impl EmbeddedResolver<UdpTransport, TcpTransport> {
     /// Creates a production `EmbeddedResolver` backed by [`UdpTransport`], [`TcpTransport`], and
     /// [`MonotonicSystemClock`].
     pub fn new(config: ResolverConfig) -> Result<Self, ResolverError> {
+        let clock = Arc::new(MonotonicSystemClock::new());
+        let cache = Arc::new(DnsCache::new(config.cache_config, clock));
+        Self::new_with_shared_cache(config, cache)
+    }
+
+    /// Creates a production `EmbeddedResolver` reusing an existing warm [`Arc<DnsCache>`].
+    pub fn new_with_shared_cache(
+        config: ResolverConfig,
+        cache: Arc<DnsCache>,
+    ) -> Result<Self, ResolverError> {
         let limits = dnsr_net::TransportLimits::DEFAULT;
         let udp = UdpTransport::new(limits);
         let tcp = TcpTransport::new(limits);
-        let clock = Arc::new(MonotonicSystemClock::new());
-        Self::with_transports(config, udp, tcp, clock)
+        Self::with_shared_cache(config, cache, udp, tcp)
     }
 }
 
@@ -149,10 +158,22 @@ where
         tcp: T,
         clock: Arc<dyn CacheClock>,
     ) -> Result<Self, ResolverError> {
+        let cache = Arc::new(DnsCache::new(config.cache_config, clock));
+        Self::with_shared_cache(config, cache, udp, tcp)
+    }
+
+    /// Creates an `EmbeddedResolver` reusing a caller-owned warm [`Arc<DnsCache>`].
+    ///
+    /// Returns [`ResolverError::NoUpstreams`] when `config.upstreams` is empty.
+    pub fn with_shared_cache(
+        config: ResolverConfig,
+        cache: Arc<DnsCache>,
+        udp: U,
+        tcp: T,
+    ) -> Result<Self, ResolverError> {
         if config.upstreams.is_empty() {
             return Err(ResolverError::NoUpstreams);
         }
-        let cache = DnsCache::new(config.cache_config, clock);
         Ok(Self {
             config,
             udp,
@@ -163,9 +184,15 @@ where
         })
     }
 
+    /// Returns a cloned handle to the shared backing [`DnsCache`].
+    #[must_use]
+    pub fn shared_cache(&self) -> Arc<DnsCache> {
+        Arc::clone(&self.cache)
+    }
+
     /// Returns a reference to the backing [`DnsCache`].
     #[must_use]
-    pub const fn cache(&self) -> &DnsCache {
+    pub fn cache(&self) -> &DnsCache {
         &self.cache
     }
 

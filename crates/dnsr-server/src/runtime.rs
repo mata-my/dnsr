@@ -1,11 +1,12 @@
 //! Async dual-stack UDP/TCP server runtime backed by atomic [`ServingSnapshot`] publication.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
 use dnsr_authoritative::{AxfrServePolicy, ViewRouter, handle_tcp_axfr_query};
+use dnsr_cache::DnsCache;
 use dnsr_net::{
     AsyncDnsServerHandler, BoundDnsServer, DEFAULT_UDP_BUF_BYTES, DnsServerHandler,
     RunningDnsServer, ServerHandlerFuture, ServerListenerConfig, TcpQueryOutcome, TcpTransport,
@@ -16,11 +17,13 @@ use dnsr_observe::{
     OperationalEvent, QueryObservation, TransportKind, render_prometheus,
 };
 use dnsr_proto::RecordType;
-use dnsr_service::{AsyncQueryService, DecisionLog, DnsPipeline, PipelineConfig, QueryContext};
+use dnsr_service::{
+    AccessControl, AsyncQueryService, DecisionLog, DnsPipeline, PipelineConfig, QueryContext,
+};
 
 use crate::config::{
-    ResolvedConfig, ZoneGenMap, build_resolver, compile_profiles, current_epoch_secs, diff_configs,
-    dry_run_validate_with_history,
+    ForwardingCacheKey, ResolvedConfig, ZoneGenMap, ZoneStateMap, build_resolver_with_cache,
+    compile_profiles, current_epoch_secs, diff_configs, dry_run_validate_with_state,
 };
 use crate::error::ServerError;
 use crate::http::{AdminHttpState, RunningAdminHttp};
@@ -30,8 +33,12 @@ const DEFAULT_DECISION_LOG_CAPACITY: usize = 256;
 /// Immutable serving state published atomically as one coherent runtime generation.
 #[derive(Clone)]
 pub struct ServingSnapshot {
-    /// Monotonically increasing runtime publication revision (starts at `1`).
+    /// Backwards-compatible alias for [`Self::publication_revision`].
     pub revision: u64,
+    /// Monotonically increasing publication revision (advances on every reload and rollback).
+    pub publication_revision: u64,
+    /// Content revision (advances on new publishes; restored on rollback).
+    pub content_revision: u64,
     /// Publication timestamp in Unix epoch seconds.
     pub published_at_epoch_secs: u64,
     /// Validated configuration active for this revision.
@@ -40,14 +47,20 @@ pub struct ServingSnapshot {
     pub router: Arc<ViewRouter>,
     /// Per-zone generation metadata active for this revision.
     pub zone_generations: Arc<ZoneGenMap>,
-    /// Optional L7 async pipeline active when forwarding or protective profiles are configured.
+    /// Per-zone compiled snapshot cache enabling unchanged zone reuse across reloads.
+    pub zone_states: Arc<ZoneStateMap>,
+    /// Strictly immutable L7 async pipeline active when forwarding or profiles are configured.
     pub pipeline: Option<Arc<DnsPipeline<UdpTransport, TcpTransport>>>,
+    /// Snapshot-scoped warm forwarding cache handle restored automatically on rollback.
+    pub(crate) resolver_cache: SharedResolverCache,
 }
 
 impl std::fmt::Debug for ServingSnapshot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ServingSnapshot")
             .field("revision", &self.revision)
+            .field("publication_revision", &self.publication_revision)
+            .field("content_revision", &self.content_revision)
             .field("published_at_epoch_secs", &self.published_at_epoch_secs)
             .field("config", &self.config)
             .field("router", &self.router)
@@ -353,20 +366,37 @@ impl AsyncDnsServerHandler for AsyncRuntimeHandler {
     }
 }
 
+type SharedResolverCache = Option<(ForwardingCacheKey, Arc<DnsCache>)>;
+
+#[allow(clippy::type_complexity)]
 fn build_pipeline(
     cfg: &ResolvedConfig,
     router: Arc<ViewRouter>,
     decisions: Arc<DecisionLog>,
     generation: u64,
-) -> Result<Option<Arc<DnsPipeline<UdpTransport, TcpTransport>>>, ServerError> {
+    cached_resolver: Option<&(ForwardingCacheKey, Arc<DnsCache>)>,
+) -> Result<
+    (
+        Option<Arc<DnsPipeline<UdpTransport, TcpTransport>>>,
+        SharedResolverCache,
+    ),
+    ServerError,
+> {
     if !cfg.uses_async_pipeline() {
-        return Ok(None);
+        return Ok((None, None));
     }
     let profiles = compile_profiles(cfg, generation)?;
-    let resolver = build_resolver(cfg)?;
+    let (resolver, next_cache) = build_resolver_with_cache(cfg, cached_resolver)?;
+    let access_control = AccessControl {
+        permitted_authoritative_clients: cfg.access_control.permitted_authoritative_clients.clone(),
+        permitted_recursive_clients: cfg.access_control.permitted_recursive_clients.clone(),
+        unmatched_client_policy: cfg.access_control.unmatched_client_policy,
+        default_profile: cfg.access_control.default_profile.clone(),
+    };
     let pipeline = DnsPipeline::with_shared_state(
         PipelineConfig {
             decision_log_capacity: DEFAULT_DECISION_LOG_CAPACITY,
+            access_control,
             ..PipelineConfig::default()
         },
         router,
@@ -377,13 +407,14 @@ fn build_pipeline(
         Arc::new(NoopObserver),
         decisions,
     );
-    Ok(Some(Arc::new(pipeline)))
+    Ok((Some(Arc::new(pipeline)), next_cache))
 }
 
 /// Running DNS server runtime owning listeners, atomic serving snapshots, metrics, and events.
 pub struct DnsRuntime {
     snapshot: Arc<RwLock<Arc<ServingSnapshot>>>,
     previous_snapshot: Mutex<Option<Arc<ServingSnapshot>>>,
+    next_content_revision: AtomicU64,
     publish_lock: Mutex<()>,
     metrics: Arc<MetricsRegistry>,
     events: Arc<BoundedEventQueue>,
@@ -414,9 +445,15 @@ impl DnsRuntime {
         let decision_log = Arc::new(DecisionLog::new(DEFAULT_DECISION_LOG_CAPACITY));
 
         let now = current_epoch_secs();
-        let (router, zone_generations) = dry_run_validate_with_history(&cfg, None, now)?;
+        let (router, zone_states, zone_generations) = dry_run_validate_with_state(&cfg, None, now)?;
         let router_arc = Arc::new(router);
-        let pipeline = build_pipeline(&cfg, Arc::clone(&router_arc), Arc::clone(&decision_log), 1)?;
+        let (pipeline, initial_cache) = build_pipeline(
+            &cfg,
+            Arc::clone(&router_arc),
+            Arc::clone(&decision_log),
+            1,
+            None,
+        )?;
         let zone_count = zone_generations.len();
         let observability_enabled = cfg.observability.enabled;
         let admin_http_cfg = cfg.listeners.admin_http;
@@ -435,11 +472,15 @@ impl DnsRuntime {
         };
         let initial_snapshot = Arc::new(ServingSnapshot {
             revision: 1,
+            publication_revision: 1,
+            content_revision: 1,
             published_at_epoch_secs: now,
             config: Arc::new(cfg),
             router: router_arc,
             zone_generations: Arc::new(zone_generations),
+            zone_states: Arc::new(zone_states),
             pipeline,
+            resolver_cache: initial_cache,
         });
         let snapshot = Arc::new(RwLock::new(initial_snapshot));
         let axfr_arc = axfr_policy.map(Arc::new);
@@ -492,6 +533,7 @@ impl DnsRuntime {
         Ok(Self {
             snapshot,
             previous_snapshot: Mutex::new(None),
+            next_content_revision: AtomicU64::new(2),
             publish_lock: Mutex::new(()),
             metrics,
             events,
@@ -509,10 +551,22 @@ impl DnsRuntime {
         Arc::clone(&guard)
     }
 
-    /// Returns the currently active monotonic serving revision number.
+    /// Returns the currently active monotonic serving publication revision number.
     #[must_use]
     pub fn revision(&self) -> u64 {
         self.active_snapshot().revision
+    }
+
+    /// Returns the currently active monotonic publication revision number.
+    #[must_use]
+    pub fn publication_revision(&self) -> u64 {
+        self.active_snapshot().publication_revision
+    }
+
+    /// Returns the active snapshot's content revision number (restored on rollback).
+    #[must_use]
+    pub fn content_revision(&self) -> u64 {
+        self.active_snapshot().content_revision
     }
 
     /// Returns the currently active [`ResolvedConfig`].
@@ -571,8 +625,8 @@ impl DnsRuntime {
         }
 
         let now = current_epoch_secs();
-        let (candidate, next_gens) =
-            match dry_run_validate_with_history(cfg, Some(&current.zone_generations), now) {
+        let (candidate, next_states, next_gens) =
+            match dry_run_validate_with_state(cfg, Some(&current.zone_states), now) {
                 Ok(res) => res,
                 Err(err) => {
                     self.metrics.record_zone_reload(false);
@@ -587,13 +641,15 @@ impl DnsRuntime {
             };
 
         let zone_count = next_gens.len();
-        let next_revision = current.revision.saturating_add(1);
+        let next_pub_rev = current.publication_revision.saturating_add(1);
+        let next_content_rev = self.next_content_revision.load(Ordering::Relaxed);
         let router_arc = Arc::new(candidate);
-        let pipeline = match build_pipeline(
+        let (pipeline, next_cache) = match build_pipeline(
             cfg,
             Arc::clone(&router_arc),
             Arc::clone(&self.decision_log),
-            next_revision,
+            next_content_rev,
+            current.resolver_cache.as_ref(),
         ) {
             Ok(p) => p,
             Err(err) => {
@@ -608,13 +664,18 @@ impl DnsRuntime {
             }
         };
         let next_snapshot = Arc::new(ServingSnapshot {
-            revision: next_revision,
+            revision: next_pub_rev,
+            publication_revision: next_pub_rev,
+            content_revision: next_content_rev,
             published_at_epoch_secs: now,
             config: Arc::new(cfg.clone()),
             router: router_arc,
             zone_generations: Arc::new(next_gens),
+            zone_states: Arc::new(next_states),
             pipeline,
+            resolver_cache: next_cache,
         });
+        let _ = self.next_content_revision.fetch_add(1, Ordering::Relaxed);
         {
             let mut guard = self.snapshot.write().unwrap_or_else(|err| err.into_inner());
             *guard = Arc::clone(&next_snapshot);
@@ -667,13 +728,18 @@ impl DnsRuntime {
 
         let now = current_epoch_secs();
         let zone_count = prev.zone_generations.len();
+        let next_pub_rev = current.publication_revision.saturating_add(1);
         let restored = Arc::new(ServingSnapshot {
-            revision: current.revision.saturating_add(1),
+            revision: next_pub_rev,
+            publication_revision: next_pub_rev,
+            content_revision: prev.content_revision,
             published_at_epoch_secs: now,
             config: Arc::clone(&prev.config),
             router: Arc::clone(&prev.router),
             zone_generations: Arc::clone(&prev.zone_generations),
+            zone_states: Arc::clone(&prev.zone_states),
             pipeline: prev.pipeline.clone(),
+            resolver_cache: prev.resolver_cache.clone(),
         });
         {
             let mut guard = self.snapshot.write().unwrap_or_else(|err| err.into_inner());
@@ -1443,5 +1509,453 @@ file = \"example.zone\"
         assert!(events.iter().all(|ev| ev.timestamp_epoch_secs > 0));
 
         runtime.shutdown().await;
+    }
+
+    #[test]
+    fn config_rejects_shadowed_and_unknown_default_profiles() {
+        let dir = TempDirGuard::create();
+        let shadowed = "\
+schema_version = 1
+[listeners]
+[[profiles]]
+name = \"corp\"
+networks = [\"10.0.0.0/16\"]
+[[profiles]]
+name = \"branch\"
+networks = [\"10.0.1.0/24\"]
+";
+        assert!(matches!(
+            parse_config_str(shadowed, dir.path()),
+            Err(ServerError::ConfigValidation(msg)) if msg.contains("shadowed")
+        ));
+
+        let bad_default = "\
+schema_version = 1
+[listeners]
+[access_control]
+default_profile = \"missing\"
+[[profiles]]
+name = \"corp\"
+networks = [\"10.0.0.0/16\"]
+";
+        assert!(matches!(
+            parse_config_str(bad_default, dir.path()),
+            Err(ServerError::ConfigValidation(msg)) if msg.contains("default_profile")
+        ));
+    }
+
+    #[tokio::test]
+    async fn unchanged_zone_reuses_snapshot_and_rollback_restores_content_revision() {
+        let dir = TempDirGuard::create();
+        dir.write("z1.zone", &zone_text(1, "192.0.2.1"));
+        dir.write(
+            "z2.zone",
+            "$ORIGIN second.my.\n\
+             $TTL 300\n\
+             @ IN SOA ns1.second.my. hm.second.my. 1 3600 900 1209600 300\n\
+             @ IN NS ns1.second.my.\n\
+             www IN A 192.0.2.2\n",
+        );
+        let cfg_text = "\
+schema_version = 1
+[listeners]
+udp = [\"127.0.0.1:0\"]
+[[views]]
+name = \"default\"
+default = true
+[[views.zones]]
+origin = \"example.my.\"
+file = \"z1.zone\"
+[[views.zones]]
+origin = \"second.my.\"
+file = \"z2.zone\"
+";
+        let cfg = parse_config_str(cfg_text, dir.path()).unwrap();
+        let runtime = DnsRuntime::start(cfg.clone()).await.unwrap();
+
+        let k1 = (
+            String::from("default"),
+            Name::from_presentation("example.my.").unwrap(),
+            RecordClass::IN,
+        );
+        let k2 = (
+            String::from("default"),
+            Name::from_presentation("second.my.").unwrap(),
+            RecordClass::IN,
+        );
+
+        let s1 = runtime.active_snapshot();
+        assert_eq!(s1.publication_revision, 1);
+        assert_eq!(s1.content_revision, 1);
+
+        // Edit only z2.zone; z1.zone must keep its exact Arc<ZoneSnapshot> and generation 1.
+        dir.write(
+            "z2.zone",
+            "$ORIGIN second.my.\n\
+             $TTL 300\n\
+             @ IN SOA ns1.second.my. hm.second.my. 2 3600 900 1209600 300\n\
+             @ IN NS ns1.second.my.\n\
+             www IN A 192.0.2.22\n",
+        );
+        let s2 = runtime.reload_from_config_cas(&cfg, Some(1)).unwrap();
+        assert_eq!(s2.publication_revision, 2);
+        assert_eq!(s2.content_revision, 2);
+
+        let z1_s1 = s1.zone_states.get(&k1).unwrap();
+        let z1_s2 = s2.zone_states.get(&k1).unwrap();
+        assert!(Arc::ptr_eq(&z1_s1.snapshot, &z1_s2.snapshot));
+        assert_eq!(z1_s2.generation.id, 1);
+
+        let z2_s1 = s1.zone_states.get(&k2).unwrap();
+        let z2_s2 = s2.zone_states.get(&k2).unwrap();
+        assert!(!Arc::ptr_eq(&z2_s1.snapshot, &z2_s2.snapshot));
+        assert_eq!(z2_s2.generation.id, 2);
+
+        // Rollback bumps publication_revision (2 -> 3) while restoring content_revision (2 -> 1).
+        let s3 = runtime.rollback().unwrap();
+        assert_eq!(s3.publication_revision, 3);
+        assert_eq!(s3.content_revision, 1);
+        assert_eq!(runtime.publication_revision(), 3);
+        assert_eq!(runtime.content_revision(), 1);
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn warm_resolver_cache_survives_policy_reload_after_upstream_shutdown() {
+        use dnsr_proto::{HeaderFlags, MessageBuilder, RData, Ttl, WireWriter};
+        use tokio::net::UdpSocket;
+
+        let dir = TempDirGuard::create();
+        dir.write("campus.zone", &zone_text(1, "192.0.2.10"));
+
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let upstream_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let mut out = [0u8; 512];
+            let (n, peer) = upstream.recv_from(&mut buf).await.unwrap();
+            let qv = MessageView::parse(&buf[..n], ResourceLimits::DEFAULT).unwrap();
+            let q = qv.questions().next().unwrap().to_owned_question();
+            let mut b = MessageBuilder::new(
+                WireWriter::new(&mut out, ResourceLimits::DEFAULT),
+                qv.header().id,
+                HeaderFlags::response_from(qv.header().flags, ResponseCode::NOERROR),
+                true,
+            )
+            .unwrap();
+            b.push_question(&q).unwrap();
+            let _ = b
+                .try_push_answer(&dnsr_proto::ResourceRecord::new(
+                    q.qname,
+                    RecordClass::IN,
+                    Ttl::from_wire(300),
+                    RData::A(Ipv4Addr::new(203, 0, 113, 55)),
+                ))
+                .unwrap();
+            let len = b.finish().unwrap();
+            upstream.send_to(&out[..len], peer).await.unwrap();
+            // Upstream drops immediately after answering the single priming query.
+        });
+
+        let cfg_v1 = format!(
+            "schema_version = 1\n\
+             [listeners]\n\
+             udp = [\"127.0.0.1:0\"]\n\
+             [forwarding]\n\
+             upstreams = [\"{upstream_addr}\"]\n\
+             timeout_ms = 500\n\
+             [[profiles]]\n\
+             name = \"all\"\n\
+             blocked_domains = [\"bad1.test.\"]\n\
+             [[views]]\n\
+             name = \"default\"\n\
+             default = true\n\
+             [[views.zones]]\n\
+             origin = \"example.my.\"\n\
+             file = \"campus.zone\"\n"
+        );
+        let parsed_v1 = parse_config_str(&cfg_v1, dir.path()).unwrap();
+        let runtime = DnsRuntime::start(parsed_v1).await.unwrap();
+        let udp_addr = runtime.local_udp_addrs()[0];
+
+        let mut ccfg = ClientConfig::new(udp_addr);
+        ccfg.mode = QueryMode::UdpOnly;
+        let client = Client::new(ccfg);
+
+        // Prime cache while upstream is live.
+        let r1 = client
+            .query(
+                &Name::from_presentation("cached.external.test.").unwrap(),
+                RecordType::A,
+                RecordClass::IN,
+            )
+            .await
+            .unwrap();
+        let v1 = MessageView::parse(&r1.wire, ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(
+            v1.answers().next().unwrap().rdata(),
+            RDataRef::A(Ipv4Addr::new(203, 0, 113, 55))
+        );
+        upstream_task.await.unwrap(); // Upstream is now completely shut down.
+
+        // Policy-only hot reload must preserve warm resolver cache.
+        let cfg_v2 = cfg_v1.replace("bad1.test.", "bad2.test.");
+        let parsed_v2 = parse_config_str(&cfg_v2, dir.path()).unwrap();
+        runtime.reload_from_config(&parsed_v2).unwrap();
+        assert_eq!(runtime.publication_revision(), 2);
+
+        // Same forwarded domain still resolves from the warm preserved cache!
+        let r2 = client
+            .query(
+                &Name::from_presentation("cached.external.test.").unwrap(),
+                RecordType::A,
+                RecordClass::IN,
+            )
+            .await
+            .unwrap();
+        let v2 = MessageView::parse(&r2.wire, ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(
+            v2.answers().next().unwrap().rdata(),
+            RDataRef::A(Ipv4Addr::new(203, 0, 113, 55))
+        );
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn access_control_auth_only_unmatched_refuse_pipeline_mode_and_healthz_revisions() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let dir = TempDirGuard::create();
+        dir.write("example.zone", &zone_text(1, "192.0.2.40"));
+
+        // 1. Authoritative-only config with permitted_authoritative_clients MUST activate async
+        //    pipeline and refuse clients outside the allowlist (never fail open).
+        let auth_acl_toml = "\
+schema_version = 1
+[listeners]
+udp = [\"127.0.0.1:0\"]
+admin_http = \"127.0.0.1:0\"
+[access_control]
+permitted_authoritative_clients = [\"10.99.0.0/16\"]
+[[views]]
+name = \"default\"
+default = true
+[[views.zones]]
+origin = \"example.my.\"
+file = \"example.zone\"
+";
+        let auth_acl_cfg = parse_config_str(auth_acl_toml, dir.path()).unwrap();
+        assert!(auth_acl_cfg.uses_async_pipeline());
+        let rt_acl = DnsRuntime::start(auth_acl_cfg.clone()).await.unwrap();
+        assert!(rt_acl.active_snapshot().pipeline.is_some());
+
+        let mut ccfg = ClientConfig::new(rt_acl.local_udp_addrs()[0]);
+        ccfg.mode = QueryMode::UdpOnly;
+        let client = Client::new(ccfg);
+        let denied = client
+            .query(
+                &Name::from_presentation("www.example.my.").unwrap(),
+                RecordType::A,
+                RecordClass::IN,
+            )
+            .await
+            .unwrap();
+        let denied_view = MessageView::parse(&denied.wire, ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(denied_view.header().flags.rcode(), ResponseCode::REFUSED);
+
+        // Trigger a reload and confirm GET /healthz reports publication_revision and content_revision.
+        let _ = rt_acl
+            .reload_from_config_cas(&auth_acl_cfg, Some(1))
+            .unwrap();
+        let _ = rt_acl.rollback().unwrap();
+        let http_addr = rt_acl.admin_http_addr().unwrap();
+        let mut stream = TcpStream::connect(http_addr).await.unwrap();
+        stream
+            .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        stream.flush().await.unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.contains("\"publication_revision\":3"));
+        assert!(resp.contains("\"content_revision\":1"));
+        rt_acl.shutdown().await;
+
+        // 2. Pure sync authoritative runtime rejects reload switching pipeline_mode false -> true.
+        let sync_toml = "\
+schema_version = 1
+[listeners]
+udp = [\"127.0.0.1:0\"]
+[[views]]
+name = \"default\"
+default = true
+[[views.zones]]
+origin = \"example.my.\"
+file = \"example.zone\"
+";
+        let sync_cfg = parse_config_str(sync_toml, dir.path()).unwrap();
+        assert!(!sync_cfg.uses_async_pipeline());
+        let rt_sync = DnsRuntime::start(sync_cfg).await.unwrap();
+        let err = rt_sync.reload_from_config(&auth_acl_cfg).unwrap_err();
+        assert!(matches!(
+            err,
+            ServerError::RestartRequired { ref fields } if fields.contains(&"pipeline_mode")
+        ));
+        rt_sync.shutdown().await;
+
+        // 3. UnmatchedClientPolicy::Refuse rejects unmatched clients on both local & external names.
+        let refuse_toml = "\
+schema_version = 1
+[listeners]
+udp = [\"127.0.0.1:0\"]
+[access_control]
+unmatched_client_policy = \"refuse\"
+[[profiles]]
+name = \"only-10\"
+networks = [\"10.0.0.0/8\"]
+[[views]]
+name = \"default\"
+default = true
+[[views.zones]]
+origin = \"example.my.\"
+file = \"example.zone\"
+";
+        let refuse_cfg = parse_config_str(refuse_toml, dir.path()).unwrap();
+        let rt_ref = DnsRuntime::start(refuse_cfg).await.unwrap();
+        let mut rcfg = ClientConfig::new(rt_ref.local_udp_addrs()[0]);
+        rcfg.mode = QueryMode::UdpOnly;
+        let rclient = Client::new(rcfg);
+        let r_denied = rclient
+            .query(
+                &Name::from_presentation("www.example.my.").unwrap(),
+                RecordType::A,
+                RecordClass::IN,
+            )
+            .await
+            .unwrap();
+        let r_view = MessageView::parse(&r_denied.wire, ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(r_view.header().flags.rcode(), ResponseCode::REFUSED);
+        rt_ref.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn rollback_restores_warm_resolver_cache_across_incompatible_forwarding_change() {
+        use dnsr_proto::{HeaderFlags, MessageBuilder, RData, Ttl, WireWriter};
+        use tokio::net::UdpSocket;
+
+        let dir = TempDirGuard::create();
+        dir.write("campus.zone", &zone_text(1, "192.0.2.10"));
+
+        let up_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let up_a_addr = up_a.local_addr().unwrap();
+        let up_a_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let mut out = [0u8; 512];
+            let (n, peer) = up_a.recv_from(&mut buf).await.unwrap();
+            let qv = MessageView::parse(&buf[..n], ResourceLimits::DEFAULT).unwrap();
+            let q = qv.questions().next().unwrap().to_owned_question();
+            let mut b = MessageBuilder::new(
+                WireWriter::new(&mut out, ResourceLimits::DEFAULT),
+                qv.header().id,
+                HeaderFlags::response_from(qv.header().flags, ResponseCode::NOERROR),
+                true,
+            )
+            .unwrap();
+            b.push_question(&q).unwrap();
+            let _ = b
+                .try_push_answer(&dnsr_proto::ResourceRecord::new(
+                    q.qname,
+                    RecordClass::IN,
+                    Ttl::from_wire(300),
+                    RData::A(Ipv4Addr::new(198, 51, 100, 11)),
+                ))
+                .unwrap();
+            let len = b.finish().unwrap();
+            up_a.send_to(&out[..len], peer).await.unwrap();
+        });
+
+        let up_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let up_b_addr = up_b.local_addr().unwrap();
+        drop(up_b);
+
+        let cfg_a_v1 = format!(
+            "schema_version = 1\n\
+             [listeners]\n\
+             udp = [\"127.0.0.1:0\"]\n\
+             [forwarding]\n\
+             upstreams = [\"{up_a_addr}\"]\n\
+             timeout_ms = 500\n\
+             cache_max_entries = 1024\n\
+             [[profiles]]\n\
+             name = \"all\"\n\
+             blocked_domains = [\"b1.test.\"]\n\
+             [[views]]\n\
+             name = \"default\"\n\
+             default = true\n\
+             [[views.zones]]\n\
+             origin = \"example.my.\"\n\
+             file = \"campus.zone\"\n"
+        );
+        let cfg_b = cfg_a_v1
+            .replace(&up_a_addr.to_string(), &up_b_addr.to_string())
+            .replace("cache_max_entries = 1024", "cache_max_entries = 2048");
+        let cfg_a_v2 = cfg_a_v1.replace("b1.test.", "b2.test.");
+
+        let rt = DnsRuntime::start(parse_config_str(&cfg_a_v1, dir.path()).unwrap())
+            .await
+            .unwrap();
+        let mut ccfg = ClientConfig::new(rt.local_udp_addrs()[0]);
+        ccfg.mode = QueryMode::UdpOnly;
+        let client = Client::new(ccfg);
+
+        // Rev 1: prime cache A, then drop upstream A.
+        let r1 = client
+            .query(
+                &Name::from_presentation("persist.test.").unwrap(),
+                RecordType::A,
+                RecordClass::IN,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            MessageView::parse(&r1.wire, ResourceLimits::DEFAULT)
+                .unwrap()
+                .answers()
+                .next()
+                .unwrap()
+                .rdata(),
+            RDataRef::A(Ipv4Addr::new(198, 51, 100, 11))
+        );
+        up_a_task.await.unwrap();
+
+        // Rev 2: incompatible forwarding change (cache B).
+        let _ = rt
+            .reload_from_config_cas(&parse_config_str(&cfg_b, dir.path()).unwrap(), Some(1))
+            .unwrap();
+        // Rollback -> Rev 3 restores Rev 1's snapshot AND its warm resolver_cache A.
+        let _ = rt.rollback().unwrap();
+        // Rev 4: policy-only reload on forwarding A must reuse restored cache A!
+        let _ = rt
+            .reload_from_config_cas(&parse_config_str(&cfg_a_v2, dir.path()).unwrap(), Some(3))
+            .unwrap();
+
+        let r4 = client
+            .query(
+                &Name::from_presentation("persist.test.").unwrap(),
+                RecordType::A,
+                RecordClass::IN,
+            )
+            .await
+            .unwrap();
+        let v4 = MessageView::parse(&r4.wire, ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(
+            v4.answers().next().unwrap().rdata(),
+            RDataRef::A(Ipv4Addr::new(198, 51, 100, 11))
+        );
+
+        rt.shutdown().await;
     }
 }
