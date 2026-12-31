@@ -401,6 +401,11 @@ pub struct RunningDotServer {
     tasks: Vec<JoinHandle<()>>,
 }
 
+/// Pre-validated, ready-to-commit TLS acceptor configuration for two-phase certificate reload.
+pub struct PreparedTlsConfig {
+    acceptor: Arc<TlsAcceptor>,
+}
+
 /// Thread-safe TLS acceptor handle supporting zero-downtime atomic certificate rotation
 /// without exposing `rustls` or `tokio-rustls` types to downstream crates.
 #[derive(Clone)]
@@ -411,16 +416,29 @@ pub struct ReloadableTlsAcceptor {
 impl ReloadableTlsAcceptor {
     /// Constructs a [`ReloadableTlsAcceptor`] from PEM certificate chain and private key bytes.
     pub fn new(cert: &TlsServerCertConfig) -> Result<Self, TlsError> {
+        let prepared = Self::prepare_cert(cert)?;
         Ok(Self {
-            acceptor: Arc::new(RwLock::new(Arc::new(build_tls_acceptor(cert)?))),
+            acceptor: Arc::new(RwLock::new(prepared.acceptor)),
         })
+    }
+
+    /// Validates `new_cert` and builds a [`PreparedTlsConfig`] without mutating live state.
+    pub fn prepare_cert(new_cert: &TlsServerCertConfig) -> Result<PreparedTlsConfig, TlsError> {
+        Ok(PreparedTlsConfig {
+            acceptor: Arc::new(build_tls_acceptor(new_cert)?),
+        })
+    }
+
+    /// Infallibly swaps a previously validated [`PreparedTlsConfig`] into active use.
+    pub fn commit_prepared(&self, prepared: PreparedTlsConfig) {
+        let mut guard = self.acceptor.write().unwrap_or_else(|err| err.into_inner());
+        *guard = prepared.acceptor;
     }
 
     /// Validates `new_cert` and atomically replaces the active TLS acceptor for new handshakes.
     pub fn reload_cert(&self, new_cert: &TlsServerCertConfig) -> Result<(), TlsError> {
-        let next = Arc::new(build_tls_acceptor(new_cert)?);
-        let mut guard = self.acceptor.write().unwrap_or_else(|err| err.into_inner());
-        *guard = next;
+        let prepared = Self::prepare_cert(new_cert)?;
+        self.commit_prepared(prepared);
         Ok(())
     }
 
@@ -441,12 +459,22 @@ impl RunningDotServer {
         &self.local_addrs
     }
 
+    /// Validates `new_cert` and builds a [`PreparedTlsConfig`] without modifying this listener.
+    pub fn prepare_cert(new_cert: &TlsServerCertConfig) -> Result<PreparedTlsConfig, TlsError> {
+        ReloadableTlsAcceptor::prepare_cert(new_cert)
+    }
+
+    /// Infallibly installs a previously prepared [`PreparedTlsConfig`] on this listener.
+    pub fn commit_prepared(&self, prepared: PreparedTlsConfig) {
+        let mut guard = self.acceptor.write().unwrap_or_else(|err| err.into_inner());
+        *guard = prepared.acceptor;
+    }
+
     /// Validates `new_cert` and atomically replaces the active [`TlsAcceptor`] for subsequent TLS
     /// handshakes without dropping the listener socket or active connections.
     pub fn reload_cert(&self, new_cert: &TlsServerCertConfig) -> Result<(), TlsError> {
-        let next = Arc::new(build_tls_acceptor(new_cert)?);
-        let mut guard = self.acceptor.write().unwrap_or_else(|err| err.into_inner());
-        *guard = next;
+        let prepared = Self::prepare_cert(new_cert)?;
+        self.commit_prepared(prepared);
         Ok(())
     }
 

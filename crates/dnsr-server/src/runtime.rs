@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use dnsr_authoritative::{AxfrServePolicy, ViewRouter, handle_tcp_axfr_query};
@@ -36,6 +36,7 @@ use crate::config::{
 use crate::doh::{BoundDohServer, DohListenerConfig, RunningDohServer};
 use crate::error::ServerError;
 use crate::http::{AdminHttpState, RunningAdminHttp};
+use crate::publish::PublicationCoordinator;
 use crate::recovery::{LkgBundle, write_lkg_bundle_atomic};
 use crate::secondary::{
     SecondaryContext, SecondaryRuntimeHandle, SecondarySnapshotMap, apply_secondary_snapshots,
@@ -168,12 +169,9 @@ fn load_cached_snapshot(
 
 struct RuntimeHandler {
     runtime_id: u64,
-    snapshot_epoch: Arc<AtomicU64>,
-    snapshot: Arc<RwLock<Arc<ServingSnapshot>>>,
-    publish_lock: Arc<Mutex<()>>,
+    publisher: Arc<PublicationCoordinator>,
     decision_log: Arc<DecisionLog>,
     metrics: Arc<MetricsRegistry>,
-    events: Arc<BoundedEventQueue>,
     observability_enabled: bool,
     axfr_policy: Option<Arc<AxfrServePolicy>>,
     cookies: Option<Arc<CookieEngine>>,
@@ -196,12 +194,8 @@ impl DnsServerHandler for RuntimeHandler {
         }
         if let Some(len) = handle_inbound_update(
             &UpdateContext {
-                snapshot: &self.snapshot,
-                snapshot_epoch: &self.snapshot_epoch,
-                publish_lock: &self.publish_lock,
+                publisher: &self.publisher,
                 decision_log: &self.decision_log,
-                metrics: &self.metrics,
-                events: &self.events,
             },
             peer.ip(),
             query,
@@ -212,8 +206,8 @@ impl DnsServerHandler for RuntimeHandler {
         let started = self.observability_enabled.then(Instant::now);
         let result = with_current_snapshot(
             self.runtime_id,
-            &self.snapshot_epoch,
-            &self.snapshot,
+            self.publisher.snapshot_epoch(),
+            self.publisher.snapshot_lock(),
             |snap| {
                 let res = snap
                     .router
@@ -276,12 +270,8 @@ impl DnsServerHandler for RuntimeHandler {
         }
         if let Some(len) = handle_inbound_update(
             &UpdateContext {
-                snapshot: &self.snapshot,
-                snapshot_epoch: &self.snapshot_epoch,
-                publish_lock: &self.publish_lock,
+                publisher: &self.publisher,
                 decision_log: &self.decision_log,
-                metrics: &self.metrics,
-                events: &self.events,
             },
             peer.ip(),
             query,
@@ -296,8 +286,8 @@ impl DnsServerHandler for RuntimeHandler {
         }
         let dispatched = with_current_snapshot(
             self.runtime_id,
-            &self.snapshot_epoch,
-            &self.snapshot,
+            self.publisher.snapshot_epoch(),
+            self.publisher.snapshot_lock(),
             |snap| {
                 if let Some(axfr) = handle_tcp_axfr_query(
                     &snap.router,
@@ -366,12 +356,9 @@ impl DnsServerHandler for RuntimeHandler {
 
 struct AsyncRuntimeHandler {
     runtime_id: u64,
-    snapshot_epoch: Arc<AtomicU64>,
-    snapshot: Arc<RwLock<Arc<ServingSnapshot>>>,
-    publish_lock: Arc<Mutex<()>>,
+    publisher: Arc<PublicationCoordinator>,
     decision_log: Arc<DecisionLog>,
     metrics: Arc<MetricsRegistry>,
-    events: Arc<BoundedEventQueue>,
     observability_enabled: bool,
     axfr_policy: Option<Arc<AxfrServePolicy>>,
     cookies: Option<Arc<CookieEngine>>,
@@ -381,7 +368,11 @@ struct AsyncRuntimeHandler {
 
 impl AsyncRuntimeHandler {
     fn current_snapshot(&self) -> Arc<ServingSnapshot> {
-        load_cached_snapshot(self.runtime_id, &self.snapshot_epoch, &self.snapshot)
+        load_cached_snapshot(
+            self.runtime_id,
+            self.publisher.snapshot_epoch(),
+            self.publisher.snapshot_lock(),
+        )
     }
 }
 
@@ -405,12 +396,8 @@ impl AsyncDnsServerHandler for AsyncRuntimeHandler {
         }
         if let Some(len) = handle_inbound_update(
             &UpdateContext {
-                snapshot: &self.snapshot,
-                snapshot_epoch: &self.snapshot_epoch,
-                publish_lock: &self.publish_lock,
+                publisher: &self.publisher,
                 decision_log: &self.decision_log,
-                metrics: &self.metrics,
-                events: &self.events,
             },
             peer.ip(),
             query,
@@ -421,8 +408,8 @@ impl AsyncDnsServerHandler for AsyncRuntimeHandler {
         let started = self.observability_enabled.then(Instant::now);
         let outcome = with_current_snapshot(
             self.runtime_id,
-            &self.snapshot_epoch,
-            &self.snapshot,
+            self.publisher.snapshot_epoch(),
+            self.publisher.snapshot_lock(),
             |snap| {
                 if let Some(ref pipeline) = snap.pipeline {
                     let received_at_us = if self.observability_enabled {
@@ -611,12 +598,8 @@ impl AsyncDnsServerHandler for AsyncRuntimeHandler {
             }
             if let Some(len) = handle_inbound_update(
                 &UpdateContext {
-                    snapshot: &self.snapshot,
-                    snapshot_epoch: &self.snapshot_epoch,
-                    publish_lock: &self.publish_lock,
+                    publisher: &self.publisher,
                     decision_log: &self.decision_log,
-                    metrics: &self.metrics,
-                    events: &self.events,
                 },
                 peer.ip(),
                 query,
@@ -776,11 +759,7 @@ fn next_runtime_epoch_id() -> String {
 
 /// Running DNS server runtime owning listeners, atomic serving snapshots, metrics, and events.
 pub struct DnsRuntime {
-    snapshot_epoch: Arc<AtomicU64>,
-    snapshot: Arc<RwLock<Arc<ServingSnapshot>>>,
-    previous_snapshot: Mutex<Option<Arc<ServingSnapshot>>>,
-    next_content_revision: AtomicU64,
-    publish_lock: Arc<Mutex<()>>,
+    publisher: Arc<PublicationCoordinator>,
     runtime_epoch_id: Arc<str>,
     recovered_from_lkg: bool,
     metrics: Arc<MetricsRegistry>,
@@ -993,9 +972,11 @@ impl DnsRuntime {
             inlined_rpz: Arc::new(candidate.inlined_rpz),
         });
         let runtime_id = NEXT_RUNTIME_EPOCH.fetch_add(1, Ordering::Relaxed);
-        let snapshot_epoch = Arc::new(AtomicU64::new(0));
-        let publish_lock = Arc::new(Mutex::new(()));
-        let snapshot = Arc::new(RwLock::new(Arc::clone(&initial_snapshot)));
+        let publisher = Arc::new(PublicationCoordinator::new(
+            Arc::clone(&initial_snapshot),
+            Arc::clone(&metrics),
+            Arc::clone(&events),
+        ));
         let secondary_zones: Arc<[ResolvedSecondaryZoneConfig]> =
             Arc::from(cfg_arc.secondary_zones.clone());
         let (secondary_shutdown_tx, secondary_handle, notify_tx) = if secondary_zones.is_empty() {
@@ -1005,9 +986,7 @@ impl DnsRuntime {
             let handle = spawn_secondary_scheduler(
                 SecondaryContext {
                     zones: Arc::clone(&secondary_zones),
-                    snapshot: Arc::clone(&snapshot),
-                    snapshot_epoch: Arc::clone(&snapshot_epoch),
-                    publish_lock: Arc::clone(&publish_lock),
+                    publisher: Arc::clone(&publisher),
                     decision_log: Arc::clone(&decision_log),
                     metrics: Arc::clone(&metrics),
                     events: Arc::clone(&events),
@@ -1020,12 +999,9 @@ impl DnsRuntime {
         let (server, dot_server, doh_server) = if use_async {
             let handler = Arc::new(AsyncRuntimeHandler {
                 runtime_id,
-                snapshot_epoch: Arc::clone(&snapshot_epoch),
-                snapshot: Arc::clone(&snapshot),
-                publish_lock: Arc::clone(&publish_lock),
+                publisher: Arc::clone(&publisher),
                 decision_log: Arc::clone(&decision_log),
                 metrics: Arc::clone(&metrics),
-                events: Arc::clone(&events),
                 observability_enabled,
                 axfr_policy,
                 cookies,
@@ -1102,12 +1078,9 @@ impl DnsRuntime {
         } else {
             let handler = Arc::new(RuntimeHandler {
                 runtime_id,
-                snapshot_epoch: Arc::clone(&snapshot_epoch),
-                snapshot: Arc::clone(&snapshot),
-                publish_lock: Arc::clone(&publish_lock),
+                publisher: Arc::clone(&publisher),
                 decision_log: Arc::clone(&decision_log),
                 metrics: Arc::clone(&metrics),
-                events: Arc::clone(&events),
                 observability_enabled,
                 axfr_policy,
                 cookies,
@@ -1185,7 +1158,7 @@ impl DnsRuntime {
 
         let admin_http = if let Some(addr) = admin_http_cfg {
             let http_state = AdminHttpState {
-                snapshot: Arc::clone(&snapshot),
+                snapshot: publisher.snapshot_arc(),
                 metrics: Arc::clone(&metrics),
                 readiness: Arc::clone(&readiness),
                 decisions: Arc::clone(&decision_log),
@@ -1223,11 +1196,7 @@ impl DnsRuntime {
         });
 
         Ok(Self {
-            snapshot_epoch,
-            snapshot,
-            previous_snapshot: Mutex::new(None),
-            next_content_revision: AtomicU64::new(initial_content_revision.saturating_add(1)),
-            publish_lock,
+            publisher,
             runtime_epoch_id,
             recovered_from_lkg,
             metrics,
@@ -1258,8 +1227,7 @@ impl DnsRuntime {
     /// Returns a coherent handle to the currently active [`ServingSnapshot`].
     #[must_use]
     pub fn active_snapshot(&self) -> Arc<ServingSnapshot> {
-        let guard = self.snapshot.read().unwrap_or_else(|err| err.into_inner());
-        Arc::clone(&guard)
+        self.publisher.active_snapshot()
     }
 
     /// Returns the currently active monotonic serving publication revision number.
@@ -1297,11 +1265,8 @@ impl DnsRuntime {
         cfg: &ResolvedConfig,
         expected_revision: Option<u64>,
     ) -> Result<Arc<ServingSnapshot>, ServerError> {
-        let _publish_guard = self
-            .publish_lock
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        let current = self.active_snapshot();
+        let publish_guard = self.publisher.lock();
+        let current = self.publisher.active_snapshot();
 
         if let Some(expected) = expected_revision
             && current.revision != expected
@@ -1373,8 +1338,6 @@ impl DnsRuntime {
             }
         };
         let zone_count = effective_gens.len();
-        let next_pub_rev = current.publication_revision.saturating_add(1);
-        let next_content_rev = self.next_content_revision.load(Ordering::Relaxed);
         let compiled_profiles: Arc<[ClientProfile]> = Arc::from(candidate.profiles.as_slice());
         let (pipeline, next_caches) = match build_pipeline(
             cfg,
@@ -1385,50 +1348,66 @@ impl DnsRuntime {
         ) {
             Ok(p) => p,
             Err(err) => {
-                self.metrics.record_zone_reload(false);
-                let _ = self.events.push(OperationalEvent {
-                    timestamp_epoch_secs: now,
-                    level: EventLevel::Error,
-                    category: "reload",
-                    message: format!("reload rejected: {err}"),
-                });
+                self.publisher
+                    .record_reload_error(now, format!("reload rejected: {err}"));
                 return Err(err);
             }
         };
-        if let Some(ref dot) = self.dot_server
+
+        // Two-phase TLS certificate reload: prepare ALL certs before committing any listener.
+        let prepared_dot = if self.dot_server.is_some()
             && let Some(cert) = load_dot_cert(cfg)?
-            && let Err(err) = dot.reload_cert(&cert)
         {
-            self.metrics.record_zone_reload(false);
-            let _ = self.events.push(OperationalEvent {
-                timestamp_epoch_secs: now,
-                level: EventLevel::Error,
-                category: "reload",
-                message: format!("DoT certificate reload rejected: {err}"),
-            });
-            return Err(ServerError::ConfigValidation(format!(
-                "DoT certificate reload failed: {err}"
-            )));
+            match RunningDotServer::prepare_cert(&cert) {
+                Ok(p) => Some(p),
+                Err(err) => {
+                    self.publisher.record_reload_error(
+                        now,
+                        format!("DoT certificate reload rejected: {err}"),
+                    );
+                    return Err(ServerError::ConfigValidation(format!(
+                        "DoT certificate reload failed: {err}"
+                    )));
+                }
+            }
+        } else {
+            None
+        };
+        let prepared_doh = if let Some(ref doh) = self.doh_server
+            && let Some(cert) = load_doh_cert(cfg)?
+        {
+            match doh.prepare_cert(&cert) {
+                Ok(p) => Some(p),
+                Err(err) => {
+                    self.publisher.record_reload_error(
+                        now,
+                        format!("DoH certificate reload rejected: {err}"),
+                    );
+                    return Err(ServerError::ConfigValidation(format!(
+                        "DoH certificate reload failed: {err}"
+                    )));
+                }
+            }
+        } else {
+            None
+        };
+
+        // Phase 2 (infallible): commit prepared TLS certs and snapshot together.
+        if let Some(ref dot) = self.dot_server
+            && let Some(p) = prepared_dot
+        {
+            dot.commit_prepared(p);
         }
         if let Some(ref doh) = self.doh_server
-            && let Some(cert) = load_doh_cert(cfg)?
-            && let Err(err) = doh.reload_cert(&cert)
+            && let Some(p) = prepared_doh
         {
-            self.metrics.record_zone_reload(false);
-            let _ = self.events.push(OperationalEvent {
-                timestamp_epoch_secs: now,
-                level: EventLevel::Error,
-                category: "reload",
-                message: format!("DoH certificate reload rejected: {err}"),
-            });
-            return Err(ServerError::ConfigValidation(format!(
-                "DoH certificate reload failed: {err}"
-            )));
+            doh.commit_prepared(p);
         }
-        let next_snapshot = Arc::new(ServingSnapshot {
-            revision: next_pub_rev,
-            publication_revision: next_pub_rev,
-            content_revision: next_content_rev,
+
+        let next_snapshot = ServingSnapshot {
+            revision: 0,
+            publication_revision: 0,
+            content_revision: 0,
             published_at_epoch_secs: now,
             config: Arc::new(cfg.clone()),
             router: effective_router,
@@ -1440,31 +1419,19 @@ impl DnsRuntime {
             compiled_profiles,
             inlined_zones: Arc::new(candidate.inlined_zones),
             inlined_rpz: Arc::new(candidate.inlined_rpz),
-        });
-        let _ = self.next_content_revision.fetch_add(1, Ordering::Relaxed);
-        {
-            let mut guard = self.snapshot.write().unwrap_or_else(|err| err.into_inner());
-            *guard = Arc::clone(&next_snapshot);
-        }
-        self.snapshot_epoch.fetch_add(1, Ordering::Release);
-        *self
-            .previous_snapshot
-            .lock()
-            .unwrap_or_else(|err| err.into_inner()) = Some(current);
-
-        self.metrics.set_active_zones(zone_count as u64);
-        self.metrics.record_zone_reload(true);
-        persist_lkg_snapshot(&self.metrics, &self.events, &next_snapshot, now);
-        let _ = self.events.push(OperationalEvent {
-            timestamp_epoch_secs: now,
-            level: EventLevel::Info,
-            category: "reload",
-            message: format!(
-                "reloaded {zone_count} zone(s) at revision {}",
-                next_snapshot.revision
-            ),
-        });
-        Ok(next_snapshot)
+        };
+        let committed = self.publisher.commit_new_content_locked(
+            &publish_guard,
+            current,
+            next_snapshot,
+            now,
+            zone_count,
+            true,
+            true,
+            "reload",
+            format!("reloaded {zone_count} zone(s)"),
+        );
+        Ok(committed)
     }
 
     /// Re-validates all zones from `cfg` before atomically swapping the active serving snapshot.
@@ -1480,22 +1447,13 @@ impl DnsRuntime {
     /// Restores the previously active config, router, and zone generations under a new monotonic
     /// revision number while saving the current snapshot as the next rollback target.
     pub fn rollback(&self) -> Result<Arc<ServingSnapshot>, ServerError> {
-        let _publish_guard = self
-            .publish_lock
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        let current = self.active_snapshot();
-        let Some(prev) = self
-            .previous_snapshot
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .take()
-        else {
+        let publish_guard = self.publisher.lock();
+        let current = self.publisher.active_snapshot();
+        let Some(prev) = self.publisher.peek_previous_locked(&publish_guard) else {
             return Err(ServerError::NoPreviousRevision);
         };
 
         let now = current_epoch_secs();
-        let next_pub_rev = current.publication_revision.saturating_add(1);
         let auto_bump = current.config.serial_policy == SerialPolicy::AutoBumpOnRollback
             || prev.config.serial_policy == SerialPolicy::AutoBumpOnRollback;
 
@@ -1591,9 +1549,9 @@ impl DnsRuntime {
                     Arc::clone(&self.decision_log),
                     &prev.resolver_caches,
                 )?;
-                Arc::new(ServingSnapshot {
-                    revision: next_pub_rev,
-                    publication_revision: next_pub_rev,
+                ServingSnapshot {
+                    revision: 0,
+                    publication_revision: 0,
                     content_revision: prev.content_revision,
                     published_at_epoch_secs: now,
                     config: Arc::clone(&prev.config),
@@ -1606,7 +1564,7 @@ impl DnsRuntime {
                     compiled_profiles,
                     inlined_zones: Arc::new(next_inlined_zones),
                     inlined_rpz: Arc::clone(&prev.inlined_rpz),
-                })
+                }
             } else {
                 let (effective_router, effective_gens, pipeline, next_caches) =
                     if current.secondary_snapshots.is_empty() {
@@ -1637,9 +1595,9 @@ impl DnsRuntime {
                         };
                         (r, Arc::new(g), p, c)
                     };
-                Arc::new(ServingSnapshot {
-                    revision: next_pub_rev,
-                    publication_revision: next_pub_rev,
+                ServingSnapshot {
+                    revision: 0,
+                    publication_revision: 0,
                     content_revision: prev.content_revision,
                     published_at_epoch_secs: now,
                     config: Arc::clone(&prev.config),
@@ -1652,7 +1610,7 @@ impl DnsRuntime {
                     compiled_profiles: Arc::clone(&prev.compiled_profiles),
                     inlined_zones: Arc::clone(&prev.inlined_zones),
                     inlined_rpz: Arc::clone(&prev.inlined_rpz),
-                })
+                }
             }
         } else {
             let (effective_router, effective_gens, pipeline, next_caches) =
@@ -1684,9 +1642,9 @@ impl DnsRuntime {
                     };
                     (r, Arc::new(g), p, c)
                 };
-            Arc::new(ServingSnapshot {
-                revision: next_pub_rev,
-                publication_revision: next_pub_rev,
+            ServingSnapshot {
+                revision: 0,
+                publication_revision: 0,
                 content_revision: prev.content_revision,
                 published_at_epoch_secs: now,
                 config: Arc::clone(&prev.config),
@@ -1699,32 +1657,19 @@ impl DnsRuntime {
                 compiled_profiles: Arc::clone(&prev.compiled_profiles),
                 inlined_zones: Arc::clone(&prev.inlined_zones),
                 inlined_rpz: Arc::clone(&prev.inlined_rpz),
-            })
+            }
         };
         let zone_count = restored.zone_generations.len();
-        {
-            let mut guard = self.snapshot.write().unwrap_or_else(|err| err.into_inner());
-            *guard = Arc::clone(&restored);
-        }
-        self.snapshot_epoch.fetch_add(1, Ordering::Release);
-        *self
-            .previous_snapshot
-            .lock()
-            .unwrap_or_else(|err| err.into_inner()) = Some(current);
-
-        self.metrics.set_active_zones(zone_count as u64);
-        self.metrics.record_zone_reload(true);
-        persist_lkg_snapshot(&self.metrics, &self.events, &restored, now);
-        let _ = self.events.push(OperationalEvent {
-            timestamp_epoch_secs: now,
-            level: EventLevel::Info,
-            category: "rollback",
-            message: format!(
-                "rolled back to revision {} (from zone state at revision {})",
-                restored.revision, prev.revision
-            ),
-        });
-        Ok(restored)
+        let committed = self.publisher.commit_rollback_locked(
+            &publish_guard,
+            current,
+            restored,
+            prev.content_revision,
+            prev.revision,
+            now,
+            zone_count,
+        );
+        Ok(committed)
     }
 
     /// Returns the current [`ReadinessState`].
@@ -1778,10 +1723,7 @@ impl DnsRuntime {
     /// Returns `true` when a previous snapshot is available for [`Self::rollback`].
     #[must_use]
     pub fn has_previous_snapshot(&self) -> bool {
-        self.previous_snapshot
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .is_some()
+        self.publisher.has_previous()
     }
 
     /// Returns the actual bound DNS-over-TLS socket addresses (empty when DoT is disabled).

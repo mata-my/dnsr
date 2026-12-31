@@ -1,12 +1,10 @@
 //! Live RFC 2136 dynamic DNS `UPDATE` handler wired into [`crate::DnsRuntime`].
 
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::Arc;
 
 use dnsr_authoritative::{DnsView, UpdateAcl, apply_rfc2136_update};
 use dnsr_dnssec::{TsigAlgorithm, TsigKey};
-use dnsr_observe::{BoundedEventQueue, EventLevel, MetricsRegistry, OperationalEvent};
 use dnsr_proto::{
     HeaderFlags, MessageBuilder, Name, OperationCode, RecordClass, ResourceLimits, ResponseCode,
     WireCursor, WireWriter,
@@ -15,17 +13,14 @@ use dnsr_service::DecisionLog;
 use dnsr_zone::{ZoneDocument, ZoneLimits, ZoneSnapshot, decode_base64, format_zone};
 
 use crate::config::{ResolvedUpdateAclConfig, current_epoch_secs, normalize_bundle_key};
-use crate::runtime::{ServingSnapshot, build_pipeline, persist_lkg_snapshot};
+use crate::publish::PublicationCoordinator;
+use crate::runtime::{ServingSnapshot, build_pipeline};
 use crate::secondary::apply_one_secondary_snapshot;
 
 /// Shared mutable publication context for live RFC 2136 dynamic updates.
 pub(crate) struct UpdateContext<'a> {
-    pub(crate) snapshot: &'a Arc<RwLock<Arc<ServingSnapshot>>>,
-    pub(crate) snapshot_epoch: &'a Arc<AtomicU64>,
-    pub(crate) publish_lock: &'a Arc<Mutex<()>>,
+    pub(crate) publisher: &'a Arc<PublicationCoordinator>,
     pub(crate) decision_log: &'a Arc<DecisionLog>,
-    pub(crate) metrics: &'a Arc<MetricsRegistry>,
-    pub(crate) events: &'a Arc<BoundedEventQueue>,
 }
 
 /// Handles an inbound RFC 2136 `OPCODE == UPDATE` request on UDP or TCP.
@@ -50,11 +45,8 @@ pub(crate) fn handle_inbound_update(
         .and_then(|s| <[u8; 2]>::try_from(s).ok())
         .map_or(0, u16::from_be_bytes);
 
-    let _publish_guard = ctx
-        .publish_lock
-        .lock()
-        .unwrap_or_else(|err| err.into_inner());
-    let current = Arc::clone(&ctx.snapshot.read().unwrap_or_else(|err| err.into_inner()));
+    let publish_guard = ctx.publisher.lock();
+    let current = ctx.publisher.active_snapshot();
 
     if current.config.update_acls.is_empty() {
         return encode_simple_update_reply(req_id, ResponseCode::REFUSED, resp_buf);
@@ -159,11 +151,11 @@ pub(crate) fn handle_inbound_update(
             next_inlined_zones.insert(bundle_key, zone_text);
         }
 
-        let next_pub_rev = current.publication_revision.saturating_add(1);
-        let next_snapshot = Arc::new(ServingSnapshot {
-            revision: next_pub_rev,
-            publication_revision: next_pub_rev,
-            content_revision: current.content_revision.saturating_add(1),
+        let zone_count = next_gens.len();
+        let next_snapshot = ServingSnapshot {
+            revision: 0,
+            publication_revision: 0,
+            content_revision: 0,
             published_at_epoch_secs: now,
             config: Arc::clone(&current.config),
             router: next_router,
@@ -175,22 +167,21 @@ pub(crate) fn handle_inbound_update(
             compiled_profiles: Arc::clone(&current.compiled_profiles),
             inlined_zones: Arc::new(next_inlined_zones),
             inlined_rpz: Arc::clone(&current.inlined_rpz),
-        });
-        {
-            let mut guard = ctx.snapshot.write().unwrap_or_else(|err| err.into_inner());
-            *guard = Arc::clone(&next_snapshot);
-        }
-        ctx.snapshot_epoch.fetch_add(1, Ordering::Release);
-        persist_lkg_snapshot(ctx.metrics, ctx.events, &next_snapshot, now);
-        let _ = ctx.events.push(OperationalEvent {
-            timestamp_epoch_secs: now,
-            level: EventLevel::Info,
-            category: "update",
-            message: format!(
+        };
+        let _ = ctx.publisher.commit_new_content_locked(
+            &publish_guard,
+            current,
+            next_snapshot,
+            now,
+            zone_count,
+            false,
+            true,
+            "update",
+            format!(
                 "applied RFC 2136 UPDATE to `{zname}` (serial {})",
                 updated_snap.generation().serial.to_u32()
             ),
-        });
+        );
     }
 
     let len = outcome.response_wire.len();

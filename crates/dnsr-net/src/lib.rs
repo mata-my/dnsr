@@ -48,8 +48,8 @@ pub use server::{
 pub use tcp::{DEFAULT_TCP_IDLE_TIMEOUT, TcpTransport};
 #[cfg(feature = "tls")]
 pub use tls::{
-    BoundDotServer, DotListenerConfig, ReloadableTlsAcceptor, RunningDotServer, TlsClientConfig,
-    TlsError, TlsServerCertConfig, TlsTransport,
+    BoundDotServer, DotListenerConfig, PreparedTlsConfig, ReloadableTlsAcceptor, RunningDotServer,
+    TlsClientConfig, TlsError, TlsServerCertConfig, TlsTransport,
 };
 pub use transport::{DnsTransport, ExchangeRequest, ExchangeResponse};
 #[cfg(feature = "tokio")]

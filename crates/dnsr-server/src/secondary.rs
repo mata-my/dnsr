@@ -5,8 +5,7 @@ use std::fs::File;
 use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use dnsr_authoritative::{
@@ -29,6 +28,7 @@ use tokio::task::JoinHandle;
 
 use crate::config::{ResolvedConfig, ResolvedSecondaryZoneConfig, ZoneGenMap, current_epoch_secs};
 use crate::error::ServerError;
+use crate::publish::PublicationCoordinator;
 use crate::runtime::{ServingSnapshot, build_pipeline};
 
 /// Map of active replicated secondary zone snapshots keyed by `(optional view name, origin)`.
@@ -61,9 +61,7 @@ impl SecondaryRuntimeHandle {
 /// Shared mutable publication context passed from [`crate::DnsRuntime`] to [`spawn_secondary_scheduler`].
 pub struct SecondaryContext {
     pub(crate) zones: Arc<[ResolvedSecondaryZoneConfig]>,
-    pub(crate) snapshot: Arc<RwLock<Arc<ServingSnapshot>>>,
-    pub(crate) snapshot_epoch: Arc<AtomicU64>,
-    pub(crate) publish_lock: Arc<Mutex<()>>,
+    pub(crate) publisher: Arc<PublicationCoordinator>,
     pub(crate) decision_log: Arc<DecisionLog>,
     pub(crate) metrics: Arc<MetricsRegistry>,
     pub(crate) events: Arc<BoundedEventQueue>,
@@ -543,11 +541,8 @@ fn publish_secondary_snapshot(
     snap: Arc<ZoneSnapshot>,
     now: u64,
 ) -> Result<(), ServerError> {
-    let _publish_guard = ctx
-        .publish_lock
-        .lock()
-        .unwrap_or_else(|err| err.into_inner());
-    let current = Arc::clone(&ctx.snapshot.read().unwrap_or_else(|err| err.into_inner()));
+    let publish_guard = ctx.publisher.lock();
+    let current = ctx.publisher.active_snapshot();
 
     let (next_router, view_name_key) = apply_one_secondary_snapshot(
         &current.router,
@@ -577,14 +572,14 @@ fn publish_secondary_snapshot(
     );
     let zone_count = next_gens.len();
 
+    let serial_num = snap.generation().serial.to_u32();
     let mut next_secondary = current.secondary_snapshots.as_ref().clone();
     next_secondary.insert((zone_cfg.view.clone(), zone_cfg.origin.clone()), snap);
 
-    let next_pub_rev = current.publication_revision.saturating_add(1);
-    let next_snapshot = Arc::new(ServingSnapshot {
-        revision: next_pub_rev,
-        publication_revision: next_pub_rev,
-        content_revision: current.content_revision,
+    let next_snapshot = ServingSnapshot {
+        revision: 0,
+        publication_revision: 0,
+        content_revision: 0,
         published_at_epoch_secs: now,
         config: Arc::clone(&current.config),
         router: next_router,
@@ -596,14 +591,21 @@ fn publish_secondary_snapshot(
         compiled_profiles: Arc::clone(&current.compiled_profiles),
         inlined_zones: Arc::clone(&current.inlined_zones),
         inlined_rpz: Arc::clone(&current.inlined_rpz),
-    });
-    {
-        let mut guard = ctx.snapshot.write().unwrap_or_else(|err| err.into_inner());
-        *guard = next_snapshot;
-    }
-    ctx.snapshot_epoch.fetch_add(1, Ordering::Release);
-    ctx.metrics
-        .set_active_zones(u64::try_from(zone_count).unwrap_or(u64::MAX));
+    };
+    let _ = ctx.publisher.commit_new_content_locked(
+        &publish_guard,
+        current,
+        next_snapshot,
+        now,
+        zone_count,
+        false,
+        false,
+        "secondary",
+        format!(
+            "published secondary zone `{}` (serial {serial_num})",
+            zone_cfg.origin
+        ),
+    );
     Ok(())
 }
 

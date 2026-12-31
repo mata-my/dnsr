@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dnsr_net::{
-    AsyncDnsServerHandler, DnsServerHandler, ReloadableTlsAcceptor, TcpQueryOutcome, TlsError,
-    TlsServerCertConfig,
+    AsyncDnsServerHandler, DnsServerHandler, PreparedTlsConfig, ReloadableTlsAcceptor,
+    TcpQueryOutcome, TlsError, TlsServerCertConfig,
 };
 use dnsr_proto::{MessageView, ResourceLimits, ResponseCode};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -237,14 +237,31 @@ impl RunningDohServer {
         self.tls.is_some()
     }
 
-    /// Atomically replaces the TLS certificate for subsequent HTTPS handshakes.
-    pub fn reload_cert(&self, new_cert: &TlsServerCertConfig) -> Result<(), TlsError> {
-        let Some(ref tls) = self.tls else {
+    /// Validates `new_cert` and prepares a [`PreparedTlsConfig`] without mutating this listener.
+    pub fn prepare_cert(
+        &self,
+        new_cert: &TlsServerCertConfig,
+    ) -> Result<PreparedTlsConfig, TlsError> {
+        if self.tls.is_none() {
             return Err(TlsError::InvalidCertificate(String::from(
                 "DoH listener is running without TLS",
             )));
-        };
-        tls.reload_cert(new_cert)
+        }
+        ReloadableTlsAcceptor::prepare_cert(new_cert)
+    }
+
+    /// Infallibly installs a previously prepared [`PreparedTlsConfig`] when TLS is enabled.
+    pub fn commit_prepared(&self, prepared: PreparedTlsConfig) {
+        if let Some(ref tls) = self.tls {
+            tls.commit_prepared(prepared);
+        }
+    }
+
+    /// Atomically replaces the TLS certificate for subsequent HTTPS handshakes.
+    pub fn reload_cert(&self, new_cert: &TlsServerCertConfig) -> Result<(), TlsError> {
+        let prepared = self.prepare_cert(new_cert)?;
+        self.commit_prepared(prepared);
+        Ok(())
     }
 
     /// Signals graceful shutdown and waits for all active connections to finish.

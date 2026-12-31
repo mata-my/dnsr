@@ -8,6 +8,7 @@ pub mod config;
 pub mod doh;
 pub mod error;
 mod http;
+mod publish;
 pub mod recovery;
 pub mod runtime;
 pub mod secondary;
