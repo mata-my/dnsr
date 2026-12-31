@@ -8,6 +8,7 @@ pub mod config;
 pub mod engine;
 #[cfg(feature = "server")]
 pub mod server;
+pub mod transfer;
 pub mod views;
 
 pub use config::{
@@ -19,5 +20,11 @@ pub use engine::AuthoritativeEngine;
 pub use server::{
     AuthoritativeServer, DEFAULT_MAX_IN_FLIGHT, DEFAULT_MAX_TCP_CONNECTIONS,
     DEFAULT_TCP_IDLE_TIMEOUT, DEFAULT_TCP_READ_TIMEOUT, ServerConfig, ServerHandle,
+};
+#[cfg(feature = "server")]
+pub use transfer::axfr_fetch;
+pub use transfer::{
+    AxfrLimits, AxfrProgress, AxfrReceiver, AxfrServePolicy, TransferError, TsigTransferParams,
+    encode_axfr_messages,
 };
 pub use views::{DnsView, IpNet, IpNetError, ViewRouter};

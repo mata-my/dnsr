@@ -137,6 +137,17 @@ impl AuthoritativeEngine {
         };
         let question = qref.to_owned_question();
 
+        if !is_tcp && matches!(question.qtype, RecordType::AXFR | RecordType::IXFR) {
+            return write_simple_error_with_opt(
+                effective_buf,
+                qheader.id,
+                qflags,
+                ResponseCode::NOTIMP,
+                Some(&question),
+                response_opt.as_ref(),
+            );
+        }
+
         let assembled = self.resolve_authoritative(&question, dnssec_ok);
         let mut rflags = HeaderFlags::response_from(qflags, assembled.rcode);
         rflags.set_authoritative(assembled.authoritative);

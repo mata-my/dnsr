@@ -5,12 +5,18 @@ use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use dnsr_dnssec::verify_message;
 use dnsr_net::{TCP_LEN_PREFIX_BYTES, TransportLimits, encode_tcp_frame, read_tcp_frame_len};
+use dnsr_proto::{
+    HeaderFlags, MessageBuilder, MessageView, OperationCode, RecordType, ResourceLimits,
+    ResponseCode, WireWriter,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
+use crate::transfer::axfr::{AxfrServePolicy, TsigTransferParams, encode_axfr_messages};
 use crate::views::ViewRouter;
 
 /// Maximum UDP receive and response scratch buffer size in bytes.
@@ -45,6 +51,8 @@ pub struct ServerConfig {
     pub tcp_read_timeout: Duration,
     /// Framing and protocol limits reused from `dnsr-net`.
     pub transport_limits: TransportLimits,
+    /// Optional explicit opt-in policy authorizing TCP AXFR zone transfers (`None` denies all).
+    pub axfr_policy: Option<AxfrServePolicy>,
 }
 
 impl Default for ServerConfig {
@@ -57,6 +65,7 @@ impl Default for ServerConfig {
             tcp_idle_timeout: DEFAULT_TCP_IDLE_TIMEOUT,
             tcp_read_timeout: DEFAULT_TCP_READ_TIMEOUT,
             transport_limits: TransportLimits::DEFAULT,
+            axfr_policy: None,
         }
     }
 }
@@ -143,6 +152,7 @@ impl AuthoritativeServer {
             tasks.push(tokio::spawn(run_udp_listener(socket, router, sem, rx)));
         }
 
+        let axfr_policy = self.config.axfr_policy.map(Arc::new);
         for listener in self.tcp_listeners {
             let rx = shutdown_rx.clone();
             let router = Arc::clone(&self.router);
@@ -151,6 +161,7 @@ impl AuthoritativeServer {
             let idle_timeout = self.config.tcp_idle_timeout;
             let read_timeout = self.config.tcp_read_timeout;
             let limits = self.config.transport_limits;
+            let policy = axfr_policy.clone();
             tasks.push(tokio::spawn(run_tcp_listener(
                 listener,
                 router,
@@ -159,6 +170,7 @@ impl AuthoritativeServer {
                 idle_timeout,
                 read_timeout,
                 limits,
+                policy,
                 rx,
             )));
         }
@@ -278,6 +290,7 @@ async fn run_tcp_listener(
     idle_timeout: Duration,
     read_timeout: Duration,
     limits: TransportLimits,
+    axfr_policy: Option<Arc<AxfrServePolicy>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let mut conn_tasks: JoinSet<()> = JoinSet::new();
@@ -315,6 +328,7 @@ async fn run_tcp_listener(
             idle_timeout,
             read_timeout,
             limits,
+            axfr_policy.clone(),
             shutdown_rx.clone(),
             conn_permit,
         ));
@@ -332,6 +346,7 @@ async fn handle_tcp_connection(
     idle_timeout: Duration,
     read_timeout: Duration,
     limits: TransportLimits,
+    axfr_policy: Option<Arc<AxfrServePolicy>>,
     mut shutdown_rx: watch::Receiver<bool>,
     _conn_permit: tokio::sync::OwnedSemaphorePermit,
 ) {
@@ -376,6 +391,37 @@ async fn handle_tcp_connection(
             break;
         };
         let active_router = read_router(&router);
+        if let Ok(view) = MessageView::parse(&query_buf, ResourceLimits::DEFAULT)
+            && !view.header().flags.is_response()
+            && view.header().flags.opcode() == OperationCode::QUERY
+            && view.header().qdcount == 1
+            && let Some(qref) = view.questions().next()
+            && qref.qtype() == RecordType::AXFR
+        {
+            let question = qref.to_owned_question();
+            let qid = view.header().id;
+            let qflags = view.header().flags;
+            let ok = serve_tcp_axfr(
+                &mut stream,
+                peer,
+                &active_router,
+                axfr_policy.as_deref(),
+                &query_buf,
+                qid,
+                qflags,
+                &question,
+                &mut resp_buf,
+                &mut frame_buf,
+                &limits,
+                read_timeout,
+                &mut shutdown_rx,
+            )
+            .await;
+            if !ok {
+                break;
+            }
+            continue;
+        }
         let Ok(Some(resp_len)) =
             active_router.handle_query_for(peer.ip(), &query_buf, &mut resp_buf, true)
         else {
@@ -406,6 +452,201 @@ async fn handle_tcp_connection(
             break;
         }
     }
+}
+
+fn current_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn write_framed_message(
+    stream: &mut TcpStream,
+    payload: &[u8],
+    frame_buf: &mut [u8],
+    limits: &TransportLimits,
+    read_timeout: Duration,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    let Ok(frame_len_out) = encode_tcp_frame(payload, frame_buf, limits) else {
+        return false;
+    };
+    let Some(frame_slice) = frame_buf.get(..frame_len_out) else {
+        return false;
+    };
+    let write_res = tokio::select! {
+        changed = shutdown_rx.changed() => {
+            if changed.is_err() || *shutdown_rx.borrow() {
+                return false;
+            }
+            return false;
+        }
+        res = tokio::time::timeout(read_timeout, async {
+            stream.write_all(frame_slice).await?;
+            stream.flush().await
+        }) => res,
+    };
+    matches!(write_res, Ok(Ok(())))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn write_axfr_error(
+    stream: &mut TcpStream,
+    id: u16,
+    qflags: HeaderFlags,
+    question: &dnsr_proto::Question,
+    rcode: ResponseCode,
+    resp_buf: &mut [u8],
+    frame_buf: &mut [u8],
+    limits: &TransportLimits,
+    read_timeout: Duration,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    let mut flags = HeaderFlags::response_from(qflags, rcode);
+    flags.set_authoritative(false);
+    flags.set_recursion_available(false);
+    let writer = WireWriter::new(resp_buf, ResourceLimits::DEFAULT);
+    let Ok(mut b) = MessageBuilder::new(writer, id, flags, true) else {
+        return false;
+    };
+    if b.push_question(question).is_err() {
+        return false;
+    }
+    let Ok(len) = b.finish() else {
+        return false;
+    };
+    let Some(slice) = resp_buf.get(..len) else {
+        return false;
+    };
+    write_framed_message(stream, slice, frame_buf, limits, read_timeout, shutdown_rx).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_tcp_axfr(
+    stream: &mut TcpStream,
+    peer: SocketAddr,
+    router: &ViewRouter,
+    axfr_policy: Option<&AxfrServePolicy>,
+    query_wire: &[u8],
+    query_id: u16,
+    qflags: HeaderFlags,
+    question: &dnsr_proto::Question,
+    resp_buf: &mut [u8],
+    frame_buf: &mut [u8],
+    limits: &TransportLimits,
+    read_timeout: Duration,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    let Some(policy) = axfr_policy else {
+        return write_axfr_error(
+            stream,
+            query_id,
+            qflags,
+            question,
+            ResponseCode::REFUSED,
+            resp_buf,
+            frame_buf,
+            limits,
+            read_timeout,
+            shutdown_rx,
+        )
+        .await;
+    };
+    if !policy.is_client_allowed(peer.ip()) {
+        return write_axfr_error(
+            stream,
+            query_id,
+            qflags,
+            question,
+            ResponseCode::REFUSED,
+            resp_buf,
+            frame_buf,
+            limits,
+            read_timeout,
+            shutdown_rx,
+        )
+        .await;
+    }
+
+    let now = current_epoch_secs();
+    let req_mac = if let Some(ref key) = policy.tsig_key {
+        match verify_message(query_wire, key, now, None) {
+            Ok(verified) => Some(verified.mac),
+            Err(_) => {
+                return write_axfr_error(
+                    stream,
+                    query_id,
+                    qflags,
+                    question,
+                    ResponseCode::NOTAUTH,
+                    resp_buf,
+                    frame_buf,
+                    limits,
+                    read_timeout,
+                    shutdown_rx,
+                )
+                .await;
+            }
+        }
+    } else {
+        None
+    };
+
+    let Some(snapshot) = router.select(peer.ip()).and_then(|v| {
+        v.engine()
+            .catalog()
+            .get_exact_for_class(&question.qname, question.qclass)
+    }) else {
+        return write_axfr_error(
+            stream,
+            query_id,
+            qflags,
+            question,
+            ResponseCode::REFUSED,
+            resp_buf,
+            frame_buf,
+            limits,
+            read_timeout,
+            shutdown_rx,
+        )
+        .await;
+    };
+
+    let tsig_params = policy.tsig_key.as_ref().map(|key| TsigTransferParams {
+        key,
+        request_mac: req_mac.as_deref(),
+        now_epoch_secs: now,
+        fudge: policy.fudge,
+    });
+    let Ok(messages) = encode_axfr_messages(
+        &snapshot,
+        query_id,
+        question.qclass,
+        &policy.limits,
+        tsig_params,
+    ) else {
+        return write_axfr_error(
+            stream,
+            query_id,
+            qflags,
+            question,
+            ResponseCode::SERVFAIL,
+            resp_buf,
+            frame_buf,
+            limits,
+            read_timeout,
+            shutdown_rx,
+        )
+        .await;
+    };
+
+    for msg in &messages {
+        if !write_framed_message(stream, msg, frame_buf, limits, read_timeout, shutdown_rx).await {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(all(test, feature = "server"))]
@@ -603,6 +844,112 @@ mod tests {
             tview.answers().next().unwrap().rdata(),
             RDataRef::A(Ipv4Addr::new(10, 6, 0, 1))
         );
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn axfr_udp_notimp_unauthorized_refused_and_tsig_loopback_fetch() {
+        use dnsr_dnssec::{TsigAlgorithm, TsigKey};
+
+        use crate::transfer::axfr::{AxfrLimits, axfr_fetch};
+
+        let origin = Name::from_presentation("example.my.").unwrap();
+        let router = router_with_ip("192.0.2.7", true);
+
+        // 1. Unauthorized server (axfr_policy = None) refuses TCP AXFR and returns NOTIMP on UDP AXFR.
+        let closed_handle = bind_shared_port_v4(router.clone()).await;
+        let closed_addr = closed_handle.local_udp_addrs()[0];
+
+        let mut ucfg = ClientConfig::new(closed_addr);
+        ucfg.mode = QueryMode::UdpOnly;
+        let uclient = Client::new(ucfg);
+        let udp_resp = uclient
+            .query(&origin, RecordType::AXFR, RecordClass::IN)
+            .await
+            .unwrap();
+        let udp_view = MessageView::parse(&udp_resp.wire, ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(udp_view.header().flags.rcode(), ResponseCode::NOTIMP);
+
+        let tcp_err = axfr_fetch(
+            closed_addr,
+            &origin,
+            RecordClass::IN,
+            Duration::from_secs(2),
+            AxfrLimits::default(),
+            1,
+            current_epoch_secs(),
+            None,
+        )
+        .await;
+        assert!(matches!(
+            tcp_err,
+            Err(crate::transfer::TransferError::UnexpectedRcode(
+                ResponseCode::REFUSED
+            ))
+        ));
+        closed_handle.shutdown().await;
+
+        // 2. Authorized server with TSIG serves multi-message AXFR end-to-end.
+        let key = TsigKey::new(
+            Name::from_presentation("xfer.example.my.").unwrap(),
+            TsigAlgorithm::HmacSha256,
+            b"loopback-axfr-secret".to_vec(),
+        )
+        .unwrap();
+        let mut policy =
+            AxfrServePolicy::new(vec!["127.0.0.0/8".parse().unwrap()], Some(key.clone()));
+        policy.limits.max_message_bytes = 512;
+
+        let cfg = ServerConfig {
+            tcp_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            axfr_policy: Some(policy),
+            ..ServerConfig::default()
+        };
+        let srv = AuthoritativeServer::bind(cfg, router).await.unwrap();
+        let handle = srv.spawn();
+        let tcp_addr = handle.local_tcp_addrs()[0];
+
+        let fetched = axfr_fetch(
+            tcp_addr,
+            &origin,
+            RecordClass::IN,
+            Duration::from_secs(2),
+            AxfrLimits {
+                max_message_bytes: 512,
+                ..AxfrLimits::default()
+            },
+            1,
+            current_epoch_secs(),
+            Some((&key, 300)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fetched.origin(), &origin);
+        assert_eq!(fetched.generation().serial, Serial::new(1));
+
+        // Wrong TSIG key is rejected (server returns unsigned NOTAUTH; client fails closed on missing TSIG).
+        let wrong_key = TsigKey::new(
+            Name::from_presentation("xfer.example.my.").unwrap(),
+            TsigAlgorithm::HmacSha256,
+            b"wrong-secret-bytes!!".to_vec(),
+        )
+        .unwrap();
+        let bad_fetch = axfr_fetch(
+            tcp_addr,
+            &origin,
+            RecordClass::IN,
+            Duration::from_secs(2),
+            AxfrLimits::default(),
+            2,
+            current_epoch_secs(),
+            Some((&wrong_key, 300)),
+        )
+        .await;
+        assert!(matches!(
+            bad_fetch,
+            Err(crate::transfer::TransferError::Tsig(_))
+        ));
 
         handle.shutdown().await;
     }
