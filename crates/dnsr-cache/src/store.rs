@@ -83,7 +83,40 @@ pub enum CachedValidation {
     Indeterminate,
 }
 
-/// DNSSEC validation metadata attached to cached DNS entries.
+/// RFC 2181 section 5.4.1 trustworthiness rank for cached DNS records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[repr(u8)]
+pub enum RecordCredibility {
+    /// Additional-section glue record (lowest credibility).
+    AdditionalGlue = 1,
+    /// Authority-section referral `NS`/`DS` record.
+    ReferralAuthority = 2,
+    /// Non-authoritative or unspecified answer record.
+    #[default]
+    NonAuthoritativeAnswer = 3,
+    /// Authoritative (`AA=1`) answer record.
+    AuthoritativeAnswer = 4,
+    /// Cryptographically DNSSEC-validated (`Secure`) answer record.
+    ValidatedAnswer = 5,
+}
+
+/// Origin pipeline role that produced a cached DNS entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum RecordSourceKind {
+    /// Source was not specified by the caller.
+    #[default]
+    Unknown,
+    /// Answer fetched from an upstream forwarder.
+    Forwarded,
+    /// Answer resolved iteratively from authoritative servers.
+    Recursive,
+    /// Answer sourced directly from a local authoritative zone.
+    Authoritative,
+    /// Answer synthesized locally (for example, policy override or negative proof).
+    Synthesized,
+}
+
+/// DNSSEC validation and provenance metadata attached to cached DNS entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct CacheValidationMeta {
     /// DNSSEC validation classification at insertion time.
@@ -92,6 +125,10 @@ pub struct CacheValidationMeta {
     pub trust_anchor_gen: u64,
     /// Earliest covering `RRSIG` expiration timestamp (Unix epoch seconds), if validated.
     pub sig_expires_at: Option<u32>,
+    /// RFC 2181 section 5.4.1 credibility rank used to prevent cache downgrades.
+    pub credibility: RecordCredibility,
+    /// Origin pipeline role that produced this entry.
+    pub source_kind: RecordSourceKind,
 }
 
 /// Positive RRset returned by [`DnsCache::lookup`] with decremented remaining TTLs.
@@ -765,6 +802,13 @@ impl DnsCache {
 
         let key_bytes = key_buf.as_slice();
         let mut guard = shard.lock();
+        // SEC-030 (RFC 2181 §5.4.1): refuse to overwrite a still-fresh entry with lower-credibility data.
+        if let Some(existing) = guard.positive.peek(key_bytes)
+            && now_ms < existing.expires_at_ms
+            && validation.credibility < existing.validation.credibility
+        {
+            return false;
+        }
         let _ = guard.negative.remove(key_bytes);
         let _ = guard.failure.remove(key_bytes);
 
@@ -2059,6 +2103,8 @@ mod tests {
                 status: CachedValidation::Secure,
                 trust_anchor_gen: 2,
                 sig_expires_at: None,
+                credibility: RecordCredibility::ValidatedAnswer,
+                source_kind: RecordSourceKind::Recursive,
             },
         ));
         let base_bytes = u64::try_from(estimate_positive_bytes(&k, &ans)).unwrap();
@@ -2198,6 +2244,8 @@ mod tests {
                 status: CachedValidation::Secure,
                 trust_anchor_gen: 2,
                 sig_expires_at: None,
+                credibility: RecordCredibility::ValidatedAnswer,
+                source_kind: RecordSourceKind::Recursive,
             },
         ));
 
@@ -2269,5 +2317,71 @@ mod tests {
                 )
                 .is_none()
         );
+    }
+
+    #[test]
+    fn credibility_anti_downgrade_protects_fresh_higher_rank_entries() {
+        let clock = Arc::new(ManualClock::new(1_000));
+        let cache = DnsCache::new(CacheConfig::default(), clock.clone());
+        let key = CacheKey::new(
+            "default",
+            Name::from_presentation("cred.example.").unwrap(),
+            RecordType::A,
+            RecordClass::IN,
+        );
+
+        let auth_rr = vec![a_rr("cred.example.", Ipv4Addr::new(192, 0, 2, 10), 60)];
+        let glue_rr = vec![a_rr("cred.example.", Ipv4Addr::new(198, 51, 100, 99), 60)];
+        assert!(cache.insert_positive_validated(
+            key.clone(),
+            auth_rr.clone(),
+            None,
+            CacheValidationMeta {
+                status: CachedValidation::Secure,
+                trust_anchor_gen: 1,
+                sig_expires_at: None,
+                credibility: RecordCredibility::ValidatedAnswer,
+                source_kind: RecordSourceKind::Recursive,
+            },
+        ));
+
+        // Fresh lower-credibility AdditionalGlue write is rejected.
+        assert!(!cache.insert_positive_validated(
+            key.clone(),
+            glue_rr.clone(),
+            None,
+            CacheValidationMeta {
+                status: CachedValidation::Unvalidated,
+                trust_anchor_gen: 1,
+                sig_expires_at: None,
+                credibility: RecordCredibility::AdditionalGlue,
+                source_kind: RecordSourceKind::Recursive,
+            },
+        ));
+        let preserved = cache.lookup(&key, false);
+        assert!(matches!(
+            &preserved,
+            CacheLookup::Positive(hit) if hit.records[0].rdata == auth_rr[0].rdata
+        ));
+
+        // Once expired, newer data may replace the stale entry.
+        clock.advance_secs(61);
+        assert!(cache.insert_positive_validated(
+            key.clone(),
+            glue_rr.clone(),
+            None,
+            CacheValidationMeta {
+                status: CachedValidation::Unvalidated,
+                trust_anchor_gen: 1,
+                sig_expires_at: None,
+                credibility: RecordCredibility::AdditionalGlue,
+                source_kind: RecordSourceKind::Recursive,
+            },
+        ));
+        let replaced = cache.lookup(&key, false);
+        assert!(matches!(
+            &replaced,
+            CacheLookup::Positive(hit) if hit.records[0].rdata == glue_rr[0].rdata
+        ));
     }
 }

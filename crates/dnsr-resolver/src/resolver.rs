@@ -1776,6 +1776,8 @@ mod tests {
                 status: CachedValidation::Secure,
                 trust_anchor_gen: 1,
                 sig_expires_at: None,
+                credibility: dnsr_cache::RecordCredibility::ValidatedAnswer,
+                source_kind: dnsr_cache::RecordSourceKind::Forwarded,
             },
         ));
         let sec_hit =

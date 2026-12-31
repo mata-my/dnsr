@@ -6,7 +6,6 @@ use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Instant;
 
 use dnsr_cache::{
     CacheClock, CacheKey, CacheLookup, CacheValidationMeta, CachedValidation, DnsCache,
@@ -24,6 +23,7 @@ use dnsr_proto::{
     WireWriter,
 };
 
+use crate::budget::ResolutionBudget;
 use crate::config::RecursorConfig;
 use crate::error::RecursorError;
 use crate::trace::{RecursorHop, RecursorTrace};
@@ -60,23 +60,19 @@ pub struct RecursorOutcome {
 }
 
 struct QueryCtx {
-    remaining_queries: usize,
+    budget: ResolutionBudget,
     cname_chain: Vec<Name>,
-    delegation_depth: usize,
     now_epoch_secs: u32,
-    deadline: Option<Instant>,
     trace: RecursorTrace,
     next_id: u16,
 }
 
 impl QueryCtx {
-    fn new(max_queries: usize, now_epoch_secs: u32, overall_timeout: std::time::Duration) -> Self {
+    fn new(budget: ResolutionBudget, now_epoch_secs: u32) -> Self {
         Self {
-            remaining_queries: max_queries,
+            budget,
             cname_chain: Vec::new(),
-            delegation_depth: 0,
             now_epoch_secs,
-            deadline: Instant::now().checked_add(overall_timeout),
             trace: RecursorTrace::default(),
             next_id: 0x1000,
         }
@@ -86,14 +82,7 @@ impl QueryCtx {
         &self,
         hop_timeout: std::time::Duration,
     ) -> Result<std::time::Duration, RecursorError> {
-        let Some(deadline) = self.deadline else {
-            return Ok(hop_timeout);
-        };
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(RecursorError::Timeout);
-        }
-        Ok(hop_timeout.min(deadline.saturating_duration_since(now)))
+        self.budget.remaining_time(hop_timeout)
     }
 
     fn alloc_id(&mut self) -> u16 {
@@ -227,12 +216,29 @@ impl<T: DnsTransport> IterativeRecursor<T> {
         qtype: RecordType,
         now_epoch_secs: u32,
     ) -> Result<RecursorOutcome, RecursorError> {
-        let mut ctx = QueryCtx::new(
+        let budget = ResolutionBudget::with_config(
             self.config.max_queries,
-            now_epoch_secs,
+            self.config.max_cname_depth,
+            self.config.max_delegation_depth,
             self.config.overall_timeout,
         );
-        self.resolve_inner(qname.clone(), qtype, &mut ctx).await
+        self.resolve_with_budget(qname, qtype, now_epoch_secs, budget)
+            .await
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// Resolves `qname` / `qtype` under an explicit inherited [`ResolutionBudget`], returning the
+    /// remaining budget alongside the outcome.
+    pub async fn resolve_with_budget(
+        &self,
+        qname: &Name,
+        qtype: RecordType,
+        now_epoch_secs: u32,
+        budget: ResolutionBudget,
+    ) -> Result<(RecursorOutcome, ResolutionBudget), RecursorError> {
+        let mut ctx = QueryCtx::new(budget, now_epoch_secs);
+        let outcome = self.resolve_inner(qname.clone(), qtype, &mut ctx).await?;
+        Ok((outcome, ctx.budget))
     }
 
     fn resolve_inner<'a>(
@@ -298,10 +304,9 @@ impl<T: DnsTransport> IterativeRecursor<T> {
                         minimised: is_minimised,
                         outcome: "referral",
                     });
-                    if ctx.delegation_depth >= self.config.max_delegation_depth {
-                        return Err(RecursorError::DelegationDepthExceeded);
-                    }
-                    ctx.delegation_depth = ctx.delegation_depth.saturating_add(1);
+                    ctx.budget
+                        .consume_delegation_hop()
+                        .map_err(|_| RecursorError::DelegationDepthExceeded)?;
 
                     let mut next_addrs = extract_glue(&new_cut, &ns_names, &additionals);
                     if next_addrs.is_empty() {
@@ -396,9 +401,9 @@ impl<T: DnsTransport> IterativeRecursor<T> {
             {
                 return Err(RecursorError::CnameLoop);
             }
-            if ctx.cname_chain.len() >= self.config.max_cname_depth {
-                return Err(RecursorError::CnameDepthExceeded);
-            }
+            ctx.budget
+                .consume_cname_hop()
+                .map_err(|_| RecursorError::CnameDepthExceeded)?;
             ctx.cname_chain.push(qname.clone());
             return self.resolve_inner(target, qtype, ctx).await;
         }
@@ -460,6 +465,12 @@ impl<T: DnsTransport> IterativeRecursor<T> {
             status: to_cached_validation(validation),
             trust_anchor_gen: ta_gen,
             sig_expires_at,
+            credibility: if validation == ValidationStatus::Secure {
+                dnsr_cache::RecordCredibility::ValidatedAnswer
+            } else {
+                dnsr_cache::RecordCredibility::AuthoritativeAnswer
+            },
+            source_kind: dnsr_cache::RecordSourceKind::Recursive,
         };
 
         if let ValidationStatus::Bogus(reason) = validation {
@@ -582,6 +593,8 @@ impl<T: DnsTransport> IterativeRecursor<T> {
             .first()
             .map_or_else(|| zone_cut.clone(), |sig| sig.signer_name.clone());
         let (dnskeys, _) = self.fetch_dnskeys(ns_addrs, &signer_zone, ctx).await?;
+        let verify_cost = u32::try_from(rrsigs.len().max(1)).unwrap_or(u32::MAX);
+        ctx.budget.consume_crypto_verifications(verify_cost)?;
         let status = validate_rrset(
             qname,
             RecordClass::IN,
@@ -659,6 +672,8 @@ impl<T: DnsTransport> IterativeRecursor<T> {
             .first()
             .map_or_else(|| zone_cut.clone(), |sig| sig.signer_name.clone());
         let (dnskeys, dnskey_rrsigs) = self.fetch_dnskeys(ns_addrs, &signer_zone, ctx).await?;
+        let soa_verify_cost = u32::try_from(soa_rrsigs.len().max(1)).unwrap_or(u32::MAX);
+        ctx.budget.consume_crypto_verifications(soa_verify_cost)?;
 
         let soa_status = validate_rrset(
             soa_owner,
@@ -698,6 +713,7 @@ impl<T: DnsTransport> IterativeRecursor<T> {
 
         let mut raw_nsec_rrsets: Vec<(Name, Vec<RData>, Vec<Rrsig>)> =
             Vec::with_capacity(nsec_owners.len());
+        let mut nsec_verify_cost: u32 = 0;
         for nsec_owner in &nsec_owners {
             let nsec_rdatas: Vec<RData> = authorities
                 .iter()
@@ -717,8 +733,11 @@ impl<T: DnsTransport> IterativeRecursor<T> {
                     }
                 })
                 .collect();
+            nsec_verify_cost = nsec_verify_cost
+                .saturating_add(u32::try_from(nsec_rrsigs.len().max(1)).unwrap_or(u32::MAX));
             raw_nsec_rrsets.push((nsec_owner.clone(), nsec_rdatas, nsec_rrsigs));
         }
+        ctx.budget.consume_crypto_verifications(nsec_verify_cost)?;
 
         let expected_kind = match status {
             RecursorStatus::NxDomain => DenialKind::NxDomain,
@@ -846,22 +865,31 @@ impl<T: DnsTransport> IterativeRecursor<T> {
         ctx: &mut QueryCtx,
     ) -> Result<Vec<IpAddr>, RecursorError> {
         for ns_name in ns_names {
-            if let Ok(outcome) = self
+            ctx.budget.consume_ns_dependency()?;
+            match self
                 .resolve_inner(ns_name.clone(), RecordType::A, ctx)
                 .await
             {
-                let addrs: Vec<IpAddr> = outcome
-                    .records
-                    .iter()
-                    .filter_map(|rr| match rr.rdata {
-                        RData::A(ip) => Some(IpAddr::V4(ip)),
-                        RData::AAAA(ip) => Some(IpAddr::V6(ip)),
-                        _ => None,
-                    })
-                    .collect();
-                if !addrs.is_empty() {
-                    return Ok(addrs);
+                Ok(outcome) => {
+                    let addrs: Vec<IpAddr> = outcome
+                        .records
+                        .iter()
+                        .filter_map(|rr| match rr.rdata {
+                            RData::A(ip) => Some(IpAddr::V4(ip)),
+                            RData::AAAA(ip) => Some(IpAddr::V6(ip)),
+                            _ => None,
+                        })
+                        .collect();
+                    if !addrs.is_empty() {
+                        return Ok(addrs);
+                    }
                 }
+                Err(
+                    err @ (RecursorError::BudgetExhausted(_)
+                    | RecursorError::QueryBudgetExceeded
+                    | RecursorError::Timeout),
+                ) => return Err(err),
+                Err(_) => {}
             }
         }
         Err(RecursorError::NoNameservers)
@@ -876,11 +904,10 @@ impl<T: DnsTransport> IterativeRecursor<T> {
     ) -> Result<(SocketAddr, Vec<u8>), RecursorError> {
         let mut last_err: Option<dnsr_net::TransportError> = None;
         for &ip in ns_addrs {
-            if ctx.remaining_queries == 0 {
-                return Err(RecursorError::QueryBudgetExceeded);
-            }
             let hop_timeout = ctx.remaining_time(self.config.timeout)?;
-            ctx.remaining_queries = ctx.remaining_queries.saturating_sub(1);
+            ctx.budget
+                .consume_query()
+                .map_err(|_| RecursorError::QueryBudgetExceeded)?;
             ctx.trace.queries_sent = ctx.trace.queries_sent.saturating_add(1);
 
             let server = SocketAddr::new(ip, DEFAULT_DNS_PORT);
@@ -897,11 +924,10 @@ impl<T: DnsTransport> IterativeRecursor<T> {
                     let is_truncated = MessageView::parse(&resp.wire, ResourceLimits::DEFAULT)
                         .is_ok_and(|view| view.header().flags.is_truncated());
                     if is_truncated {
-                        if ctx.remaining_queries == 0 {
-                            return Err(RecursorError::QueryBudgetExceeded);
-                        }
                         let tcp_timeout = ctx.remaining_time(self.config.timeout)?;
-                        ctx.remaining_queries = ctx.remaining_queries.saturating_sub(1);
+                        ctx.budget
+                            .consume_query()
+                            .map_err(|_| RecursorError::QueryBudgetExceeded)?;
                         ctx.trace.queries_sent = ctx.trace.queries_sent.saturating_add(1);
                         let tcp_req =
                             ExchangeRequest::new(wire, server, tcp_timeout, TransportProtocol::Tcp);
@@ -2265,5 +2291,45 @@ mod tests {
 
         let res = block_on_ready(rec.resolve(&owner, RecordType::A, now));
         assert!(matches!(res, Err(RecursorError::BogusDnssec(_))));
+    }
+
+    #[test]
+    fn inherited_resolution_budget_stops_glueless_ns_amplification() {
+        let mut sim = base_sim();
+        sim.glueless = true;
+        let cfg = RecursorConfig::new(hints(sim.root_ip));
+        let rec = IterativeRecursor::new(cfg, sim, Arc::new(ManualClock::new(0))).unwrap();
+
+        // Glueless referral forces recursive sub-resolution of ns1.glue.org.,
+        // which MUST deduct from the parent's shared ResolutionBudget.
+        let mut budget = ResolutionBudget::new(10, std::time::Duration::from_secs(5));
+        budget.remaining_ns_dependencies = 0;
+        let res = block_on_ready(rec.resolve_with_budget(
+            &name("www.sub.example.my."),
+            RecordType::A,
+            1_700_000_000,
+            budget,
+        ));
+        assert!(matches!(
+            res,
+            Err(RecursorError::BudgetExhausted("ns_dependencies"))
+        ));
+
+        // With ample budget, child NS resolution decrements remaining_queries & remaining_ns_dependencies.
+        let ok_budget = ResolutionBudget::new(20, std::time::Duration::from_secs(5));
+        let (outcome, left) = block_on_ready(rec.resolve_with_budget(
+            &name("www.sub.example.my."),
+            RecordType::A,
+            1_700_000_000,
+            ok_budget,
+        ))
+        .unwrap();
+        assert_eq!(outcome.status, RecursorStatus::Answer);
+        assert!(left.remaining_ns_dependencies < 16);
+        assert!(left.remaining_queries < 20);
+        assert_eq!(
+            left.remaining_queries + u32::try_from(outcome.trace.queries_sent).unwrap_or(0),
+            20
+        );
     }
 }

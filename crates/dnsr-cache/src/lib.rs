@@ -11,5 +11,6 @@ pub use config::CacheConfig;
 pub use stats::{CacheStats, CacheStatsSnapshot, StoreStatsSnapshot};
 pub use store::{
     CacheKey, CacheLookup, CacheValidationMeta, CachedValidation, DnsCache, FailureHit,
-    FailureKind, NegativeHit, NegativeKind, PositiveHit, SharedPositiveHit,
+    FailureKind, NegativeHit, NegativeKind, PositiveHit, RecordCredibility, RecordSourceKind,
+    SharedPositiveHit,
 };

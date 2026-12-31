@@ -735,11 +735,13 @@ where
                 return SyncFastPathMeta::NeedsAsync;
             };
 
-            if self
-                .rebinding
-                .as_ref()
-                .is_some_and(|r| r.any_blocked(qname_ref, &hit.records))
-            {
+            if self.rebinding.as_ref().is_some_and(|r| {
+                r.response_triggers_rebinding_with_additionals(
+                    qname_ref,
+                    &hit.records,
+                    &hit.additionals,
+                )
+            }) {
                 let question = Question::new(qname_ref.to_owned_name(), qtype, qclass);
                 let Ok(resp) = encode_policy_response(
                     out_buf,
@@ -1197,11 +1199,13 @@ where
             return SyncFastPathMeta::NeedsAsync;
         };
 
-        if self
-            .rebinding
-            .as_ref()
-            .is_some_and(|r| r.any_blocked(qname_ref, &hit.records))
-        {
+        if self.rebinding.as_ref().is_some_and(|r| {
+            r.response_triggers_rebinding_with_additionals(
+                qname_ref,
+                &hit.records,
+                &hit.additionals,
+            )
+        }) {
             let Ok(resp) = encode_policy_response(
                 out_buf,
                 budget,
@@ -1745,11 +1749,13 @@ where
                 } else {
                     (None, "")
                 };
-                if self
-                    .rebinding
-                    .as_ref()
-                    .is_some_and(|r| r.any_blocked(qname.as_name_ref(), &outcome.records))
-                {
+                if self.rebinding.as_ref().is_some_and(|r| {
+                    r.response_triggers_rebinding_with_additionals(
+                        qname.as_name_ref(),
+                        &outcome.records,
+                        &outcome.additionals,
+                    )
+                }) {
                     let resp = encode_policy_response(
                         out_buf,
                         budget,
@@ -3591,6 +3597,8 @@ app IN A 192.0.2.50
                 status: dnsr_cache::CachedValidation::Secure,
                 trust_anchor_gen: 1,
                 sig_expires_at: None,
+                credibility: dnsr_cache::RecordCredibility::ValidatedAnswer,
+                source_kind: dnsr_cache::RecordSourceKind::Forwarded,
             },
         ));
         // Advance past additional TTL (20s) while keeping authority (60s) and answer (300s) fresh.

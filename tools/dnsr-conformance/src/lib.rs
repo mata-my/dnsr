@@ -525,6 +525,106 @@ fn append_table(out: &mut String, rows: &BTreeMap<ScoreboardCategory, CategorySc
     }
 }
 
+/// Top-level `coverage/security/invariants.toml` document.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SecurityInvariantsFile {
+    /// Registered formal security invariants.
+    pub invariant: Vec<SecurityInvariant>,
+}
+
+/// Single formal security invariant entry in `coverage/security/invariants.toml`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SecurityInvariant {
+    /// Unique identifier (`INV-NNN`).
+    pub id: String,
+    /// Permanent security domain (`S01` through `S12`).
+    pub domain: String,
+    /// Verification state under the 8-state discipline.
+    pub status: SecurityState,
+    /// Primary crate or workspace owner.
+    pub owning_crate: String,
+    /// Concise invariant statement.
+    pub statement: String,
+    /// Verification evidence note.
+    pub evidence_note: String,
+}
+
+/// Eight-state verification discipline for formal security invariants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecurityState {
+    /// Not yet evaluated.
+    Unassessed,
+    /// Known missing or incomplete control.
+    Gap,
+    /// Code exists, awaiting comprehensive test coverage.
+    Implemented,
+    /// Covered by unit or integration tests.
+    Tested,
+    /// Verified interoperable against independent implementations.
+    Interoperable,
+    /// Independently verified with recorded evidence artifacts.
+    Verified,
+    /// Previously passing control regressed.
+    Regressed,
+    /// Explicitly out of scope.
+    NotApplicable,
+}
+
+fn validate_security_invariants_toml(raw: &str) -> Result<usize, Vec<String>> {
+    let parsed: SecurityInvariantsFile = match toml::from_str(raw) {
+        Ok(doc) => doc,
+        Err(err) => return Err(vec![format!("invalid invariants TOML: {err}")]),
+    };
+    let valid_domains: HashSet<&str> = [
+        "S01", "S02", "S03", "S04", "S05", "S06", "S07", "S08", "S09", "S10", "S11", "S12",
+    ]
+    .into_iter()
+    .collect();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut errors: Vec<String> = Vec::new();
+    for item in &parsed.invariant {
+        if !item.id.starts_with("INV-") || item.id.len() < 5 {
+            errors.push(format!("invalid invariant id `{}`", item.id));
+        }
+        if !seen.insert(item.id.clone()) {
+            errors.push(format!("duplicate invariant id `{}`", item.id));
+        }
+        if !valid_domains.contains(item.domain.as_str()) {
+            errors.push(format!(
+                "invariant `{}` has invalid domain `{}` (expected S01..S12)",
+                item.id, item.domain
+            ));
+        }
+        if item.owning_crate.trim().is_empty() {
+            errors.push(format!("invariant `{}` has empty owning_crate", item.id));
+        }
+        if item.statement.trim().is_empty() {
+            errors.push(format!("invariant `{}` has empty statement", item.id));
+        }
+        if item.evidence_note.trim().is_empty() {
+            errors.push(format!("invariant `{}` has empty evidence_note", item.id));
+        }
+    }
+    if errors.is_empty() {
+        Ok(parsed.invariant.len())
+    } else {
+        Err(errors)
+    }
+}
+
+/// Validates `coverage/security/invariants.toml` under `repo_root`.
+pub fn validate_security_invariants(repo_root: &Path) -> Result<usize, Vec<String>> {
+    let path = repo_root.join("coverage/security/invariants.toml");
+    let raw = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) => {
+            return Err(vec![format!("failed to read {}: {err}", path.display())]);
+        }
+    };
+    validate_security_invariants_toml(&raw)
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -702,5 +802,32 @@ mod tests {
             "T-1",
         );
         assert!(mismatch.is_err());
+    }
+
+    #[test]
+    fn validates_security_invariants_registry_and_rejects_bad_entries() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        assert_eq!(validate_security_invariants(&root), Ok(20));
+
+        // Reject invalid status value, invalid domain, and duplicate ID.
+        let bad_toml = r#"
+[[invariant]]
+id = "INV-001"
+domain = "S99"
+status = "pass"
+owning_crate = "dnsr-proto"
+statement = "bad"
+evidence_note = "bad"
+
+[[invariant]]
+id = "INV-001"
+domain = "S01"
+status = "tested"
+owning_crate = ""
+statement = "dup"
+evidence_note = "dup"
+"#;
+        let errs = validate_security_invariants_toml(bad_toml);
+        assert!(errs.is_err());
     }
 }

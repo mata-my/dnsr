@@ -13,6 +13,9 @@ pub enum RecursorError {
     /// Per-resolution outgoing query budget was exhausted.
     #[error("iterative resolution query budget exceeded")]
     QueryBudgetExceeded,
+    /// Shared resolution-wide budget dimension was exhausted.
+    #[error("iterative resolution budget exhausted: {0}")]
+    BudgetExhausted(&'static str),
     /// Overall wall-clock deadline elapsed before resolution completed.
     #[error("iterative resolution overall deadline exceeded")]
     Timeout,

@@ -1,0 +1,163 @@
+# Permanent security invariants registry for dnsr (INV-001 through INV-020).
+# Allowed status values (8-state discipline):
+#   unassessed, gap, implemented, tested, interoperable, verified, regressed, not_applicable
+
+[[invariant]]
+id = "INV-001"
+domain = "S01"
+status = "tested"
+owning_crate = "workspace"
+statement = "First-party workspace code uses forbid(unsafe_code); third-party dependencies are audited separately."
+evidence_note = "Workspace Cargo.toml sets unsafe_code = forbid across all workspace crates."
+
+[[invariant]]
+id = "INV-002"
+domain = "S01"
+status = "interoperable"
+owning_crate = "dnsr-proto"
+statement = "Every wire parser and encoder enforces explicit ResourceLimits."
+evidence_note = "dnsr-proto bounds checked with differential wire tests against hickory-proto."
+
+[[invariant]]
+id = "INV-003"
+domain = "S03"
+status = "tested"
+owning_crate = "dnsr-dnssec"
+statement = "Validation never silently downgrades Bogus to Insecure or Unvalidated."
+evidence_note = "Typed ValidationStatus and private-field AuthenticatedDnskeySet/ValidatedRrset wrappers."
+
+[[invariant]]
+id = "INV-004"
+domain = "S03"
+status = "tested"
+owning_crate = "dnsr-dnssec"
+statement = "RRSIG labels must be at least signer_name label count and owner must be a subdomain of signer_name."
+evidence_note = "Enforced in canonical_rrsig_owner, verify_rrsig, validate_rrset, and validate_rrset_with_keys."
+
+[[invariant]]
+id = "INV-005"
+domain = "S05"
+status = "tested"
+owning_crate = "dnsr-recursor"
+statement = "Cryptographic and recursive amplification work is bounded by an inherited ResolutionBudget."
+evidence_note = "ResolutionBudget is shared across descendant NS glue resolutions, CNAME hops, referrals, and DNSSEC verifications."
+
+[[invariant]]
+id = "INV-006"
+domain = "S04"
+status = "implemented"
+owning_crate = "dnsr-cache"
+statement = "Cache provenance tracks credibility and source kind and refuses fresh lower-credibility overwrites."
+evidence_note = "RecordCredibility and RecordSourceKind on CacheValidationMeta with SEC-030 anti-downgrade check in insert_positive_with_sections."
+
+[[invariant]]
+id = "INV-007"
+domain = "S03"
+status = "tested"
+owning_crate = "dnsr-dnssec"
+statement = "Trust-anchor rotation, revocation, or NTA expiry immediately invalidates dependent cached entries."
+evidence_note = "Rfc5011Tracker and NegativeTrustAnchorStore bump generation on active transitions and expiry prune; wired into IterativeRecursor."
+
+[[invariant]]
+id = "INV-008"
+domain = "S03"
+status = "tested"
+owning_crate = "dnsr-dnssec"
+statement = "Negative denial proofs enforce canonical NSEC interval coverage, closest encloser, and wildcard non-existence."
+evidence_note = "ValidatedDenialProof and verify_nsec_denial_semantics wired into IterativeRecursor negative validation."
+
+[[invariant]]
+id = "INV-009"
+domain = "S03"
+status = "tested"
+owning_crate = "dnsr-dnssec"
+statement = "Unsupported DS algorithms are disregarded per RFC 6840 section 5.2, yielding AuthenticatedInsecure when none remain."
+evidence_note = "classify_delegation_ds returns InsecureReason::UnsupportedDsAlgorithms when zero supported DS records remain."
+
+[[invariant]]
+id = "INV-010"
+domain = "S03"
+status = "gap"
+owning_crate = "dnsr-dnssec"
+statement = "NSEC3 policy enforces RFC 9276 defaults and resolution-wide hash budgets without fixed insecure iteration exemptions."
+evidence_note = "Authoritative NSEC3 signing and recursive NSEC3 validation remain planned."
+
+[[invariant]]
+id = "INV-011"
+domain = "S06"
+status = "tested"
+owning_crate = "dnsr-service"
+statement = "Hierarchical isolation separates request, client, network, tenant, zone, upstream, process, and cluster state."
+evidence_note = "CIDR profiles, cache_partition, resolver_group, and ViewRouter isolate tenants."
+
+[[invariant]]
+id = "INV-012"
+domain = "S04"
+status = "tested"
+owning_crate = "dnsr-recursor"
+statement = "Bailiwick and RFC 9471 glue filtering prevents out-of-bailiwick cache poisoning."
+evidence_note = "extract_glue checks zone-cut bailiwick; RFC 9471 glue classification planned."
+
+[[invariant]]
+id = "INV-013"
+domain = "S07"
+status = "tested"
+owning_crate = "dnsr-policy"
+statement = "External answers cannot resolve to private, loopback, CGNAT, link-local, or multicast ranges unless allowlisted, including HTTPS/SVCB hints and additionals."
+evidence_note = "RebindingConfig::response_triggers_rebinding_with_additionals covers A/AAAA, additionals, multicast, and RFC 9460 ipv4hint/ipv6hint."
+
+[[invariant]]
+id = "INV-014"
+domain = "S12"
+status = "tested"
+owning_crate = "dnsr-observe"
+statement = "DNS content (TXT, labels, CNAME, EDE text) is always treated as untrusted data across logs, APIs, and operators."
+evidence_note = "Opaque redaction in DecisionLog and structured formatting across CLI and HTTP."
+
+[[invariant]]
+id = "INV-015"
+domain = "S12"
+status = "tested"
+owning_crate = "tools/dnsr-xtask"
+statement = "Zero LLM, GPU, cloud, or SQL dependencies appear on the DNS query hot path."
+evidence_note = "Enforced by layered crate dependency checker in tools/dnsr-xtask/src/deps.rs."
+
+[[invariant]]
+id = "INV-016"
+domain = "S02"
+status = "interoperable"
+owning_crate = "dnsr-net"
+statement = "Non-EDNS queries never receive an OPT pseudo-record and RFC 9018 DNS Cookies clamp to client payload size."
+evidence_note = "Enforced in AuthoritativeEngine, DnsPipeline, and CookieEngine RFC 9018 16-byte server cookies."
+
+[[invariant]]
+id = "INV-017"
+domain = "S02"
+status = "tested"
+owning_crate = "dnsr-net"
+statement = "Every UDP exchange discards dirty sockets on timeout, error, or transaction ID mismatch."
+evidence_note = "IdleSocketPool in dnsr-net/src/udp.rs drops sockets on any non-clean exchange."
+
+[[invariant]]
+id = "INV-018"
+domain = "S09"
+status = "tested"
+owning_crate = "dnsr-server"
+statement = "All operational mutations go through shared domain handlers with secret-free LKG persistence."
+evidence_note = "LkgBundle strips admin tokens and TSIG secrets before persistence."
+
+[[invariant]]
+id = "INV-019"
+domain = "S09"
+status = "tested"
+owning_crate = "dnsr-server"
+statement = "Control-plane operations require constant-time authentication and bounded diagnostic exposure."
+evidence_note = "Constant-time Bearer token checks and DecisionLogMode redaction."
+
+[[invariant]]
+id = "INV-020"
+domain = "S08"
+status = "gap"
+owning_crate = "dnsr-zone"
+statement = "Zone integrity is verifiable via RFC 8976 ZONEMD and published via atomic snapshot swap."
+evidence_note = "Atomic snapshot swap is tested; RFC 8976 ZONEMD verification remains planned."

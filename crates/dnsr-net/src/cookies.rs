@@ -1,22 +1,32 @@
-//! RFC 7873 DNS Cookies using SipHash-2-4 (Appendix A.1) with secret rotation and
-//! constant-time verification.
+//! RFC 7873 / RFC 9018 interoperable DNS Cookies using SipHash-2-4 with secret rotation,
+//! timestamp window validation, and constant-time verification.
 
 use std::io;
 use std::net::IpAddr;
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use dnsr_proto::{EdnsOptionCode, EdnsOptionRef, MessageView, ResourceLimits};
+
+/// RFC 9018 section 4 cookie format version (`1`).
+pub const COOKIE_VERSION: u8 = 1;
 
 /// Length of an RFC 7873 client cookie in bytes.
 pub const CLIENT_COOKIE_LEN: usize = 8;
 
-/// Length of the SipHash-2-4 RFC 7873 server cookie in bytes.
-pub const SERVER_COOKIE_LEN: usize = 8;
+/// Length of an RFC 9018 interoperable server cookie (`ver:1 + reserved:3 + ts:4 + hash:8`).
+pub const SERVER_COOKIE_LEN: usize = 16;
 
-/// Combined length of `[client_cookie(8) || server_cookie(8)]`.
+/// Combined length of `[client_cookie(8) || server_cookie(16)]`.
 pub const COOKIE_OPTION_LEN: usize = CLIENT_COOKIE_LEN + SERVER_COOKIE_LEN;
 
-/// Wire size of an appended EDNS Cookie option (`code:2 + len:2 + data:16`).
+/// Maximum permitted age for a verified RFC 9018 server cookie (seconds).
+pub const MAX_COOKIE_AGE_SECS: i32 = 3600;
+
+/// Maximum permitted future clock skew for a verified RFC 9018 server cookie (seconds).
+pub const MAX_COOKIE_FUTURE_SECS: i32 = 300;
+
+/// Wire size of an appended EDNS Cookie option (`code:2 + len:2 + data:24`).
 #[cfg(test)]
 const COOKIE_WIRE_TLV_LEN: usize = 4 + COOKIE_OPTION_LEN;
 
@@ -26,7 +36,16 @@ struct CookieSecrets {
     previous: Option<[u8; 16]>,
 }
 
-/// Thread-safe RFC 7873 cookie generator and verifier supporting zero-downtime secret rotation.
+fn current_epoch_secs_u32() -> u32 {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    u32::try_from(secs & u64::from(u32::MAX)).unwrap_or(0)
+}
+
+/// Thread-safe RFC 7873 / RFC 9018 cookie generator and verifier supporting zero-downtime secret
+/// rotation and bounded timestamp verification.
 #[derive(Debug)]
 pub struct CookieEngine {
     secrets: Mutex<CookieSecrets>,
@@ -58,18 +77,78 @@ impl CookieEngine {
         guard.current = new_secret;
     }
 
-    /// Computes the 8-byte RFC 7873 server cookie for `(client_ip, client_cookie)`.
+    /// Computes the 16-byte RFC 9018 server cookie for `(client_ip, client_cookie)` at
+    /// `now_epoch_secs` (Unix epoch seconds mod `2^32`).
     #[must_use]
-    pub fn compute_server_cookie(&self, client_ip: IpAddr, client_cookie: [u8; 8]) -> [u8; 8] {
+    pub fn compute_server_cookie_at(
+        &self,
+        client_ip: IpAddr,
+        client_cookie: [u8; 8],
+        now_epoch_secs: u32,
+    ) -> [u8; 16] {
         let current = self
             .secrets
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .current;
-        siphash_server_cookie(&current, client_ip, client_cookie)
+        siphash_server_cookie(&current, client_ip, client_cookie, now_epoch_secs)
     }
 
-    /// Verifies `server_cookie` in constant time against both current and previous secrets.
+    /// Computes the 16-byte RFC 9018 server cookie using the current wall-clock timestamp.
+    #[must_use]
+    pub fn compute_server_cookie(&self, client_ip: IpAddr, client_cookie: [u8; 8]) -> [u8; 16] {
+        self.compute_server_cookie_at(client_ip, client_cookie, current_epoch_secs_u32())
+    }
+
+    /// Verifies an RFC 9018 `server_cookie` in constant time against current and previous secrets
+    /// and enforces the `[-3600s, +300s]` timestamp window relative to `now_epoch_secs`.
+    #[must_use]
+    pub fn verify_cookie_at(
+        &self,
+        client_ip: IpAddr,
+        client_cookie: [u8; 8],
+        server_cookie: &[u8],
+        now_epoch_secs: u32,
+    ) -> bool {
+        if server_cookie.len() != SERVER_COOKIE_LEN {
+            return false;
+        }
+        if server_cookie.first().copied() != Some(COOKIE_VERSION) {
+            return false;
+        }
+        if server_cookie.get(1..4) != Some(&[0u8, 0, 0][..]) {
+            return false;
+        }
+        let Some(ts_bytes) = server_cookie
+            .get(4..8)
+            .and_then(|s| <[u8; 4]>::try_from(s).ok())
+        else {
+            return false;
+        };
+        let ts = u32::from_be_bytes(ts_bytes);
+        // RFC 1982 signed delta in seconds (`now - ts`).
+        #[allow(clippy::cast_possible_wrap)]
+        let age_secs = now_epoch_secs.wrapping_sub(ts) as i32;
+        if !(-MAX_COOKIE_FUTURE_SECS..=MAX_COOKIE_AGE_SECS).contains(&age_secs) {
+            return false;
+        }
+        let Some(candidate_mac) = server_cookie.get(8..16) else {
+            return false;
+        };
+        let secrets = *self.secrets.lock().unwrap_or_else(|err| err.into_inner());
+        let expected_curr = siphash_server_cookie(&secrets.current, client_ip, client_cookie, ts);
+        let match_curr = ct_eq_8(expected_curr.get(8..16).unwrap_or(&[]), candidate_mac);
+        let match_prev = match secrets.previous {
+            Some(prev) => {
+                let expected_prev = siphash_server_cookie(&prev, client_ip, client_cookie, ts);
+                ct_eq_8(expected_prev.get(8..16).unwrap_or(&[]), candidate_mac)
+            }
+            None => false,
+        };
+        match_curr || match_prev
+    }
+
+    /// Verifies an RFC 9018 `server_cookie` using the current wall-clock timestamp.
     #[must_use]
     pub fn verify_cookie(
         &self,
@@ -77,26 +156,24 @@ impl CookieEngine {
         client_cookie: [u8; 8],
         server_cookie: &[u8],
     ) -> bool {
-        if server_cookie.len() != SERVER_COOKIE_LEN {
-            return false;
-        }
-        let secrets = *self.secrets.lock().unwrap_or_else(|err| err.into_inner());
-        let expected_curr = siphash_server_cookie(&secrets.current, client_ip, client_cookie);
-        let match_curr = ct_eq_8(&expected_curr, server_cookie);
-        let match_prev = match secrets.previous {
-            Some(prev) => {
-                let expected_prev = siphash_server_cookie(&prev, client_ip, client_cookie);
-                ct_eq_8(&expected_prev, server_cookie)
-            }
-            None => false,
-        };
-        match_curr || match_prev
+        self.verify_cookie_at(
+            client_ip,
+            client_cookie,
+            server_cookie,
+            current_epoch_secs_u32(),
+        )
     }
 
-    /// Produces the 16-byte EDNS option code `10` payload `[client_cookie || server_cookie]`.
+    /// Produces the 24-byte EDNS option code `10` payload `[client_cookie || server_cookie]`
+    /// at `now_epoch_secs`.
     #[must_use]
-    pub fn make_cookie_option(&self, client_ip: IpAddr, client_cookie: [u8; 8]) -> [u8; 16] {
-        let server_cookie = self.compute_server_cookie(client_ip, client_cookie);
+    pub fn make_cookie_option_at(
+        &self,
+        client_ip: IpAddr,
+        client_cookie: [u8; 8],
+        now_epoch_secs: u32,
+    ) -> [u8; 24] {
+        let server_cookie = self.compute_server_cookie_at(client_ip, client_cookie, now_epoch_secs);
         let mut out = [0u8; COOKIE_OPTION_LEN];
         if let Some(dst_c) = out.get_mut(..CLIENT_COOKIE_LEN) {
             dst_c.copy_from_slice(&client_cookie);
@@ -105,6 +182,12 @@ impl CookieEngine {
             dst_s.copy_from_slice(&server_cookie);
         }
         out
+    }
+
+    /// Produces the 24-byte EDNS option code `10` payload using the current wall-clock timestamp.
+    #[must_use]
+    pub fn make_cookie_option(&self, client_ip: IpAddr, client_cookie: [u8; 8]) -> [u8; 24] {
+        self.make_cookie_option_at(client_ip, client_cookie, current_epoch_secs_u32())
     }
 }
 
@@ -200,7 +283,7 @@ fn extract_client_cookie_and_budget(query_wire: &[u8]) -> Option<([u8; 8], u16)>
     let udp_size = opt.udp_payload_size();
     for entry in opt.options() {
         if let EdnsOptionRef::Cookie(raw) = entry
-            && (raw.len() == CLIENT_COOKIE_LEN || (COOKIE_OPTION_LEN..=40).contains(&raw.len()))
+            && (raw.len() == CLIENT_COOKIE_LEN || (16..=40).contains(&raw.len()))
             && let Some(slice) = raw.get(..CLIENT_COOKIE_LEN)
             && let Ok(cc) = <[u8; 8]>::try_from(slice)
         {
@@ -240,34 +323,56 @@ fn find_trailing_opt(resp_wire: &[u8], target: EdnsOptionCode) -> Option<Trailin
     })
 }
 
-fn siphash_server_cookie(key: &[u8; 16], client_ip: IpAddr, client_cookie: [u8; 8]) -> [u8; 8] {
-    let mut msg = [0u8; CLIENT_COOKIE_LEN + 16];
+fn siphash_server_cookie(
+    key: &[u8; 16],
+    client_ip: IpAddr,
+    client_cookie: [u8; 8],
+    timestamp: u32,
+) -> [u8; 16] {
+    let ts_bytes = timestamp.to_be_bytes();
+    // Input per RFC 9018 §4: client_cookie(8) || version(1) || reserved(3) || timestamp(4) || client_ip.
+    let mut msg = [0u8; CLIENT_COOKIE_LEN + 8 + 16];
+    if let Some(c) = msg.get_mut(..8) {
+        c.copy_from_slice(&client_cookie);
+    }
+    if let Some(v) = msg.get_mut(8) {
+        *v = COOKIE_VERSION;
+    }
+    if let Some(ts_slot) = msg.get_mut(12..16) {
+        ts_slot.copy_from_slice(&ts_bytes);
+    }
     let msg_len = match client_ip {
         IpAddr::V4(v4) => {
-            if let Some(c) = msg.get_mut(..8) {
-                c.copy_from_slice(&client_cookie);
-            }
-            if let Some(ip) = msg.get_mut(8..12) {
+            if let Some(ip) = msg.get_mut(16..20) {
                 ip.copy_from_slice(&v4.octets());
             }
-            12
+            20
         }
         IpAddr::V6(v6) => {
-            if let Some(c) = msg.get_mut(..8) {
-                c.copy_from_slice(&client_cookie);
-            }
-            if let Some(ip) = msg.get_mut(8..24) {
+            if let Some(ip) = msg.get_mut(16..32) {
                 ip.copy_from_slice(&v6.octets());
             }
-            24
+            32
         }
     };
     let slice = msg.get(..msg_len).unwrap_or(&[]);
-    siphash_2_4(key, slice).to_le_bytes()
+    let hash = siphash_2_4(key, slice).to_le_bytes();
+
+    let mut out = [0u8; SERVER_COOKIE_LEN];
+    if let Some(v) = out.get_mut(0) {
+        *v = COOKIE_VERSION;
+    }
+    if let Some(ts_slot) = out.get_mut(4..8) {
+        ts_slot.copy_from_slice(&ts_bytes);
+    }
+    if let Some(mac_slot) = out.get_mut(8..16) {
+        mac_slot.copy_from_slice(&hash);
+    }
+    out
 }
 
-fn ct_eq_8(expected: &[u8; 8], candidate: &[u8]) -> bool {
-    if candidate.len() != 8 {
+fn ct_eq_8(expected: &[u8], candidate: &[u8]) -> bool {
+    if expected.len() != 8 || candidate.len() != 8 {
         return false;
     }
     let mut diff: u8 = 0;
@@ -379,29 +484,38 @@ mod tests {
         let ip_v6 = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
         let cc = [0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04];
 
-        let sc1 = engine.compute_server_cookie(ip_v4, cc);
-        assert!(engine.verify_cookie(ip_v4, cc, &sc1));
-        assert!(!engine.verify_cookie(ip_other, cc, &sc1));
-        assert!(!engine.verify_cookie(ip_v6, cc, &sc1));
-        assert!(!engine.verify_cookie(ip_v4, cc, &[0u8; 7]));
+        let now = 1_700_000_000u32;
+        let sc1 = engine.compute_server_cookie_at(ip_v4, cc, now);
+        assert_eq!(sc1.len(), 16);
+        assert_eq!(sc1[0], COOKIE_VERSION);
+        assert_eq!(&sc1[1..4], &[0, 0, 0]);
+        assert_eq!(&sc1[4..8], &now.to_be_bytes());
+        assert!(engine.verify_cookie_at(ip_v4, cc, &sc1, now));
+        assert!(engine.verify_cookie_at(ip_v4, cc, &sc1, now + 3600));
+        assert!(!engine.verify_cookie_at(ip_v4, cc, &sc1, now + 3601));
+        assert!(engine.verify_cookie_at(ip_v4, cc, &sc1, now - 300));
+        assert!(!engine.verify_cookie_at(ip_v4, cc, &sc1, now - 301));
+        assert!(!engine.verify_cookie_at(ip_other, cc, &sc1, now));
+        assert!(!engine.verify_cookie_at(ip_v6, cc, &sc1, now));
+        assert!(!engine.verify_cookie_at(ip_v4, cc, &[0u8; 8], now));
         let mut tampered = sc1;
-        tampered[0] ^= 0x01;
-        assert!(!engine.verify_cookie(ip_v4, cc, &tampered));
+        tampered[15] ^= 0x01;
+        assert!(!engine.verify_cookie_at(ip_v4, cc, &tampered, now));
 
-        let opt16 = engine.make_cookie_option(ip_v4, cc);
-        assert_eq!(opt16.get(..8), Some(cc.as_slice()));
-        assert_eq!(opt16.get(8..), Some(sc1.as_slice()));
+        let opt24 = engine.make_cookie_option_at(ip_v4, cc, now);
+        assert_eq!(opt24.get(..8), Some(cc.as_slice()));
+        assert_eq!(opt24.get(8..), Some(sc1.as_slice()));
 
         // Rotation keeps previous secret valid, drops older secret after second rotation.
         engine.rotate_secret(secret2);
-        let sc2 = engine.compute_server_cookie(ip_v4, cc);
+        let sc2 = engine.compute_server_cookie_at(ip_v4, cc, now);
         assert_ne!(sc1, sc2);
-        assert!(engine.verify_cookie(ip_v4, cc, &sc1));
-        assert!(engine.verify_cookie(ip_v4, cc, &sc2));
+        assert!(engine.verify_cookie_at(ip_v4, cc, &sc1, now));
+        assert!(engine.verify_cookie_at(ip_v4, cc, &sc2, now));
 
         engine.rotate_secret(secret3);
-        assert!(!engine.verify_cookie(ip_v4, cc, &sc1));
-        assert!(engine.verify_cookie(ip_v4, cc, &sc2));
+        assert!(!engine.verify_cookie_at(ip_v4, cc, &sc1, now));
+        assert!(engine.verify_cookie_at(ip_v4, cc, &sc2, now));
     }
 
     #[test]
@@ -460,7 +574,7 @@ mod tests {
         let mut found = false;
         for entry in edns.options() {
             if let EdnsOptionRef::Cookie(raw) = entry {
-                assert_eq!(raw.len(), 16);
+                assert_eq!(raw.len(), 24);
                 assert!(engine.verify_cookie(ip, cc, raw.get(8..).unwrap_or(&[])));
                 found = true;
             }

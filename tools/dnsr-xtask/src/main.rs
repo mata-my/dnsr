@@ -19,6 +19,7 @@ fn usage() -> &'static str {
        check-deps      Enforce layered crate dependency rules\n  \
        check-ledger    Validate RFC registry and obligation ledger\n  \
        check-evidence  Validate JSON evidence schemas and obligation cross-references\n  \
+       check-security  Validate coverage/security/invariants.toml registry\n  \
        scoreboard      Render live Markdown RFC conformance scoreboard\n  \
        verify          Run all workspace governance checks"
 }
@@ -50,6 +51,17 @@ fn run_check_evidence(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn run_check_security(root: &Path) -> Result<(), String> {
+    let count = dnsr_conformance::validate_security_invariants(root).map_err(|errs| {
+        format!(
+            "security invariants validation failed:\n- {}",
+            errs.join("\n- ")
+        )
+    })?;
+    println!("OK: security invariants verified ({count} tracked invariants).");
+    Ok(())
+}
+
 fn run_scoreboard(root: &Path) -> Result<(), String> {
     let (registry, ledger) =
         dnsr_conformance::load_from_repo(root).map_err(|err| err.to_string())?;
@@ -77,10 +89,12 @@ fn main() -> ExitCode {
         "check-deps" => run_check_deps(&root),
         "check-ledger" => run_check_ledger(&root),
         "check-evidence" => run_check_evidence(&root),
+        "check-security" => run_check_security(&root),
         "scoreboard" => run_scoreboard(&root),
         "verify" => run_check_deps(&root)
             .and_then(|()| run_check_ledger(&root))
-            .and_then(|()| run_check_evidence(&root)),
+            .and_then(|()| run_check_evidence(&root))
+            .and_then(|()| run_check_security(&root)),
         "-h" | "--help" | "help" => {
             println!("{}", usage());
             Ok(())

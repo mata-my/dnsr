@@ -1,8 +1,8 @@
 //! Response-phase DNS rebinding protection blocking private/reserved external answers.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use dnsr_proto::{Name, NameRef, RData, ResourceRecord};
+use dnsr_proto::{Name, NameRef, RData, ResourceRecord, SvcParamKey, Svcb};
 
 use crate::types::ClientCidr;
 
@@ -37,17 +37,61 @@ impl RebindingConfig {
         true
     }
 
-    /// Returns `true` when any `A` or `AAAA` record in `records` violates rebinding policy.
+    /// Returns `true` when any `A`, `AAAA`, or RFC 9460 `HTTPS`/`SVCB` IP hint record in `records`
+    /// violates rebinding policy.
     #[must_use]
     pub fn any_blocked(&self, qname: NameRef<'_>, records: &[ResourceRecord]) -> bool {
+        self.response_triggers_rebinding_with_additionals(qname, records, &[])
+    }
+
+    /// Returns `true` when any `A`, `AAAA`, or RFC 9460 `HTTPS`/`SVCB` `ipv4hint`/`ipv6hint`
+    /// address in `answers` or `additionals` violates rebinding policy.
+    #[must_use]
+    pub fn response_triggers_rebinding_with_additionals(
+        &self,
+        qname: NameRef<'_>,
+        answers: &[ResourceRecord],
+        additionals: &[ResourceRecord],
+    ) -> bool {
         if !self.enabled {
             return false;
         }
-        records.iter().any(|rr| match rr.rdata {
-            RData::A(v4) => self.is_ip_blocked(qname, IpAddr::V4(v4)),
-            RData::AAAA(v6) => self.is_ip_blocked(qname, IpAddr::V6(v6)),
+        answers
+            .iter()
+            .chain(additionals.iter())
+            .any(|rr| self.rdata_blocked(qname, &rr.rdata))
+    }
+
+    fn rdata_blocked(&self, qname: NameRef<'_>, rdata: &RData) -> bool {
+        match rdata {
+            RData::A(v4) => self.is_ip_blocked(qname, IpAddr::V4(*v4)),
+            RData::AAAA(v6) => self.is_ip_blocked(qname, IpAddr::V6(*v6)),
+            RData::HTTPS(svcb) | RData::SVCB(svcb) => self.svcb_hints_blocked(qname, svcb),
             _ => false,
-        })
+        }
+    }
+
+    fn svcb_hints_blocked(&self, qname: NameRef<'_>, svcb: &Svcb) -> bool {
+        for param in svcb.params.iter() {
+            match param.key {
+                SvcParamKey::IPV4_HINT => {
+                    for &octets in param.value.as_chunks::<4>().0 {
+                        if self.is_ip_blocked(qname, IpAddr::V4(Ipv4Addr::from(octets))) {
+                            return true;
+                        }
+                    }
+                }
+                SvcParamKey::IPV6_HINT => {
+                    for &octets in param.value.as_chunks::<16>().0 {
+                        if self.is_ip_blocked(qname, IpAddr::V6(Ipv6Addr::from(octets))) {
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
     }
 }
 
@@ -72,6 +116,8 @@ pub const fn is_private_or_reserved_ip(ip: IpAddr) -> bool {
                 || (a == 172 && (b & 0xf0) == 16)
                 // 192.168.0.0/16 (RFC 1918)
                 || (a == 192 && b == 168)
+                // 224.0.0.0/4 (multicast)
+                || (a & 0xf0) == 224
         }
         IpAddr::V6(v6) => {
             if let Some(mapped) = v6.to_ipv4_mapped() {
@@ -85,6 +131,8 @@ pub const fn is_private_or_reserved_ip(ip: IpAddr) -> bool {
                 || (s[0] & 0xfe) == 0xfc
                 // fe80::/10 (link-local)
                 || (s[0] == 0xfe && (s[1] & 0xc0) == 0x80)
+                // ff00::/8 (multicast)
+                || s[0] == 0xff
         }
     }
 }
@@ -111,11 +159,14 @@ mod tests {
             "172.16.0.1",
             "172.31.255.254",
             "192.168.1.1",
+            "224.0.0.1",
+            "239.255.255.250",
             "::",
             "::1",
             "fc00::1",
             "fd12:3456::1",
             "fe80::1",
+            "ff02::1",
             "::ffff:127.0.0.1",
             "::ffff:10.0.0.5",
         ] {
@@ -176,5 +227,65 @@ mod tests {
         assert!(cfg.any_blocked(evil.as_name_ref(), std::slice::from_ref(&rr_v6_ula)));
         assert!(!cfg.any_blocked(corp.as_name_ref(), std::slice::from_ref(&rr_priv)));
         assert!(!cfg.any_blocked(evil.as_name_ref(), std::slice::from_ref(&rr_allowed_cidr)));
+    }
+
+    #[test]
+    fn rebinding_blocks_multicast_additionals_and_https_svcb_hints() {
+        let cfg = RebindingConfig {
+            enabled: true,
+            allow_domains: Vec::new(),
+            allow_cidrs: Vec::new(),
+        };
+        let evil = Name::from_presentation("evil.example.").unwrap();
+
+        // Multicast answer blocked.
+        let rr_mcast = ResourceRecord::new(
+            evil.clone(),
+            dnsr_proto::RecordClass::IN,
+            Ttl::from_wire(60),
+            RData::A(Ipv4Addr::new(224, 0, 0, 1)),
+        );
+        assert!(cfg.response_triggers_rebinding_with_additionals(
+            evil.as_name_ref(),
+            std::slice::from_ref(&rr_mcast),
+            &[],
+        ));
+
+        // Additional section private IP blocked even when answer is public.
+        let rr_pub = ResourceRecord::new(
+            evil.clone(),
+            dnsr_proto::RecordClass::IN,
+            Ttl::from_wire(60),
+            RData::A(Ipv4Addr::new(93, 184, 216, 34)),
+        );
+        let rr_add_priv = ResourceRecord::new(
+            Name::from_presentation("ns1.evil.example.").unwrap(),
+            dnsr_proto::RecordClass::IN,
+            Ttl::from_wire(60),
+            RData::A(Ipv4Addr::new(10, 0, 0, 5)),
+        );
+        assert!(cfg.response_triggers_rebinding_with_additionals(
+            evil.as_name_ref(),
+            std::slice::from_ref(&rr_pub),
+            std::slice::from_ref(&rr_add_priv),
+        ));
+
+        // RFC 9460 HTTPS ipv4hint=127.0.0.1 (key=4, len=4, value=127.0.0.1).
+        let params = dnsr_proto::SvcParams::from_wire(&[0, 4, 0, 4, 127, 0, 0, 1]).unwrap();
+        let rr_https = ResourceRecord::new(
+            evil.clone(),
+            dnsr_proto::RecordClass::IN,
+            Ttl::from_wire(60),
+            RData::HTTPS(Svcb {
+                svc_priority: 1,
+                target_name: evil.clone(),
+                params,
+            }),
+        );
+        assert!(cfg.response_triggers_rebinding_with_additionals(
+            evil.as_name_ref(),
+            std::slice::from_ref(&rr_https),
+            &[],
+        ));
     }
 }
