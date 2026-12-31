@@ -43,6 +43,7 @@ Active crates (expanded incrementally per phase; no empty placeholders):
 | `crates/dnsr-observe` | L8 | Lock-free metrics, bounded operational events, and Prometheus export |
 | `crates/dnsr` | L9 | Public facade crate with explicit feature gates |
 | `apps/dnsr-cli` | L9 | `dnsr` command-line query and version tool |
+| `apps/dnsrd` | L9 | Standalone DNS server daemon binary |
 | `tools/dnsr-testkit` | Cross-cutting | Deterministic virtual clock, RNG, event recorder, resource budgets |
 | `tools/dnsr-conformance` | Cross-cutting | RFC registry and obligation ledger validator and scoreboard generator |
 | `tools/dnsr-bench` | Cross-cutting | Benchmark evidence metadata schema and comparative ratio calculations |

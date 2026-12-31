@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "apps/dnsr-cli",
+    "apps/dnsrd",
     "crates/dnsr",
     "crates/dnsr-authoritative",
     "crates/dnsr-net",

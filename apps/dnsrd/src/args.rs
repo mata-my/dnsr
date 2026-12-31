@@ -1,0 +1,132 @@
+//! Zero-dependency command-line argument parser for `dnsrd`.
+
+use std::path::PathBuf;
+
+/// Usage text printed for `--help` and CLI usage errors.
+pub const USAGE_TEXT: &str = "\
+Usage:
+  dnsrd --config <PATH> [--check | --dry-run]
+  dnsrd --version
+  dnsrd --help
+
+Options:
+  -c, --config <PATH>  Path to versioned dnsrd TOML configuration file (required)
+  --check, --dry-run   Validate config and all configured zone files without binding sockets
+  -V, --version        Print daemon version and exit
+  -h, --help           Show this help text
+
+Exit codes:
+  0  Success (or valid config under --check/--dry-run)
+  1  Configuration, zone, or runtime error
+  2  CLI usage error";
+
+/// Parsed `dnsrd` command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DaemonCommand {
+    /// Print help text and exit `0`.
+    Help,
+    /// Print version string and exit `0`.
+    Version,
+    /// Validate configuration and zones without starting listeners.
+    Check {
+        /// Path to the TOML configuration file.
+        config_path: PathBuf,
+    },
+    /// Load configuration, start listeners, and serve until shutdown signal.
+    Run {
+        /// Path to the TOML configuration file.
+        config_path: PathBuf,
+    },
+}
+
+/// Parses command-line arguments (excluding `argv[0]`).
+pub fn parse_args<I>(args: I) -> Result<DaemonCommand, String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut iter = args.into_iter();
+    let mut config_path: Option<PathBuf> = None;
+    let mut check_only = false;
+
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(DaemonCommand::Help),
+            "-V" | "--version" => return Ok(DaemonCommand::Version),
+            "-c" | "--config" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| format!("missing value for `{arg}`"))?;
+                if value.is_empty() {
+                    return Err(format!("empty path passed to `{arg}`"));
+                }
+                config_path = Some(PathBuf::from(value));
+            }
+            "--check" | "--dry-run" => {
+                check_only = true;
+            }
+            other => {
+                return Err(format!("unknown argument `{other}`"));
+            }
+        }
+    }
+
+    let Some(config_path) = config_path else {
+        return Err(String::from("missing required `--config <PATH>`"));
+    };
+
+    if check_only {
+        Ok(DaemonCommand::Check { config_path })
+    } else {
+        Ok(DaemonCommand::Run { config_path })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn vec_args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| String::from(*s)).collect()
+    }
+
+    #[test]
+    fn parses_run_check_dry_run_version_and_help() {
+        assert_eq!(parse_args(vec_args(&["--help"])), Ok(DaemonCommand::Help));
+        assert_eq!(parse_args(vec_args(&["-h"])), Ok(DaemonCommand::Help));
+        assert_eq!(
+            parse_args(vec_args(&["--version"])),
+            Ok(DaemonCommand::Version)
+        );
+        assert_eq!(parse_args(vec_args(&["-V"])), Ok(DaemonCommand::Version));
+
+        assert_eq!(
+            parse_args(vec_args(&["--config", "/etc/dnsrd.toml"])),
+            Ok(DaemonCommand::Run {
+                config_path: PathBuf::from("/etc/dnsrd.toml"),
+            })
+        );
+        assert_eq!(
+            parse_args(vec_args(&["-c", "dnsrd.toml", "--check"])),
+            Ok(DaemonCommand::Check {
+                config_path: PathBuf::from("dnsrd.toml"),
+            })
+        );
+        assert_eq!(
+            parse_args(vec_args(&["--dry-run", "--config", "dnsrd.toml"])),
+            Ok(DaemonCommand::Check {
+                config_path: PathBuf::from("dnsrd.toml"),
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_missing_config_missing_value_and_unknown_flags() {
+        assert!(parse_args(vec_args(&[])).is_err());
+        assert!(parse_args(vec_args(&["--check"])).is_err());
+        assert!(parse_args(vec_args(&["--config"])).is_err());
+        assert!(parse_args(vec_args(&["--config", ""])).is_err());
+        assert!(parse_args(vec_args(&["--bogus"])).is_err());
+        assert!(parse_args(vec_args(&["extra"])).is_err());
+    }
+}
