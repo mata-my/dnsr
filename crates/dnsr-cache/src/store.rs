@@ -158,6 +158,7 @@ struct PositiveValue {
     records: Arc<[ResourceRecord]>,
     authority: Arc<[ResourceRecord]>,
     additionals: Arc<[ResourceRecord]>,
+    inserted_at_ms: u64,
     original_ttl: Ttl,
     original_ttl_ms: u64,
     expires_at_ms: u64,
@@ -557,8 +558,9 @@ impl DnsCache {
     /// Inserts a positive RRset together with its authority section, non-`OPT` additional section,
     /// and DNSSEC validation metadata.
     ///
-    /// Any `OPT` pseudo-records in `additionals` are dropped before storage. Computes
-    /// `effective_ttl = min(min_rr_ttl, ttl_override, config.max_positive_ttl_secs)` and skips
+    /// Drops `OPT` pseudo-records and zero-TTL supporting records (RFC 2181 §5.2), preserving each
+    /// supporting record's individual TTL clamped to `min(rr.ttl, ttl_override, max_positive_ttl_secs)`.
+    /// Entry lifetime uses `min(min_rr_ttl, ttl_override, config.max_positive_ttl_secs)`. Skips
     /// insertion when `records` is empty, `effective_ttl == 0`, `max_positive_entries == 0`, or
     /// the entry exceeds `max_memory_bytes`.
     pub fn insert_positive_with_sections(
@@ -566,7 +568,7 @@ impl DnsCache {
         key: CacheKey,
         records: Vec<ResourceRecord>,
         authority: Vec<ResourceRecord>,
-        mut additionals: Vec<ResourceRecord>,
+        additionals: Vec<ResourceRecord>,
         ttl_override: Option<u32>,
         validation: CacheValidationMeta,
     ) -> bool {
@@ -579,13 +581,17 @@ impl DnsCache {
         let Some(min_rr_ttl) = records.iter().map(|rr| rr.ttl.as_seconds()).min() else {
             return false;
         };
+        let supporting_cap = ttl_override.map_or(self.config.max_positive_ttl_secs, |ov| {
+            ov.min(self.config.max_positive_ttl_secs)
+        });
         let base_ttl = ttl_override.map_or(min_rr_ttl, |ov| min_rr_ttl.min(ov));
         let effective_ttl = base_ttl.min(self.config.max_positive_ttl_secs);
         if effective_ttl == 0 {
             return false;
         }
 
-        additionals.retain(|rr| rr.rtype() != RecordType::OPT);
+        let authority = normalize_supporting_records(authority, supporting_cap, false);
+        let additionals = normalize_supporting_records(additionals, supporting_cap, true);
 
         let approx_bytes =
             estimate_positive_sections_bytes(&key, &records, &authority, &additionals);
@@ -599,6 +605,7 @@ impl DnsCache {
             records: Arc::from(records),
             authority: Arc::from(authority),
             additionals: Arc::from(additionals),
+            inserted_at_ms: now_ms,
             original_ttl: Ttl::from_wire(effective_ttl),
             original_ttl_ms,
             expires_at_ms: now_ms.saturating_add(original_ttl_ms),
@@ -831,14 +838,19 @@ impl DnsCache {
                     let records_arc = Arc::clone(&val.records);
                     let authority_arc = Arc::clone(&val.authority);
                     let additionals_arc = Arc::clone(&val.additionals);
+                    let elapsed_secs =
+                        u32::try_from(now_ms.saturating_sub(val.inserted_at_ms) / 1_000)
+                            .unwrap_or(u32::MAX);
                     let remaining_ttl = ms_to_ttl_floor(remaining_ms);
                     let original_ttl = val.original_ttl;
                     let prefetch_recommended = remaining_ms <= (val.original_ttl_ms / 10);
                     let validation = val.validation;
                     drop(guard);
-                    let records = clone_records_with_ttl(&records_arc, remaining_ttl);
-                    let authority = clone_records_with_ttl(&authority_arc, remaining_ttl);
-                    let additionals = clone_records_with_ttl(&additionals_arc, remaining_ttl);
+                    let records =
+                        decrement_answer_records(&records_arc, elapsed_secs, remaining_ttl);
+                    let authority = filter_supporting_with_elapsed(&authority_arc, elapsed_secs);
+                    let additionals =
+                        filter_supporting_with_elapsed(&additionals_arc, elapsed_secs);
                     self.stats.record_positive_hit();
                     return CacheLookup::Positive(PositiveHit {
                         records,
@@ -859,13 +871,18 @@ impl DnsCache {
                         let records_arc = Arc::clone(&val.records);
                         let authority_arc = Arc::clone(&val.authority);
                         let additionals_arc = Arc::clone(&val.additionals);
+                        let elapsed_secs =
+                            u32::try_from(now_ms.saturating_sub(val.inserted_at_ms) / 1_000)
+                                .unwrap_or(u32::MAX);
                         let stale_ttl = Ttl::from_wire(self.config.stale_ttl_secs);
                         let original_ttl = val.original_ttl;
                         let validation = val.validation;
                         drop(guard);
                         let records = clone_records_with_ttl(&records_arc, stale_ttl);
-                        let authority = clone_records_with_ttl(&authority_arc, stale_ttl);
-                        let additionals = clone_records_with_ttl(&additionals_arc, stale_ttl);
+                        let authority =
+                            filter_supporting_with_elapsed(&authority_arc, elapsed_secs);
+                        let additionals =
+                            filter_supporting_with_elapsed(&additionals_arc, elapsed_secs);
                         self.stats.record_positive_stale_hit();
                         return CacheLookup::Positive(PositiveHit {
                             records,
@@ -1186,6 +1203,61 @@ fn clone_records_with_ttl(records: &[ResourceRecord], ttl: Ttl) -> Vec<ResourceR
     records
         .iter()
         .map(|rr| clone_rr_with_ttl(rr, ttl))
+        .collect()
+}
+
+fn normalize_supporting_records(
+    records: Vec<ResourceRecord>,
+    cap_secs: u32,
+    strip_opt: bool,
+) -> Vec<ResourceRecord> {
+    records
+        .into_iter()
+        .filter(|rr| (!strip_opt || rr.rtype() != RecordType::OPT) && rr.ttl.as_seconds() > 0)
+        .filter_map(|rr| {
+            let clamped = rr.ttl.as_seconds().min(cap_secs);
+            if clamped == 0 {
+                return None;
+            }
+            Some(ResourceRecord::new(
+                rr.name,
+                rr.rclass,
+                Ttl::from_wire(clamped),
+                rr.rdata,
+            ))
+        })
+        .collect()
+}
+
+fn decrement_answer_records(
+    records: &[ResourceRecord],
+    elapsed_secs: u32,
+    remaining_cap: Ttl,
+) -> Vec<ResourceRecord> {
+    let cap_secs = remaining_cap.as_seconds();
+    records
+        .iter()
+        .map(|rr| {
+            let rem = rr.ttl.as_seconds().saturating_sub(elapsed_secs);
+            clone_rr_with_ttl(rr, Ttl::from_wire(rem.min(cap_secs)))
+        })
+        .collect()
+}
+
+fn filter_supporting_with_elapsed(
+    records: &[ResourceRecord],
+    elapsed_secs: u32,
+) -> Vec<ResourceRecord> {
+    records
+        .iter()
+        .filter_map(|rr| {
+            let orig = rr.ttl.as_seconds();
+            if orig <= elapsed_secs {
+                return None;
+            }
+            let rem = orig.saturating_sub(elapsed_secs);
+            Some(clone_rr_with_ttl(rr, Ttl::from_wire(rem)))
+        })
         .collect()
 }
 
@@ -1757,9 +1829,9 @@ mod tests {
         };
         assert_eq!(hit.records[0].ttl.as_seconds(), 30);
         assert_eq!(hit.authority.len(), 1);
-        assert_eq!(hit.authority[0].ttl.as_seconds(), 30);
+        assert_eq!(hit.authority[0].ttl.as_seconds(), 110);
         assert_eq!(hit.additionals.len(), 1);
-        assert_eq!(hit.additionals[0].ttl.as_seconds(), 30);
+        assert_eq!(hit.additionals[0].ttl.as_seconds(), 110);
         assert_eq!(hit.validation.status, CachedValidation::Secure);
 
         clock.advance_secs(40);
@@ -1768,7 +1840,96 @@ mod tests {
         };
         assert!(stale.is_stale);
         assert_eq!(stale.records[0].ttl.as_seconds(), 7);
-        assert_eq!(stale.authority[0].ttl.as_seconds(), 7);
-        assert_eq!(stale.additionals[0].ttl.as_seconds(), 7);
+        assert_eq!(stale.authority.len(), 1);
+        assert_eq!(stale.authority[0].ttl.as_seconds(), 70);
+        assert_eq!(stale.additionals.len(), 1);
+        assert_eq!(stale.additionals[0].ttl.as_seconds(), 70);
+    }
+
+    #[test]
+    fn mixed_ttl_sections_decrement_individually_and_omit_expired_or_zero_ttl() {
+        let clock = Arc::new(ManualClock::new(0));
+        let cfg = CacheConfig {
+            max_stale_secs: 60,
+            stale_ttl_secs: 0,
+            ..CacheConfig::default()
+        };
+        let cache = DnsCache::new(cfg, clock.clone());
+        let k = key("default", "mixed.example.", RecordType::A);
+
+        let ans = vec![a_rr("mixed.example.", Ipv4Addr::new(192, 0, 2, 10), 300)];
+        let auth = vec![ResourceRecord::new(
+            Name::from_presentation("example.").unwrap(),
+            RecordClass::IN,
+            Ttl::from_wire(60),
+            RData::NS(Name::from_presentation("ns1.example.").unwrap()),
+        )];
+        let add = vec![
+            a_rr("ns1.example.", Ipv4Addr::new(192, 0, 2, 53), 30),
+            ResourceRecord::new(
+                Name::from_presentation("ns1.example.").unwrap(),
+                RecordClass::IN,
+                Ttl::from_wire(10),
+                RData::AAAA("2001:db8::53".parse().unwrap()),
+            ),
+            ResourceRecord::new(
+                Name::from_presentation("zero.example.").unwrap(),
+                RecordClass::IN,
+                Ttl::from_wire(0),
+                RData::TXT(dnsr_proto::Txt::from_wire(&[2, b'o', b'k']).unwrap()),
+            ),
+        ];
+
+        assert!(cache.insert_positive_with_sections(
+            k.clone(),
+            ans,
+            auth,
+            add,
+            None,
+            CacheValidationMeta::default(),
+        ));
+
+        // t = 0s: zero-TTL TXT excluded; remaining records keep individual TTLs.
+        let CacheLookup::Positive(h0) = cache.lookup(&k, false) else {
+            panic!("expected hit at t=0s");
+        };
+        assert_eq!(h0.records[0].ttl.as_seconds(), 300);
+        assert_eq!(h0.authority.len(), 1);
+        assert_eq!(h0.authority[0].ttl.as_seconds(), 60);
+        assert_eq!(h0.additionals.len(), 2);
+        assert_eq!(h0.additionals[0].ttl.as_seconds(), 30);
+        assert_eq!(h0.additionals[1].ttl.as_seconds(), 10);
+
+        // t = 20s: AAAA (10s) omitted; others decremented individually.
+        clock.advance_secs(20);
+        let CacheLookup::Positive(h20) = cache.lookup(&k, false) else {
+            panic!("expected hit at t=20s");
+        };
+        assert_eq!(h20.records[0].ttl.as_seconds(), 280);
+        assert_eq!(h20.authority.len(), 1);
+        assert_eq!(h20.authority[0].ttl.as_seconds(), 40);
+        assert_eq!(h20.additionals.len(), 1);
+        assert_eq!(h20.additionals[0].ttl.as_seconds(), 10);
+        assert_eq!(h20.additionals[0].rtype(), RecordType::A);
+
+        // t = 45s: ALL additionals omitted; NS has 15s left; answer has 255s left.
+        clock.advance_secs(25);
+        let CacheLookup::Positive(h45) = cache.lookup(&k, false) else {
+            panic!("expected hit at t=45s");
+        };
+        assert_eq!(h45.records[0].ttl.as_seconds(), 255);
+        assert_eq!(h45.authority.len(), 1);
+        assert_eq!(h45.authority[0].ttl.as_seconds(), 15);
+        assert!(h45.additionals.is_empty());
+
+        // t = 310s (stale): answer returned stale with TTL=0; expired authority & additionals omitted.
+        clock.advance_secs(265);
+        let CacheLookup::Positive(stale) = cache.lookup(&k, true) else {
+            panic!("expected stale hit at t=310s");
+        };
+        assert!(stale.is_stale);
+        assert_eq!(stale.records[0].ttl.as_seconds(), 0);
+        assert!(stale.authority.is_empty());
+        assert!(stale.additionals.is_empty());
     }
 }

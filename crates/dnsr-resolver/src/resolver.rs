@@ -1749,9 +1749,87 @@ mod tests {
         assert!(stale.is_stale);
         assert!(!stale.authentic_data);
         assert_eq!(stale.records[0].ttl.as_seconds(), 12);
-        assert_eq!(stale.authority.len(), 1);
-        assert_eq!(stale.authority[0].ttl.as_seconds(), 12);
-        assert_eq!(stale.additionals.len(), 1);
-        assert_eq!(stale.additionals[0].ttl.as_seconds(), 12);
+        assert!(stale.authority.is_empty());
+        assert!(stale.additionals.is_empty());
+    }
+
+    #[test]
+    fn resolver_preserves_mixed_ttls_and_omits_expired_supporting_records() {
+        let upstream: SocketAddr = "192.0.2.53:53".parse().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+
+        let transport = InMemoryTransport::from_handler(move |q| {
+            calls_ref.fetch_add(1, Ordering::Relaxed);
+            let qv = MessageView::parse(q, ResourceLimits::DEFAULT).unwrap();
+            let qowned = qv.questions().next().unwrap().to_owned_question();
+            let mut buf = vec![0u8; 1024];
+            let mut b = MessageBuilder::new(
+                WireWriter::new(&mut buf, ResourceLimits::DEFAULT),
+                qv.header().id,
+                HeaderFlags::response_from(qv.header().flags, ResponseCode::NOERROR),
+                true,
+            )
+            .unwrap();
+            b.push_question(&qowned).unwrap();
+            let _ = b
+                .try_push_answer(&a_rr("mixed.example.", Ipv4Addr::new(192, 0, 2, 20), 300))
+                .unwrap();
+            let _ = b
+                .try_push_authority(&ResourceRecord::new(
+                    Name::from_presentation("example.").unwrap(),
+                    RecordClass::IN,
+                    Ttl::from_wire(60),
+                    RData::NS(Name::from_presentation("ns1.example.").unwrap()),
+                ))
+                .unwrap();
+            let _ = b
+                .try_push_additional(&a_rr("ns1.example.", Ipv4Addr::new(192, 0, 2, 53), 30))
+                .unwrap();
+            let _ = b
+                .try_push_additional(&ResourceRecord::new(
+                    Name::from_presentation("zero.example.").unwrap(),
+                    RecordClass::IN,
+                    Ttl::from_wire(0),
+                    RData::TXT(dnsr_proto::Txt::from_wire(&[1, b'x']).unwrap()),
+                ))
+                .unwrap();
+            let len = b.finish().unwrap();
+            buf.truncate(len);
+            Ok(buf)
+        });
+
+        let clock = Arc::new(ManualClock::new(0));
+        let mut cfg = ResolverConfig::new(vec![upstream]);
+        cfg.coalesce_in_flight = false;
+        let resolver =
+            EmbeddedResolver::with_transports(cfg, transport.clone(), transport, clock.clone())
+                .unwrap();
+        let name = Name::from_presentation("mixed.example.").unwrap();
+
+        let cold = block_on_ready(resolver.resolve("default", &name, RecordType::A)).unwrap();
+        assert!(!cold.from_cache);
+        assert_eq!(cold.records[0].ttl.as_seconds(), 300);
+        assert_eq!(cold.authority[0].ttl.as_seconds(), 60);
+        assert_eq!(cold.additionals.len(), 2);
+
+        clock.advance_secs(20);
+        let w20 = block_on_ready(resolver.resolve("default", &name, RecordType::A)).unwrap();
+        assert!(w20.from_cache);
+        assert_eq!(w20.records[0].ttl.as_seconds(), 280);
+        assert_eq!(w20.authority.len(), 1);
+        assert_eq!(w20.authority[0].ttl.as_seconds(), 40);
+        assert_eq!(w20.additionals.len(), 1);
+        assert_eq!(w20.additionals[0].ttl.as_seconds(), 10);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        clock.advance_secs(25);
+        let w45 = block_on_ready(resolver.resolve("default", &name, RecordType::A)).unwrap();
+        assert!(w45.from_cache);
+        assert_eq!(w45.records[0].ttl.as_seconds(), 255);
+        assert_eq!(w45.authority.len(), 1);
+        assert_eq!(w45.authority[0].ttl.as_seconds(), 15);
+        assert!(w45.additionals.is_empty());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 }
