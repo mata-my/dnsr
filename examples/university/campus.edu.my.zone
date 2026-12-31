@@ -1,0 +1,17 @@
+$ORIGIN campus.edu.my.
+$TTL 300
+@       IN SOA  ns1.campus.edu.my. hostmaster.campus.edu.my. (
+                2026123101 ; serial
+                3600       ; refresh
+                900        ; retry
+                1209600    ; expire
+                300 )      ; minimum
+@       IN NS   ns1.campus.edu.my.
+@       IN NS   ns2.campus.edu.my.
+@       IN MX   10 mail.campus.edu.my.
+@       IN TXT  "v=spf1 mx -all"
+ns1     IN A    10.1.0.10
+ns2     IN A    10.1.0.11
+mail    IN A    10.1.0.25
+www     IN A    10.1.0.80
+www     IN AAAA 2001:db8:1::80

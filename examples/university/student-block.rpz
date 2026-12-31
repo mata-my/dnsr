@@ -1,0 +1,6 @@
+; Sample student-network Response Policy Zone (RPZ) rules.
+; Relative trigger names are evaluated under the rpz.local. origin.
+blocked.example CNAME .
+ads.example CNAME .
+*.tracker.example CNAME .
+allowed.tracker.example CNAME rpz-passthru.

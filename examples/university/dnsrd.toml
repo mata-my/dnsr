@@ -1,0 +1,66 @@
+# Example university campus deployment configuration for dnsrd.
+# Validate before starting:
+#   dnsrd --config examples/university/dnsrd.toml --check
+
+schema_version = 1
+lkg_state_path = "dnsrd-lkg.toml"
+
+[listeners]
+udp = ["127.0.0.1:5353"]
+tcp = ["127.0.0.1:5353"]
+# Keep admin_http on loopback unless DNSR_ADMIN_AUTH_TOKEN is supplied via environment.
+admin_http = "127.0.0.1:8080"
+
+[observability]
+enabled = true
+event_queue_capacity = 1024
+# Opt-in diagnostics endpoint (returns 403 Forbidden while false).
+diagnostics_enabled = false
+decision_log_mode = "blocked_only"
+# Redact client IPs to /24 (IPv4) or /48 (IPv6) and redact queried domain names by default.
+client_redaction = "subnet_prefix"
+redact_qname = true
+
+[forwarding]
+timeout_ms = 2000
+failover_on_servfail = true
+serve_stale = true
+serve_stale_max_secs = 3600
+cache_max_entries = 10000
+
+[forwarding.groups.campus_external]
+upstreams = ["192.0.2.53:53", "198.51.100.53:53"]
+
+[forwarding.groups.internal_ad]
+upstreams = ["10.2.0.53:53"]
+timeout_ms = 1000
+
+# Conditional split-horizon forwarding for Active Directory subzone.
+[[forwarding.rules]]
+suffix = "ad.campus.edu.my."
+group = "internal_ad"
+
+[[profiles]]
+name = "students"
+networks = ["10.10.0.0/16"]
+rpz_file = "student-block.rpz"
+resolver_group = "campus_external"
+cache_partition = "students"
+
+[[profiles]]
+name = "staff"
+networks = ["10.20.0.0/16"]
+resolver_group = "campus_external"
+cache_partition = "staff"
+
+[access_control]
+# Clients outside configured profiles may query local authoritative zones only.
+unmatched_client_policy = "authoritative_only"
+
+[[views]]
+name = "default"
+default = true
+
+[[views.zones]]
+origin = "campus.edu.my."
+file = "campus.edu.my.zone"

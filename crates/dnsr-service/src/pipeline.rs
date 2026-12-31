@@ -624,12 +624,26 @@ where
             }
         }
 
-        // Local authoritative zone resolution (unless a policy explicitly forced forwarding).
-        if !force_forward
-            && self
-                .router
-                .has_authoritative_zone(ctx.client_ip, &qname, qclass)
-        {
+        let matched_conditional = if force_forward {
+            None
+        } else {
+            self.conditional_rules
+                .iter()
+                .find(|r| qname.is_subdomain_of(&r.suffix))
+        };
+        let auth_label_count = if force_forward {
+            None
+        } else {
+            self.router
+                .matched_authoritative_zone_label_count(ctx.client_ip, &qname, qclass)
+        };
+        let conditional_overrides_auth = matched_conditional
+            .zip(auth_label_count)
+            .is_some_and(|(rule, auth_labels)| rule.suffix.label_count() > auth_labels);
+
+        // Local authoritative zone resolution (unless a policy forced forwarding or a more
+        // specific conditional forwarding rule overrides the covering local zone).
+        if !force_forward && !conditional_overrides_auth && auth_label_count.is_some() {
             if !self.is_authoritative_permitted(ctx.client_ip) {
                 let resp =
                     encode_error_only(out_buf, id, qflags, ResponseCode::REFUSED, Some(qtype))?;
@@ -718,13 +732,6 @@ where
         // 2. Longest-suffix matching ConditionalForwardRule
         // 3. Matched ClientProfile::resolver_group (or legacy resolver_profile)
         // 4. Default resolver when no explicit group is selected
-        let matched_conditional = if force_forward {
-            None
-        } else {
-            self.conditional_rules
-                .iter()
-                .find(|r| qname.is_subdomain_of(&r.suffix))
-        };
         let explicit_group: Option<&str> = policy_forward_group
             .as_deref()
             .or_else(|| matched_conditional.map(|r| r.group.as_str()))

@@ -269,11 +269,24 @@ impl ViewRouter {
         qname: &Name,
         qclass: RecordClass,
     ) -> bool {
-        self.select(client_ip).is_some_and(|view| {
+        self.matched_authoritative_zone_label_count(client_ip, qname, qclass)
+            .is_some()
+    }
+
+    /// Returns the label count of the most specific authoritative zone covering `(qname, qclass)`
+    /// in the view selected for `client_ip`, if any.
+    #[must_use]
+    pub fn matched_authoritative_zone_label_count(
+        &self,
+        client_ip: IpAddr,
+        qname: &Name,
+        qclass: RecordClass,
+    ) -> Option<usize> {
+        self.select(client_ip).and_then(|view| {
             view.engine()
                 .catalog()
                 .find_zone_for_class(qname, qclass)
-                .is_some()
+                .map(|snap| snap.origin().label_count())
         })
     }
 
