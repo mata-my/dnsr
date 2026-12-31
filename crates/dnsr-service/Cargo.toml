@@ -15,7 +15,7 @@ authoritative = ["dep:dnsr-authoritative", "dep:dnsr-zone"]
 [dependencies]
 dnsr-proto = { workspace = true, features = ["std"] }
 dnsr-observe = { workspace = true }
-dnsr-authoritative = { workspace = true, default-features = false, optional = true }
+dnsr-authoritative = { workspace = true, optional = true }
 dnsr-zone = { workspace = true, optional = true }
 
 [lints]

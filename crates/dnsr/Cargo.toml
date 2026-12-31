@@ -57,14 +57,14 @@ std = ["dnsr-proto?/std"]
 
 [dependencies]
 dnsr-proto = { workspace = true, optional = true }
-dnsr-net = { workspace = true, optional = true }
+dnsr-net = { workspace = true, features = ["tokio"], optional = true }
 dnsr-zone = { workspace = true, optional = true }
 dnsr-cache = { workspace = true, optional = true }
 dnsr-policy = { workspace = true, optional = true }
 dnsr-resolver = { workspace = true, optional = true }
 dnsr-recursor = { workspace = true, optional = true }
 dnsr-proxy = { workspace = true, optional = true }
-dnsr-authoritative = { workspace = true, optional = true }
+dnsr-authoritative = { workspace = true, features = ["server"], optional = true }
 dnsr-dnssec = { workspace = true, optional = true }
 dnsr-observe = { workspace = true, optional = true }
 dnsr-service = { workspace = true, optional = true }

@@ -10,9 +10,9 @@ repository.workspace = true
 
 [dependencies]
 dnsr-proto = { workspace = true, features = ["std"] }
-dnsr-net = { workspace = true }
+dnsr-net = { workspace = true, features = ["tokio"] }
 dnsr-zone = { workspace = true }
-dnsr-authoritative = { workspace = true, default-features = false }
+dnsr-authoritative = { workspace = true }
 dnsr-service = { workspace = true }
 dnsr-observe = { workspace = true }
 serde = { workspace = true }

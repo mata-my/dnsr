@@ -21,7 +21,7 @@ required-features = ["compare-hickory"]
 dnsr-proto = { workspace = true, features = ["std"] }
 dnsr-zone = { workspace = true }
 dnsr-policy = { workspace = true }
-dnsr-authoritative = { workspace = true, default-features = false }
+dnsr-authoritative = { workspace = true }
 hickory-proto = { version = "0.24", optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

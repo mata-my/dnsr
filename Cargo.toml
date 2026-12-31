@@ -39,9 +39,9 @@ categories = ["network-programming", "parser-implementations"]
 # Internal workspace crates
 dnsr = { version = "0.1.0", path = "crates/dnsr", default-features = false }
 dnsr-proto = { version = "0.1.0", path = "crates/dnsr-proto", default-features = false }
-dnsr-net = { version = "0.1.0", path = "crates/dnsr-net" }
+dnsr-net = { version = "0.1.0", path = "crates/dnsr-net", default-features = false }
 dnsr-zone = { version = "0.1.0", path = "crates/dnsr-zone" }
-dnsr-authoritative = { version = "0.1.0", path = "crates/dnsr-authoritative" }
+dnsr-authoritative = { version = "0.1.0", path = "crates/dnsr-authoritative", default-features = false }
 dnsr-axp = { version = "0.1.0", path = "crates/dnsr-axp" }
 dnsr-cache = { version = "0.1.0", path = "crates/dnsr-cache" }
 dnsr-policy = { version = "0.1.0", path = "crates/dnsr-policy" }

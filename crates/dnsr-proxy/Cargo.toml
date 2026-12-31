@@ -10,7 +10,7 @@ repository.workspace = true
 
 [dependencies]
 dnsr-proto = { workspace = true, features = ["std"] }
-dnsr-net = { workspace = true, default-features = false }
+dnsr-net = { workspace = true }
 thiserror = { workspace = true }
 
 [lints]

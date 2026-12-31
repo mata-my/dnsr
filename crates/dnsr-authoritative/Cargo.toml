@@ -16,7 +16,7 @@ server = ["dep:tokio", "dep:dnsr-net"]
 dnsr-proto = { workspace = true, features = ["std"] }
 dnsr-zone = { workspace = true }
 dnsr-dnssec = { workspace = true }
-dnsr-net = { workspace = true, optional = true }
+dnsr-net = { workspace = true, features = ["tokio"], optional = true }
 tokio = { workspace = true, features = ["net", "time", "io-util", "sync", "rt", "macros"], optional = true }
 
 [dev-dependencies]
