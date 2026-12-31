@@ -141,6 +141,29 @@ pub fn encode_axfr_messages(
     }
     stream_rrs.push(opening_soa);
 
+    pack_rr_stream_messages(
+        origin,
+        qclass,
+        RecordType::AXFR,
+        &stream_rrs,
+        query_id,
+        limits,
+        tsig,
+    )
+}
+
+/// Packs an ordered sequence of answer records across TCP DNS messages (`<= 65_535` bytes),
+/// rolling over on both `BufferTooSmall` and `max_section_records`, with optional RFC 8945
+/// section 5.3 TSIG chaining.
+pub(crate) fn pack_rr_stream_messages(
+    origin: &Name,
+    qclass: RecordClass,
+    qtype: RecordType,
+    stream_rrs: &[ResourceRecord],
+    query_id: u16,
+    limits: &AxfrLimits,
+    tsig: Option<TsigTransferParams<'_>>,
+) -> Result<Vec<Vec<u8>>, TransferError> {
     if stream_rrs.len() > limits.max_records {
         return Err(TransferError::LimitExceeded {
             limit: "max_records",
@@ -186,12 +209,12 @@ pub fn encode_axfr_messages(
         let writer = WireWriter::new(&mut unsigned_buf, ResourceLimits::DEFAULT);
         let mut builder = MessageBuilder::new(writer, query_id, flags, true)?;
         if is_first {
-            builder.push_question(&Question::new(origin.clone(), RecordType::AXFR, qclass))?;
+            builder.push_question(&Question::new(origin.clone(), qtype, qclass))?;
         }
 
         let start_idx = idx;
         while let Some(rr) = stream_rrs.get(idx) {
-            // Note: builder sets TC=1 on rollback; AXFR is TCP-only so we build fresh per message.
+            // Note: builder sets TC=1 on rollback; AXFR/IXFR are TCP-only so build fresh per message.
             match builder.try_push_answer(rr) {
                 Ok(true) => {}
                 Ok(false) | Err(EncodeError::ResourceLimitExceeded { .. }) => break,
@@ -204,11 +227,12 @@ pub fn encode_axfr_messages(
                 limit: "max_message_bytes",
             });
         }
-        // Clear TC flag if the last record rolled over into the next AXFR message.
         builder.set_truncated(false);
         let unsigned_len = builder.finish()?;
         let Some(unsigned_slice) = unsigned_buf.get(..unsigned_len) else {
-            return Err(TransferError::InvalidStream("AXFR buffer slice mismatch"));
+            return Err(TransferError::InvalidStream(
+                "transfer buffer slice mismatch",
+            ));
         };
 
         if let Some(params) = tsig {
@@ -221,7 +245,9 @@ pub fn encode_axfr_messages(
                 &mut signed_buf,
             )?;
             let Some(final_slice) = signed_buf.get(..signed_len) else {
-                return Err(TransferError::InvalidStream("AXFR signed slice mismatch"));
+                return Err(TransferError::InvalidStream(
+                    "transfer signed slice mismatch",
+                ));
             };
             messages.push(final_slice.to_vec());
             prev_mac = Some(new_mac);

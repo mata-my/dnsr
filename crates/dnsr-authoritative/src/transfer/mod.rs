@@ -1,7 +1,11 @@
-//! Zone transfer protocols (`AXFR`, RFC 5936) and transfer error types.
+//! Zone transfer protocols (`AXFR` RFC 5936, `IXFR` RFC 1995, `NOTIFY` RFC 1996), bounded zone
+//! journal, deterministic secondary refresh state machine, and transfer error types.
 
 pub mod axfr;
 pub mod error;
+pub mod ixfr;
+pub mod journal;
+pub mod notify;
 
 #[cfg(feature = "server")]
 pub use axfr::axfr_fetch;
@@ -10,3 +14,6 @@ pub use axfr::{
     encode_axfr_messages,
 };
 pub use error::TransferError;
+pub use ixfr::{IxfrOutcome, IxfrProgress, IxfrReceiver, IxfrResponseKind, encode_ixfr_messages};
+pub use journal::{JournalEntry, ZoneJournal};
+pub use notify::{SecondaryAction, SecondaryState, build_notify, build_notify_ack, parse_notify};

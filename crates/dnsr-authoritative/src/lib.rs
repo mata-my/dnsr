@@ -24,7 +24,9 @@ pub use server::{
 #[cfg(feature = "server")]
 pub use transfer::axfr_fetch;
 pub use transfer::{
-    AxfrLimits, AxfrProgress, AxfrReceiver, AxfrServePolicy, TransferError, TsigTransferParams,
-    encode_axfr_messages,
+    AxfrLimits, AxfrProgress, AxfrReceiver, AxfrServePolicy, IxfrOutcome, IxfrProgress,
+    IxfrReceiver, IxfrResponseKind, JournalEntry, SecondaryAction, SecondaryState, TransferError,
+    TsigTransferParams, ZoneJournal, build_notify, build_notify_ack, encode_axfr_messages,
+    encode_ixfr_messages, parse_notify,
 };
 pub use views::{DnsView, IpNet, IpNetError, ViewRouter};
