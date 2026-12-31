@@ -8,7 +8,7 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -21,6 +21,11 @@ use crate::framing::{TCP_LEN_PREFIX_BYTES, encode_tcp_frame, read_tcp_frame_len}
 
 /// Default UDP receive and response scratch buffer size in bytes.
 pub const DEFAULT_UDP_BUF_BYTES: usize = 4096;
+
+/// Default number of UDP receive worker tasks per configured listener address.
+pub const DEFAULT_UDP_WORKERS: usize = 1;
+
+const MAX_BUFFER_POOL_CAP: usize = 256;
 
 /// Default maximum concurrent in-flight queries across UDP and TCP listeners.
 pub const DEFAULT_MAX_IN_FLIGHT: usize = 1024;
@@ -53,6 +58,11 @@ pub struct ServerListenerConfig {
     pub transport_limits: TransportLimits,
     /// UDP receive and response buffer size in bytes.
     pub udp_buf_bytes: usize,
+    /// Number of UDP receive worker tasks per configured UDP listener address.
+    ///
+    /// On Unix with an explicit non-zero port, each worker binds its own `SO_REUSEPORT` socket.
+    /// On ephemeral `:0` ports or non-Unix platforms, workers share a single bound `UdpSocket`.
+    pub udp_workers: usize,
 }
 
 impl Default for ServerListenerConfig {
@@ -66,6 +76,7 @@ impl Default for ServerListenerConfig {
             tcp_read_timeout: DEFAULT_TCP_READ_TIMEOUT,
             transport_limits: TransportLimits::DEFAULT,
             udp_buf_bytes: DEFAULT_UDP_BUF_BYTES,
+            udp_workers: DEFAULT_UDP_WORKERS,
         }
     }
 }
@@ -208,12 +219,26 @@ impl BoundDnsServer {
         config: ServerListenerConfig,
         handler: HandlerKind,
     ) -> Result<Self, io::Error> {
-        let mut udp_sockets = Vec::with_capacity(config.udp_addrs.len());
+        let workers = config.udp_workers.max(1);
+        let mut udp_sockets = Vec::with_capacity(config.udp_addrs.len().saturating_mul(workers));
         let mut local_udp_addrs = Vec::with_capacity(config.udp_addrs.len());
         for &addr in &config.udp_addrs {
-            let socket = UdpSocket::bind(addr).await?;
+            #[cfg(unix)]
+            if workers > 1 && addr.port() != 0 {
+                let first = bind_reuseport_udp(addr)?;
+                local_udp_addrs.push(first.local_addr()?);
+                udp_sockets.push(Arc::new(first));
+                for _ in 1..workers {
+                    udp_sockets.push(Arc::new(bind_reuseport_udp(addr)?));
+                }
+                continue;
+            }
+            let socket = Arc::new(UdpSocket::bind(addr).await?);
             local_udp_addrs.push(socket.local_addr()?);
-            udp_sockets.push(Arc::new(socket));
+            udp_sockets.push(Arc::clone(&socket));
+            for _ in 1..workers {
+                udp_sockets.push(Arc::clone(&socket));
+            }
         }
 
         let mut tcp_listeners = Vec::with_capacity(config.tcp_addrs.len());
@@ -253,6 +278,10 @@ impl BoundDnsServer {
         let in_flight = Arc::new(Semaphore::new(self.config.max_in_flight.max(1)));
         let tcp_conns = Arc::new(Semaphore::new(self.config.max_tcp_connections.max(1)));
         let udp_buf_bytes = self.config.udp_buf_bytes.max(512);
+        let buf_pool = Arc::new(BufferPool::new(
+            udp_buf_bytes,
+            self.config.max_in_flight.min(MAX_BUFFER_POOL_CAP),
+        ));
         let mut tasks = Vec::with_capacity(
             self.udp_sockets
                 .len()
@@ -264,6 +293,7 @@ impl BoundDnsServer {
                 socket,
                 self.handler.clone(),
                 Arc::clone(&in_flight),
+                Arc::clone(&buf_pool),
                 udp_buf_bytes,
                 shutdown_rx.clone(),
             )));
@@ -322,10 +352,92 @@ impl RunningDnsServer {
     }
 }
 
+#[cfg(unix)]
+fn bind_reuseport_udp(addr: SocketAddr) -> io::Result<UdpSocket> {
+    let domain = socket2::Domain::for_address(addr);
+    let sock = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+    sock.set_reuse_address(true)?;
+    sock.set_reuse_port(true)?;
+    sock.set_nonblocking(true)?;
+    sock.bind(&addr.into())?;
+    let std_sock: std::net::UdpSocket = sock.into();
+    UdpSocket::from_std(std_sock)
+}
+
+#[derive(Debug)]
+struct BufferPool {
+    buf_len: usize,
+    cap: usize,
+    free: Mutex<Vec<Vec<u8>>>,
+}
+
+impl BufferPool {
+    fn new(buf_len: usize, cap: usize) -> Self {
+        let cap = cap.max(1);
+        Self {
+            buf_len,
+            cap,
+            free: Mutex::new(Vec::with_capacity(cap.min(64))),
+        }
+    }
+
+    fn acquire_zeroed(self: &Arc<Self>) -> PooledBuf {
+        let mut buf = self
+            .free
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .pop()
+            .unwrap_or_else(|| vec![0u8; self.buf_len]);
+        buf.resize(self.buf_len, 0);
+        PooledBuf {
+            pool: Arc::clone(self),
+            buf,
+        }
+    }
+
+    fn acquire_copy(self: &Arc<Self>, src: &[u8]) -> PooledBuf {
+        let mut buf = self
+            .free
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(self.buf_len.max(src.len())));
+        buf.clear();
+        buf.extend_from_slice(src);
+        PooledBuf {
+            pool: Arc::clone(self),
+            buf,
+        }
+    }
+
+    #[cfg(test)]
+    fn idle_len(&self) -> usize {
+        self.free
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .len()
+    }
+}
+
+struct PooledBuf {
+    pool: Arc<BufferPool>,
+    buf: Vec<u8>,
+}
+
+impl Drop for PooledBuf {
+    fn drop(&mut self) {
+        let mut guard = self.pool.free.lock().unwrap_or_else(|err| err.into_inner());
+        if guard.len() < self.pool.cap {
+            guard.push(std::mem::take(&mut self.buf));
+        }
+    }
+}
+
 async fn run_udp_listener(
     socket: Arc<UdpSocket>,
     handler: HandlerKind,
     in_flight: Arc<Semaphore>,
+    buf_pool: Arc<BufferPool>,
     udp_buf_bytes: usize,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
@@ -373,7 +485,8 @@ async fn run_udp_listener(
                     async_handler.on_drop();
                     continue;
                 };
-                let query_owned = query_pkt.to_vec();
+                let query_pooled = buf_pool.acquire_copy(query_pkt);
+                let task_pool = Arc::clone(&buf_pool);
                 let task_sock = Arc::clone(&socket);
                 let task_handler = Arc::clone(async_handler);
                 let mut task_shutdown = shutdown_rx.clone();
@@ -382,16 +495,16 @@ async fn run_udp_listener(
                     if *task_shutdown.borrow() {
                         return;
                     }
-                    let mut task_resp_buf = vec![0u8; udp_buf_bytes];
+                    let mut task_resp_pooled = task_pool.acquire_zeroed();
                     let handled = tokio::select! {
                         changed = task_shutdown.changed() => {
                             let _ = changed;
                             return;
                         }
-                        res = task_handler.handle_udp(peer, &query_owned, &mut task_resp_buf) => res,
+                        res = task_handler.handle_udp(peer, &query_pooled.buf, &mut task_resp_pooled.buf) => res,
                     };
                     if let Some(resp_len) = handled
-                        && let Some(resp_pkt) = task_resp_buf.get(..resp_len)
+                        && let Some(resp_pkt) = task_resp_pooled.buf.get(..resp_len)
                     {
                         let _ = task_sock.send_to(resp_pkt, peer).await;
                     }
@@ -822,5 +935,73 @@ mod tests {
         assert_eq!(recv_frame(&mut stream).await, b"tcp-ok");
 
         running.shutdown().await;
+    }
+
+    #[test]
+    fn buffer_pool_reuses_and_caps_idle_buffers() {
+        let pool = Arc::new(BufferPool::new(512, 2));
+        let b1 = pool.acquire_zeroed();
+        let p1 = b1.buf.as_ptr();
+        let b2 = pool.acquire_zeroed();
+        let b3 = pool.acquire_zeroed();
+        drop(b1);
+        drop(b2);
+        drop(b3);
+        assert_eq!(pool.idle_len(), 2);
+
+        // Next acquisition reuses one of the pooled buffers without overflowing cap.
+        let b4 = pool.acquire_copy(b"hello");
+        assert_eq!(b4.buf.as_slice(), b"hello");
+        drop(b4);
+        assert_eq!(pool.idle_len(), 2);
+        let _ = p1;
+    }
+
+    #[tokio::test]
+    async fn multi_worker_udp_ephemeral_and_reuseport_serve_concurrently() {
+        // 1. Ephemeral :0 with udp_workers = 4 shares one socket and reports 1 addr.
+        let eph_cfg = ServerListenerConfig {
+            udp_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            udp_workers: 4,
+            ..ServerListenerConfig::default()
+        };
+        let eph = BoundDnsServer::bind_async(eph_cfg, Arc::new(AsyncEchoHandler))
+            .await
+            .unwrap()
+            .spawn();
+        assert_eq!(eph.local_udp_addrs().len(), 1);
+        let eph_addr = eph.local_udp_addrs()[0];
+        let cli = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        for i in 0..8u8 {
+            let msg = [b'e', i];
+            cli.send_to(&msg, eph_addr).await.unwrap();
+            let mut r = [0u8; 16];
+            let (n, _) = cli.recv_from(&mut r).await.unwrap();
+            assert_eq!(&r[..n], &msg);
+        }
+        eph.shutdown().await;
+
+        // 2. Explicit non-zero port exercises SO_REUSEPORT on Unix (shared fallback elsewhere).
+        let probe = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let fixed_addr = probe.local_addr().unwrap();
+        drop(probe);
+        let rp_cfg = ServerListenerConfig {
+            udp_addrs: vec![fixed_addr],
+            udp_workers: 4,
+            ..ServerListenerConfig::default()
+        };
+        let rp = BoundDnsServer::bind_async(rp_cfg, Arc::new(AsyncEchoHandler))
+            .await
+            .unwrap()
+            .spawn();
+        assert_eq!(rp.local_udp_addrs(), &[fixed_addr]);
+        for i in 0..8u8 {
+            let msg = [b'r', i];
+            cli.send_to(&msg, fixed_addr).await.unwrap();
+            let mut r = [0u8; 16];
+            let (n, _) = cli.recv_from(&mut r).await.unwrap();
+            assert_eq!(&r[..n], &msg);
+        }
+        rp.shutdown().await;
     }
 }

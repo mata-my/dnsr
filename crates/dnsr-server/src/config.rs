@@ -43,6 +43,13 @@ const fn default_max_tcp_connections() -> usize {
     256
 }
 
+const fn default_udp_workers() -> usize {
+    1
+}
+
+/// Maximum allowed UDP receive workers per configured listener address.
+pub const MAX_UDP_WORKERS: usize = 64;
+
 const fn default_tcp_idle_timeout_ms() -> u64 {
     10_000
 }
@@ -219,6 +226,9 @@ pub struct ListenersConfig {
     /// TCP read/write deadline in milliseconds.
     #[serde(default = "default_tcp_read_timeout_ms")]
     pub tcp_read_timeout_ms: u64,
+    /// Number of UDP receive worker tasks per configured UDP listener address (`1..=64`).
+    #[serde(default = "default_udp_workers")]
+    pub udp_workers: usize,
 }
 
 /// Named upstream forwarding group inheriting unset defaults from `[forwarding]`.
@@ -811,6 +821,11 @@ fn resolve_config(raw: ServerFileConfig, base_dir: &Path) -> Result<ResolvedConf
             "listeners.tcp_read_timeout_ms must be greater than zero",
         )));
     }
+    if raw.listeners.udp_workers == 0 || raw.listeners.udp_workers > MAX_UDP_WORKERS {
+        return Err(ServerError::ConfigValidation(format!(
+            "listeners.udp_workers must be between 1 and {MAX_UDP_WORKERS}"
+        )));
+    }
 
     let mut seen_views: BTreeSet<String> = BTreeSet::new();
     let mut default_count: usize = 0;
@@ -1198,6 +1213,7 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
         max_tcp_connections: old_max_tcp_connections,
         tcp_idle_timeout_ms: old_tcp_idle_timeout_ms,
         tcp_read_timeout_ms: old_tcp_read_timeout_ms,
+        udp_workers: old_udp_workers,
     } = old_listeners;
     let ListenersConfig {
         udp: new_udp,
@@ -1207,6 +1223,7 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
         max_tcp_connections: new_max_tcp_connections,
         tcp_idle_timeout_ms: new_tcp_idle_timeout_ms,
         tcp_read_timeout_ms: new_tcp_read_timeout_ms,
+        udp_workers: new_udp_workers,
     } = new_listeners;
 
     let ObservabilityConfig {
@@ -1267,7 +1284,11 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
     if max_tcp_conns_changed {
         restart_required_fields.push("listeners.max_tcp_connections");
     }
-    let limits_changed = max_in_flight_changed || max_tcp_conns_changed;
+    let udp_workers_changed = old_udp_workers != new_udp_workers;
+    if udp_workers_changed {
+        restart_required_fields.push("listeners.udp_workers");
+    }
+    let limits_changed = max_in_flight_changed || max_tcp_conns_changed || udp_workers_changed;
 
     let idle_timeout_changed = old_tcp_idle_timeout_ms != new_tcp_idle_timeout_ms;
     if idle_timeout_changed {
@@ -1542,6 +1563,11 @@ fn validate_resolved_invariants(cfg: &ResolvedConfig) -> Result<(), ServerError>
     if cfg.listeners.tcp_read_timeout_ms == 0 {
         return Err(ServerError::ConfigValidation(String::from(
             "listeners.tcp_read_timeout_ms must be greater than zero",
+        )));
+    }
+    if cfg.listeners.udp_workers == 0 || cfg.listeners.udp_workers > MAX_UDP_WORKERS {
+        return Err(ServerError::ConfigValidation(format!(
+            "listeners.udp_workers must be between 1 and {MAX_UDP_WORKERS}"
         )));
     }
 

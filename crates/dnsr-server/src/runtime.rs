@@ -591,6 +591,7 @@ impl DnsRuntime {
             tcp_read_timeout: cfg.tcp_read_timeout(),
             transport_limits: TransportLimits::DEFAULT,
             udp_buf_bytes: DEFAULT_UDP_BUF_BYTES,
+            udp_workers: cfg.listeners.udp_workers,
         };
         let cfg_arc = Arc::new(cfg);
         let initial_snapshot = Arc::new(ServingSnapshot {

@@ -10,11 +10,12 @@ repository.workspace = true
 
 [features]
 default = ["tokio"]
-tokio = ["dep:tokio"]
+tokio = ["dep:tokio", "dep:socket2"]
 
 [dependencies]
 dnsr-proto = { workspace = true, features = ["std"] }
 getrandom = { workspace = true }
+socket2 = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["net", "time", "io-util", "sync", "rt", "macros"], optional = true }
 

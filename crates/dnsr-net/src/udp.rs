@@ -1,8 +1,9 @@
 //! Asynchronous UDP DNS transport aligned with RFC 9715 and RFC 5452.
 
+use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use dnsr_proto::{DecodeError, HEADER_LEN, MessageView};
@@ -17,12 +18,68 @@ use crate::transport::{DnsTransport, ExchangeRequest, ExchangeResponse};
 /// delivered cleanly instead of dropped silently by the kernel.
 const MIN_UDP_RECV_BUF_BYTES: usize = 4096;
 
-/// Asynchronous connectionless UDP DNS transport with bounded concurrency and per-exchange
-/// deadlines.
+/// Maximum idle connected UDP sockets retained per upstream peer address.
+const MAX_IDLE_SOCKETS_PER_PEER: usize = 16;
+
+/// Maximum total idle connected UDP sockets retained across all peers.
+const MAX_IDLE_SOCKETS_TOTAL: usize = 64;
+
+#[derive(Debug, Default)]
+struct IdleSocketPool {
+    by_peer: HashMap<SocketAddr, Vec<UdpSocket>>,
+    total: usize,
+}
+
+impl IdleSocketPool {
+    fn pop(&mut self, peer: SocketAddr) -> Option<UdpSocket> {
+        let sockets = self.by_peer.get_mut(&peer)?;
+        let sock = sockets.pop()?;
+        self.total = self.total.saturating_sub(1);
+        if sockets.is_empty() {
+            let _ = self.by_peer.remove(&peer);
+        }
+        Some(sock)
+    }
+
+    fn push(&mut self, peer: SocketAddr, socket: UdpSocket) {
+        if self.total >= MAX_IDLE_SOCKETS_TOTAL {
+            return;
+        }
+        let sockets = self.by_peer.entry(peer).or_default();
+        if sockets.len() >= MAX_IDLE_SOCKETS_PER_PEER {
+            return;
+        }
+        sockets.push(socket);
+        self.total = self.total.saturating_add(1);
+    }
+}
+
+struct PooledUdpSocket {
+    pool: Arc<Mutex<IdleSocketPool>>,
+    peer: SocketAddr,
+    socket: Option<UdpSocket>,
+    reusable: bool,
+}
+
+impl Drop for PooledUdpSocket {
+    fn drop(&mut self) {
+        if self.reusable
+            && let Some(socket) = self.socket.take()
+        {
+            let mut guard = self.pool.lock().unwrap_or_else(|err| err.into_inner());
+            guard.push(self.peer, socket);
+        }
+    }
+}
+
+/// Asynchronous connectionless UDP DNS transport with bounded concurrency, per-exchange
+/// deadlines, and a safe per-peer idle socket pool that discards dirty sockets on any error,
+/// timeout, cancellation, or mismatched response.
 #[derive(Clone, Debug)]
 pub struct UdpTransport {
     limits: TransportLimits,
     semaphore: Arc<Semaphore>,
+    pool: Arc<Mutex<IdleSocketPool>>,
 }
 
 impl UdpTransport {
@@ -32,6 +89,7 @@ impl UdpTransport {
         Self {
             semaphore: Arc::new(Semaphore::new(limits.max_in_flight)),
             limits,
+            pool: Arc::new(Mutex::new(IdleSocketPool::default())),
         }
     }
 
@@ -53,6 +111,15 @@ impl UdpTransport {
         self.limits
             .max_in_flight
             .saturating_sub(self.semaphore.available_permits())
+    }
+
+    /// Returns the number of currently cached idle UDP sockets.
+    #[must_use]
+    pub fn idle_sockets(&self) -> usize {
+        self.pool
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .total
     }
 }
 
@@ -83,9 +150,28 @@ impl DnsTransport for UdpTransport {
         let recv_cap = usize::from(self.limits.max_udp_payload).max(MIN_UDP_RECV_BUF_BYTES);
 
         tokio::time::timeout(req.timeout, async {
-            let socket = UdpSocket::bind(bind_addr).await?;
-            socket.connect(req.server).await?;
-            let sent = socket.send(&req.query_wire).await?;
+            let cached = {
+                let mut guard = self.pool.lock().unwrap_or_else(|err| err.into_inner());
+                guard.pop(req.server)
+            };
+            let socket = match cached {
+                Some(sock) => sock,
+                None => {
+                    let sock = UdpSocket::bind(bind_addr).await?;
+                    sock.connect(req.server).await?;
+                    sock
+                }
+            };
+            let mut pooled = PooledUdpSocket {
+                pool: Arc::clone(&self.pool),
+                peer: req.server,
+                socket: Some(socket),
+                reusable: false,
+            };
+            let Some(sock) = pooled.socket.as_ref() else {
+                return Err(TransportError::Io(io::Error::other("missing UDP socket")));
+            };
+            let sent = sock.send(&req.query_wire).await?;
             if sent != req.query_wire.len() {
                 return Err(TransportError::Io(io::Error::new(
                     io::ErrorKind::WriteZero,
@@ -94,9 +180,11 @@ impl DnsTransport for UdpTransport {
             }
 
             let mut buf = vec![0u8; recv_cap];
+            let mut saw_dirty = false;
             loop {
-                let received = socket.recv(&mut buf).await?;
+                let received = sock.recv(&mut buf).await?;
                 let Some(payload) = buf.get(..received) else {
+                    saw_dirty = true;
                     continue;
                 };
                 let response = ExchangeResponse {
@@ -105,13 +193,21 @@ impl DnsTransport for UdpTransport {
                     elapsed: started.elapsed(),
                 };
                 match response.validate_for_request(req, &self.limits.decode_limits) {
-                    Ok(()) => return Ok(response),
-                    // Ignore stray/spoofed datagrams (RFC 5452) and keep waiting within timeout.
+                    Ok(()) => {
+                        // Return socket to pool ONLY when no stray/invalid datagram occurred.
+                        pooled.reusable = !saw_dirty;
+                        return Ok(response);
+                    }
+                    // Ignore stray/spoofed datagrams (RFC 5452) and keep waiting within timeout,
+                    // while marking the socket dirty so it is discarded on drop.
                     Err(
                         TransportError::MismatchedId { .. }
                         | TransportError::InvalidResponse(_)
                         | TransportError::Protocol(_),
-                    ) => continue,
+                    ) => {
+                        saw_dirty = true;
+                        continue;
+                    }
                     Err(err) => return Err(err),
                 }
             }
@@ -379,7 +475,99 @@ mod tests {
         handle.abort();
         let _ = handle.await;
         assert_eq!(transport.in_flight(), 0);
+        assert_eq!(transport.idle_sockets(), 0);
 
         drop(silent);
+    }
+
+    #[tokio::test]
+    async fn socket_pool_reuses_clean_socket_and_discards_dirty_ones() {
+        let mode = Arc::new(std::sync::atomic::AtomicU8::new(0)); // 0=clean, 1=stray+good, 2=silent
+        let mode_task = Arc::clone(&mode);
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let (peer_tx, mut peer_rx) = tokio::sync::mpsc::channel::<SocketAddr>(8);
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, peer)) = server.recv_from(&mut buf).await {
+                let _ = peer_tx.send(peer).await;
+                let Ok(qview) = MessageView::parse(&buf[..n], ResourceLimits::DEFAULT) else {
+                    continue;
+                };
+                match mode_task.load(std::sync::atomic::Ordering::Relaxed) {
+                    0 => {
+                        let resp = build_response(qview.header().id, "example.com.", false);
+                        let _ = server.send_to(&resp, peer).await;
+                    }
+                    1 => {
+                        let stray = build_response(
+                            qview.header().id.wrapping_add(1),
+                            "example.com.",
+                            false,
+                        );
+                        let good = build_response(qview.header().id, "example.com.", false);
+                        let _ = server.send_to(&stray, peer).await;
+                        let _ = server.send_to(&good, peer).await;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let transport = UdpTransport::with_default_limits();
+        let make_req = |id: u16, timeout: Duration| {
+            ExchangeRequest::new(
+                build_query(id, "example.com."),
+                addr,
+                timeout,
+                TransportProtocol::Udp,
+            )
+        };
+
+        // 1. Two consecutive clean exchanges reuse the exact same local socket port.
+        let _ = transport
+            .exchange(&make_req(0x1001, Duration::from_secs(2)))
+            .await
+            .unwrap();
+        let p1 = peer_rx.recv().await.unwrap();
+        assert_eq!(transport.idle_sockets(), 1);
+
+        let _ = transport
+            .exchange(&make_req(0x1002, Duration::from_secs(2)))
+            .await
+            .unwrap();
+        let p2 = peer_rx.recv().await.unwrap();
+        assert_eq!(p1, p2);
+        assert_eq!(transport.idle_sockets(), 1);
+
+        // 2. Mismatched TXID marks socket dirty -> discarded after exchange finishes.
+        mode.store(1, std::sync::atomic::Ordering::Relaxed);
+        let _ = transport
+            .exchange(&make_req(0x1003, Duration::from_secs(2)))
+            .await
+            .unwrap();
+        let _ = peer_rx.recv().await.unwrap();
+        assert_eq!(transport.idle_sockets(), 0);
+
+        // 3. Next clean exchange binds a fresh socket.
+        mode.store(0, std::sync::atomic::Ordering::Relaxed);
+        let _ = transport
+            .exchange(&make_req(0x1004, Duration::from_secs(2)))
+            .await
+            .unwrap();
+        let p4 = peer_rx.recv().await.unwrap();
+        assert_eq!(transport.idle_sockets(), 1);
+
+        // 4. Timeout discards the socket immediately.
+        mode.store(2, std::sync::atomic::Ordering::Relaxed);
+        assert!(matches!(
+            transport
+                .exchange(&make_req(0x1005, Duration::from_millis(40)))
+                .await,
+            Err(TransportError::Timeout)
+        ));
+        let p5 = peer_rx.recv().await.unwrap();
+        assert_eq!(p5, p4);
+        assert_eq!(transport.idle_sockets(), 0);
     }
 }
