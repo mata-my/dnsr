@@ -5,13 +5,18 @@ use core::net::{Ipv4Addr, Ipv6Addr};
 use crate::codes::RecordType;
 use crate::error::{DecodeError, EncodeError};
 use crate::name::{Name, NameRef};
+use crate::rdata::caa::{Caa, CaaRef};
 use crate::rdata::dnskey::{Dnskey, DnskeyRef};
 use crate::rdata::ds::{Ds, DsRef};
 use crate::rdata::mx::{Mx, MxRef};
+use crate::rdata::naptr::{Naptr, NaptrRef};
 use crate::rdata::nsec::{Nsec, NsecRef};
 use crate::rdata::nsec3::{Nsec3, Nsec3Ref};
 use crate::rdata::rrsig::{Rrsig, RrsigRef};
 use crate::rdata::soa::{Soa, SoaRef};
+use crate::rdata::srv::{Srv, SrvRef};
+use crate::rdata::sshfp::{Sshfp, SshfpRef};
+use crate::rdata::tlsa::{Tlsa, TlsaRef};
 use crate::rdata::txt::{Txt, TxtRef};
 use crate::rdata::unknown::{UnknownRData, UnknownRDataRef};
 use crate::wire::compression::{CompressedNameRef, CompressionTable};
@@ -47,6 +52,18 @@ pub enum RDataRef<'a> {
     NSEC(NsecRef<'a>),
     /// Next secure record v3 (`NSEC3`, RFC 5155).
     NSEC3(Nsec3Ref<'a>),
+    /// Service locator (`SRV`, RFC 2782).
+    SRV(SrvRef<'a>),
+    /// Certification authority authorization (`CAA`, RFC 8659).
+    CAA(CaaRef<'a>),
+    /// Delegation name (`DNAME`, RFC 6672).
+    DNAME(NameRef<'a>),
+    /// Naming authority pointer (`NAPTR`, RFC 2915 / RFC 3403).
+    NAPTR(NaptrRef<'a>),
+    /// DANE TLS certificate association (`TLSA`, RFC 6698).
+    TLSA(TlsaRef<'a>),
+    /// SSH public key fingerprint (`SSHFP`, RFC 4255).
+    SSHFP(SshfpRef<'a>),
     /// Lossless unknown record data (RFC 3597).
     Unknown(UnknownRDataRef<'a>),
 }
@@ -69,6 +86,12 @@ impl<'a> RDataRef<'a> {
             Self::RRSIG(_) => RecordType::RRSIG,
             Self::NSEC(_) => RecordType::NSEC,
             Self::NSEC3(_) => RecordType::NSEC3,
+            Self::SRV(_) => RecordType::SRV,
+            Self::CAA(_) => RecordType::CAA,
+            Self::DNAME(_) => RecordType::DNAME,
+            Self::NAPTR(_) => RecordType::NAPTR,
+            Self::TLSA(_) => RecordType::TLSA,
+            Self::SSHFP(_) => RecordType::SSHFP,
             Self::Unknown(u) => u.rtype(),
         }
     }
@@ -124,6 +147,12 @@ impl<'a> RDataRef<'a> {
             RecordType::RRSIG => Self::RRSIG(RrsigRef::decode(&mut sub)?),
             RecordType::NSEC => Self::NSEC(NsecRef::decode(&mut sub)?),
             RecordType::NSEC3 => Self::NSEC3(Nsec3Ref::decode(&mut sub)?),
+            RecordType::SRV => Self::SRV(SrvRef::decode(&mut sub)?),
+            RecordType::CAA => Self::CAA(CaaRef::decode(&mut sub)?),
+            RecordType::DNAME => Self::DNAME(read_uncompressed_name(&mut sub)?),
+            RecordType::NAPTR => Self::NAPTR(NaptrRef::decode(&mut sub)?),
+            RecordType::TLSA => Self::TLSA(TlsaRef::decode(&mut sub, rdlength)?),
+            RecordType::SSHFP => Self::SSHFP(SshfpRef::decode(&mut sub, rdlength)?),
             _ => Self::Unknown(UnknownRDataRef::decode(rtype, &mut sub, rdlength)?),
         };
         let remaining = sub.remaining();
@@ -150,13 +179,19 @@ impl<'a> RDataRef<'a> {
             Self::RRSIG(r) => r.encode_uncompressed_inner(w),
             Self::NSEC(n) => n.encode_inner(w),
             Self::NSEC3(n) => n.encode_inner(w),
+            Self::SRV(s) => s.encode_uncompressed_inner(w),
+            Self::CAA(c) => c.encode_inner(w),
+            Self::DNAME(d) => w.write_name_uncompressed(*d),
+            Self::NAPTR(n) => n.encode_uncompressed_inner(w),
+            Self::TLSA(t) => t.encode_inner(w),
+            Self::SSHFP(s) => s.encode_inner(w),
             Self::Unknown(u) => u.encode(w),
         })
     }
 
     /// Encodes this RDATA using RFC 1035 section 4.1.4 compression only for well-known RFC 1035
-    /// types (`NS`, `CNAME`, `PTR`, `SOA`, `MX`). DNSSEC types (`DNSKEY`, `DS`, `RRSIG`, `NSEC`,
-    /// `NSEC3`) and `Unknown` payloads are never compressed (RFC 3597 section 4).
+    /// types (`NS`, `CNAME`, `PTR`, `SOA`, `MX`). DNSSEC, P1, and `Unknown` payloads are never
+    /// compressed (RFC 3597 section 4).
     ///
     /// Returns the number of RDATA bytes written. On error, both `writer` and `table` are
     /// restored to their prior states.
@@ -177,6 +212,12 @@ impl<'a> RDataRef<'a> {
             | Self::RRSIG(_)
             | Self::NSEC(_)
             | Self::NSEC3(_)
+            | Self::SRV(_)
+            | Self::CAA(_)
+            | Self::DNAME(_)
+            | Self::NAPTR(_)
+            | Self::TLSA(_)
+            | Self::SSHFP(_)
             | Self::Unknown(_) => Some(0),
         };
         encode_atomic(writer, Some(table), worst_case, |w, t| match self {
@@ -200,13 +241,19 @@ impl<'a> RDataRef<'a> {
             Self::RRSIG(r) => r.encode_uncompressed_inner(w),
             Self::NSEC(n) => n.encode_inner(w),
             Self::NSEC3(n) => n.encode_inner(w),
+            Self::SRV(s) => s.encode_uncompressed_inner(w),
+            Self::CAA(c) => c.encode_inner(w),
+            Self::DNAME(d) => w.write_name_uncompressed(*d),
+            Self::NAPTR(n) => n.encode_uncompressed_inner(w),
+            Self::TLSA(t) => t.encode_inner(w),
+            Self::SSHFP(s) => s.encode_inner(w),
             Self::Unknown(u) => u.encode(w),
         })
     }
 
     /// Encodes this RDATA in RFC 4034 section 6.2 canonical wire form (uncompressed lowercase
-    /// domain names for well-known RFC 1035 types and `RRSIG.signer_name`; `NSEC.next_domain_name`
-    /// case is preserved per RFC 6840 section 5.1).
+    /// domain names for well-known RFC 1035 types, `RRSIG.signer_name`, `SRV.target`, `DNAME`,
+    /// and `NAPTR.replacement`; `NSEC.next_domain_name` case is preserved per RFC 6840 section 5.1).
     ///
     /// Returns the number of RDATA bytes written. On error, `writer` is restored to its prior
     /// position.
@@ -223,6 +270,12 @@ impl<'a> RDataRef<'a> {
             Self::RRSIG(r) => r.encode_canonical_inner(w),
             Self::NSEC(n) => n.encode_inner(w),
             Self::NSEC3(n) => n.encode_inner(w),
+            Self::SRV(s) => s.encode_canonical_inner(w),
+            Self::CAA(c) => c.encode_inner(w),
+            Self::DNAME(d) => w.write_name_canonical(*d),
+            Self::NAPTR(n) => n.encode_canonical_inner(w),
+            Self::TLSA(t) => t.encode_inner(w),
+            Self::SSHFP(s) => s.encode_inner(w),
             Self::Unknown(u) => u.encode(w),
         })
     }
@@ -244,6 +297,12 @@ impl<'a> RDataRef<'a> {
             Self::RRSIG(r) => RData::RRSIG(r.to_owned_rrsig()),
             Self::NSEC(n) => RData::NSEC(n.to_owned_nsec()),
             Self::NSEC3(n) => RData::NSEC3(n.to_owned_nsec3()),
+            Self::SRV(s) => RData::SRV(s.to_owned_srv()),
+            Self::CAA(c) => RData::CAA(c.to_owned_caa()),
+            Self::DNAME(d) => RData::DNAME(d.to_owned_name()),
+            Self::NAPTR(n) => RData::NAPTR(n.to_owned_naptr()),
+            Self::TLSA(t) => RData::TLSA(t.to_owned_tlsa()),
+            Self::SSHFP(s) => RData::SSHFP(s.to_owned_sshfp()),
             Self::Unknown(u) => RData::Unknown(u.to_owned_unknown()),
         }
     }
@@ -265,6 +324,12 @@ impl PartialEq<RData> for RDataRef<'_> {
             (Self::RRSIG(a), RData::RRSIG(b)) => a == b,
             (Self::NSEC(a), RData::NSEC(b)) => a == b,
             (Self::NSEC3(a), RData::NSEC3(b)) => a == b,
+            (Self::SRV(a), RData::SRV(b)) => a == b,
+            (Self::CAA(a), RData::CAA(b)) => a == b,
+            (Self::DNAME(a), RData::DNAME(b)) => *a == b.as_name_ref(),
+            (Self::NAPTR(a), RData::NAPTR(b)) => a == b,
+            (Self::TLSA(a), RData::TLSA(b)) => a == b,
+            (Self::SSHFP(a), RData::SSHFP(b)) => a == b,
             (Self::Unknown(a), RData::Unknown(b)) => a == b,
             _ => false,
         }
@@ -309,6 +374,18 @@ pub enum RData {
     NSEC(Nsec),
     /// Next secure record v3 (`NSEC3`, RFC 5155).
     NSEC3(Nsec3),
+    /// Service locator (`SRV`, RFC 2782).
+    SRV(Srv),
+    /// Certification authority authorization (`CAA`, RFC 8659).
+    CAA(Caa),
+    /// Delegation name (`DNAME`, RFC 6672).
+    DNAME(Name),
+    /// Naming authority pointer (`NAPTR`, RFC 2915 / RFC 3403).
+    NAPTR(Naptr),
+    /// DANE TLS certificate association (`TLSA`, RFC 6698).
+    TLSA(Tlsa),
+    /// SSH public key fingerprint (`SSHFP`, RFC 4255).
+    SSHFP(Sshfp),
     /// Lossless unknown record data (RFC 3597).
     Unknown(UnknownRData),
 }
@@ -331,6 +408,12 @@ impl RData {
             Self::RRSIG(_) => RecordType::RRSIG,
             Self::NSEC(_) => RecordType::NSEC,
             Self::NSEC3(_) => RecordType::NSEC3,
+            Self::SRV(_) => RecordType::SRV,
+            Self::CAA(_) => RecordType::CAA,
+            Self::DNAME(_) => RecordType::DNAME,
+            Self::NAPTR(_) => RecordType::NAPTR,
+            Self::TLSA(_) => RecordType::TLSA,
+            Self::SSHFP(_) => RecordType::SSHFP,
             Self::Unknown(u) => u.rtype(),
         }
     }
@@ -351,12 +434,18 @@ impl RData {
             Self::RRSIG(r) => r.as_ref_rrsig().encode_uncompressed_inner(w),
             Self::NSEC(n) => n.as_ref_nsec().encode_inner(w),
             Self::NSEC3(n) => n.as_ref_nsec3().encode_inner(w),
+            Self::SRV(s) => s.as_ref_srv().encode_uncompressed_inner(w),
+            Self::CAA(c) => c.as_ref_caa().encode_inner(w),
+            Self::DNAME(d) => w.write_name_uncompressed(d.as_name_ref()),
+            Self::NAPTR(n) => n.as_ref_naptr().encode_uncompressed_inner(w),
+            Self::TLSA(t) => t.as_ref_tlsa().encode_inner(w),
+            Self::SSHFP(s) => s.as_ref_sshfp().encode_inner(w),
             Self::Unknown(u) => u.encode(w),
         })
     }
 
     /// Encodes this RDATA using RFC 1035 section 4.1.4 compression only for well-known RFC 1035
-    /// types (`NS`, `CNAME`, `PTR`, `SOA`, `MX`). DNSSEC types and `Unknown` payloads are never
+    /// types (`NS`, `CNAME`, `PTR`, `SOA`, `MX`). DNSSEC, P1, and `Unknown` payloads are never
     /// compressed (RFC 3597 section 4).
     pub fn encode_compressed(
         &self,
@@ -375,6 +464,12 @@ impl RData {
             | Self::RRSIG(_)
             | Self::NSEC(_)
             | Self::NSEC3(_)
+            | Self::SRV(_)
+            | Self::CAA(_)
+            | Self::DNAME(_)
+            | Self::NAPTR(_)
+            | Self::TLSA(_)
+            | Self::SSHFP(_)
             | Self::Unknown(_) => Some(0),
         };
         encode_atomic(writer, Some(table), worst_case, |w, t| match self {
@@ -398,6 +493,12 @@ impl RData {
             Self::RRSIG(r) => r.as_ref_rrsig().encode_uncompressed_inner(w),
             Self::NSEC(n) => n.as_ref_nsec().encode_inner(w),
             Self::NSEC3(n) => n.as_ref_nsec3().encode_inner(w),
+            Self::SRV(s) => s.as_ref_srv().encode_uncompressed_inner(w),
+            Self::CAA(c) => c.as_ref_caa().encode_inner(w),
+            Self::DNAME(d) => w.write_name_uncompressed(d.as_name_ref()),
+            Self::NAPTR(n) => n.as_ref_naptr().encode_uncompressed_inner(w),
+            Self::TLSA(t) => t.as_ref_tlsa().encode_inner(w),
+            Self::SSHFP(s) => s.as_ref_sshfp().encode_inner(w),
             Self::Unknown(u) => u.encode(w),
         })
     }
@@ -416,6 +517,12 @@ impl RData {
             Self::RRSIG(r) => r.as_ref_rrsig().encode_canonical_inner(w),
             Self::NSEC(n) => n.as_ref_nsec().encode_inner(w),
             Self::NSEC3(n) => n.as_ref_nsec3().encode_inner(w),
+            Self::SRV(s) => s.as_ref_srv().encode_canonical_inner(w),
+            Self::CAA(c) => c.as_ref_caa().encode_inner(w),
+            Self::DNAME(d) => w.write_name_canonical(d.as_name_ref()),
+            Self::NAPTR(n) => n.as_ref_naptr().encode_canonical_inner(w),
+            Self::TLSA(t) => t.as_ref_tlsa().encode_inner(w),
+            Self::SSHFP(s) => s.as_ref_sshfp().encode_inner(w),
             Self::Unknown(u) => u.encode(w),
         })
     }
@@ -1202,6 +1309,189 @@ mod tests {
         let mut tiny = [0u8; 8];
         let mut tw = WireWriter::new(&mut tiny, ResourceLimits::DEFAULT);
         assert!(full.encode(&mut tw).is_err());
+        assert_eq!(tw.position(), 0);
+    }
+
+    #[test]
+    fn srv_dname_naptr_round_trip_canonical_and_reject_compression() {
+        use alloc::boxed::Box;
+
+        // SRV
+        let srv = Srv::new(
+            10,
+            20,
+            443,
+            Name::from_presentation("App.Example.COM.").unwrap(),
+        );
+        let srv_rdata = RData::SRV(srv.clone());
+        let mut buf = [0u8; 64];
+        let mut table = CompressionTable::new();
+        let mut w = WireWriter::new(&mut buf, ResourceLimits::DEFAULT);
+        let ex = Name::from_presentation("example.com.").unwrap();
+        w.write_name_compressed(ex.as_name_ref(), &mut table)
+            .unwrap();
+        let off = w.position();
+        let slen = srv_rdata.encode_compressed(&mut w, &mut table).unwrap();
+        assert_eq!(slen, 6 + srv.target.wire_len());
+        let mut sc = WireCursor::with_offset(w.written(), off, ResourceLimits::DEFAULT).unwrap();
+        let sref = RDataRef::decode(RecordType::SRV, &mut sc, slen).unwrap();
+        assert_eq!(sref, srv_rdata);
+        assert_eq!(hash_of(&sref), hash_of(&srv_rdata));
+        let mut canon = [0u8; 64];
+        let mut cw = WireWriter::new(&mut canon, ResourceLimits::DEFAULT);
+        sref.encode_canonical(&mut cw).unwrap();
+        assert_eq!(&cw.written()[6..], b"\x03app\x07example\x03com\x00");
+        let mut comp_srv = vec![0u8; 6];
+        comp_srv.extend_from_slice(&[0xC0, 0x0C]);
+        let mut cs = WireCursor::new(&comp_srv, ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(
+            RDataRef::decode(RecordType::SRV, &mut cs, comp_srv.len()),
+            Err(DecodeError::CompressionNotAllowed { tag: 0xC0 })
+        );
+        let mut tiny = [0u8; 8];
+        let mut tw = WireWriter::new(&mut tiny, ResourceLimits::DEFAULT);
+        assert!(srv.encode_uncompressed(&mut tw).is_err());
+        assert_eq!(tw.position(), 0);
+
+        // DNAME
+        let dname = RData::DNAME(Name::from_presentation("Sub.Example.COM.").unwrap());
+        w.truncate(0);
+        let dlen = dname.encode_compressed(&mut w, &mut table).unwrap();
+        let mut dc = WireCursor::new(w.written(), ResourceLimits::DEFAULT).unwrap();
+        let dref = RDataRef::decode(RecordType::DNAME, &mut dc, dlen).unwrap();
+        assert_eq!(dref, dname);
+        assert_eq!(hash_of(&dref), hash_of(&dname));
+        cw.truncate(0);
+        dref.encode_canonical(&mut cw).unwrap();
+        assert_eq!(cw.written(), b"\x03sub\x07example\x03com\x00");
+        let mut cd = WireCursor::new(&[0xC0, 0x0C], ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(
+            RDataRef::decode(RecordType::DNAME, &mut cd, 2),
+            Err(DecodeError::CompressionNotAllowed { tag: 0xC0 })
+        );
+
+        // NAPTR
+        let naptr = Naptr {
+            order: 100,
+            preference: 10,
+            flags: Box::from(&b"u"[..]),
+            services: Box::from(&[][..]),
+            regexp: Box::from(&[][..]),
+            replacement: Name::from_presentation("SIP.Example.COM.").unwrap(),
+        };
+        let naptr_rdata = RData::NAPTR(naptr.clone());
+        w.truncate(0);
+        let nlen = naptr_rdata.encode_compressed(&mut w, &mut table).unwrap();
+        let mut nc = WireCursor::new(w.written(), ResourceLimits::DEFAULT).unwrap();
+        let nref = RDataRef::decode(RecordType::NAPTR, &mut nc, nlen).unwrap();
+        assert_eq!(nref, naptr_rdata);
+        assert_eq!(hash_of(&nref), hash_of(&naptr_rdata));
+        cw.truncate(0);
+        nref.encode_canonical(&mut cw).unwrap();
+        assert_eq!(&cw.written()[8..], b"\x03sip\x07example\x03com\x00");
+        let mut bad_naptr = vec![0x00, 0x01, 0x00, 0x02, 5, b'a'];
+        let mut bn = WireCursor::new(&bad_naptr, ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(
+            RDataRef::decode(RecordType::NAPTR, &mut bn, bad_naptr.len()),
+            Err(DecodeError::UnexpectedEof)
+        );
+        bad_naptr = vec![0x00, 0x01, 0x00, 0x02, 0, 0, 0, 0xC0, 0x0C];
+        let mut bn2 = WireCursor::new(&bad_naptr, ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(
+            RDataRef::decode(RecordType::NAPTR, &mut bn2, bad_naptr.len()),
+            Err(DecodeError::CompressionNotAllowed { tag: 0xC0 })
+        );
+        tw.truncate(0);
+        assert!(naptr.encode_uncompressed(&mut tw).is_err());
+        assert_eq!(tw.position(), 0);
+    }
+
+    #[test]
+    fn caa_tlsa_sshfp_round_trip_and_errors() {
+        use alloc::boxed::Box;
+
+        use crate::rdata::caa::CAA_FLAG_CRITICAL;
+
+        // CAA critical + empty value.
+        let caa = Caa::new(
+            CAA_FLAG_CRITICAL,
+            Box::from(&b"issue"[..]),
+            Box::from(&[][..]),
+        );
+        assert!(caa.is_critical());
+        let caa_rdata = RData::CAA(caa.clone());
+        let mut buf = [0u8; 64];
+        let mut w = WireWriter::new(&mut buf, ResourceLimits::DEFAULT);
+        let clen = caa_rdata.encode_uncompressed(&mut w).unwrap();
+        assert_eq!(clen, 7);
+        let mut cc = WireCursor::new(w.written(), ResourceLimits::DEFAULT).unwrap();
+        let cref = RDataRef::decode(RecordType::CAA, &mut cc, clen).unwrap();
+        assert_eq!(cref, caa_rdata);
+        assert_eq!(hash_of(&cref), hash_of(&caa_rdata));
+        let mut empty_tag = WireCursor::new(&[0x80, 0x00], ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(
+            RDataRef::decode(RecordType::CAA, &mut empty_tag, 2),
+            Err(DecodeError::InvalidRDataLength {
+                rtype: RecordType::CAA,
+                expected: 1,
+                actual: 0,
+            })
+        );
+        let mut trunc_tag =
+            WireCursor::new(&[0x00, 0x05, b'a', b'b'], ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(
+            RDataRef::decode(RecordType::CAA, &mut trunc_tag, 4),
+            Err(DecodeError::UnexpectedEof)
+        );
+        let mut tiny = [0u8; 4];
+        let mut tw = WireWriter::new(&mut tiny, ResourceLimits::DEFAULT);
+        assert!(caa.encode(&mut tw).is_err());
+        assert_eq!(tw.position(), 0);
+
+        // TLSA
+        let tlsa = Tlsa::new(3, 1, 1, Box::from(&[0xAB; 32][..]));
+        let tlsa_rdata = RData::TLSA(tlsa.clone());
+        w.truncate(0);
+        let tlen = tlsa_rdata.encode_uncompressed(&mut w).unwrap();
+        assert_eq!(tlen, 35);
+        let mut tc = WireCursor::new(w.written(), ResourceLimits::DEFAULT).unwrap();
+        let tref = RDataRef::decode(RecordType::TLSA, &mut tc, tlen).unwrap();
+        assert_eq!(tref, tlsa_rdata);
+        assert_eq!(hash_of(&tref), hash_of(&tlsa_rdata));
+        let mut short_tlsa = WireCursor::new(&[0u8; 2], ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(
+            RDataRef::decode(RecordType::TLSA, &mut short_tlsa, 2),
+            Err(DecodeError::InvalidRDataLength {
+                rtype: RecordType::TLSA,
+                expected: 3,
+                actual: 2,
+            })
+        );
+        tw.truncate(0);
+        assert!(tlsa.encode(&mut tw).is_err());
+        assert_eq!(tw.position(), 0);
+
+        // SSHFP
+        let sshfp = Sshfp::new(4, 2, Box::from(&[0xCD; 32][..]));
+        let sshfp_rdata = RData::SSHFP(sshfp.clone());
+        w.truncate(0);
+        let flen = sshfp_rdata.encode_uncompressed(&mut w).unwrap();
+        assert_eq!(flen, 34);
+        let mut fc = WireCursor::new(w.written(), ResourceLimits::DEFAULT).unwrap();
+        let fref = RDataRef::decode(RecordType::SSHFP, &mut fc, flen).unwrap();
+        assert_eq!(fref, sshfp_rdata);
+        assert_eq!(hash_of(&fref), hash_of(&sshfp_rdata));
+        let mut short_sshfp = WireCursor::new(&[0u8; 1], ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(
+            RDataRef::decode(RecordType::SSHFP, &mut short_sshfp, 1),
+            Err(DecodeError::InvalidRDataLength {
+                rtype: RecordType::SSHFP,
+                expected: 2,
+                actual: 1,
+            })
+        );
+        tw.truncate(0);
+        assert!(sshfp.encode(&mut tw).is_err());
         assert_eq!(tw.position(), 0);
     }
 }

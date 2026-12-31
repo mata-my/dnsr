@@ -59,10 +59,11 @@ pub use message::{Message, MessageBuilder, MessageView, QuestionIter, RecordIter
 pub use name::{LabelIter, MAX_NAME_LEN, Name, NameRef};
 pub use question::{Question, QuestionRef};
 pub use rdata::{
-    DNSKEY_FLAG_SEP, DNSKEY_FLAG_ZONE_KEY, DNSKEY_PROTOCOL_DNSSEC, Dnskey, DnskeyRef, Ds, DsRef,
-    Mx, MxRef, NSEC3_FLAG_OPT_OUT, Nsec, Nsec3, Nsec3Ref, NsecRef, RData, RDataRef, Rrsig,
-    RrsigRef, Soa, SoaRef, Txt, TxtIter, TxtRef, TypeBitmap, TypeBitmapIter, TypeBitmapRef,
-    UnknownRData, UnknownRDataRef,
+    CAA_FLAG_CRITICAL, Caa, CaaRef, DNSKEY_FLAG_SEP, DNSKEY_FLAG_ZONE_KEY, DNSKEY_PROTOCOL_DNSSEC,
+    Dnskey, DnskeyRef, Ds, DsRef, Mx, MxRef, NSEC3_FLAG_OPT_OUT, Naptr, NaptrRef, Nsec, Nsec3,
+    Nsec3Ref, NsecRef, RData, RDataRef, Rrsig, RrsigRef, Soa, SoaRef, Srv, SrvRef, Sshfp, SshfpRef,
+    Tlsa, TlsaRef, Txt, TxtIter, TxtRef, TypeBitmap, TypeBitmapIter, TypeBitmapRef, UnknownRData,
+    UnknownRDataRef,
 };
 pub use record::{ParsedRecord, ResourceRecord, ResourceRecordRef};
 pub use serial::{MAX_SERIAL_INCREMENT, Serial};
