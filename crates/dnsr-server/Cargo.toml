@@ -13,7 +13,10 @@ dnsr-proto = { workspace = true, features = ["std"] }
 dnsr-net = { workspace = true, features = ["tokio"] }
 dnsr-zone = { workspace = true }
 dnsr-authoritative = { workspace = true }
-dnsr-service = { workspace = true }
+dnsr-policy = { workspace = true }
+dnsr-resolver = { workspace = true }
+dnsr-cache = { workspace = true }
+dnsr-service = { workspace = true, features = ["pipeline"] }
 dnsr-observe = { workspace = true }
 serde = { workspace = true }
 toml = { workspace = true }

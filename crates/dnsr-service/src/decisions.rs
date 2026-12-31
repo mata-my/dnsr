@@ -112,52 +112,64 @@ impl DecisionLog {
     #[must_use]
     pub fn to_json(&self) -> String {
         let items = self.snapshot();
-        let mut out = String::from("[");
-        for (idx, item) in items.iter().enumerate() {
-            if idx > 0 {
-                out.push(',');
-            }
-            out.push('{');
-            let _ = write!(
-                out,
-                "\"timestamp_epoch_secs\":{},",
-                item.timestamp_epoch_secs
-            );
-            out.push_str("\"client_ip\":");
-            write_json_str(&mut out, &item.client_ip.to_string());
-            out.push_str(",\"profile\":");
-            write_json_str(&mut out, &item.profile);
-            out.push_str(",\"qname\":");
-            write_json_str(&mut out, &item.qname);
-            out.push_str(",\"qtype\":");
-            match item.qtype {
-                Some(qt) => write_json_str(&mut out, &qt.to_string()),
-                None => out.push_str("null"),
-            }
-            out.push_str(",\"action\":");
-            write_json_str(&mut out, item.action);
-            out.push_str(",\"matched_rule_id\":");
-            match &item.matched_rule_id {
-                Some(id) => write_json_str(&mut out, id),
-                None => out.push_str("null"),
-            }
-            out.push_str(",\"ede_code\":");
-            match item.ede_code {
-                Some(code) => {
-                    let _ = write!(out, "{code}");
-                }
-                None => out.push_str("null"),
-            }
-            out.push_str(",\"rcode\":");
-            write_json_str(&mut out, &item.rcode.to_string());
-            let _ = write!(out, ",\"served_stale\":{},", item.served_stale);
-            out.push_str("\"reason\":");
-            write_json_str(&mut out, &item.reason);
-            out.push('}');
-        }
-        out.push(']');
-        out
+        serialize_decisions_json(&items)
     }
+
+    /// Serializes at most the `limit` most recent decision entries as an RFC 8259 JSON array.
+    #[must_use]
+    pub fn to_json_recent(&self, limit: usize) -> String {
+        let items = self.snapshot();
+        let start = items.len().saturating_sub(limit);
+        serialize_decisions_json(items.get(start..).unwrap_or(&[]))
+    }
+}
+
+fn serialize_decisions_json(items: &[DecisionRecord]) -> String {
+    let mut out = String::from("[");
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push('{');
+        let _ = write!(
+            out,
+            "\"timestamp_epoch_secs\":{},",
+            item.timestamp_epoch_secs
+        );
+        out.push_str("\"client_ip\":");
+        write_json_str(&mut out, &item.client_ip.to_string());
+        out.push_str(",\"profile\":");
+        write_json_str(&mut out, &item.profile);
+        out.push_str(",\"qname\":");
+        write_json_str(&mut out, &item.qname);
+        out.push_str(",\"qtype\":");
+        match item.qtype {
+            Some(qt) => write_json_str(&mut out, &qt.to_string()),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"action\":");
+        write_json_str(&mut out, item.action);
+        out.push_str(",\"matched_rule_id\":");
+        match &item.matched_rule_id {
+            Some(id) => write_json_str(&mut out, id),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"ede_code\":");
+        match item.ede_code {
+            Some(code) => {
+                let _ = write!(out, "{code}");
+            }
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"rcode\":");
+        write_json_str(&mut out, &item.rcode.to_string());
+        let _ = write!(out, ",\"served_stale\":{},", item.served_stale);
+        out.push_str("\"reason\":");
+        write_json_str(&mut out, &item.reason);
+        out.push('}');
+    }
+    out.push(']');
+    out
 }
 
 fn write_json_str(out: &mut String, s: &str) {

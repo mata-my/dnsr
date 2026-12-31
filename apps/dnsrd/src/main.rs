@@ -71,11 +71,19 @@ async fn main() -> ExitCode {
                     return ExitCode::from(EXIT_RUNTIME_ERROR);
                 }
             };
-            println!(
-                "dnsrd listening: udp={:?} tcp={:?}",
-                runtime.local_udp_addrs(),
-                runtime.local_tcp_addrs()
-            );
+            if let Some(http_addr) = runtime.admin_http_addr() {
+                println!(
+                    "dnsrd listening: udp={:?} tcp={:?} admin_http={http_addr}",
+                    runtime.local_udp_addrs(),
+                    runtime.local_tcp_addrs()
+                );
+            } else {
+                println!(
+                    "dnsrd listening: udp={:?} tcp={:?}",
+                    runtime.local_udp_addrs(),
+                    runtime.local_tcp_addrs()
+                );
+            }
             let _ = std::io::Write::flush(&mut std::io::stdout());
 
             run_until_shutdown(&config_path, &runtime).await;

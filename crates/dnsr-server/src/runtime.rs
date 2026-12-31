@@ -7,22 +7,28 @@ use std::time::Instant;
 
 use dnsr_authoritative::{AxfrServePolicy, ViewRouter, handle_tcp_axfr_query};
 use dnsr_net::{
-    BoundDnsServer, DEFAULT_UDP_BUF_BYTES, DnsServerHandler, RunningDnsServer,
-    ServerListenerConfig, TcpQueryOutcome, TransportLimits,
+    AsyncDnsServerHandler, BoundDnsServer, DEFAULT_UDP_BUF_BYTES, DnsServerHandler,
+    RunningDnsServer, ServerHandlerFuture, ServerListenerConfig, TcpQueryOutcome, TcpTransport,
+    TransportLimits, UdpTransport,
 };
 use dnsr_observe::{
-    BoundedEventQueue, EventLevel, MetricsRegistry, MetricsSnapshot, OperationalEvent,
-    QueryObservation, TransportKind, render_prometheus,
+    BoundedEventQueue, EventLevel, MetricsRegistry, MetricsSnapshot, NoopObserver,
+    OperationalEvent, QueryObservation, TransportKind, render_prometheus,
 };
 use dnsr_proto::{MessageView, RecordType, ResourceLimits, ResponseCode};
+use dnsr_service::{AsyncQueryService, DecisionLog, DnsPipeline, PipelineConfig, QueryContext};
 
 use crate::config::{
-    ResolvedConfig, ZoneGenMap, current_epoch_secs, diff_configs, dry_run_validate_with_history,
+    ResolvedConfig, ZoneGenMap, build_resolver, compile_profiles, current_epoch_secs, diff_configs,
+    dry_run_validate_with_history,
 };
 use crate::error::ServerError;
+use crate::http::{AdminHttpState, RunningAdminHttp};
+
+const DEFAULT_DECISION_LOG_CAPACITY: usize = 256;
 
 /// Immutable serving state published atomically as one coherent runtime generation.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ServingSnapshot {
     /// Monotonically increasing runtime publication revision (starts at `1`).
     pub revision: u64,
@@ -34,6 +40,21 @@ pub struct ServingSnapshot {
     pub router: Arc<ViewRouter>,
     /// Per-zone generation metadata active for this revision.
     pub zone_generations: Arc<ZoneGenMap>,
+    /// Optional L7 async pipeline active when forwarding or protective profiles are configured.
+    pub pipeline: Option<Arc<DnsPipeline<UdpTransport, TcpTransport>>>,
+}
+
+impl std::fmt::Debug for ServingSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServingSnapshot")
+            .field("revision", &self.revision)
+            .field("published_at_epoch_secs", &self.published_at_epoch_secs)
+            .field("config", &self.config)
+            .field("router", &self.router)
+            .field("zone_generations", &self.zone_generations)
+            .field("has_pipeline", &self.pipeline.is_some())
+            .finish()
+    }
 }
 
 /// Lifecycle readiness state reported by [`DnsRuntime`].
@@ -51,7 +72,7 @@ pub enum ReadinessState {
 }
 
 impl ReadinessState {
-    const fn from_u8(val: u8) -> Self {
+    pub(crate) const fn from_u8(val: u8) -> Self {
         match val {
             1 => Self::Ready,
             2 => Self::Draining,
@@ -171,6 +192,212 @@ impl DnsServerHandler for RuntimeHandler {
     }
 }
 
+struct AsyncRuntimeHandler {
+    snapshot: Arc<RwLock<Arc<ServingSnapshot>>>,
+    metrics: Arc<MetricsRegistry>,
+    observability_enabled: bool,
+    axfr_policy: Option<Arc<AxfrServePolicy>>,
+}
+
+impl AsyncRuntimeHandler {
+    fn current_snapshot(&self) -> Arc<ServingSnapshot> {
+        let guard = self.snapshot.read().unwrap_or_else(|err| err.into_inner());
+        Arc::clone(&guard)
+    }
+}
+
+impl AsyncDnsServerHandler for AsyncRuntimeHandler {
+    fn handle_udp<'a>(
+        &'a self,
+        peer: SocketAddr,
+        query: &'a [u8],
+        resp_buf: &'a mut [u8],
+    ) -> ServerHandlerFuture<'a, Option<usize>> {
+        Box::pin(async move {
+            let snap = self.current_snapshot();
+            let started = Instant::now();
+            if let Some(ref pipeline) = snap.pipeline {
+                let received_at_us = current_epoch_secs().saturating_mul(1_000_000);
+                let ctx = QueryContext::new(peer.ip(), TransportKind::Udp, received_at_us);
+                match pipeline.handle_async(&ctx, query, resp_buf, 0).await {
+                    Ok(Some(resp)) => {
+                        if self.observability_enabled {
+                            let latency_us =
+                                u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                            self.metrics.record_query(&QueryObservation {
+                                transport: TransportKind::Udp,
+                                qtype: resp.qtype,
+                                rcode: resp.rcode,
+                                truncated: resp.truncated,
+                                latency_us,
+                                response_bytes: resp.bytes_written,
+                            });
+                        }
+                        Some(resp.bytes_written)
+                    }
+                    Ok(None) => None,
+                    Err(_) => {
+                        self.metrics.record_error();
+                        None
+                    }
+                }
+            } else {
+                match snap
+                    .router
+                    .handle_query_for_with_meta(peer.ip(), query, resp_buf, false)
+                {
+                    Ok(Some(meta)) => {
+                        if self.observability_enabled {
+                            let latency_us =
+                                u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                            self.metrics.record_query(&QueryObservation {
+                                transport: TransportKind::Udp,
+                                qtype: meta.qtype,
+                                rcode: meta.rcode,
+                                truncated: meta.truncated,
+                                latency_us,
+                                response_bytes: meta.len,
+                            });
+                        }
+                        Some(meta.len)
+                    }
+                    Ok(None) => None,
+                    Err(_) => {
+                        self.metrics.record_error();
+                        None
+                    }
+                }
+            }
+        })
+    }
+
+    fn handle_tcp<'a>(
+        &'a self,
+        peer: SocketAddr,
+        query: &'a [u8],
+        resp_buf: &'a mut [u8],
+    ) -> ServerHandlerFuture<'a, TcpQueryOutcome> {
+        Box::pin(async move {
+            let snap = self.current_snapshot();
+            let started = Instant::now();
+            if let Some(frames) =
+                handle_tcp_axfr_query(&snap.router, self.axfr_policy.as_deref(), peer.ip(), query)
+            {
+                if self.observability_enabled {
+                    let latency_us =
+                        u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                    let total_bytes: usize = frames.iter().map(Vec::len).sum();
+                    let rcode = frames
+                        .first()
+                        .and_then(|msg| MessageView::parse(msg, ResourceLimits::DEFAULT).ok())
+                        .map_or(ResponseCode::SERVFAIL, |view| view.header().flags.rcode());
+                    self.metrics.record_query(&QueryObservation {
+                        transport: TransportKind::Tcp,
+                        qtype: Some(RecordType::AXFR),
+                        rcode,
+                        truncated: false,
+                        latency_us,
+                        response_bytes: total_bytes,
+                    });
+                }
+                return if frames.is_empty() {
+                    TcpQueryOutcome::Close
+                } else {
+                    TcpQueryOutcome::Stream(frames)
+                };
+            }
+
+            if let Some(ref pipeline) = snap.pipeline {
+                let received_at_us = current_epoch_secs().saturating_mul(1_000_000);
+                let ctx = QueryContext::new(peer.ip(), TransportKind::Tcp, received_at_us);
+                match pipeline.handle_async(&ctx, query, resp_buf, 0).await {
+                    Ok(Some(resp)) => {
+                        if self.observability_enabled {
+                            let latency_us =
+                                u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                            self.metrics.record_query(&QueryObservation {
+                                transport: TransportKind::Tcp,
+                                qtype: resp.qtype,
+                                rcode: resp.rcode,
+                                truncated: resp.truncated,
+                                latency_us,
+                                response_bytes: resp.bytes_written,
+                            });
+                        }
+                        TcpQueryOutcome::Single(resp.bytes_written)
+                    }
+                    Ok(None) => TcpQueryOutcome::Drop,
+                    Err(_) => {
+                        self.metrics.record_error();
+                        TcpQueryOutcome::Drop
+                    }
+                }
+            } else {
+                match snap
+                    .router
+                    .handle_query_for_with_meta(peer.ip(), query, resp_buf, true)
+                {
+                    Ok(Some(meta)) => {
+                        if self.observability_enabled {
+                            let latency_us =
+                                u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                            self.metrics.record_query(&QueryObservation {
+                                transport: TransportKind::Tcp,
+                                qtype: meta.qtype,
+                                rcode: meta.rcode,
+                                truncated: meta.truncated,
+                                latency_us,
+                                response_bytes: meta.len,
+                            });
+                        }
+                        TcpQueryOutcome::Single(meta.len)
+                    }
+                    Ok(None) => TcpQueryOutcome::Drop,
+                    Err(_) => {
+                        self.metrics.record_error();
+                        TcpQueryOutcome::Drop
+                    }
+                }
+            }
+        })
+    }
+
+    fn on_drop(&self) {
+        self.metrics.record_dropped_query();
+    }
+
+    fn on_error(&self) {
+        self.metrics.record_error();
+    }
+}
+
+fn build_pipeline(
+    cfg: &ResolvedConfig,
+    router: Arc<ViewRouter>,
+    decisions: Arc<DecisionLog>,
+    generation: u64,
+) -> Result<Option<Arc<DnsPipeline<UdpTransport, TcpTransport>>>, ServerError> {
+    if !cfg.uses_async_pipeline() {
+        return Ok(None);
+    }
+    let profiles = compile_profiles(cfg, generation)?;
+    let resolver = build_resolver(cfg)?;
+    let pipeline = DnsPipeline::with_shared_state(
+        PipelineConfig {
+            decision_log_capacity: DEFAULT_DECISION_LOG_CAPACITY,
+            ..PipelineConfig::default()
+        },
+        router,
+        resolver,
+        None,
+        profiles,
+        // Metrics are recorded in AsyncRuntimeHandler with full end-to-end elapsed latency.
+        Arc::new(NoopObserver),
+        decisions,
+    );
+    Ok(Some(Arc::new(pipeline)))
+}
+
 /// Running DNS server runtime owning listeners, atomic serving snapshots, metrics, and events.
 pub struct DnsRuntime {
     snapshot: Arc<RwLock<Arc<ServingSnapshot>>>,
@@ -178,7 +405,9 @@ pub struct DnsRuntime {
     publish_lock: Mutex<()>,
     metrics: Arc<MetricsRegistry>,
     events: Arc<BoundedEventQueue>,
+    decision_log: Arc<DecisionLog>,
     readiness: Arc<AtomicU8>,
+    admin_http: Option<RunningAdminHttp>,
     server: RunningDnsServer,
 }
 
@@ -200,11 +429,16 @@ impl DnsRuntime {
             cfg.observability.event_queue_capacity,
             Arc::clone(&metrics),
         ));
+        let decision_log = Arc::new(DecisionLog::new(DEFAULT_DECISION_LOG_CAPACITY));
 
         let now = current_epoch_secs();
         let (router, zone_generations) = dry_run_validate_with_history(&cfg, None, now)?;
+        let router_arc = Arc::new(router);
+        let pipeline = build_pipeline(&cfg, Arc::clone(&router_arc), Arc::clone(&decision_log), 1)?;
         let zone_count = zone_generations.len();
         let observability_enabled = cfg.observability.enabled;
+        let admin_http_cfg = cfg.listeners.admin_http;
+        let use_async = cfg.uses_async_pipeline();
         metrics.set_active_zones(zone_count as u64);
 
         let listener_cfg = ServerListenerConfig {
@@ -221,17 +455,49 @@ impl DnsRuntime {
             revision: 1,
             published_at_epoch_secs: now,
             config: Arc::new(cfg),
-            router: Arc::new(router),
+            router: router_arc,
             zone_generations: Arc::new(zone_generations),
+            pipeline,
         });
         let snapshot = Arc::new(RwLock::new(initial_snapshot));
-        let handler = Arc::new(RuntimeHandler {
-            snapshot: Arc::clone(&snapshot),
-            metrics: Arc::clone(&metrics),
-            observability_enabled,
-            axfr_policy: axfr_policy.map(Arc::new),
-        });
-        let server = BoundDnsServer::bind(listener_cfg, handler).await?.spawn();
+        let axfr_arc = axfr_policy.map(Arc::new);
+        let server = if use_async {
+            let handler = Arc::new(AsyncRuntimeHandler {
+                snapshot: Arc::clone(&snapshot),
+                metrics: Arc::clone(&metrics),
+                observability_enabled,
+                axfr_policy: axfr_arc,
+            });
+            BoundDnsServer::bind_async(listener_cfg, handler)
+                .await?
+                .spawn()
+        } else {
+            let handler = Arc::new(RuntimeHandler {
+                snapshot: Arc::clone(&snapshot),
+                metrics: Arc::clone(&metrics),
+                observability_enabled,
+                axfr_policy: axfr_arc,
+            });
+            BoundDnsServer::bind(listener_cfg, handler).await?.spawn()
+        };
+
+        let admin_http = if let Some(addr) = admin_http_cfg {
+            let http_state = AdminHttpState {
+                snapshot: Arc::clone(&snapshot),
+                metrics: Arc::clone(&metrics),
+                readiness: Arc::clone(&readiness),
+                decisions: Arc::clone(&decision_log),
+            };
+            match RunningAdminHttp::bind_and_spawn(addr, http_state).await {
+                Ok(handle) => Some(handle),
+                Err(err) => {
+                    server.shutdown().await;
+                    return Err(ServerError::Io(err));
+                }
+            }
+        } else {
+            None
+        };
 
         readiness.store(ReadinessState::Ready as u8, Ordering::Release);
         let _ = events.push(OperationalEvent {
@@ -247,7 +513,9 @@ impl DnsRuntime {
             publish_lock: Mutex::new(()),
             metrics,
             events,
+            decision_log,
             readiness,
+            admin_http,
             server,
         })
     }
@@ -337,12 +605,33 @@ impl DnsRuntime {
             };
 
         let zone_count = next_gens.len();
+        let next_revision = current.revision.saturating_add(1);
+        let router_arc = Arc::new(candidate);
+        let pipeline = match build_pipeline(
+            cfg,
+            Arc::clone(&router_arc),
+            Arc::clone(&self.decision_log),
+            next_revision,
+        ) {
+            Ok(p) => p,
+            Err(err) => {
+                self.metrics.record_zone_reload(false);
+                let _ = self.events.push(OperationalEvent {
+                    timestamp_epoch_secs: now,
+                    level: EventLevel::Error,
+                    category: "reload",
+                    message: format!("reload rejected: {err}"),
+                });
+                return Err(err);
+            }
+        };
         let next_snapshot = Arc::new(ServingSnapshot {
-            revision: current.revision.saturating_add(1),
+            revision: next_revision,
             published_at_epoch_secs: now,
             config: Arc::new(cfg.clone()),
-            router: Arc::new(candidate),
+            router: router_arc,
             zone_generations: Arc::new(next_gens),
+            pipeline,
         });
         {
             let mut guard = self.snapshot.write().unwrap_or_else(|err| err.into_inner());
@@ -402,6 +691,7 @@ impl DnsRuntime {
             config: Arc::clone(&prev.config),
             router: Arc::clone(&prev.router),
             zone_generations: Arc::clone(&prev.zone_generations),
+            pipeline: prev.pipeline.clone(),
         });
         {
             let mut guard = self.snapshot.write().unwrap_or_else(|err| err.into_inner());
@@ -450,6 +740,18 @@ impl DnsRuntime {
         &self.events
     }
 
+    /// Returns a reference to the runtime's bounded policy/routing [`DecisionLog`].
+    #[must_use]
+    pub const fn decision_log(&self) -> &Arc<DecisionLog> {
+        &self.decision_log
+    }
+
+    /// Returns the bound local HTTP operational endpoint address, when configured.
+    #[must_use]
+    pub fn admin_http_addr(&self) -> Option<SocketAddr> {
+        self.admin_http.as_ref().map(RunningAdminHttp::local_addr)
+    }
+
     /// Returns the bound local UDP socket addresses.
     #[must_use]
     pub fn local_udp_addrs(&self) -> &[SocketAddr] {
@@ -467,6 +769,9 @@ impl DnsRuntime {
     pub async fn shutdown(self) {
         self.readiness
             .store(ReadinessState::Draining as u8, Ordering::Release);
+        if let Some(http) = self.admin_http {
+            http.shutdown().await;
+        }
         self.server.shutdown().await;
     }
 }

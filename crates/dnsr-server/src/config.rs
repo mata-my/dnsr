@@ -5,10 +5,18 @@ use std::fs::File;
 use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dnsr_authoritative::{AuthoritativeConfig, AuthoritativeEngine, DnsView, IpNet, ViewRouter};
-use dnsr_proto::{Name, RData, RecordClass, RecordType, Serial};
+use dnsr_net::{TcpTransport, UdpTransport};
+use dnsr_policy::{
+    ClientCidr, DEFAULT_RPZ_MAX_FILE_BYTES, DomainMatch, PolicyAction, PolicyRule, PolicySnapshot,
+    RpzLimits, parse_rpz,
+};
+use dnsr_proto::{ExtendedDnsErrorCode, Name, RData, RecordClass, RecordType, Serial};
+use dnsr_resolver::{EmbeddedResolver, ResolverConfig};
+use dnsr_service::ClientProfile;
 use dnsr_zone::{
     ZoneCatalog, ZoneDocument, ZoneGeneration, ZoneLimits, compile_snapshot, parse_record_class,
     parse_zone, validate_zone,
@@ -43,6 +51,22 @@ const fn default_event_queue_capacity() -> usize {
     1024
 }
 
+const fn default_forwarding_timeout_ms() -> u64 {
+    2_000
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_serve_stale_max_secs() -> u32 {
+    3_600
+}
+
+const fn default_cache_max_entries() -> usize {
+    10_000
+}
+
 /// Raw versioned TOML configuration schema for `dnsrd`.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -57,6 +81,12 @@ pub struct ServerFileConfig {
     /// Optional observability configuration (disabled by default).
     #[serde(default)]
     pub observability: ObservabilityConfig,
+    /// Optional upstream forwarding resolver configuration for non-authoritative queries.
+    #[serde(default)]
+    pub forwarding: Option<ForwardingConfig>,
+    /// Ordered CIDR-scoped protective policy profiles.
+    #[serde(default)]
+    pub profiles: Vec<ProfileConfig>,
 }
 
 /// Listener bind addresses and bounded concurrency parameters.
@@ -69,6 +99,10 @@ pub struct ListenersConfig {
     /// TCP bind socket addresses.
     #[serde(default)]
     pub tcp: Vec<SocketAddr>,
+    /// Optional HTTP operational endpoint address (`/metrics`, `/readyz`, `/healthz`,
+    /// `/diagnostics/decisions`).
+    #[serde(default)]
+    pub admin_http: Option<SocketAddr>,
     /// Maximum concurrent in-flight queries.
     #[serde(default = "default_max_in_flight")]
     pub max_in_flight: usize,
@@ -81,6 +115,70 @@ pub struct ListenersConfig {
     /// TCP read/write deadline in milliseconds.
     #[serde(default = "default_tcp_read_timeout_ms")]
     pub tcp_read_timeout_ms: u64,
+}
+
+/// Upstream forwarding resolver configuration for non-authoritative DNS queries.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ForwardingConfig {
+    /// Ordered list of upstream DNS server addresses tried during failover.
+    #[serde(default)]
+    pub upstreams: Vec<SocketAddr>,
+    /// Per-attempt upstream timeout in milliseconds.
+    #[serde(default = "default_forwarding_timeout_ms")]
+    pub timeout_ms: u64,
+    /// Retries remaining upstreams when an upstream returns `SERVFAIL`.
+    #[serde(default = "default_true")]
+    pub failover_on_servfail: bool,
+    /// Enables RFC 8767 serve-stale answers when all upstreams fail.
+    #[serde(default)]
+    pub serve_stale: bool,
+    /// Maximum elapsed seconds past expiration during which stale entries may be served.
+    #[serde(default = "default_serve_stale_max_secs")]
+    pub serve_stale_max_secs: u32,
+    /// Maximum cached positive RRset entries.
+    #[serde(default = "default_cache_max_entries")]
+    pub cache_max_entries: usize,
+}
+
+/// Declarative CIDR-scoped protective policy profile in TOML configuration.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileConfig {
+    /// Unique profile identifier.
+    pub name: String,
+    /// Client CIDR prefixes selecting this profile (empty matches all clients).
+    #[serde(default)]
+    pub networks: Vec<String>,
+    /// Optional Response Policy Zone (RPZ) master file path (relative to config parent dir).
+    #[serde(default)]
+    pub rpz_file: Option<PathBuf>,
+    /// Domains blocked with `NXDOMAIN` and RFC 8914 EDE `BLOCKED` (suffix match).
+    #[serde(default)]
+    pub blocked_domains: Vec<String>,
+    /// Allowlist exception domains overriding `blocked_domains` at equal priority (suffix match).
+    #[serde(default)]
+    pub allowed_domains: Vec<String>,
+    /// Optional upstream resolver cache-isolation profile name.
+    #[serde(default)]
+    pub resolver_profile: Option<String>,
+}
+
+/// Validated protective client profile with parsed CIDRs, domain names, and resolved RPZ path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedProfileConfig {
+    /// Unique profile identifier.
+    pub name: String,
+    /// Validated client CIDR prefixes.
+    pub networks: Vec<ClientCidr>,
+    /// Resolved RPZ file path, if configured.
+    pub rpz_file: Option<PathBuf>,
+    /// Validated blocked domain names (suffix match).
+    pub blocked_domains: Vec<Name>,
+    /// Validated allowlisted exception domain names (suffix match).
+    pub allowed_domains: Vec<Name>,
+    /// Optional upstream resolver profile name.
+    pub resolver_profile: Option<String>,
 }
 
 /// One DNS view declaration in the TOML configuration.
@@ -169,6 +267,10 @@ pub struct ResolvedConfig {
     pub views: Vec<ResolvedViewConfig>,
     /// Validated observability configuration.
     pub observability: ObservabilityConfig,
+    /// Optional upstream forwarding resolver configuration.
+    pub forwarding: Option<ForwardingConfig>,
+    /// Validated ordered protective policy profiles.
+    pub profiles: Vec<ResolvedProfileConfig>,
 }
 
 impl ResolvedConfig {
@@ -182,6 +284,12 @@ impl ResolvedConfig {
     #[must_use]
     pub const fn tcp_read_timeout(&self) -> Duration {
         Duration::from_millis(self.listeners.tcp_read_timeout_ms)
+    }
+
+    /// Returns `true` when forwarding or protective profiles require the async pipeline runtime.
+    #[must_use]
+    pub fn uses_async_pipeline(&self) -> bool {
+        self.forwarding.is_some() || !self.profiles.is_empty()
     }
 }
 
@@ -209,6 +317,10 @@ pub struct ConfigDiff {
     pub timeouts_changed: bool,
     /// `true` when observability enablement or queue capacity changed.
     pub observability_changed: bool,
+    /// `true` when upstream forwarding configuration changed (hot-reloadable).
+    pub forwarding_changed: bool,
+    /// `true` when protective policy profiles changed (hot-reloadable).
+    pub profiles_changed: bool,
     /// Exact field names requiring a full restart before taking effect.
     pub restart_required_fields: Vec<&'static str>,
     /// View names added in the new configuration.
@@ -230,6 +342,8 @@ impl ConfigDiff {
             && !self.limits_changed
             && !self.timeouts_changed
             && !self.observability_changed
+            && !self.forwarding_changed
+            && !self.profiles_changed
             && self.restart_required_fields.is_empty()
             && self.views_added.is_empty()
             && self.views_removed.is_empty()
@@ -380,11 +494,88 @@ fn resolve_config(raw: ServerFileConfig, base_dir: &Path) -> Result<ResolvedConf
         });
     }
 
+    if let Some(ref fwd) = raw.forwarding {
+        if fwd.upstreams.is_empty() {
+            return Err(ServerError::ConfigValidation(String::from(
+                "forwarding.upstreams must not be empty",
+            )));
+        }
+        if fwd.timeout_ms == 0 {
+            return Err(ServerError::ConfigValidation(String::from(
+                "forwarding.timeout_ms must be greater than zero",
+            )));
+        }
+        if fwd.cache_max_entries == 0 {
+            return Err(ServerError::ConfigValidation(String::from(
+                "forwarding.cache_max_entries must be greater than zero",
+            )));
+        }
+    }
+
+    let mut seen_profiles: BTreeSet<String> = BTreeSet::new();
+    let mut resolved_profiles: Vec<ResolvedProfileConfig> = Vec::with_capacity(raw.profiles.len());
+    for profile in raw.profiles {
+        if profile.name.is_empty() {
+            return Err(ServerError::ConfigValidation(String::from(
+                "profile name must not be empty",
+            )));
+        }
+        if !seen_profiles.insert(profile.name.clone()) {
+            return Err(ServerError::ConfigValidation(format!(
+                "duplicate profile name `{}`",
+                profile.name
+            )));
+        }
+        let mut networks = Vec::with_capacity(profile.networks.len());
+        for raw_cidr in profile.networks {
+            let parsed: ClientCidr = raw_cidr.parse().map_err(|err| {
+                ServerError::ConfigValidation(format!(
+                    "profile `{}` has invalid network CIDR `{raw_cidr}`: {err}",
+                    profile.name
+                ))
+            })?;
+            networks.push(parsed);
+        }
+        let rpz_file = profile
+            .rpz_file
+            .map(|p| if p.is_absolute() { p } else { base_dir.join(p) });
+        let mut blocked_domains = Vec::with_capacity(profile.blocked_domains.len());
+        for raw_domain in profile.blocked_domains {
+            let parsed = Name::from_presentation(&raw_domain).map_err(|err| {
+                ServerError::ConfigValidation(format!(
+                    "profile `{}` has invalid blocked_domains entry `{raw_domain}`: {err}",
+                    profile.name
+                ))
+            })?;
+            blocked_domains.push(parsed);
+        }
+        let mut allowed_domains = Vec::with_capacity(profile.allowed_domains.len());
+        for raw_domain in profile.allowed_domains {
+            let parsed = Name::from_presentation(&raw_domain).map_err(|err| {
+                ServerError::ConfigValidation(format!(
+                    "profile `{}` has invalid allowed_domains entry `{raw_domain}`: {err}",
+                    profile.name
+                ))
+            })?;
+            allowed_domains.push(parsed);
+        }
+        resolved_profiles.push(ResolvedProfileConfig {
+            name: profile.name,
+            networks,
+            rpz_file,
+            blocked_domains,
+            allowed_domains,
+            resolver_profile: profile.resolver_profile,
+        });
+    }
+
     Ok(ResolvedConfig {
         schema_version: raw.schema_version,
         listeners: raw.listeners,
         views: resolved_views,
         observability: raw.observability,
+        forwarding: raw.forwarding,
+        profiles: resolved_profiles,
     })
 }
 
@@ -396,17 +587,22 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
         listeners: old_listeners,
         views: old_views,
         observability: old_observability,
+        forwarding: old_forwarding,
+        profiles: old_profiles,
     } = old;
     let ResolvedConfig {
         schema_version: new_schema_version,
         listeners: new_listeners,
         views: new_views,
         observability: new_observability,
+        forwarding: new_forwarding,
+        profiles: new_profiles,
     } = new;
 
     let ListenersConfig {
         udp: old_udp,
         tcp: old_tcp,
+        admin_http: old_admin_http,
         max_in_flight: old_max_in_flight,
         max_tcp_connections: old_max_tcp_connections,
         tcp_idle_timeout_ms: old_tcp_idle_timeout_ms,
@@ -415,6 +611,7 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
     let ListenersConfig {
         udp: new_udp,
         tcp: new_tcp,
+        admin_http: new_admin_http,
         max_in_flight: new_max_in_flight,
         max_tcp_connections: new_max_tcp_connections,
         tcp_idle_timeout_ms: new_tcp_idle_timeout_ms,
@@ -444,7 +641,19 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
     if tcp_changed {
         restart_required_fields.push("listeners.tcp");
     }
-    let listeners_changed = udp_changed || tcp_changed;
+    let admin_http_changed = old_admin_http != new_admin_http;
+    if admin_http_changed {
+        restart_required_fields.push("listeners.admin_http");
+    }
+    let listeners_changed = udp_changed || tcp_changed || admin_http_changed;
+
+    let old_async = old_forwarding.is_some() || !old_profiles.is_empty();
+    let new_async = new_forwarding.is_some() || !new_profiles.is_empty();
+    if old_async != new_async {
+        restart_required_fields.push("pipeline_mode");
+    }
+    let forwarding_changed = old_forwarding != new_forwarding;
+    let profiles_changed = old_profiles != new_profiles;
 
     let max_in_flight_changed = old_max_in_flight != new_max_in_flight;
     if max_in_flight_changed {
@@ -511,6 +720,8 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
         limits_changed,
         timeouts_changed,
         observability_changed,
+        forwarding_changed,
+        profiles_changed,
         restart_required_fields,
         views_added,
         views_removed,
@@ -610,7 +821,113 @@ pub fn dry_run_validate_with_history(
         }
     }
 
+    let _ = compile_profiles(cfg, 1)?;
     Ok((ViewRouter::new(named_views, default_view), next_gens))
+}
+
+/// Compiles every configured [`ResolvedProfileConfig`] (including any RPZ master file) into
+/// runtime [`ClientProfile`] instances at `generation`.
+pub(crate) fn compile_profiles(
+    cfg: &ResolvedConfig,
+    generation: u64,
+) -> Result<Vec<ClientProfile>, ServerError> {
+    let mut compiled = Vec::with_capacity(cfg.profiles.len());
+    let rpz_origin = Name::from_presentation("rpz.local.")
+        .map_err(|err| ServerError::ConfigValidation(err.to_string()))?;
+
+    for profile in &cfg.profiles {
+        let mut rules: Vec<PolicyRule> = Vec::new();
+        if let Some(ref rpz_path) = profile.rpz_file {
+            let text =
+                read_bounded_utf8(rpz_path, DEFAULT_RPZ_MAX_FILE_BYTES).map_err(|message| {
+                    ServerError::ZoneLoad {
+                        path: rpz_path.clone(),
+                        message,
+                    }
+                })?;
+            let rpz_snap =
+                parse_rpz(&text, &rpz_origin, generation, RpzLimits::DEFAULT).map_err(|err| {
+                    ServerError::ZoneLoad {
+                        path: rpz_path.clone(),
+                        message: format!("invalid RPZ file: {err}"),
+                    }
+                })?;
+            rules.extend(rpz_snap.rules().iter().cloned());
+        }
+        for domain in &profile.blocked_domains {
+            rules.push(PolicyRule {
+                id: format!("{}:block:{domain}", profile.name),
+                priority: 100,
+                is_exception: false,
+                domain: Some(DomainMatch::Suffix(domain.clone())),
+                client_cidr: None,
+                qtype: None,
+                action: PolicyAction::NxDomain,
+                ede: Some(ExtendedDnsErrorCode::BLOCKED),
+                tags: vec![String::from("config-block")],
+            });
+        }
+        for domain in &profile.allowed_domains {
+            rules.push(PolicyRule {
+                id: format!("{}:allow:{domain}", profile.name),
+                priority: 100,
+                is_exception: true,
+                domain: Some(DomainMatch::Suffix(domain.clone())),
+                client_cidr: None,
+                qtype: None,
+                action: PolicyAction::Allow,
+                ede: None,
+                tags: vec![String::from("config-allow")],
+            });
+        }
+        let networks = if profile.networks.is_empty() {
+            vec![
+                "0.0.0.0/0".parse().map_err(|err| {
+                    ServerError::ConfigValidation(format!("internal IPv4 wildcard CIDR: {err}"))
+                })?,
+                "::/0".parse().map_err(|err| {
+                    ServerError::ConfigValidation(format!("internal IPv6 wildcard CIDR: {err}"))
+                })?,
+            ]
+        } else {
+            profile.networks.clone()
+        };
+        let policy = if rules.is_empty() {
+            None
+        } else {
+            Some(PolicySnapshot::compile(generation, rules))
+        };
+        compiled.push(ClientProfile {
+            name: profile.name.clone(),
+            networks,
+            policy,
+            resolver_profile: profile.resolver_profile.clone(),
+        });
+    }
+
+    Ok(compiled)
+}
+
+/// Builds an [`EmbeddedResolver`] when `cfg.forwarding` is configured.
+pub(crate) fn build_resolver(
+    cfg: &ResolvedConfig,
+) -> Result<Option<Arc<EmbeddedResolver<UdpTransport, TcpTransport>>>, ServerError> {
+    let Some(ref fwd) = cfg.forwarding else {
+        return Ok(None);
+    };
+    let mut rcfg = ResolverConfig::new(fwd.upstreams.clone());
+    rcfg.timeout = Duration::from_millis(fwd.timeout_ms);
+    rcfg.failover_on_servfail = fwd.failover_on_servfail;
+    rcfg.allow_stale_on_error = fwd.serve_stale;
+    rcfg.cache_config.max_positive_entries = fwd.cache_max_entries;
+    rcfg.cache_config.max_stale_secs = if fwd.serve_stale {
+        fwd.serve_stale_max_secs
+    } else {
+        0
+    };
+    let resolver = EmbeddedResolver::new(rcfg)
+        .map_err(|err| ServerError::ConfigValidation(err.to_string()))?;
+    Ok(Some(Arc::new(resolver)))
 }
 
 /// Loads, parses, validates, and compiles every configured zone into a candidate [`ViewRouter`].

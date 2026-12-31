@@ -107,10 +107,33 @@ where
         observer: Arc<dyn Observer>,
     ) -> Self {
         let decisions = Arc::new(DecisionLog::new(config.decision_log_capacity));
+        Self::with_shared_state(
+            config,
+            Arc::new(router),
+            resolver,
+            default_policy,
+            profiles,
+            observer,
+            decisions,
+        )
+    }
+
+    /// Constructs a `DnsPipeline` sharing caller-owned `router`, `observer`, and `decisions`
+    /// handles so atomic runtime snapshot reloads preserve metrics and decision history.
+    #[must_use]
+    pub fn with_shared_state(
+        config: PipelineConfig,
+        router: Arc<ViewRouter>,
+        resolver: Option<Arc<EmbeddedResolver<U, T>>>,
+        default_policy: Option<Arc<PolicySnapshot>>,
+        profiles: Vec<ClientProfile>,
+        observer: Arc<dyn Observer>,
+        decisions: Arc<DecisionLog>,
+    ) -> Self {
         Self {
             profiles: RwLock::new(Arc::new(profiles)),
             default_policy: RwLock::new(default_policy),
-            router: Arc::new(RwLock::new(Arc::new(router))),
+            router: Arc::new(RwLock::new(router)),
             resolver,
             observer,
             decisions,
