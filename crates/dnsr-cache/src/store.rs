@@ -98,6 +98,10 @@ pub struct CacheValidationMeta {
 pub struct PositiveHit {
     /// Cached resource records with TTLs clamped to `remaining_ttl`.
     pub records: Vec<ResourceRecord>,
+    /// Cached authority section records with TTLs clamped to `remaining_ttl`.
+    pub authority: Vec<ResourceRecord>,
+    /// Cached non-`OPT` additional section records with TTLs clamped to `remaining_ttl`.
+    pub additionals: Vec<ResourceRecord>,
     /// Remaining lifetime (never exceeds original TTL; clamped on stale hits).
     pub remaining_ttl: Ttl,
     /// Effective TTL recorded at insertion time.
@@ -152,6 +156,8 @@ pub enum CacheLookup {
 #[derive(Debug, Clone)]
 struct PositiveValue {
     records: Arc<[ResourceRecord]>,
+    authority: Arc<[ResourceRecord]>,
+    additionals: Arc<[ResourceRecord]>,
     original_ttl: Ttl,
     original_ttl_ms: u64,
     expires_at_ms: u64,
@@ -538,6 +544,32 @@ impl DnsCache {
         ttl_override: Option<u32>,
         validation: CacheValidationMeta,
     ) -> bool {
+        self.insert_positive_with_sections(
+            key,
+            records,
+            Vec::new(),
+            Vec::new(),
+            ttl_override,
+            validation,
+        )
+    }
+
+    /// Inserts a positive RRset together with its authority section, non-`OPT` additional section,
+    /// and DNSSEC validation metadata.
+    ///
+    /// Any `OPT` pseudo-records in `additionals` are dropped before storage. Computes
+    /// `effective_ttl = min(min_rr_ttl, ttl_override, config.max_positive_ttl_secs)` and skips
+    /// insertion when `records` is empty, `effective_ttl == 0`, `max_positive_entries == 0`, or
+    /// the entry exceeds `max_memory_bytes`.
+    pub fn insert_positive_with_sections(
+        &self,
+        key: CacheKey,
+        records: Vec<ResourceRecord>,
+        authority: Vec<ResourceRecord>,
+        mut additionals: Vec<ResourceRecord>,
+        ttl_override: Option<u32>,
+        validation: CacheValidationMeta,
+    ) -> bool {
         let Some(shard) = self.shard_for(&key) else {
             return false;
         };
@@ -553,7 +585,10 @@ impl DnsCache {
             return false;
         }
 
-        let approx_bytes = estimate_positive_bytes(&key, &records);
+        additionals.retain(|rr| rr.rtype() != RecordType::OPT);
+
+        let approx_bytes =
+            estimate_positive_sections_bytes(&key, &records, &authority, &additionals);
         if self.config.max_memory_bytes > 0 && approx_bytes > self.config.max_memory_bytes {
             return false;
         }
@@ -562,6 +597,8 @@ impl DnsCache {
         let original_ttl_ms = u64::from(effective_ttl).saturating_mul(1_000);
         let value = PositiveValue {
             records: Arc::from(records),
+            authority: Arc::from(authority),
+            additionals: Arc::from(additionals),
             original_ttl: Ttl::from_wire(effective_ttl),
             original_ttl_ms,
             expires_at_ms: now_ms.saturating_add(original_ttl_ms),
@@ -792,15 +829,21 @@ impl DnsCache {
                 let next_seq = guard.alloc_seq();
                 if let Some(val) = guard.positive.touch(key, next_seq) {
                     let records_arc = Arc::clone(&val.records);
+                    let authority_arc = Arc::clone(&val.authority);
+                    let additionals_arc = Arc::clone(&val.additionals);
                     let remaining_ttl = ms_to_ttl_floor(remaining_ms);
                     let original_ttl = val.original_ttl;
                     let prefetch_recommended = remaining_ms <= (val.original_ttl_ms / 10);
                     let validation = val.validation;
                     drop(guard);
                     let records = clone_records_with_ttl(&records_arc, remaining_ttl);
+                    let authority = clone_records_with_ttl(&authority_arc, remaining_ttl);
+                    let additionals = clone_records_with_ttl(&additionals_arc, remaining_ttl);
                     self.stats.record_positive_hit();
                     return CacheLookup::Positive(PositiveHit {
                         records,
+                        authority,
+                        additionals,
                         remaining_ttl,
                         original_ttl,
                         is_stale: false,
@@ -814,14 +857,20 @@ impl DnsCache {
                     let next_seq = guard.alloc_seq();
                     if let Some(val) = guard.positive.touch(key, next_seq) {
                         let records_arc = Arc::clone(&val.records);
+                        let authority_arc = Arc::clone(&val.authority);
+                        let additionals_arc = Arc::clone(&val.additionals);
                         let stale_ttl = Ttl::from_wire(self.config.stale_ttl_secs);
                         let original_ttl = val.original_ttl;
                         let validation = val.validation;
                         drop(guard);
                         let records = clone_records_with_ttl(&records_arc, stale_ttl);
+                        let authority = clone_records_with_ttl(&authority_arc, stale_ttl);
+                        let additionals = clone_records_with_ttl(&additionals_arc, stale_ttl);
                         self.stats.record_positive_stale_hit();
                         return CacheLookup::Positive(PositiveHit {
                             records,
+                            authority,
+                            additionals,
                             remaining_ttl: stale_ttl,
                             original_ttl,
                             is_stale: true,
@@ -1168,12 +1217,22 @@ fn estimate_rr_bytes(rr: &ResourceRecord) -> usize {
         .saturating_add(rdata_bytes)
 }
 
-fn estimate_positive_bytes(key: &CacheKey, records: &[ResourceRecord]) -> usize {
+fn estimate_positive_sections_bytes(
+    key: &CacheKey,
+    records: &[ResourceRecord],
+    authority: &[ResourceRecord],
+    additionals: &[ResourceRecord],
+) -> usize {
     let mut total = size_of::<LruEntry<PositiveValue>>().saturating_add(estimate_key_bytes(key));
-    for rr in records {
+    for rr in records.iter().chain(authority).chain(additionals) {
         total = total.saturating_add(estimate_rr_bytes(rr));
     }
     total
+}
+
+#[cfg(test)]
+fn estimate_positive_bytes(key: &CacheKey, records: &[ResourceRecord]) -> usize {
+    estimate_positive_sections_bytes(key, records, &[], &[])
 }
 
 fn estimate_negative_bytes(key: &CacheKey, soa: Option<&ResourceRecord>) -> usize {
@@ -1648,5 +1707,68 @@ mod tests {
             ));
         }
         assert_eq!(tiny_mem.stats().positive.entries, 0);
+    }
+
+    #[test]
+    fn positive_sections_strip_opt_account_memory_and_decrement_ttls() {
+        let clock = Arc::new(ManualClock::new(0));
+        let cfg = CacheConfig {
+            max_stale_secs: 60,
+            stale_ttl_secs: 7,
+            ..CacheConfig::default()
+        };
+        let cache = DnsCache::new(cfg, clock.clone());
+        let k = key("default", "sec.example.", RecordType::A);
+        let ans = vec![a_rr("sec.example.", Ipv4Addr::new(192, 0, 2, 10), 40)];
+        let auth = vec![ResourceRecord::new(
+            Name::from_presentation("example.").unwrap(),
+            RecordClass::IN,
+            Ttl::from_wire(120),
+            RData::NS(Name::from_presentation("ns1.example.").unwrap()),
+        )];
+        let add = vec![
+            a_rr("ns1.example.", Ipv4Addr::new(192, 0, 2, 53), 120),
+            ResourceRecord::new(
+                Name::root(),
+                RecordClass::IN,
+                Ttl::from_wire(0),
+                RData::Unknown(dnsr_proto::UnknownRData::from_slice(RecordType::OPT, &[])),
+            ),
+        ];
+
+        assert!(cache.insert_positive_with_sections(
+            k.clone(),
+            ans.clone(),
+            auth,
+            add,
+            None,
+            CacheValidationMeta {
+                status: CachedValidation::Secure,
+                trust_anchor_gen: 2,
+                sig_expires_at: None,
+            },
+        ));
+        let base_bytes = u64::try_from(estimate_positive_bytes(&k, &ans)).unwrap();
+        assert!(cache.stats().positive.estimated_bytes > base_bytes);
+
+        clock.advance_secs(10);
+        let CacheLookup::Positive(hit) = cache.lookup(&k, false) else {
+            panic!("expected fresh positive hit");
+        };
+        assert_eq!(hit.records[0].ttl.as_seconds(), 30);
+        assert_eq!(hit.authority.len(), 1);
+        assert_eq!(hit.authority[0].ttl.as_seconds(), 30);
+        assert_eq!(hit.additionals.len(), 1);
+        assert_eq!(hit.additionals[0].ttl.as_seconds(), 30);
+        assert_eq!(hit.validation.status, CachedValidation::Secure);
+
+        clock.advance_secs(40);
+        let CacheLookup::Positive(stale) = cache.lookup(&k, true) else {
+            panic!("expected stale positive hit");
+        };
+        assert!(stale.is_stale);
+        assert_eq!(stale.records[0].ttl.as_seconds(), 7);
+        assert_eq!(stale.authority[0].ttl.as_seconds(), 7);
+        assert_eq!(stale.additionals[0].ttl.as_seconds(), 7);
     }
 }

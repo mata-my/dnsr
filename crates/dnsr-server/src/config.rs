@@ -1358,36 +1358,272 @@ pub(crate) fn current_epoch_secs() -> u64 {
         .as_secs()
 }
 
-/// Loads, validates, and compiles every configured zone while reusing unchanged [`Arc<ZoneSnapshot>`]
-/// instances and preserving their existing [`ZoneGeneration`] metadata.
-pub fn dry_run_validate_with_state(
+/// Fully validated, compiled serving candidate produced by [`compile_candidate`].
+#[derive(Debug)]
+pub struct CompiledCandidate {
+    /// Compiled authoritative view router ready for atomic publication.
+    pub router: Arc<ViewRouter>,
+    /// Per-zone compiled snapshot cache enabling unchanged zone reuse across reloads.
+    pub zone_states: ZoneStateMap,
+    /// Per-zone publication generation metadata.
+    pub zone_generations: ZoneGenMap,
+    /// Compiled CIDR-scoped protective client profiles (including parsed RPZ policies).
+    pub profiles: Vec<ClientProfile>,
+    /// Inlined zone file contents keyed by normalized resolved path string.
+    pub inlined_zones: BTreeMap<String, String>,
+    /// Inlined RPZ file contents keyed by normalized resolved path string.
+    pub inlined_rpz: BTreeMap<String, String>,
+}
+
+struct CandidateParts {
+    router: ViewRouter,
+    zone_states: ZoneStateMap,
+    zone_generations: ZoneGenMap,
+    profiles: Vec<ClientProfile>,
+    inlined_zones: BTreeMap<String, String>,
+    inlined_rpz: BTreeMap<String, String>,
+}
+
+fn path_override_key(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn validate_resolved_invariants(cfg: &ResolvedConfig) -> Result<(), ServerError> {
+    if cfg.schema_version != CONFIG_SCHEMA_VERSION {
+        return Err(ServerError::ConfigValidation(format!(
+            "unsupported schema_version {} (expected {CONFIG_SCHEMA_VERSION})",
+            cfg.schema_version
+        )));
+    }
+    if cfg.listeners.max_in_flight == 0 {
+        return Err(ServerError::ConfigValidation(String::from(
+            "listeners.max_in_flight must be greater than zero",
+        )));
+    }
+    if cfg.listeners.max_tcp_connections == 0 {
+        return Err(ServerError::ConfigValidation(String::from(
+            "listeners.max_tcp_connections must be greater than zero",
+        )));
+    }
+    if cfg.listeners.tcp_idle_timeout_ms == 0 {
+        return Err(ServerError::ConfigValidation(String::from(
+            "listeners.tcp_idle_timeout_ms must be greater than zero",
+        )));
+    }
+    if cfg.listeners.tcp_read_timeout_ms == 0 {
+        return Err(ServerError::ConfigValidation(String::from(
+            "listeners.tcp_read_timeout_ms must be greater than zero",
+        )));
+    }
+
+    let mut seen_views: BTreeSet<&str> = BTreeSet::new();
+    let mut default_count: usize = 0;
+    for view in &cfg.views {
+        if view.name.is_empty() {
+            return Err(ServerError::ConfigValidation(String::from(
+                "view name must not be empty",
+            )));
+        }
+        if !seen_views.insert(view.name.as_str()) {
+            return Err(ServerError::ConfigValidation(format!(
+                "duplicate view name `{}`",
+                view.name
+            )));
+        }
+        if view.is_default {
+            default_count = default_count.saturating_add(1);
+            if default_count > 1 {
+                return Err(ServerError::ConfigValidation(String::from(
+                    "at most one view may set default = true",
+                )));
+            }
+        }
+    }
+
+    if let Some(ref fwd) = cfg.forwarding {
+        if fwd.upstreams.is_empty() && fwd.groups.is_empty() {
+            return Err(ServerError::ConfigValidation(String::from(
+                "forwarding requires non-empty `upstreams` or at least one entry in `groups`",
+            )));
+        }
+        if fwd.timeout_ms == 0 {
+            return Err(ServerError::ConfigValidation(String::from(
+                "forwarding.timeout_ms must be greater than zero",
+            )));
+        }
+        if fwd.cache_max_entries == 0 {
+            return Err(ServerError::ConfigValidation(String::from(
+                "forwarding.cache_max_entries must be greater than zero",
+            )));
+        }
+        for (gname, gcfg) in &fwd.groups {
+            if gname.trim().is_empty() {
+                return Err(ServerError::ConfigValidation(String::from(
+                    "forwarding.groups key must not be empty",
+                )));
+            }
+            if gcfg.upstreams.is_empty() {
+                return Err(ServerError::ConfigValidation(format!(
+                    "forwarding.groups.{gname}.upstreams must not be empty"
+                )));
+            }
+            if gcfg.timeout_ms == Some(0) {
+                return Err(ServerError::ConfigValidation(format!(
+                    "forwarding.groups.{gname}.timeout_ms must be greater than zero"
+                )));
+            }
+            if gcfg.cache_max_entries == Some(0) {
+                return Err(ServerError::ConfigValidation(format!(
+                    "forwarding.groups.{gname}.cache_max_entries must be greater than zero"
+                )));
+            }
+        }
+        for rule in &fwd.rules {
+            let _ = Name::from_presentation(&rule.suffix).map_err(|err| {
+                ServerError::ConfigValidation(format!(
+                    "forwarding.rules suffix `{}` is invalid: {err}",
+                    rule.suffix
+                ))
+            })?;
+            if !fwd.groups.contains_key(&rule.group) {
+                return Err(ServerError::ConfigValidation(format!(
+                    "forwarding.rules references unknown upstream group `{}`",
+                    rule.group
+                )));
+            }
+        }
+    }
+
+    let mut seen_profiles: BTreeSet<&str> = BTreeSet::new();
+    let mut prior_networks: Vec<ClientCidr> = Vec::new();
+    for profile in &cfg.profiles {
+        if profile.name.is_empty() {
+            return Err(ServerError::ConfigValidation(String::from(
+                "profile name must not be empty",
+            )));
+        }
+        if !seen_profiles.insert(profile.name.as_str()) {
+            return Err(ServerError::ConfigValidation(format!(
+                "duplicate profile name `{}`",
+                profile.name
+            )));
+        }
+        let effective_group = profile
+            .resolver_group
+            .as_deref()
+            .or(profile.resolver_profile.as_deref());
+        if let Some(group_name) = effective_group {
+            if group_name.trim().is_empty() {
+                return Err(ServerError::ConfigValidation(format!(
+                    "profile `{}` resolver_group must not be empty",
+                    profile.name
+                )));
+            }
+            let known = cfg
+                .forwarding
+                .as_ref()
+                .is_some_and(|fwd| fwd.groups.contains_key(group_name));
+            if !known {
+                return Err(ServerError::ConfigValidation(format!(
+                    "profile `{}` references unknown resolver_group `{group_name}`",
+                    profile.name
+                )));
+            }
+        }
+        if let Some(ref partition) = profile.cache_partition
+            && partition.trim().is_empty()
+        {
+            return Err(ServerError::ConfigValidation(format!(
+                "profile `{}` cache_partition must not be empty",
+                profile.name
+            )));
+        }
+        let effective = effective_profile_networks(&profile.networks)?;
+        if !prior_networks.is_empty()
+            && effective.iter().all(|inner| {
+                prior_networks
+                    .iter()
+                    .any(|outer| cidr_covers(*outer, *inner))
+            })
+        {
+            return Err(ServerError::ConfigValidation(format!(
+                "profile `{}` is shadowed by earlier profiles and unreachable",
+                profile.name
+            )));
+        }
+        prior_networks.extend(effective);
+    }
+
+    if let Some(ref default_name) = cfg.access_control.default_profile
+        && !seen_profiles.contains(default_name.as_str())
+    {
+        return Err(ServerError::ConfigValidation(format!(
+            "access_control.default_profile `{default_name}` does not match any configured profile"
+        )));
+    }
+
+    if cfg.observability.decision_log_mode == Some(TomlDecisionLogMode::Sampled)
+        && cfg.observability.decision_sample_rate == 0
+    {
+        return Err(ServerError::ConfigValidation(String::from(
+            "observability.decision_sample_rate must be greater than zero when decision_log_mode = \"sampled\"",
+        )));
+    }
+    if let Some(admin_addr) = cfg.listeners.admin_http
+        && !admin_addr.ip().is_loopback()
+        && cfg
+            .observability
+            .admin_auth_token
+            .as_deref()
+            .is_none_or(|t| t.trim().is_empty())
+    {
+        return Err(ServerError::ConfigValidation(String::from(
+            "observability.admin_auth_token is required when listeners.admin_http binds a non-loopback address",
+        )));
+    }
+
+    Ok(())
+}
+
+fn compile_candidate_inner(
     cfg: &ResolvedConfig,
-    prev: Option<&ZoneStateMap>,
+    prev_zones: Option<&ZoneStateMap>,
+    prev_gens: Option<&ZoneGenMap>,
     now_epoch_secs: u64,
-) -> Result<(ViewRouter, ZoneStateMap, ZoneGenMap), ServerError> {
+    zone_overrides: Option<&BTreeMap<String, String>>,
+    rpz_overrides: Option<&BTreeMap<String, String>>,
+) -> Result<CandidateParts, ServerError> {
+    validate_resolved_invariants(cfg)?;
+
     let limits = ZoneLimits::DEFAULT;
     let mut named_views: Vec<DnsView> = Vec::new();
     let mut default_view: Option<DnsView> = None;
     let mut next_states: ZoneStateMap = HashMap::new();
     let mut next_gens: ZoneGenMap = HashMap::new();
+    let mut inlined_zones: BTreeMap<String, String> = BTreeMap::new();
 
     for view_cfg in &cfg.views {
         let catalog = ZoneCatalog::new();
         for zone_entry in &view_cfg.zones {
+            let override_key = path_override_key(&zone_entry.file);
             let content =
-                read_bounded_utf8(&zone_entry.file, limits.max_file_bytes).map_err(|message| {
-                    ServerError::ZoneLoad {
-                        path: zone_entry.file.clone(),
-                        message,
-                    }
-                })?;
+                if let Some(inlined) = zone_overrides.and_then(|map| map.get(&override_key)) {
+                    inlined.clone()
+                } else {
+                    read_bounded_utf8(&zone_entry.file, limits.max_file_bytes).map_err(
+                        |message| ServerError::ZoneLoad {
+                            path: zone_entry.file.clone(),
+                            message,
+                        },
+                    )?
+                };
             let key = (
                 view_cfg.name.clone(),
                 zone_entry.origin.clone(),
                 zone_entry.class,
             );
             let (snapshot, generation, stored_content) = if let Some(prev_entry) =
-                prev.and_then(|map| map.get(&key))
+                prev_zones.and_then(|map| map.get(&key))
                 && prev_entry.content.as_ref() == content.as_str()
             {
                 (
@@ -1413,9 +1649,15 @@ pub fn dry_run_validate_with_state(
                     });
                 }
                 let serial = extract_soa_serial(&doc).unwrap_or(Serial::new(0));
-                let next_id = prev
+                let next_id = prev_zones
                     .and_then(|map| map.get(&key))
-                    .map_or(1, |entry| entry.generation.id.saturating_add(1));
+                    .map(|entry| entry.generation.id.saturating_add(1))
+                    .or_else(|| {
+                        prev_gens
+                            .and_then(|map| map.get(&key))
+                            .map(|g| g.id.saturating_add(1))
+                    })
+                    .unwrap_or(1);
                 let generation = ZoneGeneration::new(next_id, serial, now_epoch_secs);
                 let snapshot = compile_snapshot(&doc, generation, limits).map_err(|err| {
                     ServerError::ZoneLoad {
@@ -1431,6 +1673,7 @@ pub fn dry_run_validate_with_state(
                     path: zone_entry.file.clone(),
                     message: err.to_string(),
                 })?;
+            inlined_zones.insert(override_key, stored_content.as_ref().to_owned());
             next_gens.insert(key.clone(), generation);
             next_states.insert(
                 key,
@@ -1455,12 +1698,64 @@ pub fn dry_run_validate_with_state(
         }
     }
 
-    let _ = compile_profiles(cfg, 1)?;
-    Ok((
-        ViewRouter::new(named_views, default_view),
-        next_states,
-        next_gens,
-    ))
+    let (profiles, inlined_rpz) = compile_profiles_with_overrides(cfg, 1, rpz_overrides)?;
+    Ok(CandidateParts {
+        router: ViewRouter::new(named_views, default_view),
+        zone_states: next_states,
+        zone_generations: next_gens,
+        profiles,
+        inlined_zones,
+        inlined_rpz,
+    })
+}
+
+/// Validates and compiles all views, zones, profiles, RPZ files, forwarding, access control, and
+/// observability invariants into one canonical [`CompiledCandidate`], reusing unchanged
+/// [`Arc<ZoneSnapshot>`] instances from `prev_zones`.
+pub fn compile_candidate(
+    cfg: &ResolvedConfig,
+    prev_zones: Option<&ZoneStateMap>,
+    now_epoch_secs: u64,
+) -> Result<CompiledCandidate, ServerError> {
+    compile_candidate_with_inlined(cfg, prev_zones, now_epoch_secs, None, None)
+}
+
+/// Validates and compiles a [`CompiledCandidate`] using optional inlined zone and RPZ file
+/// content overrides keyed by normalized path string.
+pub fn compile_candidate_with_inlined(
+    cfg: &ResolvedConfig,
+    prev_zones: Option<&ZoneStateMap>,
+    now_epoch_secs: u64,
+    zone_overrides: Option<&BTreeMap<String, String>>,
+    rpz_overrides: Option<&BTreeMap<String, String>>,
+) -> Result<CompiledCandidate, ServerError> {
+    let parts = compile_candidate_inner(
+        cfg,
+        prev_zones,
+        None,
+        now_epoch_secs,
+        zone_overrides,
+        rpz_overrides,
+    )?;
+    Ok(CompiledCandidate {
+        router: Arc::new(parts.router),
+        zone_states: parts.zone_states,
+        zone_generations: parts.zone_generations,
+        profiles: parts.profiles,
+        inlined_zones: parts.inlined_zones,
+        inlined_rpz: parts.inlined_rpz,
+    })
+}
+
+/// Loads, validates, and compiles every configured zone while reusing unchanged [`Arc<ZoneSnapshot>`]
+/// instances and preserving their existing [`ZoneGeneration`] metadata.
+pub fn dry_run_validate_with_state(
+    cfg: &ResolvedConfig,
+    prev: Option<&ZoneStateMap>,
+    now_epoch_secs: u64,
+) -> Result<(ViewRouter, ZoneStateMap, ZoneGenMap), ServerError> {
+    let parts = compile_candidate_inner(cfg, prev, None, now_epoch_secs, None, None)?;
+    Ok((parts.router, parts.zone_states, parts.zone_generations))
 }
 
 /// Loads, parses, validates, and compiles every configured zone into a candidate [`ViewRouter`]
@@ -1474,100 +1769,44 @@ pub fn dry_run_validate_with_history(
     prev: Option<&ZoneGenMap>,
     now_epoch_secs: u64,
 ) -> Result<(ViewRouter, ZoneGenMap), ServerError> {
-    let limits = ZoneLimits::DEFAULT;
-    let mut named_views: Vec<DnsView> = Vec::new();
-    let mut default_view: Option<DnsView> = None;
-    let mut next_gens: ZoneGenMap = HashMap::new();
-
-    for view_cfg in &cfg.views {
-        let catalog = ZoneCatalog::new();
-        for zone_entry in &view_cfg.zones {
-            let content =
-                read_bounded_utf8(&zone_entry.file, limits.max_file_bytes).map_err(|message| {
-                    ServerError::ZoneLoad {
-                        path: zone_entry.file.clone(),
-                        message,
-                    }
-                })?;
-            let doc = parse_zone(&content, &zone_entry.origin, zone_entry.class, limits).map_err(
-                |err| ServerError::ZoneLoad {
-                    path: zone_entry.file.clone(),
-                    message: err.to_string(),
-                },
-            )?;
-            let validation = validate_zone(&doc, limits);
-            if !validation.is_valid() {
-                let first_msg = validation
-                    .errors()
-                    .next()
-                    .map_or("validation failed", |d| d.message.as_str());
-                return Err(ServerError::ZoneLoad {
-                    path: zone_entry.file.clone(),
-                    message: format!("invalid zone: {first_msg}"),
-                });
-            }
-            let serial = extract_soa_serial(&doc).unwrap_or(Serial::new(0));
-            let key = (
-                view_cfg.name.clone(),
-                zone_entry.origin.clone(),
-                zone_entry.class,
-            );
-            let next_id = prev
-                .and_then(|map| map.get(&key))
-                .map_or(1, |g| g.id.saturating_add(1));
-            let generation = ZoneGeneration::new(next_id, serial, now_epoch_secs);
-            let snapshot = compile_snapshot(&doc, generation, limits).map_err(|err| {
-                ServerError::ZoneLoad {
-                    path: zone_entry.file.clone(),
-                    message: err.to_string(),
-                }
-            })?;
-            catalog
-                .insert_or_publish(snapshot)
-                .map_err(|err| ServerError::ZoneLoad {
-                    path: zone_entry.file.clone(),
-                    message: err.to_string(),
-                })?;
-            next_gens.insert(key, generation);
-        }
-
-        let engine = AuthoritativeEngine::new(catalog, AuthoritativeConfig::default());
-        let dns_view = DnsView::new(
-            view_cfg.name.clone(),
-            view_cfg.match_clients.clone(),
-            engine,
-        );
-        if view_cfg.is_default {
-            default_view = Some(dns_view);
-        } else {
-            named_views.push(dns_view);
-        }
-    }
-
-    let _ = compile_profiles(cfg, 1)?;
-    Ok((ViewRouter::new(named_views, default_view), next_gens))
+    let parts = compile_candidate_inner(cfg, None, prev, now_epoch_secs, None, None)?;
+    Ok((parts.router, parts.zone_generations))
 }
 
 /// Compiles every configured [`ResolvedProfileConfig`] (including any RPZ master file) into
 /// runtime [`ClientProfile`] instances at `generation`.
+#[cfg(test)]
 pub(crate) fn compile_profiles(
     cfg: &ResolvedConfig,
     generation: u64,
 ) -> Result<Vec<ClientProfile>, ServerError> {
+    compile_profiles_with_overrides(cfg, generation, None).map(|(profiles, _)| profiles)
+}
+
+fn compile_profiles_with_overrides(
+    cfg: &ResolvedConfig,
+    generation: u64,
+    rpz_overrides: Option<&BTreeMap<String, String>>,
+) -> Result<(Vec<ClientProfile>, BTreeMap<String, String>), ServerError> {
     let mut compiled = Vec::with_capacity(cfg.profiles.len());
+    let mut inlined_rpz: BTreeMap<String, String> = BTreeMap::new();
     let rpz_origin = Name::from_presentation("rpz.local.")
         .map_err(|err| ServerError::ConfigValidation(err.to_string()))?;
 
     for profile in &cfg.profiles {
         let mut rules: Vec<PolicyRule> = Vec::new();
         if let Some(ref rpz_path) = profile.rpz_file {
-            let text =
+            let override_key = path_override_key(rpz_path);
+            let text = if let Some(inlined) = rpz_overrides.and_then(|map| map.get(&override_key)) {
+                inlined.clone()
+            } else {
                 read_bounded_utf8(rpz_path, DEFAULT_RPZ_MAX_FILE_BYTES).map_err(|message| {
                     ServerError::ZoneLoad {
                         path: rpz_path.clone(),
                         message,
                     }
-                })?;
+                })?
+            };
             let rpz_snap =
                 parse_rpz(&text, &rpz_origin, generation, RpzLimits::DEFAULT).map_err(|err| {
                     ServerError::ZoneLoad {
@@ -1575,6 +1814,7 @@ pub(crate) fn compile_profiles(
                         message: format!("invalid RPZ file: {err}"),
                     }
                 })?;
+            inlined_rpz.insert(override_key, text);
             rules.extend(rpz_snap.rules().iter().cloned());
         }
         for (idx, domain) in profile.blocked_domains.iter().enumerate() {
@@ -1619,7 +1859,7 @@ pub(crate) fn compile_profiles(
         });
     }
 
-    Ok(compiled)
+    Ok((compiled, inlined_rpz))
 }
 
 /// Per-group warm cache map keyed by group name (`""` denotes the default resolver).

@@ -11,7 +11,10 @@ use std::time::Instant;
 
 #[cfg(feature = "tokio")]
 use dnsr_cache::MonotonicSystemClock;
-use dnsr_cache::{CacheClock, CacheKey, CacheLookup, DnsCache, FailureKind, NegativeKind};
+use dnsr_cache::{
+    CacheClock, CacheKey, CacheLookup, CacheValidationMeta, CachedValidation, DnsCache,
+    FailureKind, NegativeKind,
+};
 use dnsr_net::{
     Client, ClientConfig, DnsTransport, ExchangeRequest, ExchangeResponse, QueryMode,
     TransportError,
@@ -228,6 +231,10 @@ where
     /// Isolates cache partitions when `checking_disabled` is set or when `dnssec_ok` differs from
     /// the resolver default. When `recursion_desired` is `false`, serves fresh cache hits only and
     /// returns [`ResolveStatus::Refused`] without contacting upstreams on a miss.
+    ///
+    /// **AD provenance contract:** Cache hits (fresh or stale, positive or negative) set
+    /// `authentic_data = true` only when `validation.status == CachedValidation::Secure`; unvalidated
+    /// upstream `AD=1` bits are never replayed from cache.
     pub async fn resolve_request(
         &self,
         req: &ResolveRequest<'_>,
@@ -386,9 +393,9 @@ where
             CacheLookup::Positive(hit) => Some(ResolveOutcome {
                 status: ResolveStatus::Answer,
                 records: hit.records,
-                authority: Vec::new(),
-                additionals: Vec::new(),
-                authentic_data: false,
+                authority: hit.authority,
+                additionals: hit.additionals,
+                authentic_data: hit.validation.status == CachedValidation::Secure,
                 from_cache: true,
                 is_stale: false,
                 coalesced: false,
@@ -413,7 +420,7 @@ where
                     records: Vec::new(),
                     authority,
                     additionals: Vec::new(),
-                    authentic_data: false,
+                    authentic_data: hit.validation.status == CachedValidation::Secure,
                     from_cache: true,
                     is_stale: false,
                     coalesced: false,
@@ -464,9 +471,9 @@ where
             CacheLookup::Positive(hit) if hit.is_stale => Some(ResolveOutcome {
                 status: ResolveStatus::Answer,
                 records: hit.records,
-                authority: Vec::new(),
-                additionals: Vec::new(),
-                authentic_data: false,
+                authority: hit.authority,
+                additionals: hit.additionals,
+                authentic_data: hit.validation.status == CachedValidation::Secure,
                 from_cache: true,
                 is_stale: true,
                 coalesced: false,
@@ -490,7 +497,7 @@ where
                     records: Vec::new(),
                     authority: hit.soa.into_iter().collect(),
                     additionals: Vec::new(),
-                    authentic_data: false,
+                    authentic_data: hit.validation.status == CachedValidation::Secure,
                     from_cache: true,
                     is_stale: true,
                     coalesced: false,
@@ -615,14 +622,22 @@ where
                 view.answers().map(|rr| rr.to_owned_record()).collect();
             let authority: Vec<ResourceRecord> =
                 view.authorities().map(|rr| rr.to_owned_record()).collect();
-            let additionals: Vec<ResourceRecord> =
-                view.additionals().map(|rr| rr.to_owned_record()).collect();
+            let additionals: Vec<ResourceRecord> = view
+                .additionals()
+                .map(|rr| rr.to_owned_record())
+                .filter(|rr| rr.rtype() != RecordType::OPT)
+                .collect();
 
             let status = match rcode {
                 ResponseCode::NOERROR if !answers.is_empty() => {
-                    let _ = self
-                        .cache
-                        .insert_positive(key.clone(), answers.clone(), None);
+                    let _ = self.cache.insert_positive_with_sections(
+                        key.clone(),
+                        answers.clone(),
+                        authority.clone(),
+                        additionals.clone(),
+                        None,
+                        CacheValidationMeta::default(),
+                    );
                     ResolveStatus::Answer
                 }
                 ResponseCode::NOERROR => {
@@ -1444,5 +1459,299 @@ mod tests {
         assert_eq!(cached.status, ResolveStatus::Answer);
         assert!(cached.from_cache);
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(cached.authority.len(), 1);
+        assert_eq!(cached.additionals.len(), 1);
+        // Unvalidated upstream AD=1 MUST NOT be replayed from cache without Secure provenance.
+        assert!(!cached.authentic_data);
+    }
+
+    #[test]
+    fn cold_vs_warm_cache_consistency_matrix_all_nine_scenarios() {
+        use dnsr_net::TransportProtocol;
+
+        let upstream: SocketAddr = "192.0.2.53:53".parse().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let outage = Arc::new(AtomicUsize::new(0));
+
+        #[derive(Clone)]
+        struct MatrixTransport {
+            calls: Arc<AtomicUsize>,
+            outage: Arc<AtomicUsize>,
+            is_tcp: bool,
+        }
+
+        impl DnsTransport for MatrixTransport {
+            fn exchange<'a>(
+                &'a self,
+                req: &'a ExchangeRequest,
+            ) -> impl Future<Output = Result<ExchangeResponse, TransportError>> + Send + 'a
+            {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                let res = if self.outage.load(Ordering::Relaxed) == 1 {
+                    Err(TransportError::Timeout)
+                } else {
+                    let qv = MessageView::parse(&req.query_wire, ResourceLimits::DEFAULT).unwrap();
+                    let q = qv.questions().next().unwrap().to_owned_question();
+                    let qname_str = q.qname.to_string();
+                    let mut flags =
+                        HeaderFlags::response_from(qv.header().flags, ResponseCode::NOERROR);
+                    let mut buf = vec![0u8; 1024];
+
+                    if qname_str == "tc.example." && !self.is_tcp {
+                        flags.set_truncated(true);
+                        let mut b = MessageBuilder::new(
+                            WireWriter::new(&mut buf, ResourceLimits::DEFAULT),
+                            qv.header().id,
+                            flags,
+                            true,
+                        )
+                        .unwrap();
+                        b.push_question(&q).unwrap();
+                        let len = b.finish().unwrap();
+                        buf.truncate(len);
+                    } else if qname_str == "nx.example." {
+                        flags =
+                            HeaderFlags::response_from(qv.header().flags, ResponseCode::NXDOMAIN);
+                        let mut b = MessageBuilder::new(
+                            WireWriter::new(&mut buf, ResourceLimits::DEFAULT),
+                            qv.header().id,
+                            flags,
+                            true,
+                        )
+                        .unwrap();
+                        b.push_question(&q).unwrap();
+                        let _ = b.try_push_authority(&soa_rr("example.", 60, 60)).unwrap();
+                        let len = b.finish().unwrap();
+                        buf.truncate(len);
+                    } else if qname_str == "nodata.example." {
+                        let mut b = MessageBuilder::new(
+                            WireWriter::new(&mut buf, ResourceLimits::DEFAULT),
+                            qv.header().id,
+                            flags,
+                            true,
+                        )
+                        .unwrap();
+                        b.push_question(&q).unwrap();
+                        let _ = b.try_push_authority(&soa_rr("example.", 60, 60)).unwrap();
+                        let len = b.finish().unwrap();
+                        buf.truncate(len);
+                    } else if qname_str == "cname.example." {
+                        let mut b = MessageBuilder::new(
+                            WireWriter::new(&mut buf, ResourceLimits::DEFAULT),
+                            qv.header().id,
+                            flags,
+                            true,
+                        )
+                        .unwrap();
+                        b.push_question(&q).unwrap();
+                        let _ = b
+                            .try_push_answer(&ResourceRecord::new(
+                                q.qname.clone(),
+                                RecordClass::IN,
+                                Ttl::from_wire(60),
+                                RData::CNAME(Name::from_presentation("target.example.").unwrap()),
+                            ))
+                            .unwrap();
+                        let _ = b
+                            .try_push_answer(&a_rr(
+                                "target.example.",
+                                Ipv4Addr::new(192, 0, 2, 11),
+                                60,
+                            ))
+                            .unwrap();
+                        let len = b.finish().unwrap();
+                        buf.truncate(len);
+                    } else {
+                        flags.set_authentic_data(true);
+                        let mut b = MessageBuilder::new(
+                            WireWriter::new(&mut buf, ResourceLimits::DEFAULT),
+                            qv.header().id,
+                            flags,
+                            true,
+                        )
+                        .unwrap();
+                        b.push_question(&q).unwrap();
+                        let _ = b
+                            .try_push_answer(&a_rr(&qname_str, Ipv4Addr::new(198, 51, 100, 5), 60))
+                            .unwrap();
+                        let _ = b
+                            .try_push_authority(&ResourceRecord::new(
+                                Name::from_presentation("example.").unwrap(),
+                                RecordClass::IN,
+                                Ttl::from_wire(60),
+                                RData::NS(Name::from_presentation("ns1.example.").unwrap()),
+                            ))
+                            .unwrap();
+                        let _ = b
+                            .try_push_additional(&a_rr(
+                                "ns1.example.",
+                                Ipv4Addr::new(192, 0, 2, 53),
+                                60,
+                            ))
+                            .unwrap();
+                        let len = b.finish().unwrap();
+                        buf.truncate(len);
+                    }
+                    Ok(ExchangeResponse {
+                        wire: buf,
+                        protocol: if self.is_tcp {
+                            TransportProtocol::Tcp
+                        } else {
+                            TransportProtocol::Udp
+                        },
+                        elapsed: std::time::Duration::ZERO,
+                    })
+                };
+                std::future::ready(res)
+            }
+        }
+
+        let udp = MatrixTransport {
+            calls: Arc::clone(&calls),
+            outage: Arc::clone(&outage),
+            is_tcp: false,
+        };
+        let tcp = MatrixTransport {
+            calls: Arc::clone(&calls),
+            outage: Arc::clone(&outage),
+            is_tcp: true,
+        };
+        let clock = Arc::new(ManualClock::new(0));
+        let mut cfg = ResolverConfig::new(vec![upstream]);
+        cfg.coalesce_in_flight = false;
+        cfg.max_udp_retries = 0;
+        cfg.allow_stale_on_error = true;
+        cfg.cache_config = CacheConfig {
+            max_stale_secs: 120,
+            stale_ttl_secs: 12,
+            ..CacheConfig::default()
+        };
+        let resolver = EmbeddedResolver::with_transports(cfg, udp, tcp, clock.clone()).unwrap();
+
+        // 1, 4, 6: Cold vs warm positive with authority + glue additionals, and AD cleared on
+        // unvalidated warm hit.
+        let n_pos = Name::from_presentation("pos.example.").unwrap();
+        let req_pos = ResolveRequest {
+            profile: "default",
+            qname: &n_pos,
+            qtype: RecordType::A,
+            qclass: RecordClass::IN,
+            recursion_desired: true,
+            checking_disabled: false,
+            dnssec_ok: false,
+            udp_payload_size: Some(1232),
+        };
+        let c1 = block_on_ready(resolver.resolve_request(&req_pos)).unwrap();
+        assert!(!c1.from_cache);
+        assert!(c1.authentic_data);
+        assert_eq!(c1.authority.len(), 1);
+        assert_eq!(c1.additionals.len(), 1);
+
+        clock.advance_secs(10);
+        let w1 = block_on_ready(resolver.resolve_request(&req_pos)).unwrap();
+        assert!(w1.from_cache);
+        assert!(!w1.authentic_data);
+        assert_eq!(w1.records[0].ttl.as_seconds(), 50);
+        assert_eq!(w1.authority.len(), 1);
+        assert_eq!(w1.authority[0].ttl.as_seconds(), 50);
+        assert_eq!(w1.additionals.len(), 1);
+        assert_eq!(w1.additionals[0].ttl.as_seconds(), 50);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        // 2: DO=1 partition isolation.
+        let req_do = ResolveRequest {
+            dnssec_ok: true,
+            ..req_pos
+        };
+        let c_do = block_on_ready(resolver.resolve_request(&req_do)).unwrap();
+        assert!(!c_do.from_cache);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+        // 3: CD=1 partition isolation.
+        let req_cd = ResolveRequest {
+            checking_disabled: true,
+            ..req_pos
+        };
+        let c_cd = block_on_ready(resolver.resolve_request(&req_cd)).unwrap();
+        assert!(!c_cd.from_cache);
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+
+        // 4 (second half): Cached entry explicitly marked Secure preserves AD=1.
+        let sec_name = Name::from_presentation("sec.example.").unwrap();
+        let sec_key = CacheKey::new("default", sec_name.clone(), RecordType::A, RecordClass::IN);
+        assert!(resolver.cache().insert_positive_with_sections(
+            sec_key,
+            vec![a_rr("sec.example.", Ipv4Addr::new(192, 0, 2, 88), 60)],
+            Vec::new(),
+            Vec::new(),
+            None,
+            CacheValidationMeta {
+                status: CachedValidation::Secure,
+                trust_anchor_gen: 1,
+                sig_expires_at: None,
+            },
+        ));
+        let sec_hit =
+            block_on_ready(resolver.resolve("default", &sec_name, RecordType::A)).unwrap();
+        assert!(sec_hit.from_cache);
+        assert!(sec_hit.authentic_data);
+
+        // 5: CNAME chain preservation.
+        let n_cname = Name::from_presentation("cname.example.").unwrap();
+        let c_cn = block_on_ready(resolver.resolve("default", &n_cname, RecordType::A)).unwrap();
+        assert_eq!(c_cn.records.len(), 2);
+        let w_cn = block_on_ready(resolver.resolve("default", &n_cname, RecordType::A)).unwrap();
+        assert!(w_cn.from_cache);
+        assert_eq!(w_cn.records.len(), 2);
+        assert_eq!(w_cn.records[0].rtype(), RecordType::CNAME);
+        assert_eq!(w_cn.records[1].rtype(), RecordType::A);
+
+        // 7: Negative NXDOMAIN and NODATA with SOA.
+        let n_nx = Name::from_presentation("nx.example.").unwrap();
+        let _ = block_on_ready(resolver.resolve("default", &n_nx, RecordType::A)).unwrap();
+        let w_nx = block_on_ready(resolver.resolve("default", &n_nx, RecordType::A)).unwrap();
+        assert!(w_nx.from_cache);
+        assert_eq!(w_nx.status, ResolveStatus::NxDomain);
+        assert_eq!(w_nx.authority.len(), 1);
+        assert_eq!(w_nx.authority[0].rtype(), RecordType::SOA);
+
+        let n_nd = Name::from_presentation("nodata.example.").unwrap();
+        let _ = block_on_ready(resolver.resolve("default", &n_nd, RecordType::A)).unwrap();
+        let w_nd = block_on_ready(resolver.resolve("default", &n_nd, RecordType::A)).unwrap();
+        assert!(w_nd.from_cache);
+        assert_eq!(w_nd.status, ResolveStatus::NoData);
+        assert_eq!(w_nd.authority.len(), 1);
+        assert_eq!(w_nd.authority[0].rtype(), RecordType::SOA);
+
+        // 9: UDP TC=1 -> TCP fallback cached & served warm.
+        let calls_before_tc = calls.load(Ordering::Relaxed);
+        let tc_name = Name::from_presentation("tc.example.").unwrap();
+        let req_tc = ResolveRequest {
+            qname: &tc_name,
+            ..req_pos
+        };
+        let c_tc = block_on_ready(resolver.resolve_request(&req_tc)).unwrap();
+        assert!(!c_tc.from_cache);
+        assert_eq!(c_tc.authority.len(), 1);
+        assert_eq!(c_tc.additionals.len(), 1);
+        assert_eq!(calls.load(Ordering::Relaxed), calls_before_tc + 2); // UDP TC + TCP retry
+        let w_tc = block_on_ready(resolver.resolve_request(&req_tc)).unwrap();
+        assert!(w_tc.from_cache);
+        assert_eq!(w_tc.authority.len(), 1);
+        assert_eq!(w_tc.additionals.len(), 1);
+        assert_eq!(calls.load(Ordering::Relaxed), calls_before_tc + 2);
+
+        // 8: Serve-stale during upstream outage restores authority and additionals.
+        clock.advance_secs(70);
+        outage.store(1, Ordering::Relaxed);
+        let stale = block_on_ready(resolver.resolve_request(&req_pos)).unwrap();
+        assert!(stale.from_cache);
+        assert!(stale.is_stale);
+        assert!(!stale.authentic_data);
+        assert_eq!(stale.records[0].ttl.as_seconds(), 12);
+        assert_eq!(stale.authority.len(), 1);
+        assert_eq!(stale.authority[0].ttl.as_seconds(), 12);
+        assert_eq!(stale.additionals.len(), 1);
+        assert_eq!(stale.additionals[0].ttl.as_seconds(), 12);
     }
 }

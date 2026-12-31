@@ -18,13 +18,15 @@ use dnsr_observe::{
 };
 use dnsr_proto::RecordType;
 use dnsr_service::{
-    AccessControl, AsyncQueryService, DecisionLog, DnsPipeline, PipelineConfig, QueryContext,
+    AccessControl, AsyncQueryService, ClientProfile, DecisionLog, DnsPipeline, PipelineConfig,
+    QueryContext,
 };
 
+#[cfg(test)]
+use crate::config::compile_profiles;
 use crate::config::{
     ResolvedConfig, ResolverCacheMap, ZoneGenMap, ZoneStateMap, build_resolvers_with_cache,
-    compile_profiles, current_epoch_secs, diff_configs, dry_run_validate_with_state,
-    write_lkg_atomic,
+    compile_candidate, current_epoch_secs, diff_configs, write_lkg_atomic,
 };
 use crate::error::ServerError;
 use crate::http::{AdminHttpState, RunningAdminHttp};
@@ -371,8 +373,8 @@ impl AsyncDnsServerHandler for AsyncRuntimeHandler {
 fn build_pipeline(
     cfg: &ResolvedConfig,
     router: Arc<ViewRouter>,
+    profiles: Vec<ClientProfile>,
     decisions: Arc<DecisionLog>,
-    generation: u64,
     prev_caches: &ResolverCacheMap,
 ) -> Result<
     (
@@ -384,7 +386,6 @@ fn build_pipeline(
     if !cfg.uses_async_pipeline() {
         return Ok((None, BTreeMap::new()));
     }
-    let profiles = compile_profiles(cfg, generation)?;
     let (default_resolver, named_resolvers, conditional_rules, next_caches) =
         build_resolvers_with_cache(cfg, prev_caches)?;
     let access_control = AccessControl {
@@ -456,17 +457,16 @@ impl DnsRuntime {
             .map(Arc::<str>::from);
 
         let now = current_epoch_secs();
-        let (router, zone_states, zone_generations) = dry_run_validate_with_state(&cfg, None, now)?;
-        let router_arc = Arc::new(router);
+        let candidate = compile_candidate(&cfg, None, now)?;
         let empty_caches = BTreeMap::new();
         let (pipeline, initial_caches) = build_pipeline(
             &cfg,
-            Arc::clone(&router_arc),
+            Arc::clone(&candidate.router),
+            candidate.profiles,
             Arc::clone(&decision_log),
-            1,
             &empty_caches,
         )?;
-        let zone_count = zone_generations.len();
+        let zone_count = candidate.zone_generations.len();
         let observability_enabled = cfg.observability.enabled;
         let admin_http_cfg = cfg.listeners.admin_http;
         let use_async = cfg.uses_async_pipeline();
@@ -490,9 +490,9 @@ impl DnsRuntime {
             content_revision: 1,
             published_at_epoch_secs: now,
             config: Arc::clone(&cfg_arc),
-            router: router_arc,
-            zone_generations: Arc::new(zone_generations),
-            zone_states: Arc::new(zone_states),
+            router: candidate.router,
+            zone_generations: Arc::new(candidate.zone_generations),
+            zone_states: Arc::new(candidate.zone_states),
             pipeline,
             resolver_caches: initial_caches,
         });
@@ -651,30 +651,28 @@ impl DnsRuntime {
         }
 
         let now = current_epoch_secs();
-        let (candidate, next_states, next_gens) =
-            match dry_run_validate_with_state(cfg, Some(&current.zone_states), now) {
-                Ok(res) => res,
-                Err(err) => {
-                    self.metrics.record_zone_reload(false);
-                    let _ = self.events.push(OperationalEvent {
-                        timestamp_epoch_secs: now,
-                        level: EventLevel::Error,
-                        category: "reload",
-                        message: format!("reload rejected: {err}"),
-                    });
-                    return Err(err);
-                }
-            };
+        let candidate = match compile_candidate(cfg, Some(&current.zone_states), now) {
+            Ok(res) => res,
+            Err(err) => {
+                self.metrics.record_zone_reload(false);
+                let _ = self.events.push(OperationalEvent {
+                    timestamp_epoch_secs: now,
+                    level: EventLevel::Error,
+                    category: "reload",
+                    message: format!("reload rejected: {err}"),
+                });
+                return Err(err);
+            }
+        };
 
-        let zone_count = next_gens.len();
+        let zone_count = candidate.zone_generations.len();
         let next_pub_rev = current.publication_revision.saturating_add(1);
         let next_content_rev = self.next_content_revision.load(Ordering::Relaxed);
-        let router_arc = Arc::new(candidate);
         let (pipeline, next_caches) = match build_pipeline(
             cfg,
-            Arc::clone(&router_arc),
+            Arc::clone(&candidate.router),
+            candidate.profiles,
             Arc::clone(&self.decision_log),
-            next_content_rev,
             &current.resolver_caches,
         ) {
             Ok(p) => p,
@@ -695,9 +693,9 @@ impl DnsRuntime {
             content_revision: next_content_rev,
             published_at_epoch_secs: now,
             config: Arc::new(cfg.clone()),
-            router: router_arc,
-            zone_generations: Arc::new(next_gens),
-            zone_states: Arc::new(next_states),
+            router: candidate.router,
+            zone_generations: Arc::new(candidate.zone_generations),
+            zone_states: Arc::new(candidate.zone_states),
             pipeline,
             resolver_caches: next_caches,
         });
@@ -2226,5 +2224,82 @@ file = \"example.zone\"
         assert!(body.contains("\"reason\":\"policy_blocked\""));
 
         rt.shutdown().await;
+    }
+
+    #[test]
+    fn compile_candidate_supports_inlined_overrides_without_disk_files() {
+        let dir = TempDirGuard::create();
+        let zone_content = zone_text(10, "192.0.2.123");
+        let rpz_content = "bad.example CNAME .\n";
+        let cfg_toml = "\
+schema_version = 1
+[listeners]
+udp = [\"127.0.0.1:0\"]
+[[profiles]]
+name = \"campus\"
+rpz_file = \"policy.rpz\"
+[[views]]
+name = \"default\"
+default = true
+[[views.zones]]
+origin = \"example.my.\"
+file = \"missing.zone\"
+";
+        let cfg = parse_config_str(cfg_toml, dir.path()).unwrap();
+
+        // Without overrides, missing files fail compilation.
+        assert!(compile_candidate(&cfg, None, 100).is_err());
+
+        let mut zone_overrides = BTreeMap::new();
+        zone_overrides.insert(
+            dir.path()
+                .join("missing.zone")
+                .to_string_lossy()
+                .replace('\\', "/"),
+            zone_content,
+        );
+        let mut rpz_overrides = BTreeMap::new();
+        rpz_overrides.insert(
+            dir.path()
+                .join("policy.rpz")
+                .to_string_lossy()
+                .replace('\\', "/"),
+            String::from(rpz_content),
+        );
+
+        let c1 = crate::config::compile_candidate_with_inlined(
+            &cfg,
+            None,
+            100,
+            Some(&zone_overrides),
+            Some(&rpz_overrides),
+        )
+        .unwrap();
+        assert_eq!(c1.inlined_zones.len(), 1);
+        assert_eq!(c1.inlined_rpz.len(), 1);
+        assert_eq!(c1.profiles.len(), 1);
+        assert_eq!(
+            c1.profiles[0].policy.as_ref().unwrap().rules()[0].id,
+            "rpz-0001"
+        );
+
+        // Recompiling with identical inlined content reuses Arc<ZoneSnapshot>.
+        let c2 = crate::config::compile_candidate_with_inlined(
+            &cfg,
+            Some(&c1.zone_states),
+            200,
+            Some(&zone_overrides),
+            Some(&rpz_overrides),
+        )
+        .unwrap();
+        let k = (
+            String::from("default"),
+            Name::from_presentation("example.my.").unwrap(),
+            RecordClass::IN,
+        );
+        assert!(Arc::ptr_eq(
+            &c1.zone_states.get(&k).unwrap().snapshot,
+            &c2.zone_states.get(&k).unwrap().snapshot
+        ));
     }
 }
