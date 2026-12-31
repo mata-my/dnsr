@@ -1,6 +1,6 @@
 [package]
 name = "dnsr-net"
-description = "DNS transport contracts, RFC 7766 TCP framing, and deterministic in-memory transport for dnsr."
+description = "DNS transport contracts, RFC 7766 TCP framing, async UDP transport, and deterministic in-memory transport for dnsr."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,9 +8,17 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+[features]
+default = ["tokio"]
+tokio = ["dep:tokio"]
+
 [dependencies]
 dnsr-proto = { workspace = true, features = ["std"] }
 thiserror = { workspace = true }
+tokio = { workspace = true, features = ["net", "time", "io-util", "sync", "rt"], optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]
 workspace = true
