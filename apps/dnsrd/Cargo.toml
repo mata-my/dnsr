@@ -17,5 +17,10 @@ doc = false
 dnsr-server = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal"] }
 
+[dev-dependencies]
+dnsr-net = { workspace = true, features = ["tokio"] }
+dnsr-proto = { workspace = true, features = ["std"] }
+tokio = { workspace = true, features = ["time"] }
+
 [lints]
 workspace = true

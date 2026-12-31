@@ -299,6 +299,8 @@ dependencies = [
 name = "dnsrd"
 version = "0.1.0"
 dependencies = [
+ "dnsr-net",
+ "dnsr-proto",
  "dnsr-server",
  "tokio",
 ]

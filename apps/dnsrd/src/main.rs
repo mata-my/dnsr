@@ -76,6 +76,7 @@ async fn main() -> ExitCode {
                 runtime.local_udp_addrs(),
                 runtime.local_tcp_addrs()
             );
+            let _ = std::io::Write::flush(&mut std::io::stdout());
 
             run_until_shutdown(&config_path, &runtime).await;
             runtime.shutdown().await;
