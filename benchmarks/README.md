@@ -29,8 +29,17 @@ cargo run --release -p dnsr-bench --bin dnsr_loadgen -- \
 Run the comparative harness across `dnsrd` and any available reference servers (`named`, `knotd`, `nsd`, `unbound`) using `dnsperf` (with `dnsr_loadgen` fallback):
 
 ```bash
-bash benchmarks/compare_servers.sh --out compare-servers.json
+BENCH_MODE=equal_cpu SERVER_CPUSET=0-3 CLIENT_CPUSET=4-15 WORKERS=4 \
+  UDP_DURATION=10 TCP_DURATION=5 REPS=3 \
+  bash benchmarks/compare_servers.sh --output compare-servers.json
 ```
+
+Modes and tuning flags:
+
+- `BENCH_MODE=equal_cpu` (default): pins every server (`dnsrd --workers <N>`, `named -n <N>`, `knotd`, `nsd`, `unbound`) to `SERVER_CPUSET` (default `0-3`) and pins the load generator to `CLIENT_CPUSET` (default `4-15`) via `taskset`.
+- `BENCH_MODE=unrestricted`: disables `taskset` CPU pinning.
+- Memory and efficiency accounting: samples idle and loaded **PSS** (`/proc/<pid>/smaps_rollup`), peak RSS (`VmHWM`), and CPU-seconds (`/proc/<pid>/stat`) to report `min_qps`, `median_qps`, `max_qps`, and `qps_per_cpu_core`.
+- Qualification override (60s sustained runs): `UDP_DURATION=60 TCP_DURATION=30 REPS=5 bash benchmarks/compare_servers.sh --output compare-servers-60s.json`.
 
 On hosts where Ubuntu AppArmor restricts `named` or `unbound` from reading `/tmp` or `/mnt/tmp`, pass sanctioned temp directories via `BIND_WORKDIR` and `UNBOUND_WORKDIR` (for example under `/var/cache/bind/` and `/var/lib/unbound/`) and remove them on exit.
 

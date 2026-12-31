@@ -11,10 +11,10 @@ ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 WORKERS="${WORKERS:-4}"
 REPS="${REPS:-3}"
-UDP_DURATION="${UDP_DURATION:-5}"
+UDP_DURATION="${UDP_DURATION:-10}"
 UDP_CLIENTS="${UDP_CLIENTS:-16}"
 UDP_THREADS="${UDP_THREADS:-4}"
-TCP_DURATION="${TCP_DURATION:-3}"
+TCP_DURATION="${TCP_DURATION:-5}"
 TCP_CLIENTS="${TCP_CLIENTS:-8}"
 TCP_THREADS="${TCP_THREADS:-2}"
 WARMUP_DURATION="${WARMUP_DURATION:-2}"
@@ -25,6 +25,9 @@ ZONE_RECORDS="${ZONE_RECORDS:-1000}"
 PORT_BASE="${PORT_BASE:-15351}"
 OUT_JSON="${OUT_JSON:-compare-servers.json}"
 TOOL_MODE="${TOOL_MODE:-auto}"
+BENCH_MODE="${BENCH_MODE:-equal_cpu}"
+SERVER_CPUSET="${SERVER_CPUSET:-0-3}"
+CLIENT_CPUSET="${CLIENT_CPUSET:-4-15}"
 SKIP_BUILD=0
 
 usage() {
@@ -32,13 +35,17 @@ usage() {
 Usage: benchmarks/compare_servers.sh [OPTIONS]
 
 Options:
-  --out <PATH>           Write structured JSON results to PATH (default: compare-servers.json)
+  --out, --output <PATH> Write structured JSON results to PATH (default: compare-servers.json)
   --tool auto|dnsperf|dnsr_loadgen
                          Load generator selection (default: auto; prefers dnsperf)
+  --mode equal_cpu|unrestricted
+                         CPU pinning mode (default: equal_cpu via taskset)
+  --server-cpuset <SET>  CPU set for all servers in equal_cpu mode (default: 0-3)
+  --client-cpuset <SET>  CPU set for load generator in equal_cpu mode (default: 4-15)
   --workers <N>          Server worker count for all servers (default: 4)
   --reps <N>             Alternating timed repetitions per workload (default: 3)
-  --udp-duration <SEC>   dnsperf UDP timed duration per rep (default: 5)
-  --tcp-duration <SEC>   dnsperf TCP timed duration per rep (default: 3)
+  --udp-duration <SEC>   dnsperf UDP timed duration per rep (default: 10)
+  --tcp-duration <SEC>   dnsperf TCP timed duration per rep (default: 5)
   --warmup-duration <S>  dnsperf warmup duration per server (default: 2)
   --port-base <PORT>     First loopback port to bind (uses PORT..PORT+6, default: 15351)
   --skip-build           Skip cargo release build if binaries already exist
@@ -48,8 +55,11 @@ EOF
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --out|-o) OUT_JSON="$2"; shift 2 ;;
+        --out|--output|-o) OUT_JSON="$2"; shift 2 ;;
         --tool) TOOL_MODE="$2"; shift 2 ;;
+        --mode) BENCH_MODE="$2"; shift 2 ;;
+        --server-cpuset) SERVER_CPUSET="$2"; shift 2 ;;
+        --client-cpuset) CLIENT_CPUSET="$2"; shift 2 ;;
         --workers) WORKERS="$2"; shift 2 ;;
         --reps) REPS="$2"; shift 2 ;;
         --udp-duration) UDP_DURATION="$2"; shift 2 ;;
@@ -61,6 +71,25 @@ while [[ $# -gt 0 ]]; do
         *) echo "ERROR: unknown argument: $1" >&2; usage >&2; exit 2 ;;
     esac
 done
+
+SERVER_CMD_PREFIX=()
+CLIENT_CMD_PREFIX=()
+case "${BENCH_MODE}" in
+    equal_cpu)
+        if ! command -v taskset >/dev/null 2>&1; then
+            echo "ERROR: BENCH_MODE=equal_cpu requires taskset on PATH" >&2
+            exit 1
+        fi
+        SERVER_CMD_PREFIX=(taskset -c "${SERVER_CPUSET}")
+        CLIENT_CMD_PREFIX=(taskset -c "${CLIENT_CPUSET}")
+        ;;
+    unrestricted)
+        ;;
+    *)
+        echo "ERROR: invalid --mode value '${BENCH_MODE}' (expected equal_cpu or unrestricted)" >&2
+        exit 2
+        ;;
+esac
 
 case "${TOOL_MODE}" in
     auto)
@@ -214,6 +243,101 @@ print(sum(vmhwm(p) for p in pids))
 PY
 }
 
+# Sum Pss (KiB) from /proc/<pid>/smaps_rollup across process tree; prints empty on permission error.
+tree_pss_kib() {
+    local root_pid="$1"
+    python3 - "${root_pid}" <<'PY'
+import os, sys
+
+def collect(pid, seen):
+    if pid in seen:
+        return
+    seen.add(pid)
+    try:
+        for entry in os.listdir(f"/proc/{pid}/task"):
+            ch_path = f"/proc/{pid}/task/{entry}/children"
+            if os.path.exists(ch_path):
+                with open(ch_path, "r") as f:
+                    for tok in f.read().split():
+                        if tok.isdigit():
+                            collect(int(tok), seen)
+    except OSError:
+        pass
+
+def pss(pid):
+    try:
+        with open(f"/proc/{pid}/smaps_rollup", "r") as f:
+            for line in f:
+                if line.startswith("Pss:"):
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        return int(parts[1])
+    except PermissionError:
+        return None
+    except OSError:
+        return 0
+    return 0
+
+root = int(sys.argv[1])
+pids = set()
+collect(root, pids)
+total = 0
+any_readable = False
+for p in pids:
+    val = pss(p)
+    if val is None:
+        print("")
+        sys.exit(0)
+    total += val
+    any_readable = True
+print(total if any_readable else "")
+PY
+}
+
+# Sum user+system CPU seconds across process tree using /proc/<pid>/stat.
+tree_cpu_secs() {
+    local root_pid="$1"
+    python3 - "${root_pid}" <<'PY'
+import os, sys
+
+def collect(pid, seen):
+    if pid in seen:
+        return
+    seen.add(pid)
+    try:
+        for entry in os.listdir(f"/proc/{pid}/task"):
+            ch_path = f"/proc/{pid}/task/{entry}/children"
+            if os.path.exists(ch_path):
+                with open(ch_path, "r") as f:
+                    for tok in f.read().split():
+                        if tok.isdigit():
+                            collect(int(tok), seen)
+    except OSError:
+        pass
+
+clk = os.sysconf("SC_CLK_TCK")
+def cpu_secs(pid):
+    try:
+        with open(f"/proc/{pid}/stat", "r") as f:
+            raw = f.read()
+        rparen = raw.rfind(")")
+        if rparen < 0:
+            return 0.0
+        fields = raw[rparen + 2:].split()
+        # After comm (field 2), index 11 is utime (field 14), index 12 is stime (field 15).
+        if len(fields) > 12:
+            return (int(fields[11]) + int(fields[12])) / clk
+    except (OSError, ValueError):
+        pass
+    return 0.0
+
+root = int(sys.argv[1])
+pids = set()
+collect(root, pids)
+print(f"{sum(cpu_secs(p) for p in pids):.6f}")
+PY
+}
+
 # Build dnsrd and (when needed) dnsr_loadgen.
 DNSRD_BIN="${TARGET_DIR}/release/dnsrd"
 LOADGEN_BIN="${TARGET_DIR}/release/dnsr_loadgen"
@@ -361,7 +485,7 @@ default = true
 origin = "bench.example."
 file = "bench.example.zone"
 EOF
-    "${DNSRD_BIN}" --config "${cfg}" > "${log}" 2>&1 &
+    "${SERVER_CMD_PREFIX[@]}" "${DNSRD_BIN}" --config "${cfg}" --workers "${WORKERS}" > "${log}" 2>&1 &
     SERVER_PIDS["${name}"]=$!
     SERVER_LOGS["${name}"]="${log}"
     SERVER_PORTS["${name}"]="${port}"
@@ -404,7 +528,7 @@ zone "bench.example." IN {
     file "${bind_zone}";
 };
 EOF
-    named -g -n "${WORKERS}" -c "${cfg}" > "${log}" 2>&1 &
+    "${SERVER_CMD_PREFIX[@]}" named -g -n "${WORKERS}" -c "${cfg}" > "${log}" 2>&1 &
     SERVER_PIDS["named"]=$!
     SERVER_LOGS["named"]="${log}"
     SERVER_PORTS["named"]="${port}"
@@ -446,7 +570,7 @@ zone:
     zonefile-sync: -1
     zonefile-load: whole
 EOF
-    knotd -c "${cfg}" > "${log}" 2>&1 &
+    "${SERVER_CMD_PREFIX[@]}" knotd -c "${cfg}" > "${log}" 2>&1 &
     SERVER_PIDS["knotd"]=$!
     SERVER_LOGS["knotd"]="${log}"
     SERVER_PORTS["knotd"]="${port}"
@@ -482,7 +606,7 @@ zone:
     name: "bench.example."
     zonefile: "${ZONE_FILE}"
 EOF
-    nsd -d -c "${cfg}" > "${TMP_WORK}/nsd/nsd-stdout.log" 2>&1 &
+    "${SERVER_CMD_PREFIX[@]}" nsd -d -c "${cfg}" > "${TMP_WORK}/nsd/nsd-stdout.log" 2>&1 &
     SERVER_PIDS["nsd"]=$!
     SERVER_LOGS["nsd"]="${log}"
     SERVER_PORTS["nsd"]="${port}"
@@ -509,7 +633,7 @@ cache_max_entries = 10000
 [access_control]
 unmatched_client_policy = "allow_forwarding"
 EOF
-    "${DNSRD_BIN}" --config "${cfg}" > "${log}" 2>&1 &
+    "${SERVER_CMD_PREFIX[@]}" "${DNSRD_BIN}" --config "${cfg}" --workers "${WORKERS}" > "${log}" 2>&1 &
     SERVER_PIDS["dnsrd-fwd"]=$!
     SERVER_LOGS["dnsrd-fwd"]="${log}"
     SERVER_PORTS["dnsrd-fwd"]="${port}"
@@ -556,7 +680,7 @@ forward-zone:
     name: "."
     forward-addr: 127.0.0.1@${upstream_port}
 EOF
-    unbound -d -c "${cfg}" > "${UNBOUND_WORK}/unbound-stdout.log" 2>&1 &
+    "${SERVER_CMD_PREFIX[@]}" unbound -d -c "${cfg}" > "${UNBOUND_WORK}/unbound-stdout.log" 2>&1 &
     SERVER_PIDS["unbound"]=$!
     SERVER_LOGS["unbound"]="${log}"
     SERVER_PORTS["unbound"]="${port}"
@@ -591,7 +715,7 @@ run_one_probe() {
                 args+=(-l "${UDP_DURATION}" -c "${UDP_CLIENTS}" -T "${UDP_THREADS}")
             fi
         fi
-        dnsperf "${args[@]}" > "${out_file}" 2>&1
+        "${CLIENT_CMD_PREFIX[@]}" dnsperf "${args[@]}" > "${out_file}" 2>&1
     else
         local qcount="${LOADGEN_QUERIES_UDP}"
         local clients="${UDP_CLIENTS}"
@@ -608,7 +732,7 @@ run_one_probe() {
             qcount="${LOADGEN_WARMUP}"
             warmup=0
         fi
-        "${LOADGEN_BIN}" \
+        "${CLIENT_CMD_PREFIX[@]}" "${LOADGEN_BIN}" \
             --target "127.0.0.1:${port}" \
             --protocol "${proto}" \
             --clients "${clients}" \
@@ -649,7 +773,13 @@ run_workload() {
         for idx in $(seq 0 $((count - 1))); do
             s="${servers[$(((idx + r - 1) % count))]}"
             echo "  Rep ${r}/${REPS}: ${s} (${proto}, 127.0.0.1:${SERVER_PORTS[$s]})"
+            local cpu_before cpu_after loaded_pss
+            cpu_before="$(tree_cpu_secs "${SERVER_PIDS[$s]}")"
             run_one_probe "${workload}" "${s}" "${SERVER_PORTS[$s]}" "${proto}" "rep-${r}"
+            cpu_after="$(tree_cpu_secs "${SERVER_PIDS[$s]}")"
+            loaded_pss="$(tree_pss_kib "${SERVER_PIDS[$s]}")"
+            printf '%s %s %s\n' "${cpu_before}" "${cpu_after}" "${loaded_pss:-null}" \
+                > "${TMP_WORK}/raw/${workload}__${s}__rep-${r}.sys.txt"
         done
     done
 
@@ -665,11 +795,13 @@ AUTH_SERVERS=("dnsrd")
 start_dnsrd_auth "dnsrd" "${PORT_DNSRD_AUTH}"
 wait_preflight "dnsrd" "${PORT_DNSRD_AUTH}" udp
 wait_preflight "dnsrd" "${PORT_DNSRD_AUTH}" tcp
+printf '%s\n' "$(tree_pss_kib "${SERVER_PIDS["dnsrd"]}")" > "${TMP_WORK}/raw/idle_pss__dnsrd.txt"
 
 if [[ "${HAVE_NAMED}" -eq 1 ]]; then
     start_named_auth "${PORT_NAMED_AUTH}"
     wait_preflight "named" "${PORT_NAMED_AUTH}" udp
     wait_preflight "named" "${PORT_NAMED_AUTH}" tcp
+    printf '%s\n' "$(tree_pss_kib "${SERVER_PIDS["named"]}")" > "${TMP_WORK}/raw/idle_pss__named.txt"
     AUTH_SERVERS+=("named")
 else
     echo "Skipping named: binary not found on PATH."
@@ -679,6 +811,7 @@ if [[ "${HAVE_KNOTD}" -eq 1 ]]; then
     start_knotd_auth "${PORT_KNOTD_AUTH}"
     wait_preflight "knotd" "${PORT_KNOTD_AUTH}" udp
     wait_preflight "knotd" "${PORT_KNOTD_AUTH}" tcp
+    printf '%s\n' "$(tree_pss_kib "${SERVER_PIDS["knotd"]}")" > "${TMP_WORK}/raw/idle_pss__knotd.txt"
     AUTH_SERVERS+=("knotd")
 else
     echo "Skipping knotd: binary not found on PATH."
@@ -688,6 +821,7 @@ if [[ "${HAVE_NSD}" -eq 1 ]]; then
     start_nsd_auth "${PORT_NSD_AUTH}"
     wait_preflight "nsd" "${PORT_NSD_AUTH}" udp
     wait_preflight "nsd" "${PORT_NSD_AUTH}" tcp
+    printf '%s\n' "$(tree_pss_kib "${SERVER_PIDS["nsd"]}")" > "${TMP_WORK}/raw/idle_pss__nsd.txt"
     AUTH_SERVERS+=("nsd")
 else
     echo "Skipping nsd: binary not found on PATH."
@@ -709,10 +843,12 @@ start_dnsrd_fwd "${PORT_DNSRD_FWD}" "${PORT_UPSTREAM}"
 SERVER_PORTS["dnsrd"]="${PORT_DNSRD_FWD}"
 SERVER_PIDS["dnsrd"]="${SERVER_PIDS["dnsrd-fwd"]}"
 wait_preflight "dnsrd-fwd" "${PORT_DNSRD_FWD}" udp
+printf '%s\n' "$(tree_pss_kib "${SERVER_PIDS["dnsrd-fwd"]}")" > "${TMP_WORK}/raw/idle_pss_fwd__dnsrd.txt"
 
 if [[ "${HAVE_UNBOUND}" -eq 1 ]]; then
     start_unbound_fwd "${PORT_UNBOUND_FWD}" "${PORT_UPSTREAM}"
     wait_preflight "unbound" "${PORT_UNBOUND_FWD}" udp
+    printf '%s\n' "$(tree_pss_kib "${SERVER_PIDS["unbound"]}")" > "${TMP_WORK}/raw/idle_pss_fwd__unbound.txt"
     FWD_SERVERS+=("unbound")
 else
     echo "Skipping unbound: binary not found on PATH."
@@ -740,6 +876,7 @@ TIMESTAMP_UTC="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
 
 python3 - "${TMP_WORK}/raw" "${OUT_JSON}" \
     "${LOAD_TOOL}" "${COMMIT_SHA}" "${TIMESTAMP_UTC}" \
+    "${BENCH_MODE}" "${SERVER_CPUSET}" "${CLIENT_CPUSET}" \
     "${WORKERS}" "${REPS}" \
     "${UDP_DURATION}" "${UDP_CLIENTS}" "${UDP_THREADS}" \
     "${TCP_DURATION}" "${TCP_CLIENTS}" "${TCP_THREADS}" \
@@ -752,6 +889,7 @@ import datetime, json, os, re, statistics, sys
 
 (
     raw_dir, out_json, load_tool, commit_sha, timestamp_utc,
+    bench_mode, server_cpuset, client_cpuset,
     workers, reps,
     udp_dur, udp_clients, udp_threads,
     tcp_dur, tcp_clients, tcp_threads,
@@ -817,7 +955,16 @@ def parse_loadgen(text, path):
         "elapsed_s": d["elapsed_ms"] / 1000.0,
     }
 
-def collect_workload(workload, server_ports):
+def read_opt_int(path):
+    if not os.path.exists(path):
+        return None
+    with open(path, "r") as f:
+        val = f.read().strip()
+    if not val or val == "null":
+        return None
+    return int(val)
+
+def collect_workload(workload, server_ports, idle_prefix):
     rows = []
     for name, port in server_ports:
         rss_path = os.path.join(raw_dir, f"{workload}__{name}__rss_kib.txt")
@@ -830,27 +977,58 @@ def collect_workload(workload, server_ports):
             continue
         with open(rss_path, "r") as f:
             peak_rss_kib = int(f.read().strip() or "0")
+        idle_pss_kib = read_opt_int(os.path.join(raw_dir, f"{idle_prefix}__{name}.txt"))
         runs = []
+        loaded_pss_vals = []
         for r in range(1, reps + 1):
             p = os.path.join(raw_dir, f"{workload}__{name}__rep-{r}.txt")
             with open(p, "r") as f:
                 txt = f.read()
             parsed = parse_dnsperf(txt, p) if load_tool == "dnsperf" else parse_loadgen(txt, p)
             parsed["rep"] = r
+            sys_path = os.path.join(raw_dir, f"{workload}__{name}__rep-{r}.sys.txt")
+            cpu_secs = None
+            loaded_pss = None
+            qps_per_cpu_core = None
+            if os.path.exists(sys_path):
+                with open(sys_path, "r") as f:
+                    parts = f.read().strip().split()
+                if len(parts) >= 3:
+                    cpu_secs = max(0.0, float(parts[1]) - float(parts[0]))
+                    loaded_pss = None if parts[2] == "null" else int(parts[2])
+                    elapsed_s = parsed.get("elapsed_s", 0.0)
+                    if cpu_secs > 0.0 and elapsed_s > 0.0:
+                        qps_per_cpu_core = parsed["qps"] / (cpu_secs / elapsed_s)
+            parsed["cpu_secs"] = cpu_secs
+            parsed["loaded_pss_kib"] = loaded_pss
+            parsed["qps_per_cpu_core"] = qps_per_cpu_core
+            if loaded_pss is not None:
+                loaded_pss_vals.append(loaded_pss)
             runs.append(parsed)
+        qps_vals = [x["qps"] for x in runs]
+        cpu_vals = [x["cpu_secs"] for x in runs if x["cpu_secs"] is not None]
+        eff_vals = [x["qps_per_cpu_core"] for x in runs if x["qps_per_cpu_core"] is not None]
+        med_avg_lat = statistics.median(x["avg_latency_us"] for x in runs)
         rows.append({
             "server": name,
             "version": versions.get(name),
             "available": True,
             "port": port,
             "workers": workers,
-            "median_qps": statistics.median(x["qps"] for x in runs),
-            "median_avg_latency_us": statistics.median(x["avg_latency_us"] for x in runs),
+            "min_qps": min(qps_vals),
+            "median_qps": statistics.median(qps_vals),
+            "max_qps": max(qps_vals),
+            "avg_latency_us": med_avg_lat,
+            "median_avg_latency_us": med_avg_lat,
             "median_completed": int(round(statistics.median(x["completed"] for x in runs))),
             "median_lost": int(round(statistics.median(x["lost"] for x in runs))),
             "median_loss_pct": statistics.median(x["loss_pct"] for x in runs),
             "median_noerror": int(round(statistics.median(x["noerror"] for x in runs))),
+            "idle_pss_kib": idle_pss_kib,
+            "loaded_pss_kib": int(round(statistics.median(loaded_pss_vals))) if loaded_pss_vals else None,
             "peak_rss_kib": peak_rss_kib,
+            "cpu_secs": statistics.median(cpu_vals) if cpu_vals else None,
+            "qps_per_cpu_core": statistics.median(eff_vals) if eff_vals else None,
             "runs": runs,
         })
     return rows
@@ -873,7 +1051,16 @@ payload = {
     "timestamp_utc": timestamp_utc,
     "reproduction_command": "benchmarks/compare_servers.sh",
     "load_generator": load_tool,
+    "bench_mode": bench_mode,
+    "server_cpuset": server_cpuset if bench_mode == "equal_cpu" else None,
+    "client_cpuset": client_cpuset if bench_mode == "equal_cpu" else None,
+    "udp_duration": int(udp_dur),
+    "tcp_duration": int(tcp_dur),
+    "reps": reps,
     "config": {
+        "bench_mode": bench_mode,
+        "server_cpuset": server_cpuset if bench_mode == "equal_cpu" else None,
+        "client_cpuset": client_cpuset if bench_mode == "equal_cpu" else None,
         "workers": workers,
         "repetitions": reps,
         "udp_duration_s": int(udp_dur),
@@ -893,9 +1080,9 @@ payload = {
     },
     "versions": versions,
     "workloads": {
-        "authoritative_udp": collect_workload("authoritative_udp", auth_ports),
-        "authoritative_tcp": collect_workload("authoritative_tcp", auth_ports),
-        "forwarding_warm_cache_udp": collect_workload("forwarding_warm_cache_udp", fwd_ports),
+        "authoritative_udp": collect_workload("authoritative_udp", auth_ports, "idle_pss"),
+        "authoritative_tcp": collect_workload("authoritative_tcp", auth_ports, "idle_pss"),
+        "forwarding_warm_cache_udp": collect_workload("forwarding_warm_cache_udp", fwd_ports, "idle_pss_fwd"),
     },
 }
 
@@ -907,9 +1094,14 @@ with open(out_json, "w") as f:
     f.write("\n")
 
 print("")
-print(f"Results written to {out_json} (load generator: {load_tool}, workers: {workers}, reps: {reps})")
+print(
+    f"Results written to {out_json} (mode: {bench_mode}, server_cpuset: {payload['server_cpuset']}, "
+    f"client_cpuset: {payload['client_cpuset']}, load generator: {load_tool}, workers: {workers}, reps: {reps})"
+)
 print(f"Host: {cpu_model} ({vcpus} vCPUs, {arch}, {kernel}), commit {commit_sha}")
 print("")
+def fmt_mib(kib):
+    return f"{kib / 1024.0:.1f}" if kib is not None else "n/a"
 for title, key in [
     ("Authoritative UDP", "authoritative_udp"),
     ("Authoritative TCP", "authoritative_tcp"),
@@ -917,17 +1109,19 @@ for title, key in [
 ]:
     print(f"### {title}")
     print("")
-    print("| Server | Median QPS | Avg Latency (us) | Completed | Loss (%) | Peak RSS (MiB) |")
-    print("|---|---:|---:|---:|---:|---:|")
+    print("| Server | Median QPS | Min–Max QPS | Avg Lat (us) | Loss (%) | Idle/Loaded PSS (MiB) | Peak RSS (MiB) | QPS/Core |")
+    print("|---|---:|---:|---:|---:|---:|---:|---:|")
     for row in payload["workloads"][key]:
         if not row.get("available"):
-            print(f"| {row['server']} | — | — | — | — | — |")
+            print(f"| {row['server']} | — | — | — | — | — | — | — |")
         else:
-            rss_mib = row["peak_rss_kib"] / 1024.0
+            eff = f"{row['qps_per_cpu_core']:,.0f}" if row["qps_per_cpu_core"] is not None else "n/a"
             print(
                 f"| {row['server']} | {row['median_qps']:,.0f} | "
-                f"{row['median_avg_latency_us']:.1f} | {row['median_completed']:,} | "
-                f"{row['median_loss_pct']:.2f}% | {rss_mib:.1f} |"
+                f"{row['min_qps']:,.0f}–{row['max_qps']:,.0f} | "
+                f"{row['avg_latency_us']:.1f} | {row['median_loss_pct']:.2f}% | "
+                f"{fmt_mib(row['idle_pss_kib'])}/{fmt_mib(row['loaded_pss_kib'])} | "
+                f"{fmt_mib(row['peak_rss_kib'])} | {eff} |"
             )
     print("")
 PY

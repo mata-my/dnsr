@@ -14,9 +14,10 @@ use dnsr_net::{Client, ClientConfig, QueryMode};
 use dnsr_policy::{DomainMatch, PolicyAction, PolicyQuery, PolicyRule, PolicySnapshot};
 use dnsr_proto::{
     ExtendedDnsErrorCode, HeaderFlags, MessageBuilder, MessageView, Name, RData, RecordClass,
-    RecordType, ResourceLimits, ResourceRecord, ResponseCode, Ttl, WireWriter,
+    RecordType, ResourceLimits, ResourceRecord, ResponseCode, Serial, Soa, Ttl, WireWriter,
 };
 use dnsr_server::{DnsRuntime, parse_config_str};
+use dnsr_zone::{ZoneDocument, ZoneGeneration, ZoneLimits, compile_snapshot};
 use serde::Serialize;
 use tokio::net::UdpSocket;
 
@@ -56,7 +57,18 @@ struct ServerBenchReport {
     authoritative_udp_multicore: Vec<MulticoreUdpReport>,
     protective_forwarding_loopback: ProtectiveForwardReport,
     cache_multicore_scaling: Vec<CacheThreadReport>,
+    zone_large_scale: Vec<ZoneScaleReport>,
     policy_large_scale: PolicyScaleReport,
+    policy_1m_scale: Option<PolicyScaleReport>,
+}
+
+#[derive(Debug, Serialize)]
+struct ZoneScaleReport {
+    record_count: usize,
+    compile_ms: f64,
+    lookup_median_ns: f64,
+    qps: f64,
+    delta_rss_kib: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -101,6 +113,25 @@ struct PolicyScaleReport {
     compile_ms: f64,
     median_ns_per_query: f64,
     qps: f64,
+    delta_rss_kib: Option<u64>,
+}
+
+fn read_self_vmrss_kib() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                let tok = rest.split_whitespace().next()?;
+                return tok.parse::<u64>().ok();
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
 fn percentile(sorted: &[f64], num: usize, den: usize) -> f64 {
@@ -524,7 +555,114 @@ fn bench_cache_multicore(smoke: bool) -> Result<Vec<CacheThreadReport>, String> 
     Ok(reports)
 }
 
+fn bench_zone_scale(record_count: usize) -> Result<ZoneScaleReport, String> {
+    let origin = Name::from_presentation("scale.local.").map_err(|err| format!("origin: {err}"))?;
+    let limits = ZoneLimits {
+        max_file_bytes: 128 * 1024 * 1024,
+        max_records: record_count.saturating_add(16),
+        max_rrsets: record_count.saturating_add(16),
+        ..ZoneLimits::DEFAULT
+    };
+    let rss_before = read_self_vmrss_kib();
+    let mut doc = ZoneDocument::new(origin.clone(), RecordClass::IN, limits);
+    doc.set_default_ttl(Some(Ttl::from_wire(300)));
+
+    let ns1 =
+        Name::from_presentation("ns1.scale.local.").map_err(|err| format!("ns1 name: {err}"))?;
+    let rname =
+        Name::from_presentation("hm.scale.local.").map_err(|err| format!("rname: {err}"))?;
+    doc.push_record(ResourceRecord::new(
+        origin.clone(),
+        RecordClass::IN,
+        Ttl::from_wire(300),
+        RData::SOA(Soa {
+            mname: ns1.clone(),
+            rname,
+            serial: Serial::new(1),
+            refresh: 3600,
+            retry: 900,
+            expire: 1_209_600,
+            minimum: 300,
+        }),
+    ))
+    .map_err(|err| format!("push SOA: {err}"))?;
+    doc.push_record(ResourceRecord::new(
+        origin,
+        RecordClass::IN,
+        Ttl::from_wire(300),
+        RData::NS(ns1),
+    ))
+    .map_err(|err| format!("push NS: {err}"))?;
+
+    for i in 0..record_count {
+        let owner = Name::from_presentation(&format!("h{i}.scale.local."))
+            .map_err(|err| format!("zone owner {i}: {err}"))?;
+        let ip = Ipv4Addr::new(
+            10,
+            ((i / 65_536) % 250) as u8,
+            ((i / 256) % 256) as u8,
+            (i % 256) as u8,
+        );
+        doc.push_record(ResourceRecord::new(
+            owner,
+            RecordClass::IN,
+            Ttl::from_wire(300),
+            RData::A(ip),
+        ))
+        .map_err(|err| format!("push A {i}: {err}"))?;
+    }
+
+    let compile_start = Instant::now();
+    let snap = compile_snapshot(&doc, ZoneGeneration::new(1, Serial::new(1), 0), limits)
+        .map_err(|err| format!("compile zone ({record_count}): {err}"))?;
+    let compile_ms = compile_start.elapsed().as_secs_f64() * 1_000.0;
+    let rss_after = read_self_vmrss_kib();
+    let delta_rss_kib = match (rss_before, rss_after) {
+        (Some(b), Some(a)) => Some(a.saturating_sub(b)),
+        _ => None,
+    };
+
+    let sample_count = 1024usize;
+    let mut queries = Vec::with_capacity(sample_count);
+    for s in 0..sample_count {
+        let idx = s.saturating_mul(997) % record_count;
+        queries.push(
+            Name::from_presentation(&format!("h{idx}.scale.local."))
+                .map_err(|err| format!("lookup name: {err}"))?,
+        );
+    }
+
+    let iterations = 50_000usize;
+    let samples = 5usize;
+    let mut timings = Vec::with_capacity(samples);
+    for _ in 0..samples {
+        let start = Instant::now();
+        for i in 0..iterations {
+            if let Some(q) = queries.get(i % sample_count) {
+                let _ = black_box(snap.lookup(black_box(q), RecordType::A));
+            }
+        }
+        timings.push(start.elapsed().as_nanos() as f64 / (iterations as f64));
+    }
+    timings.sort_by(f64::total_cmp);
+    let lookup_median_ns = timings.get(samples / 2).copied().unwrap_or(0.0);
+    let qps = if lookup_median_ns > 0.0 {
+        1_000_000_000.0 / lookup_median_ns
+    } else {
+        0.0
+    };
+
+    Ok(ZoneScaleReport {
+        record_count,
+        compile_ms,
+        lookup_median_ns,
+        qps,
+        delta_rss_kib,
+    })
+}
+
 fn bench_policy_large_scale(rule_count: usize, smoke: bool) -> Result<PolicyScaleReport, String> {
+    let rss_before = read_self_vmrss_kib();
     let mut rules = Vec::with_capacity(rule_count);
     for i in 0..rule_count {
         let is_suffix = i % 4 == 0;
@@ -555,6 +693,11 @@ fn bench_policy_large_scale(rule_count: usize, smoke: bool) -> Result<PolicyScal
     let compile_start = Instant::now();
     let snap = PolicySnapshot::compile(1, rules);
     let compile_ms = compile_start.elapsed().as_secs_f64() * 1_000.0;
+    let rss_after = read_self_vmrss_kib();
+    let delta_rss_kib = match (rss_before, rss_after) {
+        (Some(b), Some(a)) => Some(a.saturating_sub(b)),
+        _ => None,
+    };
 
     let ip: IpAddr = "192.0.2.10"
         .parse()
@@ -587,6 +730,7 @@ fn bench_policy_large_scale(rule_count: usize, smoke: bool) -> Result<PolicyScal
         compile_ms,
         median_ns_per_query,
         qps,
+        delta_rss_kib,
     })
 }
 
@@ -673,7 +817,17 @@ file = \"bench.zone\"
     fwd_rt.shutdown().await;
 
     let cache_multicore_scaling = bench_cache_multicore(smoke)?;
+    let zone_large_scale = if smoke {
+        Vec::new()
+    } else {
+        vec![bench_zone_scale(100_000)?, bench_zone_scale(1_000_000)?]
+    };
     let policy_large_scale = bench_policy_large_scale(policy_rules, smoke)?;
+    let policy_1m_scale = if smoke {
+        None
+    } else {
+        Some(bench_policy_large_scale(1_000_000, false)?)
+    };
 
     Ok(ServerBenchReport {
         smoke,
@@ -687,7 +841,9 @@ file = \"bench.zone\"
             warm_cached_forward_hit,
         },
         cache_multicore_scaling,
+        zone_large_scale,
         policy_large_scale,
+        policy_1m_scale,
     })
 }
 
@@ -778,6 +934,8 @@ mod tests {
                 > 0
         );
         assert_eq!(report.cache_multicore_scaling.len(), 2);
+        assert!(report.zone_large_scale.is_empty());
         assert_eq!(report.policy_large_scale.rule_count, 256);
+        assert!(report.policy_1m_scale.is_none());
     }
 }
