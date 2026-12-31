@@ -14,5 +14,9 @@ serde = { workspace = true }
 thiserror = { workspace = true }
 toml = { workspace = true }
 
+[dev-dependencies]
+dnsr-proto = { workspace = true, features = ["std"] }
+hickory-proto = "0.24"
+
 [lints]
 workspace = true

@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "kind": "differential_wire_interop",
+  "reference_implementation": "hickory-proto 0.24.4",
+  "rustc": "1.100.0 (0ef1bc386 2026-11-09)",
+  "base_commit": "6511068",
+  "command": "cargo nextest run -p dnsr-conformance --test hickory_interop",
+  "obligations": [
+    "DNSR-PROTO-001",
+    "DNSR-PROTO-002",
+    "DNSR-PROTO-004",
+    "DNSR-PROTO-006",
+    "DNSR-PROTO-007",
+    "DNSR-PROTO-008",
+    "DNSR-PROTO-009",
+    "DNSR-PROTO-010"
+  ],
+  "tests": [
+    "name_limits_case_folding_and_rfc4034_ordering",
+    "compressed_message_bidirectional_round_trip",
+    "header_flags_and_question_bidirectional_round_trip",
+    "p0_rdata_and_unknown_rfc3597_round_trip",
+    "edns_opt_and_badvers_bidirectional_round_trip",
+    "dnssec_and_p1_rdata_bidirectional_round_trip",
+    "malformed_inputs_rejected_by_both_implementations"
+  ]
+}

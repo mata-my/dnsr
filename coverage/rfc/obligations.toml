@@ -16,13 +16,13 @@ rfc = 1035
 section = "2.3.4"
 role = "protocol"
 level = "required"
-status = "tested"
+status = "verified"
 summary = "Enforce DNS label length limit (<= 63 octets) and total wire name length limit (<= 255 octets)."
 implementation = ["crates/dnsr-proto/src/label.rs", "crates/dnsr-proto/src/name.rs"]
 positive_tests = ["dnsr_proto::name::tests::accepts_max_valid_label_and_name"]
 negative_tests = ["dnsr_proto::name::tests::rejects_oversized_label_and_name"]
-interop_tests = []
-evidence = []
+interop_tests = ["tools/dnsr-conformance/tests/hickory_interop.rs::name_limits_case_folding_and_rfc4034_ordering"]
+evidence = ["coverage/evidence/r3-hickory-proto-interop.json"]
 
 [[obligation]]
 id = "DNSR-PROTO-002"
@@ -31,13 +31,13 @@ rfc = 1035
 section = "2.3.3"
 role = "protocol"
 level = "required"
-status = "tested"
+status = "verified"
 summary = "Compare DNS labels and names ASCII case-insensitively while preserving original octets and supporting binary labels."
 implementation = ["crates/dnsr-proto/src/label.rs", "crates/dnsr-proto/src/name.rs"]
 positive_tests = ["dnsr_proto::name::tests::case_insensitive_equality_and_hashing", "dnsr_proto::label::tests::preserves_binary_octets"]
 negative_tests = []
-interop_tests = []
-evidence = []
+interop_tests = ["tools/dnsr-conformance/tests/hickory_interop.rs::name_limits_case_folding_and_rfc4034_ordering"]
+evidence = ["coverage/evidence/r3-hickory-proto-interop.json"]
 
 [[obligation]]
 id = "DNSR-PROTO-003"
@@ -61,13 +61,13 @@ rfc = 4034
 section = "6.1"
 role = "protocol"
 level = "required"
-status = "tested"
+status = "verified"
 summary = "Canonical DNS name ordering compares labels right-to-left using lowercase ASCII octet values."
 implementation = ["crates/dnsr-proto/src/name.rs"]
 positive_tests = ["dnsr_proto::name::tests::rfc4034_canonical_ordering"]
 negative_tests = []
-interop_tests = []
-evidence = []
+interop_tests = ["tools/dnsr-conformance/tests/hickory_interop.rs::name_limits_case_folding_and_rfc4034_ordering"]
+evidence = ["coverage/evidence/r3-hickory-proto-interop.json"]
 
 [[obligation]]
 id = "DNSR-PROTO-005"
@@ -91,13 +91,13 @@ rfc = 1035
 section = "4.1.4"
 role = "protocol"
 level = "required"
-status = "tested"
+status = "verified"
 summary = "Decode compressed wire names with strict pointer loop detection and hop limits."
 implementation = ["crates/dnsr-proto/src/wire/compression.rs", "crates/dnsr-proto/src/wire/cursor.rs", "crates/dnsr-proto/src/wire/encode.rs"]
 positive_tests = ["dnsr_proto::wire::compression::tests::parses_single_and_chained_compression_pointers", "dnsr_proto::wire::compression::tests::accepts_max_14bit_pointer_offset", "dnsr_proto::wire::encode::tests::respects_compression_hop_budget_on_round_trip"]
 negative_tests = ["dnsr_proto::wire::compression::tests::rejects_loops_forward_oob_truncated_and_reserved_tags", "dnsr_proto::wire::compression::tests::enforces_hop_label_and_expanded_length_limits", "dnsr_proto::wire::compression::tests::post_jump_truncated_pointer_reports_compression_loop"]
-interop_tests = []
-evidence = []
+interop_tests = ["tools/dnsr-conformance/tests/hickory_interop.rs::compressed_message_bidirectional_round_trip", "tools/dnsr-conformance/tests/hickory_interop.rs::malformed_inputs_rejected_by_both_implementations"]
+evidence = ["coverage/evidence/r3-hickory-proto-interop.json"]
 
 [[obligation]]
 id = "DNSR-PROTO-007"
@@ -106,13 +106,13 @@ rfc = 3597
 section = "4"
 role = "protocol"
 level = "required"
-status = "tested"
+status = "verified"
 summary = "Preserve unknown resource record types and raw RDATA payloads losslessly during round-trip."
 implementation = ["crates/dnsr-proto/src/rdata/unknown.rs", "crates/dnsr-proto/src/rdata/types.rs"]
 positive_tests = ["dnsr_proto::rdata::types::tests::unknown_preserves_pointer_like_bytes_verbatim_and_rejects_oversize"]
 negative_tests = ["dnsr_proto::rdata::types::tests::unknown_preserves_pointer_like_bytes_verbatim_and_rejects_oversize"]
-interop_tests = []
-evidence = []
+interop_tests = ["tools/dnsr-conformance/tests/hickory_interop.rs::p0_rdata_and_unknown_rfc3597_round_trip"]
+evidence = ["coverage/evidence/r3-hickory-proto-interop.json"]
 
 [[obligation]]
 id = "DNSR-PROTO-008"
@@ -121,13 +121,13 @@ rfc = 6891
 section = "6.1"
 role = "protocol"
 level = "required"
-status = "tested"
+status = "verified"
 summary = "Parse and emit EDNS(0) OPT pseudo-records with UDP payload size, extended RCODE, DO bit, and options."
 implementation = ["crates/dnsr-proto/src/edns/opt.rs", "crates/dnsr-proto/src/edns/option.rs"]
 positive_tests = ["dnsr_proto::edns::opt::tests::minimal_opt_and_badvers_extended_rcode", "dnsr_proto::edns::opt::tests::multiple_options_round_trip_and_hash_parity"]
 negative_tests = ["dnsr_proto::edns::opt::tests::rejects_invalid_owner_truncated_tlv_cookie_and_ede_lengths", "dnsr_proto::edns::opt::tests::atomic_encode_rollback_and_rdlength_overflow", "dnsr_proto::message::view::tests::rejects_opt_in_wrong_section_duplicate_opt_and_non_root_opt"]
-interop_tests = []
-evidence = []
+interop_tests = ["tools/dnsr-conformance/tests/hickory_interop.rs::edns_opt_and_badvers_bidirectional_round_trip"]
+evidence = ["coverage/evidence/r3-hickory-proto-interop.json"]
 
 [[obligation]]
 id = "DNSR-PROTO-009"
@@ -136,13 +136,13 @@ rfc = 1035
 section = "4.1.1-4.1.2"
 role = "protocol"
 level = "required"
-status = "tested"
+status = "verified"
 summary = "Decode and encode fixed DNS headers, questions, resource records, and messages with atomic RRset truncation."
 implementation = ["crates/dnsr-proto/src/header.rs", "crates/dnsr-proto/src/question.rs", "crates/dnsr-proto/src/record.rs", "crates/dnsr-proto/src/message/view.rs", "crates/dnsr-proto/src/message/owned.rs", "crates/dnsr-proto/src/message/builder.rs"]
 positive_tests = ["dnsr_proto::header::tests::standard_query_and_authoritative_response_round_trip", "dnsr_proto::question::tests::uncompressed_question_round_trip_and_hash_consistency", "dnsr_proto::message::view::tests::full_response_round_trip_with_compression_and_edns", "dnsr_proto::message::view::tests::rrset_truncation_rolls_back_atomically_and_sets_tc"]
 negative_tests = ["dnsr_proto::header::tests::rejects_truncated_header_and_small_encode_buffer", "dnsr_proto::header::tests::enforces_strict_udp_section_and_total_rr_bounds", "dnsr_proto::question::tests::rejects_truncated_tail_and_compression_loop", "dnsr_proto::message::view::tests::rejects_truncated_section_record_and_builder_limit_overflow"]
-interop_tests = []
-evidence = []
+interop_tests = ["tools/dnsr-conformance/tests/hickory_interop.rs::header_flags_and_question_bidirectional_round_trip", "tools/dnsr-conformance/tests/hickory_interop.rs::malformed_inputs_rejected_by_both_implementations"]
+evidence = ["coverage/evidence/r3-hickory-proto-interop.json"]
 
 [[obligation]]
 id = "DNSR-PROTO-010"
@@ -151,13 +151,13 @@ rfc = 4034
 section = "4.1.2,6.2"
 role = "protocol"
 level = "required"
-status = "tested"
+status = "verified"
 summary = "Validate NSEC/NSEC3 type bit maps and produce RFC 4034/6840 canonical wire encodings."
 implementation = ["crates/dnsr-proto/src/rdata/type_bitmap.rs", "crates/dnsr-proto/src/rdata/rrsig.rs", "crates/dnsr-proto/src/rdata/nsec.rs", "crates/dnsr-proto/src/rdata/nsec3.rs", "crates/dnsr-proto/src/rdata/types.rs"]
 positive_tests = ["dnsr_proto::rdata::types::tests::type_bitmap_multi_window_contains_iter_and_errors", "dnsr_proto::rdata::types::tests::rrsig_uncompressed_canonical_and_rejects_compression", "dnsr_proto::rdata::types::tests::nsec_preserves_case_in_canonical_and_rejects_compression_and_empty", "dnsr_proto::rdata::types::tests::nsec3_empty_and_non_empty_salt_and_ent_bitmap"]
 negative_tests = ["dnsr_proto::rdata::types::tests::type_bitmap_multi_window_contains_iter_and_errors", "dnsr_proto::rdata::types::tests::rrsig_uncompressed_canonical_and_rejects_compression", "dnsr_proto::rdata::types::tests::nsec_preserves_case_in_canonical_and_rejects_compression_and_empty"]
-interop_tests = []
-evidence = []
+interop_tests = ["tools/dnsr-conformance/tests/hickory_interop.rs::dnssec_and_p1_rdata_bidirectional_round_trip"]
+evidence = ["coverage/evidence/r3-hickory-proto-interop.json"]
 
 [[obligation]]
 id = "DNSR-ZONE-001"
