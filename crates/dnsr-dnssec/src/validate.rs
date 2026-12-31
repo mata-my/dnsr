@@ -32,6 +32,8 @@ pub enum ValidationStatus {
     Bogus(&'static str),
     /// Cannot determine validity due to unsupported algorithm or missing cryptographic capability.
     Indeterminate(&'static str),
+    /// DNSSEC validation was disabled or not performed for this lookup.
+    Unvalidated,
 }
 
 /// Constructs the RFC 4034 section 6.2 / 6.3 canonical signing input for `rrsig` covering an RRset.
@@ -354,7 +356,7 @@ pub fn validate_rrset(
         }
 
         let zone_anchors = trust_anchors.for_zone(&rrsig.signer_name);
-        if !zone_anchors.is_empty() && rtype == RecordType::DNSKEY {
+        if !zone_anchors.is_empty() {
             let anchor_matches_any_key = zone_anchors.iter().any(|anchor| {
                 dnskeys
                     .iter()
@@ -402,7 +404,7 @@ pub fn validate_rrset(
                 ValidationStatus::Secure => return ValidationStatus::Secure,
                 ValidationStatus::Bogus(reason) => saw_bogus = Some(reason),
                 ValidationStatus::Indeterminate(reason) => saw_indeterminate = Some(reason),
-                ValidationStatus::Insecure => {}
+                ValidationStatus::Insecure | ValidationStatus::Unvalidated => {}
             }
         }
     }

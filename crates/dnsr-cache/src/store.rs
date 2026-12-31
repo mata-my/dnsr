@@ -65,6 +65,31 @@ pub enum FailureKind {
     Bogus,
 }
 
+/// Cached DNSSEC validation outcome stored alongside cache entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum CachedValidation {
+    /// Entry was cached without running DNSSEC validation.
+    #[default]
+    Unvalidated,
+    /// Entry passed cryptographic DNSSEC validation.
+    Secure,
+    /// Entry was proven unsigned outside any covering trust anchor.
+    Insecure,
+    /// Validation could not be completed (for example, unsupported algorithm).
+    Indeterminate,
+}
+
+/// DNSSEC validation metadata attached to cached DNS entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct CacheValidationMeta {
+    /// DNSSEC validation classification at insertion time.
+    pub status: CachedValidation,
+    /// Trust-anchor store generation active when this entry was validated.
+    pub trust_anchor_gen: u64,
+    /// Earliest covering `RRSIG` expiration timestamp (Unix epoch seconds), if validated.
+    pub sig_expires_at: Option<u32>,
+}
+
 /// Positive RRset returned by [`DnsCache::lookup`] with decremented remaining TTLs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PositiveHit {
@@ -78,6 +103,8 @@ pub struct PositiveHit {
     pub is_stale: bool,
     /// `true` when remaining lifetime is at or below 10% of `original_ttl` (or stale).
     pub prefetch_recommended: bool,
+    /// DNSSEC validation metadata recorded when this entry was inserted.
+    pub validation: CacheValidationMeta,
 }
 
 /// Negative response returned by [`DnsCache::lookup`] (RFC 2308).
@@ -91,6 +118,8 @@ pub struct NegativeHit {
     pub remaining_ttl: Ttl,
     /// `true` when returned past expiration under RFC 8767 serve-stale.
     pub is_stale: bool,
+    /// DNSSEC validation metadata recorded when this entry was inserted.
+    pub validation: CacheValidationMeta,
 }
 
 /// Negative resolution failure entry returned by [`DnsCache::lookup`] (RFC 9520).
@@ -100,6 +129,8 @@ pub struct FailureHit {
     pub kind: FailureKind,
     /// Remaining failure-cache backoff duration.
     pub remaining_ttl: Ttl,
+    /// DNSSEC validation metadata recorded when this entry was inserted.
+    pub validation: CacheValidationMeta,
 }
 
 /// Result of querying [`DnsCache::lookup`].
@@ -121,6 +152,7 @@ struct PositiveValue {
     original_ttl: Ttl,
     original_ttl_ms: u64,
     expires_at_ms: u64,
+    validation: CacheValidationMeta,
 }
 
 #[derive(Debug, Clone)]
@@ -128,12 +160,14 @@ struct NegativeValue {
     kind: NegativeKind,
     soa: Option<ResourceRecord>,
     expires_at_ms: u64,
+    validation: CacheValidationMeta,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct FailureValue {
     kind: FailureKind,
     expires_at_ms: u64,
+    validation: CacheValidationMeta,
 }
 
 struct LruEntry<V> {
@@ -399,6 +433,21 @@ impl DnsCache {
         records: Vec<ResourceRecord>,
         ttl_override: Option<u32>,
     ) -> bool {
+        self.insert_positive_validated(key, records, ttl_override, CacheValidationMeta::default())
+    }
+
+    /// Inserts a positive RRset together with DNSSEC validation metadata.
+    ///
+    /// Computes `effective_ttl = min(min_rr_ttl, ttl_override, config.max_positive_ttl_secs)`.
+    /// Skips insertion and returns `false` when `records` is empty, `effective_ttl == 0`,
+    /// `max_positive_entries == 0`, or the single entry exceeds `max_memory_bytes`.
+    pub fn insert_positive_validated(
+        &self,
+        key: CacheKey,
+        records: Vec<ResourceRecord>,
+        ttl_override: Option<u32>,
+        validation: CacheValidationMeta,
+    ) -> bool {
         if self.config.max_positive_entries == 0 || records.is_empty() {
             return false;
         }
@@ -423,6 +472,7 @@ impl DnsCache {
             original_ttl: Ttl::from_wire(effective_ttl),
             original_ttl_ms,
             expires_at_ms: now_ms.saturating_add(original_ttl_ms),
+            validation,
         };
 
         let mut guard = self.lock_inner();
@@ -461,6 +511,22 @@ impl DnsCache {
         soa: Option<ResourceRecord>,
         ttl_secs: u32,
     ) -> bool {
+        self.insert_negative_validated(key, kind, soa, ttl_secs, CacheValidationMeta::default())
+    }
+
+    /// Inserts an RFC 2308 negative response together with DNSSEC validation metadata.
+    ///
+    /// When `soa` is `Some`, caps TTL to `min(ttl_secs, soa.ttl, soa.minimum, max_negative_ttl_secs)`.
+    /// Skips insertion and returns `false` when the effective TTL is `0`, `max_negative_entries == 0`,
+    /// or the single entry exceeds `max_memory_bytes`.
+    pub fn insert_negative_validated(
+        &self,
+        key: CacheKey,
+        kind: NegativeKind,
+        soa: Option<ResourceRecord>,
+        ttl_secs: u32,
+        validation: CacheValidationMeta,
+    ) -> bool {
         if self.config.max_negative_entries == 0 {
             return false;
         }
@@ -493,6 +559,7 @@ impl DnsCache {
             kind,
             soa,
             expires_at_ms: now_ms.saturating_add(ttl_ms),
+            validation,
         };
 
         let mut guard = self.lock_inner();
@@ -525,6 +592,21 @@ impl DnsCache {
     /// Skips insertion and returns `false` when the effective TTL is `0`, `max_failure_entries == 0`,
     /// or the single entry exceeds `max_memory_bytes`.
     pub fn insert_failure(&self, key: CacheKey, kind: FailureKind, ttl_secs: u32) -> bool {
+        self.insert_failure_validated(key, kind, ttl_secs, CacheValidationMeta::default())
+    }
+
+    /// Inserts an RFC 9520 bounded failure backoff entry together with DNSSEC validation metadata.
+    ///
+    /// Caps TTL to `min(ttl_secs, config.max_failure_ttl_secs, 300)`.
+    /// Skips insertion and returns `false` when the effective TTL is `0`, `max_failure_entries == 0`,
+    /// or the single entry exceeds `max_memory_bytes`.
+    pub fn insert_failure_validated(
+        &self,
+        key: CacheKey,
+        kind: FailureKind,
+        ttl_secs: u32,
+        validation: CacheValidationMeta,
+    ) -> bool {
         if self.config.max_failure_entries == 0 {
             return false;
         }
@@ -543,6 +625,7 @@ impl DnsCache {
         let value = FailureValue {
             kind,
             expires_at_ms: now_ms.saturating_add(ttl_ms),
+            validation,
         };
 
         let mut guard = self.lock_inner();
@@ -594,6 +677,7 @@ impl DnsCache {
                         original_ttl: val.original_ttl,
                         is_stale: false,
                         prefetch_recommended,
+                        validation: val.validation,
                     };
                     self.stats.record_positive_hit();
                     return CacheLookup::Positive(hit);
@@ -611,6 +695,7 @@ impl DnsCache {
                             original_ttl: val.original_ttl,
                             is_stale: true,
                             prefetch_recommended: true,
+                            validation: val.validation,
                         };
                         self.stats.record_positive_stale_hit();
                         return CacheLookup::Positive(hit);
@@ -649,6 +734,7 @@ impl DnsCache {
                         soa,
                         remaining_ttl,
                         is_stale: false,
+                        validation: val.validation,
                     };
                     self.stats.record_negative_hit();
                     return CacheLookup::Negative(hit);
@@ -665,6 +751,7 @@ impl DnsCache {
                             soa,
                             remaining_ttl: stale_ttl,
                             is_stale: true,
+                            validation: val.validation,
                         };
                         self.stats.record_negative_stale_hit();
                         return CacheLookup::Negative(hit);
@@ -696,6 +783,7 @@ impl DnsCache {
                     let hit = FailureHit {
                         kind: val.kind,
                         remaining_ttl: ms_to_ttl_floor(remaining_ms),
+                        validation: val.validation,
                     };
                     self.stats.record_failure_hit();
                     return CacheLookup::Failure(hit);

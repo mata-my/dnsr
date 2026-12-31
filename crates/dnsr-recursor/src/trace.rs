@@ -43,7 +43,7 @@ impl Default for RecursorTrace {
             hops: Vec::new(),
             queries_sent: 0,
             cache_hits: 0,
-            validation_status: ValidationStatus::Insecure,
+            validation_status: ValidationStatus::Unvalidated,
         }
     }
 }

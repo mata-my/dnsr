@@ -4,14 +4,19 @@
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
-use dnsr_cache::{CacheClock, CacheKey, CacheLookup, DnsCache, FailureKind, NegativeKind};
-use dnsr_dnssec::{ValidationStatus, validate_rrset};
+use dnsr_cache::{
+    CacheClock, CacheKey, CacheLookup, CacheValidationMeta, CachedValidation, DnsCache,
+    FailureKind, NegativeKind,
+};
+use dnsr_dnssec::{TrustAnchorStore, ValidationStatus, validate_rrset, verify_rrsig};
 use dnsr_net::{DnsTransport, ExchangeRequest, TransportProtocol};
 use dnsr_proto::{
     Dnskey, HeaderFlags, MessageBuilder, MessageView, Name, OptRecord, Question, RData,
-    RecordClass, RecordType, ResourceLimits, ResourceRecord, ResponseCode, Rrsig, WireWriter,
+    RecordClass, RecordType, ResourceLimits, ResourceRecord, ResponseCode, Rrsig, Serial,
+    WireWriter,
 };
 
 use crate::config::RecursorConfig;
@@ -82,6 +87,8 @@ pub struct IterativeRecursor<T> {
     config: RecursorConfig,
     transport: T,
     cache: DnsCache,
+    trust_anchors: RwLock<TrustAnchorStore>,
+    trust_anchor_gen: AtomicU64,
 }
 
 impl<T: DnsTransport> IterativeRecursor<T> {
@@ -97,11 +104,40 @@ impl<T: DnsTransport> IterativeRecursor<T> {
             return Err(RecursorError::NoRootHints);
         }
         let cache = DnsCache::new(config.cache_config, clock);
+        let trust_anchor_gen = AtomicU64::new(config.trust_anchors.generation());
+        let trust_anchors = RwLock::new(config.trust_anchors.clone());
         Ok(Self {
             config,
             transport,
             cache,
+            trust_anchors,
+            trust_anchor_gen,
         })
+    }
+
+    /// Returns the active trust-anchor store generation counter.
+    #[must_use]
+    pub fn trust_anchor_generation(&self) -> u64 {
+        self.trust_anchor_gen.load(Ordering::Acquire)
+    }
+
+    /// Replaces the active [`TrustAnchorStore`] and bumps the generation counter so cached
+    /// validation state from prior trust configurations is invalidated on lookup.
+    pub fn replace_trust_anchors(&self, anchors: TrustAnchorStore) {
+        let mut guard = self
+            .trust_anchors
+            .write()
+            .unwrap_or_else(|err| err.into_inner());
+        *guard = anchors;
+        let _ = self.trust_anchor_gen.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn snapshot_trust_anchors(&self) -> (TrustAnchorStore, u64) {
+        let guard = self
+            .trust_anchors
+            .read()
+            .unwrap_or_else(|err| err.into_inner());
+        (guard.clone(), self.trust_anchor_gen.load(Ordering::Acquire))
     }
 
     /// Returns a reference to the backing [`DnsCache`].
@@ -312,18 +348,47 @@ impl<T: DnsTransport> IterativeRecursor<T> {
             outcome: outcome_label,
         });
 
-        let validation = if self.config.validate_dnssec && status == RecursorStatus::Answer {
-            self.validate_answer_rrset(qname, qtype, zone_cut, ns_addrs, &answers, ctx)
-                .await?
+        let (validation, sig_expires_at, ta_gen) = if !self.config.validate_dnssec {
+            (ValidationStatus::Unvalidated, None, 0)
         } else {
-            ValidationStatus::Insecure
+            let (anchors, active_gen) = self.snapshot_trust_anchors();
+            let (status_val, exp) = match status {
+                RecursorStatus::Answer => {
+                    self.validate_answer_rrset(
+                        qname, qtype, zone_cut, ns_addrs, &answers, &anchors, ctx,
+                    )
+                    .await?
+                }
+                RecursorStatus::NoData | RecursorStatus::NxDomain => {
+                    self.validate_negative_response(
+                        qname,
+                        zone_cut,
+                        ns_addrs,
+                        &authorities,
+                        &anchors,
+                        ctx,
+                    )
+                    .await?
+                }
+                RecursorStatus::ServFail => {
+                    (ValidationStatus::Indeterminate("upstream SERVFAIL"), None)
+                }
+            };
+            (status_val, exp, active_gen)
+        };
+
+        let meta = CacheValidationMeta {
+            status: to_cached_validation(validation),
+            trust_anchor_gen: ta_gen,
+            sig_expires_at,
         };
 
         if let ValidationStatus::Bogus(reason) = validation {
-            let _ = self.cache.insert_failure(
+            let _ = self.cache.insert_failure_validated(
                 key,
                 FailureKind::Bogus,
                 self.config.cache_config.max_failure_ttl_secs,
+                meta,
             );
             ctx.trace.validation_status = validation;
             return Err(RecursorError::BogusDnssec(reason));
@@ -331,33 +396,49 @@ impl<T: DnsTransport> IterativeRecursor<T> {
 
         match status {
             RecursorStatus::Answer => {
-                let _ = self.cache.insert_positive(key, answers.clone(), None);
+                let ttl_override = sig_expires_at.map(|exp| exp.saturating_sub(ctx.now_epoch_secs));
+                let _ =
+                    self.cache
+                        .insert_positive_validated(key, answers.clone(), ttl_override, meta);
             }
             RecursorStatus::NoData => {
                 if let Some(soa) = find_soa(&authorities) {
-                    let _ = self.cache.insert_negative(
+                    let ttl_secs = sig_expires_at.map_or(soa.ttl.as_seconds(), |exp| {
+                        soa.ttl
+                            .as_seconds()
+                            .min(exp.saturating_sub(ctx.now_epoch_secs))
+                    });
+                    let _ = self.cache.insert_negative_validated(
                         key,
                         NegativeKind::NoData,
                         Some(soa.clone()),
-                        soa.ttl.as_seconds(),
+                        ttl_secs,
+                        meta,
                     );
                 }
             }
             RecursorStatus::NxDomain => {
                 if let Some(soa) = find_soa(&authorities) {
-                    let _ = self.cache.insert_negative(
+                    let ttl_secs = sig_expires_at.map_or(soa.ttl.as_seconds(), |exp| {
+                        soa.ttl
+                            .as_seconds()
+                            .min(exp.saturating_sub(ctx.now_epoch_secs))
+                    });
+                    let _ = self.cache.insert_negative_validated(
                         key,
                         NegativeKind::NxDomain,
                         Some(soa.clone()),
-                        soa.ttl.as_seconds(),
+                        ttl_secs,
+                        meta,
                     );
                 }
             }
             RecursorStatus::ServFail => {
-                let _ = self.cache.insert_failure(
+                let _ = self.cache.insert_failure_validated(
                     key,
                     FailureKind::ServFail,
                     self.config.cache_config.max_failure_ttl_secs,
+                    meta,
                 );
             }
         }
@@ -372,6 +453,7 @@ impl<T: DnsTransport> IterativeRecursor<T> {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn validate_answer_rrset(
         &self,
         qname: &Name,
@@ -379,8 +461,9 @@ impl<T: DnsTransport> IterativeRecursor<T> {
         zone_cut: &Name,
         ns_addrs: &[IpAddr],
         answers: &[ResourceRecord],
+        anchors: &TrustAnchorStore,
         ctx: &mut QueryCtx,
-    ) -> Result<ValidationStatus, RecursorError> {
+    ) -> Result<(ValidationStatus, Option<u32>), RecursorError> {
         let rdatas: Vec<RData> = answers
             .iter()
             .filter(|rr| rr.name == *qname && rr.rtype() == qtype)
@@ -401,15 +484,18 @@ impl<T: DnsTransport> IterativeRecursor<T> {
             .collect();
 
         if rrsigs.is_empty() {
-            return Ok(validate_rrset(
-                qname,
-                RecordClass::IN,
-                qtype,
-                &rdatas,
-                &[],
-                &[],
-                &self.config.trust_anchors,
-                ctx.now_epoch_secs,
+            return Ok((
+                validate_rrset(
+                    qname,
+                    RecordClass::IN,
+                    qtype,
+                    &rdatas,
+                    &[],
+                    &[],
+                    anchors,
+                    ctx.now_epoch_secs,
+                ),
+                None,
             ));
         }
 
@@ -417,16 +503,163 @@ impl<T: DnsTransport> IterativeRecursor<T> {
             .first()
             .map_or_else(|| zone_cut.clone(), |sig| sig.signer_name.clone());
         let dnskeys = self.fetch_dnskeys(ns_addrs, &signer_zone, ctx).await?;
-        Ok(validate_rrset(
+        let status = validate_rrset(
             qname,
             RecordClass::IN,
             qtype,
             &rdatas,
             &rrsigs,
             &dnskeys,
-            &self.config.trust_anchors,
+            anchors,
             ctx.now_epoch_secs,
-        ))
+        );
+        let sig_exp = if status == ValidationStatus::Secure {
+            min_verified_sig_expiration(
+                qname,
+                RecordClass::IN,
+                qtype,
+                &rdatas,
+                &rrsigs,
+                &dnskeys,
+                ctx.now_epoch_secs,
+            )
+        } else {
+            None
+        };
+        Ok((status, sig_exp))
+    }
+
+    async fn validate_negative_response(
+        &self,
+        qname: &Name,
+        zone_cut: &Name,
+        ns_addrs: &[IpAddr],
+        authorities: &[ResourceRecord],
+        anchors: &TrustAnchorStore,
+        ctx: &mut QueryCtx,
+    ) -> Result<(ValidationStatus, Option<u32>), RecursorError> {
+        if !anchors.has_anchor_covering(qname) {
+            return Ok((ValidationStatus::Insecure, None));
+        }
+        let Some(soa_rr) = find_soa(authorities) else {
+            return Ok((
+                ValidationStatus::Bogus("missing SOA under covering trust anchor"),
+                None,
+            ));
+        };
+        let soa_owner = &soa_rr.name;
+        let soa_rdatas: Vec<RData> = authorities
+            .iter()
+            .filter(|rr| rr.name == *soa_owner && rr.rtype() == RecordType::SOA)
+            .map(|rr| rr.rdata.clone())
+            .collect();
+        let soa_rrsigs: Vec<Rrsig> = authorities
+            .iter()
+            .filter_map(|rr| {
+                if rr.name == *soa_owner
+                    && let RData::RRSIG(ref sig) = rr.rdata
+                    && sig.type_covered == RecordType::SOA
+                {
+                    Some(sig.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if soa_rrsigs.is_empty() {
+            return Ok((
+                ValidationStatus::Bogus("missing RRSIG(SOA) under covering trust anchor"),
+                None,
+            ));
+        }
+
+        let signer_zone = soa_rrsigs
+            .first()
+            .map_or_else(|| zone_cut.clone(), |sig| sig.signer_name.clone());
+        let dnskeys = self.fetch_dnskeys(ns_addrs, &signer_zone, ctx).await?;
+
+        let soa_status = validate_rrset(
+            soa_owner,
+            RecordClass::IN,
+            RecordType::SOA,
+            &soa_rdatas,
+            &soa_rrsigs,
+            &dnskeys,
+            anchors,
+            ctx.now_epoch_secs,
+        );
+        if soa_status != ValidationStatus::Secure {
+            return Ok((soa_status, None));
+        }
+        let mut min_exp = min_verified_sig_expiration(
+            soa_owner,
+            RecordClass::IN,
+            RecordType::SOA,
+            &soa_rdatas,
+            &soa_rrsigs,
+            &dnskeys,
+            ctx.now_epoch_secs,
+        );
+
+        let mut nsec_owners: Vec<Name> = Vec::new();
+        for rr in authorities {
+            if rr.rtype() == RecordType::NSEC && !nsec_owners.contains(&rr.name) {
+                nsec_owners.push(rr.name.clone());
+            }
+        }
+        if nsec_owners.is_empty() {
+            return Ok((
+                ValidationStatus::Bogus("missing NSEC proof under covering trust anchor"),
+                None,
+            ));
+        }
+
+        for nsec_owner in &nsec_owners {
+            let nsec_rdatas: Vec<RData> = authorities
+                .iter()
+                .filter(|rr| rr.name == *nsec_owner && rr.rtype() == RecordType::NSEC)
+                .map(|rr| rr.rdata.clone())
+                .collect();
+            let nsec_rrsigs: Vec<Rrsig> = authorities
+                .iter()
+                .filter_map(|rr| {
+                    if rr.name == *nsec_owner
+                        && let RData::RRSIG(ref sig) = rr.rdata
+                        && sig.type_covered == RecordType::NSEC
+                    {
+                        Some(sig.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let nsec_status = validate_rrset(
+                nsec_owner,
+                RecordClass::IN,
+                RecordType::NSEC,
+                &nsec_rdatas,
+                &nsec_rrsigs,
+                &dnskeys,
+                anchors,
+                ctx.now_epoch_secs,
+            );
+            if nsec_status != ValidationStatus::Secure {
+                return Ok((nsec_status, None));
+            }
+            if let Some(exp) = min_verified_sig_expiration(
+                nsec_owner,
+                RecordClass::IN,
+                RecordType::NSEC,
+                &nsec_rdatas,
+                &nsec_rrsigs,
+                &dnskeys,
+                ctx.now_epoch_secs,
+            ) {
+                min_exp = Some(min_exp.map_or(exp, |cur| cur.min(exp)));
+            }
+        }
+
+        Ok((ValidationStatus::Secure, min_exp))
     }
 
     async fn fetch_dnskeys(
@@ -518,19 +751,34 @@ impl<T: DnsTransport> IterativeRecursor<T> {
         key: &CacheKey,
         ctx: &mut QueryCtx,
     ) -> Option<Result<RecursorOutcome, RecursorError>> {
+        let current_gen = self.trust_anchor_generation();
         match self.cache.lookup(key, false) {
             CacheLookup::Positive(hit) => {
+                let validation = resolve_cached_validation(
+                    self.config.validate_dnssec,
+                    hit.validation,
+                    current_gen,
+                    ctx.now_epoch_secs,
+                )?;
                 ctx.trace.cache_hits = ctx.trace.cache_hits.saturating_add(1);
+                ctx.trace.validation_status = validation;
                 Some(Ok(RecursorOutcome {
                     status: RecursorStatus::Answer,
                     records: hit.records,
                     authority: Vec::new(),
-                    validation: ValidationStatus::Insecure,
+                    validation,
                     trace: ctx.trace.clone(),
                 }))
             }
             CacheLookup::Negative(hit) => {
+                let validation = resolve_cached_validation(
+                    self.config.validate_dnssec,
+                    hit.validation,
+                    current_gen,
+                    ctx.now_epoch_secs,
+                )?;
                 ctx.trace.cache_hits = ctx.trace.cache_hits.saturating_add(1);
+                ctx.trace.validation_status = validation;
                 let status = match hit.kind {
                     NegativeKind::NxDomain => RecursorStatus::NxDomain,
                     NegativeKind::NoData => RecursorStatus::NoData,
@@ -539,28 +787,101 @@ impl<T: DnsTransport> IterativeRecursor<T> {
                     status,
                     records: Vec::new(),
                     authority: hit.soa.into_iter().collect(),
-                    validation: ValidationStatus::Insecure,
+                    validation,
                     trace: ctx.trace.clone(),
                 }))
             }
             CacheLookup::Failure(hit) => {
-                ctx.trace.cache_hits = ctx.trace.cache_hits.saturating_add(1);
+                if self.config.validate_dnssec && hit.validation.trust_anchor_gen != current_gen {
+                    return None;
+                }
                 if hit.kind == FailureKind::Bogus {
+                    if !self.config.validate_dnssec {
+                        return None;
+                    }
+                    ctx.trace.cache_hits = ctx.trace.cache_hits.saturating_add(1);
                     let reason = "cached Bogus validation failure";
                     ctx.trace.validation_status = ValidationStatus::Bogus(reason);
                     return Some(Err(RecursorError::BogusDnssec(reason)));
                 }
+                let validation = if self.config.validate_dnssec {
+                    ValidationStatus::Indeterminate("cached failure response")
+                } else {
+                    ValidationStatus::Unvalidated
+                };
+                ctx.trace.cache_hits = ctx.trace.cache_hits.saturating_add(1);
+                ctx.trace.validation_status = validation;
                 Some(Ok(RecursorOutcome {
                     status: RecursorStatus::ServFail,
                     records: Vec::new(),
                     authority: Vec::new(),
-                    validation: ValidationStatus::Insecure,
+                    validation,
                     trace: ctx.trace.clone(),
                 }))
             }
             CacheLookup::Miss => None,
         }
     }
+}
+
+const fn to_cached_validation(status: ValidationStatus) -> CachedValidation {
+    match status {
+        ValidationStatus::Secure => CachedValidation::Secure,
+        ValidationStatus::Insecure => CachedValidation::Insecure,
+        ValidationStatus::Indeterminate(_) => CachedValidation::Indeterminate,
+        ValidationStatus::Unvalidated | ValidationStatus::Bogus(_) => CachedValidation::Unvalidated,
+    }
+}
+
+fn resolve_cached_validation(
+    validate_dnssec: bool,
+    meta: CacheValidationMeta,
+    current_gen: u64,
+    now_epoch_secs: u32,
+) -> Option<ValidationStatus> {
+    if !validate_dnssec {
+        return Some(ValidationStatus::Unvalidated);
+    }
+    if meta.trust_anchor_gen != current_gen {
+        return None;
+    }
+    if let Some(exp) = meta.sig_expires_at
+        && !matches!(
+            Serial::new(now_epoch_secs).rfc1982_cmp(Serial::new(exp)),
+            Some(std::cmp::Ordering::Less)
+        )
+    {
+        return None;
+    }
+    match meta.status {
+        CachedValidation::Secure => Some(ValidationStatus::Secure),
+        CachedValidation::Insecure => Some(ValidationStatus::Insecure),
+        CachedValidation::Unvalidated | CachedValidation::Indeterminate => None,
+    }
+}
+
+fn min_verified_sig_expiration(
+    owner: &Name,
+    class: RecordClass,
+    rtype: RecordType,
+    rdatas: &[RData],
+    rrsigs: &[Rrsig],
+    dnskeys: &[Dnskey],
+    now_epoch_secs: u32,
+) -> Option<u32> {
+    let mut min_exp: Option<u32> = None;
+    for sig in rrsigs.iter().filter(|s| s.type_covered == rtype) {
+        let verified = dnskeys.iter().any(|dk| {
+            verify_rrsig(sig, dk, owner, class, rdatas, now_epoch_secs) == ValidationStatus::Secure
+        });
+        if verified {
+            min_exp = Some(match min_exp {
+                Some(cur) => cur.min(sig.signature_expiration),
+                None => sig.signature_expiration,
+            });
+        }
+    }
+    min_exp
 }
 
 fn build_non_recursive_query(
@@ -694,9 +1015,7 @@ mod tests {
         compute_key_tag,
     };
     use dnsr_net::ExchangeResponse;
-    use dnsr_proto::{
-        DNSKEY_FLAG_SEP, DNSKEY_FLAG_ZONE_KEY, DNSKEY_PROTOCOL_DNSSEC, Ds, Serial, Soa, Ttl,
-    };
+    use dnsr_proto::{DNSKEY_FLAG_SEP, DNSKEY_FLAG_ZONE_KEY, DNSKEY_PROTOCOL_DNSSEC, Ds, Soa, Ttl};
     use ring::rand::SystemRandom;
     use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
 
@@ -809,6 +1128,7 @@ mod tests {
         intermediate_nx: bool,
         cname_loop: bool,
         signed_dnskey: Option<(Dnskey, Vec<RData>, Rrsig)>,
+        negative_signed: Option<(Dnskey, ResponseCode, Vec<ResourceRecord>)>,
         tamper_sig: bool,
     }
 
@@ -909,6 +1229,24 @@ mod tests {
                         &[],
                         &[],
                     )
+                } else if let Some((ref dk, neg_rcode, ref neg_auth)) = self.negative_signed {
+                    if qtype == RecordType::DNSKEY {
+                        build_msg(
+                            &req.query_wire,
+                            true,
+                            ResponseCode::NOERROR,
+                            &[ResourceRecord::new(
+                                name("example.my."),
+                                RecordClass::IN,
+                                Ttl::from_wire(300),
+                                RData::DNSKEY(dk.clone()),
+                            )],
+                            &[],
+                            &[],
+                        )
+                    } else {
+                        build_msg(&req.query_wire, true, neg_rcode, &[], neg_auth, &[])
+                    }
                 } else if let Some((ref dk, ref ans_rdatas, ref rrsig)) = self.signed_dnskey {
                     if qtype == RecordType::DNSKEY {
                         build_msg(
@@ -1014,6 +1352,7 @@ mod tests {
             intermediate_nx: false,
             cname_loop: false,
             signed_dnskey: None,
+            negative_signed: None,
             tamper_sig: false,
         }
     }
@@ -1216,5 +1555,301 @@ mod tests {
         let insec_rec = IterativeRecursor::new(insec_cfg, unsigned_sim, clock).unwrap();
         let insec = block_on_ready(insec_rec.resolve(&owner, RecordType::A, now)).unwrap();
         assert_eq!(insec.validation, ValidationStatus::Insecure);
+    }
+
+    fn make_signed_fixture(
+        now: u32,
+        zone: &Name,
+        owner: &Name,
+        rtype: RecordType,
+        rdatas: &[RData],
+        sig_exp: u32,
+    ) -> (Dnskey, EcdsaKeyPair, Rrsig, TrustAnchorStore) {
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
+            .unwrap();
+        let dk = Dnskey::new(
+            DNSKEY_FLAG_ZONE_KEY | DNSKEY_FLAG_SEP,
+            DNSKEY_PROTOCOL_DNSSEC,
+            DnssecAlgorithm::ECDSAP256SHA256.to_u8(),
+            Box::from(&kp.public_key().as_ref()[1..]),
+        );
+        let rrsig = sign_with_key(
+            &rng,
+            &kp,
+            &dk,
+            zone,
+            owner,
+            rtype,
+            rdatas,
+            now - 300,
+            sig_exp,
+        );
+        let digest = compute_ds_digest(zone, &dk, DigestType::SHA256).unwrap();
+        let mut anchors = TrustAnchorStore::new();
+        anchors.add(TrustAnchor::new(
+            zone.clone(),
+            Ds {
+                key_tag: compute_key_tag(&dk),
+                algorithm: dk.algorithm,
+                digest_type: DigestType::SHA256.to_u8(),
+                digest: Box::from(digest.as_slice()),
+            },
+        ));
+        (dk, kp, rrsig, anchors)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sign_with_key(
+        rng: &SystemRandom,
+        kp: &EcdsaKeyPair,
+        dk: &Dnskey,
+        zone: &Name,
+        owner: &Name,
+        rtype: RecordType,
+        rdatas: &[RData],
+        inception: u32,
+        expiration: u32,
+    ) -> Rrsig {
+        let mut rrsig = Rrsig {
+            type_covered: rtype,
+            algorithm: dk.algorithm,
+            labels: u8::try_from(owner.label_count()).unwrap(),
+            original_ttl: 300,
+            signature_expiration: expiration,
+            signature_inception: inception,
+            key_tag: compute_key_tag(dk),
+            signer_name: zone.clone(),
+            signature: Box::from(&[][..]),
+        };
+        let input =
+            dnsr_dnssec::build_rrsig_signed_data(&rrsig, owner, RecordClass::IN, rdatas).unwrap();
+        rrsig.signature = Box::from(kp.sign(rng, &input).unwrap().as_ref());
+        rrsig
+    }
+
+    #[test]
+    fn secure_repeated_and_concurrent_lookups_preserve_secure_status() {
+        let now = 1_700_000_500u32;
+        let zone = name("example.my.");
+        let owner = name("app.example.my.");
+        let rdatas = vec![RData::A(Ipv4Addr::new(198, 51, 100, 42))];
+        let (dk, _kp, rrsig, anchors) =
+            make_signed_fixture(now, &zone, &owner, RecordType::A, &rdatas, now + 300);
+
+        let mut sim = base_sim();
+        let seen = Arc::clone(&sim.seen);
+        sim.signed_dnskey = Some((dk, rdatas, rrsig));
+        let mut cfg = RecursorConfig::new(hints(sim.root_ip));
+        cfg.validate_dnssec = true;
+        cfg.trust_anchors = anchors;
+        let rec =
+            Arc::new(IterativeRecursor::new(cfg, sim, Arc::new(ManualClock::new(0))).unwrap());
+
+        // 1. Sequential repeated lookup preserves Secure and hits cache.
+        let first = block_on_ready(rec.resolve(&owner, RecordType::A, now)).unwrap();
+        assert_eq!(first.validation, ValidationStatus::Secure);
+        assert_eq!(first.trace.cache_hits, 0);
+        let queries_after_first = seen.lock().unwrap().len();
+
+        let second = block_on_ready(rec.resolve(&owner, RecordType::A, now)).unwrap();
+        assert_eq!(second.validation, ValidationStatus::Secure);
+        assert_eq!(second.trace.validation_status, ValidationStatus::Secure);
+        assert_eq!(second.trace.cache_hits, 1);
+        assert_eq!(seen.lock().unwrap().len(), queries_after_first);
+
+        // 2. Concurrent lookups across 8 threads all return Secure.
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let r = Arc::clone(&rec);
+                    let b = Arc::clone(&barrier);
+                    let q = owner.clone();
+                    scope.spawn(move || {
+                        b.wait();
+                        let out = block_on_ready(r.resolve(&q, RecordType::A, now)).unwrap();
+                        assert_eq!(out.validation, ValidationStatus::Secure);
+                        assert_eq!(out.trace.cache_hits, 1);
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn expired_sig_and_trust_anchor_rotation_invalidate_cached_validation() {
+        let now = 1_700_000_500u32;
+        let zone = name("example.my.");
+        let owner = name("app.example.my.");
+        let rdatas = vec![RData::A(Ipv4Addr::new(198, 51, 100, 42))];
+        let (dk, _kp, rrsig, anchors) =
+            make_signed_fixture(now, &zone, &owner, RecordType::A, &rdatas, now + 120);
+
+        // 1. Advancing now_epoch_secs past sig_expires_at forces revalidation (even before cache TTL expires).
+        let mut sim = base_sim();
+        let seen = Arc::clone(&sim.seen);
+        sim.signed_dnskey = Some((dk.clone(), rdatas.clone(), rrsig.clone()));
+        let mut cfg = RecursorConfig::new(hints(sim.root_ip));
+        cfg.validate_dnssec = true;
+        cfg.trust_anchors = anchors.clone();
+        let rec = IterativeRecursor::new(cfg, sim, Arc::new(ManualClock::new(0))).unwrap();
+
+        let ok = block_on_ready(rec.resolve(&owner, RecordType::A, now)).unwrap();
+        assert_eq!(ok.validation, ValidationStatus::Secure);
+        let queries_after_ok = seen.lock().unwrap().len();
+
+        // Exact expiration boundary (now == sig_expires_at) triggers a cache miss and revalidation.
+        let boundary_res = block_on_ready(rec.resolve(&owner, RecordType::A, now + 120)).unwrap();
+        assert_eq!(boundary_res.validation, ValidationStatus::Secure);
+        assert_eq!(boundary_res.trace.cache_hits, 0);
+        let queries_after_boundary = seen.lock().unwrap().len();
+        assert!(queries_after_boundary > queries_after_ok);
+
+        // Past expiration boundary (now > sig_expires_at) revalidates and fails closed as Bogus.
+        let expired_res = block_on_ready(rec.resolve(&owner, RecordType::A, now + 121));
+        assert!(matches!(expired_res, Err(RecursorError::BogusDnssec(_))));
+        assert!(seen.lock().unwrap().len() > queries_after_boundary);
+
+        // 2. Trust anchor replacement invalidates cached Secure entry immediately.
+        let mut rot_sim = base_sim();
+        let rot_seen = Arc::clone(&rot_sim.seen);
+        rot_sim.signed_dnskey = Some((dk, rdatas.clone(), rrsig));
+        let mut rot_cfg = RecursorConfig::new(hints(rot_sim.root_ip));
+        rot_cfg.validate_dnssec = true;
+        rot_cfg.trust_anchors = anchors;
+        let rot_rec =
+            IterativeRecursor::new(rot_cfg, rot_sim, Arc::new(ManualClock::new(0))).unwrap();
+
+        let initial_gen = rot_rec.trust_anchor_generation();
+        let first = block_on_ready(rot_rec.resolve(&owner, RecordType::A, now)).unwrap();
+        assert_eq!(first.validation, ValidationStatus::Secure);
+        let queries_before_rotate = rot_seen.lock().unwrap().len();
+
+        let (_other_dk, _other_kp, _other_sig, other_anchors) =
+            make_signed_fixture(now, &zone, &owner, RecordType::A, &rdatas, now + 300);
+        rot_rec.replace_trust_anchors(other_anchors);
+        assert!(rot_rec.trust_anchor_generation() > initial_gen);
+
+        let after_rotate = block_on_ready(rot_rec.resolve(&owner, RecordType::A, now));
+        assert!(matches!(after_rotate, Err(RecursorError::BogusDnssec(_))));
+        assert!(rot_seen.lock().unwrap().len() > queries_before_rotate);
+    }
+
+    #[test]
+    fn insecure_unvalidated_and_signed_negative_cache_preserve_metadata() {
+        let now = 1_700_000_500u32;
+        let zone = name("example.my.");
+        let owner = name("app.example.my.");
+
+        // 1. Insecure answer stays Insecure on cache hit.
+        let insec_sim = base_sim();
+        let insec_seen = Arc::clone(&insec_sim.seen);
+        let mut insec_cfg = RecursorConfig::new(hints(insec_sim.root_ip));
+        insec_cfg.validate_dnssec = true;
+        let insec_rec =
+            IterativeRecursor::new(insec_cfg, insec_sim, Arc::new(ManualClock::new(0))).unwrap();
+        let i1 = block_on_ready(insec_rec.resolve(&owner, RecordType::A, now)).unwrap();
+        assert_eq!(i1.validation, ValidationStatus::Insecure);
+        let i_q = insec_seen.lock().unwrap().len();
+        let i2 = block_on_ready(insec_rec.resolve(&owner, RecordType::A, now)).unwrap();
+        assert_eq!(i2.validation, ValidationStatus::Insecure);
+        assert_eq!(i2.trace.cache_hits, 1);
+        assert_eq!(insec_seen.lock().unwrap().len(), i_q);
+
+        // 2. Validation disabled returns explicit Unvalidated on both miss and hit.
+        let off_sim = base_sim();
+        let off_seen = Arc::clone(&off_sim.seen);
+        let mut off_cfg = RecursorConfig::new(hints(off_sim.root_ip));
+        off_cfg.validate_dnssec = false;
+        let off_rec =
+            IterativeRecursor::new(off_cfg, off_sim, Arc::new(ManualClock::new(0))).unwrap();
+        let u1 = block_on_ready(off_rec.resolve(&owner, RecordType::A, now)).unwrap();
+        assert_eq!(u1.validation, ValidationStatus::Unvalidated);
+        let u_q = off_seen.lock().unwrap().len();
+        let u2 = block_on_ready(off_rec.resolve(&owner, RecordType::A, now)).unwrap();
+        assert_eq!(u2.validation, ValidationStatus::Unvalidated);
+        assert_eq!(u2.trace.cache_hits, 1);
+        assert_eq!(off_seen.lock().unwrap().len(), u_q);
+
+        // 3. Signed negative NXDOMAIN & NODATA responses preserve Secure across cache hits.
+        let soa = soa_rr("example.my.");
+        let nsec_rdata = RData::NSEC(dnsr_proto::Nsec {
+            next_domain_name: name("zzz.example.my."),
+            type_bitmaps: dnsr_proto::TypeBitmap::from_wire_nsec(&[0, 1, 0x40]).unwrap(),
+        });
+        let (dk, kp, soa_sig, anchors) = make_signed_fixture(
+            now,
+            &zone,
+            &zone,
+            RecordType::SOA,
+            std::slice::from_ref(&soa.rdata),
+            now + 200,
+        );
+        let rng = SystemRandom::new();
+        let nsec_sig = sign_with_key(
+            &rng,
+            &kp,
+            &dk,
+            &zone,
+            &zone,
+            RecordType::NSEC,
+            std::slice::from_ref(&nsec_rdata),
+            now - 300,
+            now + 200,
+        );
+        let neg_auth = vec![
+            soa,
+            ResourceRecord::new(
+                zone.clone(),
+                RecordClass::IN,
+                Ttl::from_wire(60),
+                RData::RRSIG(soa_sig),
+            ),
+            ResourceRecord::new(
+                zone.clone(),
+                RecordClass::IN,
+                Ttl::from_wire(60),
+                nsec_rdata,
+            ),
+            ResourceRecord::new(
+                zone,
+                RecordClass::IN,
+                Ttl::from_wire(60),
+                RData::RRSIG(nsec_sig),
+            ),
+        ];
+
+        for rcode in [ResponseCode::NXDOMAIN, ResponseCode::NOERROR] {
+            let mut neg_sim = base_sim();
+            let neg_seen = Arc::clone(&neg_sim.seen);
+            neg_sim.negative_signed = Some((dk.clone(), rcode, neg_auth.clone()));
+            let mut neg_cfg = RecursorConfig::new(hints(neg_sim.root_ip));
+            neg_cfg.validate_dnssec = true;
+            neg_cfg.trust_anchors = anchors.clone();
+            let neg_rec =
+                IterativeRecursor::new(neg_cfg, neg_sim, Arc::new(ManualClock::new(0))).unwrap();
+
+            let expected_status = if rcode == ResponseCode::NXDOMAIN {
+                RecursorStatus::NxDomain
+            } else {
+                RecursorStatus::NoData
+            };
+            let n1 = block_on_ready(neg_rec.resolve(&owner, RecordType::A, now)).unwrap();
+            assert_eq!(n1.status, expected_status);
+            assert_eq!(n1.validation, ValidationStatus::Secure);
+            let n_q = neg_seen.lock().unwrap().len();
+
+            let n2 = block_on_ready(neg_rec.resolve(&owner, RecordType::A, now)).unwrap();
+            assert_eq!(n2.status, expected_status);
+            assert_eq!(n2.validation, ValidationStatus::Secure);
+            assert_eq!(n2.trace.validation_status, ValidationStatus::Secure);
+            assert_eq!(n2.trace.cache_hits, 1);
+            assert_eq!(neg_seen.lock().unwrap().len(), n_q);
+        }
     }
 }

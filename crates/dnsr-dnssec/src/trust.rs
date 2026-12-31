@@ -161,6 +161,7 @@ impl TrustAnchor {
 #[derive(Debug, Clone, Default)]
 pub struct TrustAnchorStore {
     anchors: Vec<TrustAnchor>,
+    generation: u64,
 }
 
 impl TrustAnchorStore {
@@ -169,12 +170,32 @@ impl TrustAnchorStore {
     pub const fn new() -> Self {
         Self {
             anchors: Vec::new(),
+            generation: 0,
         }
     }
 
-    /// Adds a [`TrustAnchor`] to this store.
+    /// Returns the monotonic generation counter incremented on every store mutation.
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Adds a [`TrustAnchor`] to this store and increments its generation counter.
     pub fn add(&mut self, anchor: TrustAnchor) {
         self.anchors.push(anchor);
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Removes all configured trust anchors and increments the generation counter.
+    pub fn clear(&mut self) {
+        self.anchors.clear();
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Replaces all configured trust anchors and increments the generation counter.
+    pub fn replace(&mut self, anchors: Vec<TrustAnchor>) {
+        self.anchors = anchors;
+        self.generation = self.generation.wrapping_add(1);
     }
 
     /// Returns `true` when zero trust anchors are configured.
