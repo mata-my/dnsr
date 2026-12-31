@@ -12,11 +12,14 @@ use crate::rdata::mx::{Mx, MxRef};
 use crate::rdata::naptr::{Naptr, NaptrRef};
 use crate::rdata::nsec::{Nsec, NsecRef};
 use crate::rdata::nsec3::{Nsec3, Nsec3Ref};
+use crate::rdata::nsec3param::{Nsec3Param, Nsec3ParamRef};
 use crate::rdata::rrsig::{Rrsig, RrsigRef};
 use crate::rdata::soa::{Soa, SoaRef};
 use crate::rdata::srv::{Srv, SrvRef};
 use crate::rdata::sshfp::{Sshfp, SshfpRef};
+use crate::rdata::svcb::{Svcb, SvcbRef};
 use crate::rdata::tlsa::{Tlsa, TlsaRef};
+use crate::rdata::tsig::{Tsig, TsigRef};
 use crate::rdata::txt::{Txt, TxtRef};
 use crate::rdata::unknown::{UnknownRData, UnknownRDataRef};
 use crate::wire::compression::{CompressedNameRef, CompressionTable};
@@ -64,6 +67,18 @@ pub enum RDataRef<'a> {
     TLSA(TlsaRef<'a>),
     /// SSH public key fingerprint (`SSHFP`, RFC 4255).
     SSHFP(SshfpRef<'a>),
+    /// Service binding (`SVCB`, RFC 9460).
+    SVCB(SvcbRef<'a>),
+    /// HTTPS service binding (`HTTPS`, RFC 9460).
+    HTTPS(SvcbRef<'a>),
+    /// NSEC3 parameters (`NSEC3PARAM`, RFC 5155).
+    NSEC3PARAM(Nsec3ParamRef<'a>),
+    /// Child DS (`CDS`, RFC 7344).
+    CDS(DsRef<'a>),
+    /// Child DNSKEY (`CDNSKEY`, RFC 7344).
+    CDNSKEY(DnskeyRef<'a>),
+    /// Transaction signature (`TSIG`, RFC 8945).
+    TSIG(TsigRef<'a>),
     /// Lossless unknown record data (RFC 3597).
     Unknown(UnknownRDataRef<'a>),
 }
@@ -92,6 +107,12 @@ impl<'a> RDataRef<'a> {
             Self::NAPTR(_) => RecordType::NAPTR,
             Self::TLSA(_) => RecordType::TLSA,
             Self::SSHFP(_) => RecordType::SSHFP,
+            Self::SVCB(_) => RecordType::SVCB,
+            Self::HTTPS(_) => RecordType::HTTPS,
+            Self::NSEC3PARAM(_) => RecordType::NSEC3PARAM,
+            Self::CDS(_) => RecordType::CDS,
+            Self::CDNSKEY(_) => RecordType::CDNSKEY,
+            Self::TSIG(_) => RecordType::TSIG,
             Self::Unknown(u) => u.rtype(),
         }
     }
@@ -153,6 +174,34 @@ impl<'a> RDataRef<'a> {
             RecordType::NAPTR => Self::NAPTR(NaptrRef::decode(&mut sub)?),
             RecordType::TLSA => Self::TLSA(TlsaRef::decode(&mut sub, rdlength)?),
             RecordType::SSHFP => Self::SSHFP(SshfpRef::decode(&mut sub, rdlength)?),
+            RecordType::SVCB => Self::SVCB(SvcbRef::decode(rtype, &mut sub)?),
+            RecordType::HTTPS => Self::HTTPS(SvcbRef::decode(rtype, &mut sub)?),
+            RecordType::NSEC3PARAM => Self::NSEC3PARAM(Nsec3ParamRef::decode(&mut sub)?),
+            RecordType::CDS => {
+                Self::CDS(DsRef::decode(&mut sub, rdlength).map_err(|err| match err {
+                    DecodeError::InvalidRDataLength {
+                        expected, actual, ..
+                    } => DecodeError::InvalidRDataLength {
+                        rtype: RecordType::CDS,
+                        expected,
+                        actual,
+                    },
+                    other => other,
+                })?)
+            }
+            RecordType::CDNSKEY => Self::CDNSKEY(DnskeyRef::decode(&mut sub, rdlength).map_err(
+                |err| match err {
+                    DecodeError::InvalidRDataLength {
+                        expected, actual, ..
+                    } => DecodeError::InvalidRDataLength {
+                        rtype: RecordType::CDNSKEY,
+                        expected,
+                        actual,
+                    },
+                    other => other,
+                },
+            )?),
+            RecordType::TSIG => Self::TSIG(TsigRef::decode(&mut sub)?),
             _ => Self::Unknown(UnknownRDataRef::decode(rtype, &mut sub, rdlength)?),
         };
         let remaining = sub.remaining();
@@ -185,6 +234,11 @@ impl<'a> RDataRef<'a> {
             Self::NAPTR(n) => n.encode_uncompressed_inner(w),
             Self::TLSA(t) => t.encode_inner(w),
             Self::SSHFP(s) => s.encode_inner(w),
+            Self::SVCB(s) | Self::HTTPS(s) => s.encode_inner(w),
+            Self::NSEC3PARAM(n) => n.encode_inner(w),
+            Self::CDS(d) => d.encode_inner(w),
+            Self::CDNSKEY(k) => k.encode_inner(w),
+            Self::TSIG(t) => t.encode_inner(w),
             Self::Unknown(u) => u.encode(w),
         })
     }
@@ -218,6 +272,12 @@ impl<'a> RDataRef<'a> {
             | Self::NAPTR(_)
             | Self::TLSA(_)
             | Self::SSHFP(_)
+            | Self::SVCB(_)
+            | Self::HTTPS(_)
+            | Self::NSEC3PARAM(_)
+            | Self::CDS(_)
+            | Self::CDNSKEY(_)
+            | Self::TSIG(_)
             | Self::Unknown(_) => Some(0),
         };
         encode_atomic(writer, Some(table), worst_case, |w, t| match self {
@@ -236,8 +296,8 @@ impl<'a> RDataRef<'a> {
                 None => mx.encode_uncompressed_inner(w),
             },
             Self::TXT(txt) => txt.encode(w),
-            Self::DNSKEY(k) => k.encode_inner(w),
-            Self::DS(d) => d.encode_inner(w),
+            Self::DNSKEY(k) | Self::CDNSKEY(k) => k.encode_inner(w),
+            Self::DS(d) | Self::CDS(d) => d.encode_inner(w),
             Self::RRSIG(r) => r.encode_uncompressed_inner(w),
             Self::NSEC(n) => n.encode_inner(w),
             Self::NSEC3(n) => n.encode_inner(w),
@@ -247,13 +307,17 @@ impl<'a> RDataRef<'a> {
             Self::NAPTR(n) => n.encode_uncompressed_inner(w),
             Self::TLSA(t) => t.encode_inner(w),
             Self::SSHFP(s) => s.encode_inner(w),
+            Self::SVCB(s) | Self::HTTPS(s) => s.encode_inner(w),
+            Self::NSEC3PARAM(n) => n.encode_inner(w),
+            Self::TSIG(t) => t.encode_inner(w),
             Self::Unknown(u) => u.encode(w),
         })
     }
 
     /// Encodes this RDATA in RFC 4034 section 6.2 canonical wire form (uncompressed lowercase
     /// domain names for well-known RFC 1035 types, `RRSIG.signer_name`, `SRV.target`, `DNAME`,
-    /// and `NAPTR.replacement`; `NSEC.next_domain_name` case is preserved per RFC 6840 section 5.1).
+    /// and `NAPTR.replacement`; `NSEC.next_domain_name`, `SVCB`/`HTTPS.target_name`, and
+    /// `TSIG.algorithm_name` preserve case).
     ///
     /// Returns the number of RDATA bytes written. On error, `writer` is restored to its prior
     /// position.
@@ -265,8 +329,8 @@ impl<'a> RDataRef<'a> {
             Self::SOA(soa) => soa.encode_canonical_inner(w),
             Self::MX(mx) => mx.encode_canonical_inner(w),
             Self::TXT(txt) => txt.encode(w),
-            Self::DNSKEY(k) => k.encode_inner(w),
-            Self::DS(d) => d.encode_inner(w),
+            Self::DNSKEY(k) | Self::CDNSKEY(k) => k.encode_inner(w),
+            Self::DS(d) | Self::CDS(d) => d.encode_inner(w),
             Self::RRSIG(r) => r.encode_canonical_inner(w),
             Self::NSEC(n) => n.encode_inner(w),
             Self::NSEC3(n) => n.encode_inner(w),
@@ -276,6 +340,9 @@ impl<'a> RDataRef<'a> {
             Self::NAPTR(n) => n.encode_canonical_inner(w),
             Self::TLSA(t) => t.encode_inner(w),
             Self::SSHFP(s) => s.encode_inner(w),
+            Self::SVCB(s) | Self::HTTPS(s) => s.encode_inner(w),
+            Self::NSEC3PARAM(n) => n.encode_inner(w),
+            Self::TSIG(t) => t.encode_inner(w),
             Self::Unknown(u) => u.encode(w),
         })
     }
@@ -303,6 +370,12 @@ impl<'a> RDataRef<'a> {
             Self::NAPTR(n) => RData::NAPTR(n.to_owned_naptr()),
             Self::TLSA(t) => RData::TLSA(t.to_owned_tlsa()),
             Self::SSHFP(s) => RData::SSHFP(s.to_owned_sshfp()),
+            Self::SVCB(s) => RData::SVCB(s.to_owned_svcb()),
+            Self::HTTPS(s) => RData::HTTPS(s.to_owned_svcb()),
+            Self::NSEC3PARAM(n) => RData::NSEC3PARAM(n.to_owned_nsec3param()),
+            Self::CDS(d) => RData::CDS(d.to_owned_ds()),
+            Self::CDNSKEY(k) => RData::CDNSKEY(k.to_owned_dnskey()),
+            Self::TSIG(t) => RData::TSIG(t.to_owned_tsig()),
             Self::Unknown(u) => RData::Unknown(u.to_owned_unknown()),
         }
     }
@@ -319,8 +392,8 @@ impl PartialEq<RData> for RDataRef<'_> {
             (Self::SOA(a), RData::SOA(b)) => a == b,
             (Self::MX(a), RData::MX(b)) => a == b,
             (Self::TXT(a), RData::TXT(b)) => a == b,
-            (Self::DNSKEY(a), RData::DNSKEY(b)) => a == b,
-            (Self::DS(a), RData::DS(b)) => a == b,
+            (Self::DNSKEY(a), RData::DNSKEY(b)) | (Self::CDNSKEY(a), RData::CDNSKEY(b)) => a == b,
+            (Self::DS(a), RData::DS(b)) | (Self::CDS(a), RData::CDS(b)) => a == b,
             (Self::RRSIG(a), RData::RRSIG(b)) => a == b,
             (Self::NSEC(a), RData::NSEC(b)) => a == b,
             (Self::NSEC3(a), RData::NSEC3(b)) => a == b,
@@ -330,6 +403,9 @@ impl PartialEq<RData> for RDataRef<'_> {
             (Self::NAPTR(a), RData::NAPTR(b)) => a == b,
             (Self::TLSA(a), RData::TLSA(b)) => a == b,
             (Self::SSHFP(a), RData::SSHFP(b)) => a == b,
+            (Self::SVCB(a), RData::SVCB(b)) | (Self::HTTPS(a), RData::HTTPS(b)) => a == b,
+            (Self::NSEC3PARAM(a), RData::NSEC3PARAM(b)) => a == b,
+            (Self::TSIG(a), RData::TSIG(b)) => a == b,
             (Self::Unknown(a), RData::Unknown(b)) => a == b,
             _ => false,
         }
@@ -386,6 +462,18 @@ pub enum RData {
     TLSA(Tlsa),
     /// SSH public key fingerprint (`SSHFP`, RFC 4255).
     SSHFP(Sshfp),
+    /// Service binding (`SVCB`, RFC 9460).
+    SVCB(Svcb),
+    /// HTTPS service binding (`HTTPS`, RFC 9460).
+    HTTPS(Svcb),
+    /// NSEC3 parameters (`NSEC3PARAM`, RFC 5155).
+    NSEC3PARAM(Nsec3Param),
+    /// Child DS (`CDS`, RFC 7344).
+    CDS(Ds),
+    /// Child DNSKEY (`CDNSKEY`, RFC 7344).
+    CDNSKEY(Dnskey),
+    /// Transaction signature (`TSIG`, RFC 8945).
+    TSIG(Tsig),
     /// Lossless unknown record data (RFC 3597).
     Unknown(UnknownRData),
 }
@@ -414,6 +502,12 @@ impl RData {
             Self::NAPTR(_) => RecordType::NAPTR,
             Self::TLSA(_) => RecordType::TLSA,
             Self::SSHFP(_) => RecordType::SSHFP,
+            Self::SVCB(_) => RecordType::SVCB,
+            Self::HTTPS(_) => RecordType::HTTPS,
+            Self::NSEC3PARAM(_) => RecordType::NSEC3PARAM,
+            Self::CDS(_) => RecordType::CDS,
+            Self::CDNSKEY(_) => RecordType::CDNSKEY,
+            Self::TSIG(_) => RecordType::TSIG,
             Self::Unknown(u) => u.rtype(),
         }
     }
@@ -429,8 +523,8 @@ impl RData {
             Self::SOA(soa) => soa.encode_uncompressed_inner(w),
             Self::MX(mx) => mx.encode_uncompressed_inner(w),
             Self::TXT(txt) => txt.encode(w),
-            Self::DNSKEY(k) => k.as_ref_dnskey().encode_inner(w),
-            Self::DS(d) => d.as_ref_ds().encode_inner(w),
+            Self::DNSKEY(k) | Self::CDNSKEY(k) => k.as_ref_dnskey().encode_inner(w),
+            Self::DS(d) | Self::CDS(d) => d.as_ref_ds().encode_inner(w),
             Self::RRSIG(r) => r.as_ref_rrsig().encode_uncompressed_inner(w),
             Self::NSEC(n) => n.as_ref_nsec().encode_inner(w),
             Self::NSEC3(n) => n.as_ref_nsec3().encode_inner(w),
@@ -440,6 +534,9 @@ impl RData {
             Self::NAPTR(n) => n.as_ref_naptr().encode_uncompressed_inner(w),
             Self::TLSA(t) => t.as_ref_tlsa().encode_inner(w),
             Self::SSHFP(s) => s.as_ref_sshfp().encode_inner(w),
+            Self::SVCB(s) | Self::HTTPS(s) => s.as_ref_svcb().encode_inner(w),
+            Self::NSEC3PARAM(n) => n.as_ref_nsec3param().encode_inner(w),
+            Self::TSIG(t) => t.as_ref_tsig().encode_inner(w),
             Self::Unknown(u) => u.encode(w),
         })
     }
@@ -470,6 +567,12 @@ impl RData {
             | Self::NAPTR(_)
             | Self::TLSA(_)
             | Self::SSHFP(_)
+            | Self::SVCB(_)
+            | Self::HTTPS(_)
+            | Self::NSEC3PARAM(_)
+            | Self::CDS(_)
+            | Self::CDNSKEY(_)
+            | Self::TSIG(_)
             | Self::Unknown(_) => Some(0),
         };
         encode_atomic(writer, Some(table), worst_case, |w, t| match self {
@@ -488,8 +591,8 @@ impl RData {
                 None => mx.encode_uncompressed_inner(w),
             },
             Self::TXT(txt) => txt.encode(w),
-            Self::DNSKEY(k) => k.as_ref_dnskey().encode_inner(w),
-            Self::DS(d) => d.as_ref_ds().encode_inner(w),
+            Self::DNSKEY(k) | Self::CDNSKEY(k) => k.as_ref_dnskey().encode_inner(w),
+            Self::DS(d) | Self::CDS(d) => d.as_ref_ds().encode_inner(w),
             Self::RRSIG(r) => r.as_ref_rrsig().encode_uncompressed_inner(w),
             Self::NSEC(n) => n.as_ref_nsec().encode_inner(w),
             Self::NSEC3(n) => n.as_ref_nsec3().encode_inner(w),
@@ -499,6 +602,9 @@ impl RData {
             Self::NAPTR(n) => n.as_ref_naptr().encode_uncompressed_inner(w),
             Self::TLSA(t) => t.as_ref_tlsa().encode_inner(w),
             Self::SSHFP(s) => s.as_ref_sshfp().encode_inner(w),
+            Self::SVCB(s) | Self::HTTPS(s) => s.as_ref_svcb().encode_inner(w),
+            Self::NSEC3PARAM(n) => n.as_ref_nsec3param().encode_inner(w),
+            Self::TSIG(t) => t.as_ref_tsig().encode_inner(w),
             Self::Unknown(u) => u.encode(w),
         })
     }
@@ -512,8 +618,8 @@ impl RData {
             Self::SOA(soa) => soa.encode_canonical_inner(w),
             Self::MX(mx) => mx.encode_canonical_inner(w),
             Self::TXT(txt) => txt.encode(w),
-            Self::DNSKEY(k) => k.as_ref_dnskey().encode_inner(w),
-            Self::DS(d) => d.as_ref_ds().encode_inner(w),
+            Self::DNSKEY(k) | Self::CDNSKEY(k) => k.as_ref_dnskey().encode_inner(w),
+            Self::DS(d) | Self::CDS(d) => d.as_ref_ds().encode_inner(w),
             Self::RRSIG(r) => r.as_ref_rrsig().encode_canonical_inner(w),
             Self::NSEC(n) => n.as_ref_nsec().encode_inner(w),
             Self::NSEC3(n) => n.as_ref_nsec3().encode_inner(w),
@@ -523,6 +629,9 @@ impl RData {
             Self::NAPTR(n) => n.as_ref_naptr().encode_canonical_inner(w),
             Self::TLSA(t) => t.as_ref_tlsa().encode_inner(w),
             Self::SSHFP(s) => s.as_ref_sshfp().encode_inner(w),
+            Self::SVCB(s) | Self::HTTPS(s) => s.as_ref_svcb().encode_inner(w),
+            Self::NSEC3PARAM(n) => n.as_ref_nsec3param().encode_inner(w),
+            Self::TSIG(t) => t.as_ref_tsig().encode_inner(w),
             Self::Unknown(u) => u.encode(w),
         })
     }
@@ -1493,5 +1602,234 @@ mod tests {
         tw.truncate(0);
         assert!(sshfp.encode(&mut tw).is_err());
         assert_eq!(tw.position(), 0);
+    }
+
+    #[test]
+    fn svcb_https_ascending_keys_and_errors() {
+        use crate::rdata::svcb::{SvcParamKey, SvcParams};
+
+        // AliasMode (priority 0, empty params).
+        let alias = Svcb::new(0, Name::root(), SvcParams::empty());
+        assert!(alias.is_alias_mode());
+        let alias_rdata = RData::SVCB(alias.clone());
+        let mut buf = [0u8; 128];
+        let mut w = WireWriter::new(&mut buf, ResourceLimits::DEFAULT);
+        let alen = alias_rdata.encode_uncompressed(&mut w).unwrap();
+        assert_eq!(alen, 3);
+        let mut ac = WireCursor::new(w.written(), ResourceLimits::DEFAULT).unwrap();
+        let aref = RDataRef::decode(RecordType::SVCB, &mut ac, alen).unwrap();
+        assert_eq!(aref, alias_rdata);
+        assert_eq!(hash_of(&aref), hash_of(&alias_rdata));
+
+        // HTTPS ServiceMode with ascending keys: ALPN(1), NO_DEFAULT_ALPN(2), PORT(3), IPV4_HINT(4), key65000.
+        let mut params_wire = Vec::new();
+        params_wire.extend_from_slice(&[0, 1, 0, 3, 2, b'h', b'2']); // alpn=h2
+        params_wire.extend_from_slice(&[0, 2, 0, 0]); // no-default-alpn
+        params_wire.extend_from_slice(&[0, 3, 0, 2, 0x01, 0xBB]); // port=443
+        params_wire.extend_from_slice(&[0, 4, 0, 4, 192, 0, 2, 1]); // ipv4hint
+        params_wire.extend_from_slice(&[0xFD, 0xE8, 0, 1, 0xAA]); // key65000
+        let https = Svcb::new(
+            1,
+            Name::from_presentation("Svc.Example.COM.").unwrap(),
+            SvcParams::from_wire(&params_wire).unwrap(),
+        );
+        assert!(!https.is_alias_mode());
+        let https_rdata = RData::HTTPS(https.clone());
+        w.truncate(0);
+        let mut table = CompressionTable::new();
+        let ex = Name::from_presentation("example.com.").unwrap();
+        w.write_name_compressed(ex.as_name_ref(), &mut table)
+            .unwrap();
+        let off = w.position();
+        let hlen = https_rdata.encode_compressed(&mut w, &mut table).unwrap();
+        assert_eq!(hlen, 2 + https.target_name.wire_len() + params_wire.len());
+        let mut hc = WireCursor::with_offset(w.written(), off, ResourceLimits::DEFAULT).unwrap();
+        let href = RDataRef::decode(RecordType::HTTPS, &mut hc, hlen).unwrap();
+        assert_eq!(href, https_rdata);
+        assert_eq!(hash_of(&href), hash_of(&https_rdata));
+        if let RDataRef::HTTPS(s) = href {
+            let keys: Vec<SvcParamKey> = s.params().iter().map(|p| p.key).collect();
+            assert_eq!(
+                keys,
+                vec![
+                    SvcParamKey::ALPN,
+                    SvcParamKey::NO_DEFAULT_ALPN,
+                    SvcParamKey::PORT,
+                    SvcParamKey::IPV4_HINT,
+                    SvcParamKey::from_u16(65_000),
+                ]
+            );
+        } else {
+            panic!("expected HTTPS variant");
+        }
+        // Canonical preserves case for SVCB/HTTPS target_name.
+        let mut canon = [0u8; 128];
+        let mut cw = WireWriter::new(&mut canon, ResourceLimits::DEFAULT);
+        href.encode_canonical(&mut cw).unwrap();
+        assert_eq!(
+            &cw.written()[2..2 + https.target_name.wire_len()],
+            https.target_name.as_wire()
+        );
+
+        // Duplicate key rejected.
+        assert!(matches!(
+            SvcParams::from_wire(&[0, 1, 0, 0, 0, 1, 0, 0]),
+            Err(DecodeError::InvalidSvcParam { .. })
+        ));
+        // Out-of-order key rejected.
+        assert!(matches!(
+            SvcParams::from_wire(&[0, 3, 0, 0, 0, 1, 0, 0]),
+            Err(DecodeError::InvalidSvcParam { .. })
+        ));
+        // Truncated param header / value overrun.
+        assert_eq!(
+            SvcParams::from_wire(&[0, 1, 0]),
+            Err(DecodeError::UnexpectedEof)
+        );
+        assert_eq!(
+            SvcParams::from_wire(&[0, 1, 0, 4, 0xAA]),
+            Err(DecodeError::UnexpectedEof)
+        );
+        // Compressed target_name rejected.
+        let comp = [0, 1, 0xC0, 0x0C];
+        let mut cc = WireCursor::new(&comp, ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(
+            RDataRef::decode(RecordType::HTTPS, &mut cc, comp.len()),
+            Err(DecodeError::CompressionNotAllowed { tag: 0xC0 })
+        );
+        // Atomic encode rollback.
+        let mut tiny = [0u8; 10];
+        let mut tw = WireWriter::new(&mut tiny, ResourceLimits::DEFAULT);
+        assert!(https.encode(&mut tw).is_err());
+        assert_eq!(tw.position(), 0);
+    }
+
+    #[test]
+    fn nsec3param_cds_cdnskey_and_tsig_round_trip_and_errors() {
+        use alloc::boxed::Box;
+
+        use crate::rdata::dnskey::{DNSKEY_FLAG_SEP, DNSKEY_FLAG_ZONE_KEY};
+        use crate::rdata::tsig::MAX_TSIG_TIME_SIGNED;
+
+        // NSEC3PARAM empty and non-empty salt.
+        let np = Nsec3Param::new(1, 0, 0, Box::from(&[0xAA, 0xBB][..]));
+        let np_rdata = RData::NSEC3PARAM(np.clone());
+        let mut buf = [0u8; 128];
+        let mut w = WireWriter::new(&mut buf, ResourceLimits::DEFAULT);
+        let nplen = np_rdata.encode_uncompressed(&mut w).unwrap();
+        assert_eq!(nplen, 7);
+        let mut npc = WireCursor::new(w.written(), ResourceLimits::DEFAULT).unwrap();
+        let npref = RDataRef::decode(RecordType::NSEC3PARAM, &mut npc, nplen).unwrap();
+        assert_eq!(npref, np_rdata);
+        assert_eq!(hash_of(&npref), hash_of(&np_rdata));
+        let mut bad_np = WireCursor::new(&[1, 0, 0, 0, 0, 0xFF], ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(
+            RDataRef::decode(RecordType::NSEC3PARAM, &mut bad_np, 6),
+            Err(DecodeError::TrailingBytes { remaining: 1 })
+        );
+        let mut trunc_salt =
+            WireCursor::new(&[1, 0, 0, 0, 4, 0xAA], ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(
+            RDataRef::decode(RecordType::NSEC3PARAM, &mut trunc_salt, 6),
+            Err(DecodeError::UnexpectedEof)
+        );
+        let mut tiny = [0u8; 4];
+        let mut tw = WireWriter::new(&mut tiny, ResourceLimits::DEFAULT);
+        assert!(np.encode(&mut tw).is_err());
+        assert_eq!(tw.position(), 0);
+
+        // CDS and CDNSKEY reuse Ds and Dnskey.
+        let cds = RData::CDS(Ds::new(1234, 13, 2, Box::from(&[0x55; 32][..])));
+        w.truncate(0);
+        let cdslen = cds.encode_uncompressed(&mut w).unwrap();
+        let mut cdsc = WireCursor::new(w.written(), ResourceLimits::DEFAULT).unwrap();
+        let cdsref = RDataRef::decode(RecordType::CDS, &mut cdsc, cdslen).unwrap();
+        assert_eq!(cdsref, cds);
+        assert_eq!(hash_of(&cdsref), hash_of(&cds));
+        let mut short_cds = WireCursor::new(&[0u8; 3], ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(
+            RDataRef::decode(RecordType::CDS, &mut short_cds, 3),
+            Err(DecodeError::InvalidRDataLength {
+                rtype: RecordType::CDS,
+                expected: 4,
+                actual: 3,
+            })
+        );
+
+        let cdnskey = RData::CDNSKEY(Dnskey::new(
+            DNSKEY_FLAG_ZONE_KEY | DNSKEY_FLAG_SEP,
+            3,
+            13,
+            Box::from(&[0x77; 16][..]),
+        ));
+        w.truncate(0);
+        let cklen = cdnskey.encode_uncompressed(&mut w).unwrap();
+        let mut ckc = WireCursor::new(w.written(), ResourceLimits::DEFAULT).unwrap();
+        let ckref = RDataRef::decode(RecordType::CDNSKEY, &mut ckc, cklen).unwrap();
+        assert_eq!(ckref, cdnskey);
+        assert_eq!(hash_of(&ckref), hash_of(&cdnskey));
+        let mut short_ck = WireCursor::new(&[0u8; 3], ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(
+            RDataRef::decode(RecordType::CDNSKEY, &mut short_ck, 3),
+            Err(DecodeError::InvalidRDataLength {
+                rtype: RecordType::CDNSKEY,
+                expected: 4,
+                actual: 3,
+            })
+        );
+
+        // TSIG with 32-byte MAC and 6-byte BADTIME other data.
+        let tsig = Tsig {
+            algorithm_name: Name::from_presentation("HMAC-SHA256.").unwrap(),
+            time_signed: MAX_TSIG_TIME_SIGNED,
+            fudge: 300,
+            mac: Box::from(&[0x99; 32][..]),
+            original_id: 0x1234,
+            error: 18, // BADTIME
+            other: Box::from(&[0x00, 0x00, 0x67, 0x00, 0x00, 0x01][..]),
+        };
+        let tsig_rdata = RData::TSIG(tsig.clone());
+        w.truncate(0);
+        let tlen = tsig_rdata.encode_uncompressed(&mut w).unwrap();
+        let mut tc = WireCursor::new(w.written(), ResourceLimits::DEFAULT).unwrap();
+        let tref = RDataRef::decode(RecordType::TSIG, &mut tc, tlen).unwrap();
+        assert_eq!(tref, tsig_rdata);
+        assert_eq!(hash_of(&tref), hash_of(&tsig_rdata));
+
+        // Canonical preserves case for TSIG algorithm_name.
+        let mut canon = [0u8; 128];
+        let mut cw = WireWriter::new(&mut canon, ResourceLimits::DEFAULT);
+        tref.encode_canonical(&mut cw).unwrap();
+        assert_eq!(
+            &cw.written()[..tsig.algorithm_name.wire_len()],
+            tsig.algorithm_name.as_wire()
+        );
+
+        // time_signed > 2^48 - 1 rejected on encode.
+        let mut bad_time = tsig.clone();
+        bad_time.time_signed = MAX_TSIG_TIME_SIGNED + 1;
+        w.truncate(0);
+        assert_eq!(
+            bad_time.encode(&mut w),
+            Err(EncodeError::ResourceLimitExceeded {
+                limit: "tsig_time_signed",
+            })
+        );
+        assert_eq!(w.position(), 0);
+
+        // Compressed algorithm_name rejected on decode.
+        let mut comp_tsig = vec![0xC0, 0x0C];
+        comp_tsig.extend_from_slice(&[0u8; 14]);
+        let mut ct = WireCursor::new(&comp_tsig, ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(
+            RDataRef::decode(RecordType::TSIG, &mut ct, comp_tsig.len()),
+            Err(DecodeError::CompressionNotAllowed { tag: 0xC0 })
+        );
+
+        // Atomic rollback on tight buffer.
+        let mut ttiny = [0u8; 16];
+        let mut ttw = WireWriter::new(&mut ttiny, ResourceLimits::DEFAULT);
+        assert!(tsig.encode(&mut ttw).is_err());
+        assert_eq!(ttw.position(), 0);
     }
 }

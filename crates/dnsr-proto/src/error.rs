@@ -75,6 +75,11 @@ pub enum DecodeError {
     },
     /// An EDNS(0) `OPT` pseudo-record had a non-root owner name (RFC 6891 section 6.1.2).
     InvalidOptOwner,
+    /// A `SVCB` or `HTTPS` service parameter block was malformed (RFC 9460 section 2.2).
+    InvalidSvcParam {
+        /// Reason the service parameter block failed validation.
+        reason: &'static str,
+    },
     /// An EDNS(0) option inside an `OPT` record was malformed.
     InvalidEdnsOption {
         /// Numeric EDNS option code.
@@ -158,6 +163,9 @@ impl fmt::Display for DecodeError {
             }
             Self::InvalidOptOwner => {
                 f.write_str("EDNS OPT pseudo-record owner name must be root (.)")
+            }
+            Self::InvalidSvcParam { reason } => {
+                write!(f, "invalid SVCB/HTTPS service parameter: {reason}")
             }
             Self::InvalidEdnsOption { code, reason } => {
                 write!(f, "invalid EDNS option {code}: {reason}")
