@@ -7,7 +7,7 @@ use core::fmt;
 
 use crate::codes::{RecordClass, RecordType};
 use crate::error::{DecodeError, EncodeError};
-use crate::name::{MAX_NAME_LEN, Name};
+use crate::name::Name;
 use crate::wire::compression::{CompressedNameRef, CompressionTable};
 use crate::wire::cursor::WireCursor;
 use crate::wire::encode::WireWriter;
@@ -55,31 +55,9 @@ impl<'a> QuestionRef<'a> {
     ///
     /// On error, the writer position is restored to its value prior to this call.
     pub fn encode_uncompressed(&self, writer: &mut WireWriter<'_>) -> Result<(), EncodeError> {
-        let limits = writer.limits();
-        if let Err(DecodeError::ResourceLimitExceeded { limit }) =
-            limits.check_name_len(self.qname.uncompressed_wire_len())
-        {
-            return Err(EncodeError::ResourceLimitExceeded { limit });
-        }
-        for label in self.qname.labels() {
-            if let Err(DecodeError::ResourceLimitExceeded { limit }) =
-                limits.check_label_len(label.len())
-            {
-                return Err(EncodeError::ResourceLimitExceeded { limit });
-            }
-        }
-
-        let mut name_buf = [0u8; MAX_NAME_LEN];
-        let name_len = self.qname.write_uncompressed(&mut name_buf)?;
-        let Some(name_wire) = name_buf.get(..name_len) else {
-            return Err(EncodeError::ResourceLimitExceeded {
-                limit: "max_name_bytes",
-            });
-        };
-
         let start_pos = writer.position();
         let result = (|| {
-            writer.write_bytes(name_wire)?;
+            writer.write_compressed_name_uncompressed(self.qname)?;
             writer.write_u16_be(self.qtype.to_u16())?;
             writer.write_u16_be(self.qclass.to_u16())
         })();

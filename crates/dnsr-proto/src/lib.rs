@@ -38,6 +38,7 @@ pub mod label;
 pub mod limits;
 pub mod name;
 pub mod question;
+pub mod rdata;
 pub mod serial;
 pub mod ttl;
 pub mod wire;
@@ -49,6 +50,9 @@ pub use label::{Label, LabelRef, MAX_LABEL_LEN};
 pub use limits::ResourceLimits;
 pub use name::{LabelIter, MAX_NAME_LEN, Name, NameRef};
 pub use question::{Question, QuestionRef};
+pub use rdata::{
+    Mx, MxRef, RData, RDataRef, Soa, SoaRef, Txt, TxtIter, TxtRef, UnknownRData, UnknownRDataRef,
+};
 pub use serial::{MAX_SERIAL_INCREMENT, Serial};
 pub use ttl::{MAX_TTL_SECONDS, Ttl};
 pub use wire::{CompressedNameRef, CompressionLabelIter, CompressionTable, WireCursor, WireWriter};

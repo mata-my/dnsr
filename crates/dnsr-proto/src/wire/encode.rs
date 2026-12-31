@@ -1,9 +1,10 @@
 //! Bounds-checked zero-allocation DNS wire writer.
 
 use crate::error::{DecodeError, EncodeError};
+use crate::label::LabelRef;
 use crate::limits::ResourceLimits;
-use crate::name::{MAX_LABEL_COUNT, NameRef};
-use crate::wire::compression::CompressionTable;
+use crate::name::{MAX_LABEL_COUNT, MAX_NAME_LEN, NameRef};
+use crate::wire::compression::{CompressedNameRef, CompressionTable};
 
 /// Zero-allocation writer over a caller-provided mutable DNS wire buffer.
 ///
@@ -126,6 +127,74 @@ impl<'a> WireWriter<'a> {
         self.write_bytes(name.as_wire())
     }
 
+    /// Writes `name` in uncompressed RFC 4034 section 6.2 canonical form (ASCII lowercase).
+    ///
+    /// On error, the writer position is restored to its value prior to this call.
+    pub fn write_name_canonical(&mut self, name: NameRef<'_>) -> Result<(), EncodeError> {
+        self.check_name_limits(name)?;
+        self.write_labels_canonical(name.labels())
+    }
+
+    /// Writes a borrowed [`CompressedNameRef`] in uncompressed RFC 1035 wire format.
+    ///
+    /// On error, the writer position is restored to its value prior to this call.
+    pub fn write_compressed_name_uncompressed(
+        &mut self,
+        name: CompressedNameRef<'_>,
+    ) -> Result<(), EncodeError> {
+        self.check_name_limits_parts(name.uncompressed_wire_len(), name.labels())?;
+        let mut name_buf = [0u8; MAX_NAME_LEN];
+        let len = name.write_uncompressed(&mut name_buf)?;
+        let Some(slice) = name_buf.get(..len) else {
+            return Err(EncodeError::ResourceLimitExceeded {
+                limit: "max_name_bytes",
+            });
+        };
+        let start_pos = self.pos;
+        let result = self.write_bytes(slice);
+        if result.is_err() {
+            self.truncate(start_pos);
+        }
+        result
+    }
+
+    /// Writes a borrowed [`CompressedNameRef`] in uncompressed RFC 4034 section 6.2 canonical
+    /// form (ASCII lowercase).
+    ///
+    /// On error, the writer position is restored to its value prior to this call.
+    pub fn write_compressed_name_canonical(
+        &mut self,
+        name: CompressedNameRef<'_>,
+    ) -> Result<(), EncodeError> {
+        self.check_name_limits_parts(name.uncompressed_wire_len(), name.labels())?;
+        self.write_labels_canonical(name.labels())
+    }
+
+    /// Writes a borrowed [`CompressedNameRef`] using RFC 1035 section 4.1.4 name compression
+    /// backed by `table`.
+    ///
+    /// On error, the writer position is restored and `table` is not modified.
+    pub fn write_compressed_name_compressed(
+        &mut self,
+        name: CompressedNameRef<'_>,
+        table: &mut CompressionTable,
+    ) -> Result<(), EncodeError> {
+        self.check_name_limits_parts(name.uncompressed_wire_len(), name.labels())?;
+        let mut name_buf = [0u8; MAX_NAME_LEN];
+        let len = name.write_uncompressed(&mut name_buf)?;
+        let Some(slice) = name_buf.get(..len) else {
+            return Err(EncodeError::ResourceLimitExceeded {
+                limit: "max_name_bytes",
+            });
+        };
+        let name_ref = NameRef::from_wire_uncompressed(slice).map_err(|_| {
+            EncodeError::ResourceLimitExceeded {
+                limit: "max_name_bytes",
+            }
+        })?;
+        self.write_name_compressed(name_ref, table)
+    }
+
     /// Writes `name` using RFC 1035 section 4.1.4 compression backed by `table`.
     ///
     /// On error, the writer position is restored and `table` is not modified.
@@ -211,13 +280,50 @@ impl<'a> WireWriter<'a> {
         Ok(end)
     }
 
+    fn write_labels_canonical<'b>(
+        &mut self,
+        labels: impl Iterator<Item = LabelRef<'b>>,
+    ) -> Result<(), EncodeError> {
+        let start_pos = self.pos;
+        let result: Result<(), EncodeError> = (|| {
+            let mut lower = [0u8; crate::label::MAX_LABEL_LEN];
+            for label in labels {
+                let bytes = label.as_bytes();
+                let len = bytes.len();
+                let Some(dst) = lower.get_mut(..len) else {
+                    return Err(EncodeError::ResourceLimitExceeded {
+                        limit: "max_label_bytes",
+                    });
+                };
+                for (out_byte, &in_byte) in dst.iter_mut().zip(bytes.iter()) {
+                    *out_byte = in_byte.to_ascii_lowercase();
+                }
+                self.write_u8(len as u8)?;
+                self.write_bytes(dst)?;
+            }
+            self.write_u8(0)
+        })();
+        if result.is_err() {
+            self.pos = start_pos;
+        }
+        result
+    }
+
     fn check_name_limits(&self, name: NameRef<'_>) -> Result<(), EncodeError> {
+        self.check_name_limits_parts(name.wire_len(), name.labels())
+    }
+
+    fn check_name_limits_parts<'b>(
+        &self,
+        uncompressed_len: usize,
+        labels: impl Iterator<Item = LabelRef<'b>>,
+    ) -> Result<(), EncodeError> {
         if let Err(DecodeError::ResourceLimitExceeded { limit }) =
-            self.limits.check_name_len(name.wire_len())
+            self.limits.check_name_len(uncompressed_len)
         {
             return Err(EncodeError::ResourceLimitExceeded { limit });
         }
-        for label in name.labels() {
+        for label in labels {
             if let Err(DecodeError::ResourceLimitExceeded { limit }) =
                 self.limits.check_label_len(label.len())
             {

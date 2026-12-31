@@ -2,6 +2,8 @@
 
 use core::fmt;
 
+use crate::codes::RecordType;
+
 /// Error returned while decoding wire bytes or presentation text into DNS types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecodeError {
@@ -55,6 +57,17 @@ pub enum DecodeError {
         /// Raw 32-bit TTL value.
         raw: u32,
     },
+    /// A resource record's RDATA length did not match the fixed length required for its type.
+    InvalidRDataLength {
+        /// Resource record type being decoded.
+        rtype: RecordType,
+        /// Required length in bytes.
+        expected: usize,
+        /// Observed `RDLENGTH` in bytes.
+        actual: usize,
+    },
+    /// A TXT record RDATA payload was empty (RFC 1035 section 3.3.14 requires at least one string).
+    InvalidTxtLength,
     /// An input violated a configured [`crate::ResourceLimits`] bound.
     ResourceLimitExceeded {
         /// Name of the exceeded resource limit.
@@ -108,6 +121,17 @@ impl fmt::Display for DecodeError {
             Self::TtlOutOfRange { raw } => {
                 write!(f, "DNS TTL {raw} exceeds RFC 2181 maximum of 2147483647")
             }
+            Self::InvalidRDataLength {
+                rtype,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "invalid {rtype} RDATA length: expected {expected} bytes, got {actual} bytes"
+            ),
+            Self::InvalidTxtLength => {
+                f.write_str("TXT RDATA must contain at least one character-string")
+            }
             Self::ResourceLimitExceeded { limit } => {
                 write!(f, "DNS resource limit exceeded: {limit}")
             }
@@ -127,6 +151,11 @@ pub enum EncodeError {
         /// Available capacity in bytes.
         available: usize,
     },
+    /// Encoded RDATA exceeded the 16-bit wire `RDLENGTH` limit (`65535` bytes).
+    RDataTooLong {
+        /// Encoded RDATA length in bytes.
+        len: usize,
+    },
     /// Encoded output exceeded a configured [`crate::ResourceLimits`] bound.
     ResourceLimitExceeded {
         /// Name of the exceeded resource limit.
@@ -144,6 +173,12 @@ impl fmt::Display for EncodeError {
                 f,
                 "output buffer too small: need {required} bytes, have {available} bytes"
             ),
+            Self::RDataTooLong { len } => {
+                write!(
+                    f,
+                    "encoded RDATA length {len} exceeds 16-bit wire limit of 65535 bytes"
+                )
+            }
             Self::ResourceLimitExceeded { limit } => {
                 write!(f, "DNS encode resource limit exceeded: {limit}")
             }
