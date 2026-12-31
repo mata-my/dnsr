@@ -30,6 +30,9 @@ pub const DEFAULT_MAX_STALE_SECS: u32 = 0;
 /// Default clamped TTL returned for serve-stale responses (RFC 8767).
 pub const DEFAULT_STALE_TTL_SECS: u32 = 30;
 
+/// Default number of independent cache shards (power of two).
+pub const DEFAULT_SHARD_COUNT: usize = 16;
+
 /// Bounded capacity, memory, TTL, and RFC 8767 serve-stale configuration for [`crate::DnsCache`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CacheConfig {
@@ -51,6 +54,8 @@ pub struct CacheConfig {
     pub max_stale_secs: u32,
     /// Clamped TTL returned on stale hits (RFC 8767).
     pub stale_ttl_secs: u32,
+    /// Number of independent shards reducing mutex contention (rounded up to a power of two).
+    pub shard_count: usize,
 }
 
 impl CacheConfig {
@@ -65,12 +70,26 @@ impl CacheConfig {
         max_failure_ttl_secs: DEFAULT_MAX_FAILURE_TTL_SECS,
         max_stale_secs: DEFAULT_MAX_STALE_SECS,
         stale_ttl_secs: DEFAULT_STALE_TTL_SECS,
+        shard_count: DEFAULT_SHARD_COUNT,
     };
 
     /// Constructs a `CacheConfig` with default bounds.
     #[must_use]
     pub const fn new() -> Self {
         Self::DEFAULT
+    }
+
+    /// Returns the effective power-of-two shard count (always `>= 1`).
+    #[must_use]
+    pub const fn effective_shard_count(&self) -> usize {
+        if self.shard_count <= 1 {
+            return 1;
+        }
+        let max_pow2 = 1usize << (usize::BITS - 1);
+        if self.shard_count >= max_pow2 {
+            return max_pow2;
+        }
+        self.shard_count.next_power_of_two()
     }
 
     /// Returns the effective RFC 9520 failure TTL ceiling in seconds (never exceeding `300`).

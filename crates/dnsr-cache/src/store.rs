@@ -1,7 +1,10 @@
 //! Strictly separated, bounded LRU positive, RFC 2308 negative, and RFC 9520 failure caches.
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{Hash, Hasher};
 use std::mem::size_of;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use dnsr_proto::{
@@ -148,7 +151,7 @@ pub enum CacheLookup {
 
 #[derive(Debug, Clone)]
 struct PositiveValue {
-    records: Vec<ResourceRecord>,
+    records: Arc<[ResourceRecord]>,
     original_ttl: Ttl,
     original_ttl_ms: u64,
     expires_at_ms: u64,
@@ -383,31 +386,100 @@ impl CacheInner {
         }
     }
 
-    fn sync_occupancy(&self, stats: &CacheStats) {
-        stats.set_positive_occupancy(self.positive.len(), self.positive.approx_bytes);
-        stats.set_negative_occupancy(self.negative.len(), self.negative.approx_bytes);
-        stats.set_failure_occupancy(self.failure.len(), self.failure.approx_bytes);
+    fn sync_occupancy(&self, occ: &ShardOccupancy) {
+        occ.pos_entries
+            .store(self.positive.len(), Ordering::Relaxed);
+        occ.pos_bytes
+            .store(self.positive.approx_bytes, Ordering::Relaxed);
+        occ.neg_entries
+            .store(self.negative.len(), Ordering::Relaxed);
+        occ.neg_bytes
+            .store(self.negative.approx_bytes, Ordering::Relaxed);
+        occ.fail_entries
+            .store(self.failure.len(), Ordering::Relaxed);
+        occ.fail_bytes
+            .store(self.failure.approx_bytes, Ordering::Relaxed);
     }
 }
 
-/// Thread-safe DNS cache separating positive, RFC 2308 negative, and RFC 9520 failure stores.
+#[derive(Debug, Default)]
+struct ShardOccupancy {
+    pos_entries: AtomicUsize,
+    pos_bytes: AtomicUsize,
+    neg_entries: AtomicUsize,
+    neg_bytes: AtomicUsize,
+    fail_entries: AtomicUsize,
+    fail_bytes: AtomicUsize,
+}
+
+struct CacheShard {
+    inner: Mutex<CacheInner>,
+    occupancy: ShardOccupancy,
+    max_positive_entries: usize,
+    max_negative_entries: usize,
+    max_failure_entries: usize,
+    max_memory_bytes: usize,
+}
+
+impl CacheShard {
+    fn lock(&self) -> MutexGuard<'_, CacheInner> {
+        self.inner.lock().unwrap_or_else(|err| err.into_inner())
+    }
+}
+
+fn shard_cap(total: usize, shard_count: usize, shard_idx: usize) -> usize {
+    if total == 0 {
+        return 0;
+    }
+    let base = total / shard_count;
+    let rem = total % shard_count;
+    base.saturating_add(usize::from(shard_idx < rem))
+}
+
+fn hash_shard_index(key: &CacheKey, mask: usize) -> usize {
+    let mut hasher = DefaultHasher::new();
+    key.hash(&mut hasher);
+    usize::try_from(hasher.finish()).unwrap_or(0) & mask
+}
+
+/// Thread-safe sharded DNS cache separating positive, RFC 2308 negative, and RFC 9520 failure stores.
 pub struct DnsCache {
     config: CacheConfig,
     clock: Arc<dyn CacheClock>,
     stats: CacheStats,
-    inner: Mutex<CacheInner>,
+    shards: Box<[CacheShard]>,
+    shard_mask: usize,
 }
 
 impl DnsCache {
-    /// Creates a new `DnsCache` bounded by `config` and timed by `clock`.
+    /// Creates a new sharded `DnsCache` bounded by `config` and timed by `clock`.
     #[must_use]
     pub fn new(config: CacheConfig, clock: Arc<dyn CacheClock>) -> Self {
+        let shard_count = config.effective_shard_count();
+        let mut shards = Vec::with_capacity(shard_count);
+        for idx in 0..shard_count {
+            shards.push(CacheShard {
+                inner: Mutex::new(CacheInner::default()),
+                occupancy: ShardOccupancy::default(),
+                max_positive_entries: shard_cap(config.max_positive_entries, shard_count, idx),
+                max_negative_entries: shard_cap(config.max_negative_entries, shard_count, idx),
+                max_failure_entries: shard_cap(config.max_failure_entries, shard_count, idx),
+                max_memory_bytes: shard_cap(config.max_memory_bytes, shard_count, idx),
+            });
+        }
         Self {
             config,
             clock,
             stats: CacheStats::new(),
-            inner: Mutex::new(CacheInner::default()),
+            shards: shards.into_boxed_slice(),
+            shard_mask: shard_count.saturating_sub(1),
         }
+    }
+
+    fn shard_for(&self, key: &CacheKey) -> Option<&CacheShard> {
+        let idx = hash_shard_index(key, self.shard_mask);
+        // `self.shards.len()` is a non-zero power of two and `shard_mask == len - 1`.
+        self.shards.get(idx).or_else(|| self.shards.first())
     }
 
     /// Returns the active [`CacheConfig`].
@@ -416,9 +488,27 @@ impl DnsCache {
         self.config
     }
 
-    /// Captures point-in-time telemetry counters across all three stores.
+    /// Captures point-in-time telemetry counters across all shards and stores.
     #[must_use]
     pub fn stats(&self) -> CacheStatsSnapshot {
+        let mut pos_entries = 0usize;
+        let mut pos_bytes = 0usize;
+        let mut neg_entries = 0usize;
+        let mut neg_bytes = 0usize;
+        let mut fail_entries = 0usize;
+        let mut fail_bytes = 0usize;
+        for shard in &self.shards {
+            let occ = &shard.occupancy;
+            pos_entries = pos_entries.saturating_add(occ.pos_entries.load(Ordering::Relaxed));
+            pos_bytes = pos_bytes.saturating_add(occ.pos_bytes.load(Ordering::Relaxed));
+            neg_entries = neg_entries.saturating_add(occ.neg_entries.load(Ordering::Relaxed));
+            neg_bytes = neg_bytes.saturating_add(occ.neg_bytes.load(Ordering::Relaxed));
+            fail_entries = fail_entries.saturating_add(occ.fail_entries.load(Ordering::Relaxed));
+            fail_bytes = fail_bytes.saturating_add(occ.fail_bytes.load(Ordering::Relaxed));
+        }
+        self.stats.set_positive_occupancy(pos_entries, pos_bytes);
+        self.stats.set_negative_occupancy(neg_entries, neg_bytes);
+        self.stats.set_failure_occupancy(fail_entries, fail_bytes);
         self.stats.snapshot()
     }
 
@@ -448,7 +538,10 @@ impl DnsCache {
         ttl_override: Option<u32>,
         validation: CacheValidationMeta,
     ) -> bool {
-        if self.config.max_positive_entries == 0 || records.is_empty() {
+        let Some(shard) = self.shard_for(&key) else {
+            return false;
+        };
+        if shard.max_positive_entries == 0 || records.is_empty() {
             return false;
         }
         let Some(min_rr_ttl) = records.iter().map(|rr| rr.ttl.as_seconds()).min() else {
@@ -461,27 +554,27 @@ impl DnsCache {
         }
 
         let approx_bytes = estimate_positive_bytes(&key, &records);
-        if self.config.max_memory_bytes > 0 && approx_bytes > self.config.max_memory_bytes {
+        if shard.max_memory_bytes > 0 && approx_bytes > shard.max_memory_bytes {
             return false;
         }
 
         let now_ms = self.clock.now_ms();
         let original_ttl_ms = u64::from(effective_ttl).saturating_mul(1_000);
         let value = PositiveValue {
-            records,
+            records: Arc::from(records),
             original_ttl: Ttl::from_wire(effective_ttl),
             original_ttl_ms,
             expires_at_ms: now_ms.saturating_add(original_ttl_ms),
             validation,
         };
 
-        let mut guard = self.lock_inner();
+        let mut guard = shard.lock();
         let _ = guard.negative.remove(&key);
         let _ = guard.failure.remove(&key);
 
         let replacing = guard.positive.peek(&key).is_some();
         if !replacing {
-            while guard.positive.len() >= self.config.max_positive_entries {
+            while guard.positive.len() >= shard.max_positive_entries {
                 if guard.positive.pop_oldest() {
                     self.stats.record_positive_eviction();
                 } else {
@@ -491,11 +584,11 @@ impl DnsCache {
         }
         let seq = guard.alloc_seq();
         guard.positive.insert(key, value, approx_bytes, seq);
-        if self.config.max_memory_bytes > 0 {
-            guard.evict_for_memory(self.config.max_memory_bytes, &self.stats);
+        if shard.max_memory_bytes > 0 {
+            guard.evict_for_memory(shard.max_memory_bytes, &self.stats);
         }
         self.stats.record_positive_insert();
-        guard.sync_occupancy(&self.stats);
+        guard.sync_occupancy(&shard.occupancy);
         true
     }
 
@@ -527,7 +620,10 @@ impl DnsCache {
         ttl_secs: u32,
         validation: CacheValidationMeta,
     ) -> bool {
-        if self.config.max_negative_entries == 0 {
+        let Some(shard) = self.shard_for(&key) else {
+            return false;
+        };
+        if shard.max_negative_entries == 0 {
             return false;
         }
         let effective_ttl = match soa.as_ref() {
@@ -549,7 +645,7 @@ impl DnsCache {
         }
 
         let approx_bytes = estimate_negative_bytes(&key, soa.as_ref());
-        if self.config.max_memory_bytes > 0 && approx_bytes > self.config.max_memory_bytes {
+        if shard.max_memory_bytes > 0 && approx_bytes > shard.max_memory_bytes {
             return false;
         }
 
@@ -562,13 +658,13 @@ impl DnsCache {
             validation,
         };
 
-        let mut guard = self.lock_inner();
+        let mut guard = shard.lock();
         let _ = guard.positive.remove(&key);
         let _ = guard.failure.remove(&key);
 
         let replacing = guard.negative.peek(&key).is_some();
         if !replacing {
-            while guard.negative.len() >= self.config.max_negative_entries {
+            while guard.negative.len() >= shard.max_negative_entries {
                 if guard.negative.pop_oldest() {
                     self.stats.record_negative_eviction();
                 } else {
@@ -578,11 +674,11 @@ impl DnsCache {
         }
         let seq = guard.alloc_seq();
         guard.negative.insert(key, value, approx_bytes, seq);
-        if self.config.max_memory_bytes > 0 {
-            guard.evict_for_memory(self.config.max_memory_bytes, &self.stats);
+        if shard.max_memory_bytes > 0 {
+            guard.evict_for_memory(shard.max_memory_bytes, &self.stats);
         }
         self.stats.record_negative_insert();
-        guard.sync_occupancy(&self.stats);
+        guard.sync_occupancy(&shard.occupancy);
         true
     }
 
@@ -607,7 +703,10 @@ impl DnsCache {
         ttl_secs: u32,
         validation: CacheValidationMeta,
     ) -> bool {
-        if self.config.max_failure_entries == 0 {
+        let Some(shard) = self.shard_for(&key) else {
+            return false;
+        };
+        if shard.max_failure_entries == 0 {
             return false;
         }
         let effective_ttl = ttl_secs.min(self.config.rfc9520_failure_cap_secs());
@@ -616,7 +715,7 @@ impl DnsCache {
         }
 
         let approx_bytes = estimate_failure_bytes(&key);
-        if self.config.max_memory_bytes > 0 && approx_bytes > self.config.max_memory_bytes {
+        if shard.max_memory_bytes > 0 && approx_bytes > shard.max_memory_bytes {
             return false;
         }
 
@@ -628,10 +727,10 @@ impl DnsCache {
             validation,
         };
 
-        let mut guard = self.lock_inner();
+        let mut guard = shard.lock();
         let replacing = guard.failure.peek(&key).is_some();
         if !replacing {
-            while guard.failure.len() >= self.config.max_failure_entries {
+            while guard.failure.len() >= shard.max_failure_entries {
                 if guard.failure.pop_oldest() {
                     self.stats.record_failure_eviction();
                 } else {
@@ -641,11 +740,11 @@ impl DnsCache {
         }
         let seq = guard.alloc_seq();
         guard.failure.insert(key, value, approx_bytes, seq);
-        if self.config.max_memory_bytes > 0 {
-            guard.evict_for_memory(self.config.max_memory_bytes, &self.stats);
+        if shard.max_memory_bytes > 0 {
+            guard.evict_for_memory(shard.max_memory_bytes, &self.stats);
         }
         self.stats.record_failure_insert();
-        guard.sync_occupancy(&self.stats);
+        guard.sync_occupancy(&shard.occupancy);
         true
     }
 
@@ -657,7 +756,10 @@ impl DnsCache {
     pub fn lookup(&self, key: &CacheKey, allow_stale: bool) -> CacheLookup {
         let now_ms = self.clock.now_ms();
         let max_stale_ms = u64::from(self.config.max_stale_secs).saturating_mul(1_000);
-        let mut guard = self.lock_inner();
+        let Some(shard) = self.shard_for(key) else {
+            return CacheLookup::Miss;
+        };
+        let mut guard = shard.lock();
 
         // 1. Positive store.
         let pos_status = guard
@@ -668,37 +770,43 @@ impl DnsCache {
             Some(ExpiryStatus::Fresh(remaining_ms)) => {
                 let next_seq = guard.alloc_seq();
                 if let Some(val) = guard.positive.touch(key, next_seq) {
+                    let records_arc = Arc::clone(&val.records);
                     let remaining_ttl = ms_to_ttl_floor(remaining_ms);
-                    let records = clone_records_with_ttl(&val.records, remaining_ttl);
+                    let original_ttl = val.original_ttl;
                     let prefetch_recommended = remaining_ms <= (val.original_ttl_ms / 10);
-                    let hit = PositiveHit {
+                    let validation = val.validation;
+                    drop(guard);
+                    let records = clone_records_with_ttl(&records_arc, remaining_ttl);
+                    self.stats.record_positive_hit();
+                    return CacheLookup::Positive(PositiveHit {
                         records,
                         remaining_ttl,
-                        original_ttl: val.original_ttl,
+                        original_ttl,
                         is_stale: false,
                         prefetch_recommended,
-                        validation: val.validation,
-                    };
-                    self.stats.record_positive_hit();
-                    return CacheLookup::Positive(hit);
+                        validation,
+                    });
                 }
             }
             Some(ExpiryStatus::StaleEligible) => {
                 if allow_stale {
                     let next_seq = guard.alloc_seq();
                     if let Some(val) = guard.positive.touch(key, next_seq) {
+                        let records_arc = Arc::clone(&val.records);
                         let stale_ttl = Ttl::from_wire(self.config.stale_ttl_secs);
-                        let records = clone_records_with_ttl(&val.records, stale_ttl);
-                        let hit = PositiveHit {
+                        let original_ttl = val.original_ttl;
+                        let validation = val.validation;
+                        drop(guard);
+                        let records = clone_records_with_ttl(&records_arc, stale_ttl);
+                        self.stats.record_positive_stale_hit();
+                        return CacheLookup::Positive(PositiveHit {
                             records,
                             remaining_ttl: stale_ttl,
-                            original_ttl: val.original_ttl,
+                            original_ttl,
                             is_stale: true,
                             prefetch_recommended: true,
-                            validation: val.validation,
-                        };
-                        self.stats.record_positive_stale_hit();
-                        return CacheLookup::Positive(hit);
+                            validation,
+                        });
                     }
                 }
                 self.stats.record_positive_miss();
@@ -706,7 +814,7 @@ impl DnsCache {
             Some(ExpiryStatus::Expired) => {
                 if guard.positive.remove(key) {
                     self.stats.record_positive_expiration();
-                    guard.sync_occupancy(&self.stats);
+                    guard.sync_occupancy(&shard.occupancy);
                 }
                 self.stats.record_positive_miss();
             }
@@ -725,19 +833,21 @@ impl DnsCache {
                 let next_seq = guard.alloc_seq();
                 if let Some(val) = guard.negative.touch(key, next_seq) {
                     let remaining_ttl = ms_to_ttl_floor(remaining_ms);
-                    let soa = val
-                        .soa
+                    let kind = val.kind;
+                    let soa_raw = val.soa.clone();
+                    let validation = val.validation;
+                    drop(guard);
+                    let soa = soa_raw
                         .as_ref()
                         .map(|rr| clone_rr_with_ttl(rr, remaining_ttl));
-                    let hit = NegativeHit {
-                        kind: val.kind,
+                    self.stats.record_negative_hit();
+                    return CacheLookup::Negative(NegativeHit {
+                        kind,
                         soa,
                         remaining_ttl,
                         is_stale: false,
-                        validation: val.validation,
-                    };
-                    self.stats.record_negative_hit();
-                    return CacheLookup::Negative(hit);
+                        validation,
+                    });
                 }
             }
             Some(ExpiryStatus::StaleEligible) => {
@@ -745,16 +855,19 @@ impl DnsCache {
                     let next_seq = guard.alloc_seq();
                     if let Some(val) = guard.negative.touch(key, next_seq) {
                         let stale_ttl = Ttl::from_wire(self.config.stale_ttl_secs);
-                        let soa = val.soa.as_ref().map(|rr| clone_rr_with_ttl(rr, stale_ttl));
-                        let hit = NegativeHit {
-                            kind: val.kind,
+                        let kind = val.kind;
+                        let soa_raw = val.soa.clone();
+                        let validation = val.validation;
+                        drop(guard);
+                        let soa = soa_raw.as_ref().map(|rr| clone_rr_with_ttl(rr, stale_ttl));
+                        self.stats.record_negative_stale_hit();
+                        return CacheLookup::Negative(NegativeHit {
+                            kind,
                             soa,
                             remaining_ttl: stale_ttl,
                             is_stale: true,
-                            validation: val.validation,
-                        };
-                        self.stats.record_negative_stale_hit();
-                        return CacheLookup::Negative(hit);
+                            validation,
+                        });
                     }
                 }
                 self.stats.record_negative_miss();
@@ -762,7 +875,7 @@ impl DnsCache {
             Some(ExpiryStatus::Expired) => {
                 if guard.negative.remove(key) {
                     self.stats.record_negative_expiration();
-                    guard.sync_occupancy(&self.stats);
+                    guard.sync_occupancy(&shard.occupancy);
                 }
                 self.stats.record_negative_miss();
             }
@@ -785,6 +898,7 @@ impl DnsCache {
                         remaining_ttl: ms_to_ttl_floor(remaining_ms),
                         validation: val.validation,
                     };
+                    drop(guard);
                     self.stats.record_failure_hit();
                     return CacheLookup::Failure(hit);
                 }
@@ -792,7 +906,7 @@ impl DnsCache {
             Some(ExpiryStatus::StaleEligible | ExpiryStatus::Expired) => {
                 if guard.failure.remove(key) {
                     self.stats.record_failure_expiration();
-                    guard.sync_occupancy(&self.stats);
+                    guard.sync_occupancy(&shard.occupancy);
                 }
                 self.stats.record_failure_miss();
             }
@@ -804,41 +918,43 @@ impl DnsCache {
         CacheLookup::Miss
     }
 
-    /// Removes all entries belonging to `partition` across all three stores.
+    /// Removes all entries belonging to `partition` across all shards and stores.
     pub fn invalidate_partition(&self, partition: &str) {
-        let mut guard = self.lock_inner();
-        guard.positive.retain(|k| k.partition != partition);
-        guard.negative.retain(|k| k.partition != partition);
-        guard.failure.retain(|k| k.partition != partition);
-        guard.sync_occupancy(&self.stats);
+        for shard in &self.shards {
+            let mut guard = shard.lock();
+            guard.positive.retain(|k| k.partition != partition);
+            guard.negative.retain(|k| k.partition != partition);
+            guard.failure.retain(|k| k.partition != partition);
+            guard.sync_occupancy(&shard.occupancy);
+        }
     }
 
-    /// Removes all entries matching `(partition, name)` across all three stores.
+    /// Removes all entries matching `(partition, name)` across all shards and stores.
     pub fn invalidate_name(&self, partition: &str, name: &Name) {
-        let mut guard = self.lock_inner();
-        guard
-            .positive
-            .retain(|k| !(k.partition == partition && k.qname == *name));
-        guard
-            .negative
-            .retain(|k| !(k.partition == partition && k.qname == *name));
-        guard
-            .failure
-            .retain(|k| !(k.partition == partition && k.qname == *name));
-        guard.sync_occupancy(&self.stats);
+        for shard in &self.shards {
+            let mut guard = shard.lock();
+            guard
+                .positive
+                .retain(|k| !(k.partition == partition && k.qname == *name));
+            guard
+                .negative
+                .retain(|k| !(k.partition == partition && k.qname == *name));
+            guard
+                .failure
+                .retain(|k| !(k.partition == partition && k.qname == *name));
+            guard.sync_occupancy(&shard.occupancy);
+        }
     }
 
-    /// Removes every entry from positive, negative, and failure stores.
+    /// Removes every entry from positive, negative, and failure stores across all shards.
     pub fn clear(&self) {
-        let mut guard = self.lock_inner();
-        guard.positive.clear();
-        guard.negative.clear();
-        guard.failure.clear();
-        guard.sync_occupancy(&self.stats);
-    }
-
-    fn lock_inner(&self) -> MutexGuard<'_, CacheInner> {
-        self.inner.lock().unwrap_or_else(|err| err.into_inner())
+        for shard in &self.shards {
+            let mut guard = shard.lock();
+            guard.positive.clear();
+            guard.negative.clear();
+            guard.failure.clear();
+            guard.sync_occupancy(&shard.occupancy);
+        }
     }
 }
 
@@ -1167,6 +1283,7 @@ mod tests {
         let clock = Arc::new(ManualClock::new(0));
         let cfg = CacheConfig {
             max_positive_entries: 2,
+            shard_count: 1,
             ..CacheConfig::default()
         };
         let cache = DnsCache::new(cfg, clock);
@@ -1239,6 +1356,7 @@ mod tests {
         // Budget holds exactly one entry.
         let cfg = CacheConfig {
             max_memory_bytes: one_entry_bytes,
+            shard_count: 1,
             ..CacheConfig::default()
         };
         let cache = DnsCache::new(cfg, clock);
@@ -1251,5 +1369,90 @@ mod tests {
         assert_eq!(cache.lookup(&k1, false), CacheLookup::Miss);
         assert!(matches!(cache.lookup(&k2, false), CacheLookup::Positive(_)));
         assert_eq!(cache.stats().positive.evictions, 1);
+    }
+
+    #[test]
+    fn sharded_cache_routes_purges_and_handles_concurrent_access() {
+        let clock = Arc::new(ManualClock::new(0));
+        let cfg = CacheConfig {
+            shard_count: 16,
+            ..CacheConfig::default()
+        };
+        let cache = Arc::new(DnsCache::new(cfg, clock));
+
+        // Insert across both partitions so entries spread over multiple shards.
+        for i in 0..64u8 {
+            let k_a = key("alpha", &format!("h{i}.example.my."), RecordType::A);
+            let k_b = key("beta", &format!("h{i}.example.my."), RecordType::A);
+            assert!(cache.insert_positive(
+                k_a,
+                vec![a_rr(
+                    &format!("h{i}.example.my."),
+                    Ipv4Addr::new(10, 0, 0, i),
+                    300
+                )],
+                None,
+            ));
+            assert!(cache.insert_positive(
+                k_b,
+                vec![a_rr(
+                    &format!("h{i}.example.my."),
+                    Ipv4Addr::new(10, 1, 0, i),
+                    300
+                )],
+                None,
+            ));
+        }
+        assert_eq!(cache.stats().positive.entries, 128);
+
+        // Concurrent 8-thread reads and writes across shards.
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8u8)
+                .map(|tid| {
+                    let c = Arc::clone(&cache);
+                    scope.spawn(move || {
+                        for i in 0..64u8 {
+                            let k_read = key("alpha", &format!("h{i}.example.my."), RecordType::A);
+                            assert!(matches!(c.lookup(&k_read, false), CacheLookup::Positive(_)));
+                            let k_write =
+                                key("gamma", &format!("t{tid}-h{i}.example.my."), RecordType::A);
+                            assert!(c.insert_positive(
+                                k_write.clone(),
+                                vec![a_rr("x.example.my.", Ipv4Addr::new(192, 0, 2, tid), 120)],
+                                None,
+                            ));
+                            assert!(matches!(
+                                c.lookup(&k_write, false),
+                                CacheLookup::Positive(_)
+                            ));
+                        }
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+
+        // invalidate_partition removes alpha across every shard while keeping beta.
+        cache.invalidate_partition("alpha");
+        for i in 0..64u8 {
+            assert_eq!(
+                cache.lookup(
+                    &key("alpha", &format!("h{i}.example.my."), RecordType::A),
+                    false
+                ),
+                CacheLookup::Miss
+            );
+            assert!(matches!(
+                cache.lookup(
+                    &key("beta", &format!("h{i}.example.my."), RecordType::A),
+                    false
+                ),
+                CacheLookup::Positive(_)
+            ));
+        }
+        cache.clear();
+        assert_eq!(cache.stats().positive.entries, 0);
     }
 }

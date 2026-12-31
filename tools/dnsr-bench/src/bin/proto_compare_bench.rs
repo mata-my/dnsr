@@ -25,8 +25,11 @@ const NAME_PRESENTATION_LOWER: &str = "api.sub.example.mata.my.";
 struct CompareReport {
     reference_implementation: &'static str,
     smoke: bool,
+    warmup_iterations: usize,
     repetitions: usize,
     iterations_per_sample: usize,
+    alternating_ab_order: bool,
+    equivalence_verified: bool,
     reproduction_command: &'static str,
     workloads: Vec<WorkloadComparison>,
 }
@@ -35,6 +38,7 @@ struct CompareReport {
 struct WorkloadComparison {
     id: &'static str,
     name: &'static str,
+    category: &'static str,
     dnsr_median_ns: f64,
     dnsr_iqr_ns: f64,
     reference_median_ns: f64,
@@ -59,6 +63,88 @@ struct Fixtures {
 }
 
 impl Fixtures {
+    /// Verifies semantic equivalence across both implementations prior to running any timed loop.
+    fn verify_equivalence(&self) -> Result<(), String> {
+        let d_name_ref = NameRef::from_wire_uncompressed(&self.name_wire)
+            .map_err(|err| format!("dnsr NameRef parse error: {err}"))?;
+        let d_name_owned = Name::from_wire_uncompressed(&self.name_wire)
+            .map_err(|err| format!("dnsr Name parse error: {err}"))?;
+        let h_name = HName::from_bytes(&self.name_wire)
+            .map_err(|err| format!("hickory Name parse error: {err}"))?;
+        if d_name_ref != d_name_owned.as_name_ref() || d_name_owned.to_string() != h_name.to_utf8()
+        {
+            return Err(String::from("name parse semantic mismatch"));
+        }
+        if self.d_upper != self.d_lower || self.h_upper != self.h_lower {
+            return Err(String::from("case-insensitive name equality mismatch"));
+        }
+
+        // Query wire equivalence.
+        let dq = MessageView::parse(&self.query_wire, ResourceLimits::DEFAULT)
+            .map_err(|err| format!("dnsr query decode error: {err}"))?;
+        let hq = HMessage::from_vec(&self.query_wire)
+            .map_err(|err| format!("hickory query decode error: {err}"))?;
+        if dq.header().id != hq.id()
+            || dq.header().flags.recursion_desired() != hq.recursion_desired()
+            || dq.header().flags.rcode().to_u16() != u16::from(hq.response_code())
+            || dq.questions().count() != hq.queries().len()
+            || dq.answers().count() != hq.answers().len()
+            || dq.authorities().count() != hq.name_servers().len()
+            || dq.additionals().count() != hq.additionals().len()
+        {
+            return Err(String::from("query header/section count mismatch"));
+        }
+
+        // Response wire equivalence (both directions).
+        let dr = MessageView::parse(&self.response_wire, ResourceLimits::DEFAULT)
+            .map_err(|err| format!("dnsr response decode error: {err}"))?;
+        let hr = HMessage::from_vec(&self.response_wire)
+            .map_err(|err| format!("hickory response decode error: {err}"))?;
+        if dr.header().id != hr.id()
+            || dr.header().flags.rcode().to_u16() != u16::from(hr.response_code())
+            || dr.questions().count() != hr.queries().len()
+            || dr.answers().count() != hr.answers().len()
+            || dr.authorities().count() != hr.name_servers().len()
+            || dr.additionals().count() != hr.additionals().len()
+        {
+            return Err(String::from("response header/section count mismatch"));
+        }
+
+        // Encode/decode parity on B03 payload.
+        let mut encode_buf = [0u8; 512];
+        let writer = WireWriter::new(&mut encode_buf, ResourceLimits::DEFAULT);
+        let flags = HeaderFlags::response_from(HeaderFlags::query(true), ResponseCode::NOERROR);
+        let mut b = MessageBuilder::new(writer, 0x1234, flags, true)
+            .map_err(|err| format!("dnsr B03 builder error: {err}"))?;
+        b.push_question(&self.d_question)
+            .map_err(|err| format!("dnsr B03 question error: {err}"))?;
+        for rr in &self.d_answers {
+            if !b
+                .try_push_answer(rr)
+                .map_err(|err| format!("dnsr B03 answer error: {err}"))?
+            {
+                return Err(String::from("dnsr B03 answer truncated"));
+            }
+        }
+        let d_len = b
+            .finish()
+            .map_err(|err| format!("dnsr B03 finish error: {err}"))?;
+        let h_bytes = self
+            .h_response
+            .to_vec()
+            .map_err(|err| format!("hickory B03 encode error: {err}"))?;
+        let d_from_h = MessageView::parse(&h_bytes, ResourceLimits::DEFAULT)
+            .map_err(|err| format!("dnsr decode of hickory B03 failed: {err}"))?;
+        let h_from_d = HMessage::from_vec(encode_buf.get(..d_len).unwrap_or(&[]))
+            .map_err(|err| format!("hickory decode of dnsr B03 failed: {err}"))?;
+        if d_from_h.answers().count() != self.d_answers.len()
+            || h_from_d.answers().len() != self.d_answers.len()
+        {
+            return Err(String::from("B03 cross-decode answer count mismatch"));
+        }
+        Ok(())
+    }
+
     fn build() -> Result<Self, String> {
         let d_upper = Name::from_str(NAME_PRESENTATION_UPPER)
             .map_err(|err| format!("dnsr upper name error: {err}"))?;
@@ -176,19 +262,7 @@ impl Fixtures {
     }
 }
 
-fn measure_median_iqr<F>(iterations: usize, repetitions: usize, mut op: F) -> (f64, f64)
-where
-    F: FnMut(),
-{
-    let mut samples = Vec::with_capacity(repetitions);
-    for _ in 0..repetitions {
-        let start = Instant::now();
-        for _ in 0..iterations {
-            op();
-        }
-        let ns = start.elapsed().as_nanos() as f64 / (iterations as f64);
-        samples.push(ns);
-    }
+fn median_and_iqr(mut samples: Vec<f64>) -> (f64, f64) {
     samples.sort_by(f64::total_cmp);
     let len = samples.len();
     let median = samples.get(len / 2).copied().unwrap_or(0.0);
@@ -200,21 +274,53 @@ where
     (median, (q3 - q1).max(0.0))
 }
 
+fn time_batch<F>(iterations: usize, op: &mut F) -> f64
+where
+    F: FnMut(),
+{
+    let start = Instant::now();
+    for _ in 0..iterations {
+        op();
+    }
+    start.elapsed().as_nanos() as f64 / (iterations as f64)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn compare<F1, F2>(
     id: &'static str,
     name: &'static str,
+    category: &'static str,
+    warmup_iterations: usize,
     iterations: usize,
     repetitions: usize,
-    dnsr_op: F1,
-    ref_op: F2,
+    mut dnsr_op: F1,
+    mut ref_op: F2,
 ) -> WorkloadComparison
 where
     F1: FnMut(),
     F2: FnMut(),
 {
-    let (dnsr_median_ns, dnsr_iqr_ns) = measure_median_iqr(iterations, repetitions, dnsr_op);
-    let (reference_median_ns, reference_iqr_ns) =
-        measure_median_iqr(iterations, repetitions, ref_op);
+    // Warm up both implementations before any timed repetition.
+    for _ in 0..warmup_iterations {
+        dnsr_op();
+        ref_op();
+    }
+
+    let mut dnsr_samples = Vec::with_capacity(repetitions);
+    let mut ref_samples = Vec::with_capacity(repetitions);
+    // Alternate A/B order across repetitions to cancel thermal/turbo drift.
+    for rep in 0..repetitions {
+        if rep % 2 == 0 {
+            dnsr_samples.push(time_batch(iterations, &mut dnsr_op));
+            ref_samples.push(time_batch(iterations, &mut ref_op));
+        } else {
+            ref_samples.push(time_batch(iterations, &mut ref_op));
+            dnsr_samples.push(time_batch(iterations, &mut dnsr_op));
+        }
+    }
+
+    let (dnsr_median_ns, dnsr_iqr_ns) = median_and_iqr(dnsr_samples);
+    let (reference_median_ns, reference_iqr_ns) = median_and_iqr(ref_samples);
     let dnsr_qps = if dnsr_median_ns > 0.0 {
         1_000_000_000.0 / dnsr_median_ns
     } else {
@@ -228,6 +334,7 @@ where
     WorkloadComparison {
         id,
         name,
+        category,
         dnsr_median_ns,
         dnsr_iqr_ns,
         reference_median_ns,
@@ -239,16 +346,18 @@ where
     }
 }
 
-fn run_suite(smoke: bool) -> Result<CompareReport, String> {
+fn run_suite(smoke: bool, iterations: usize, repetitions: usize) -> Result<CompareReport, String> {
     let fx = Fixtures::build()?;
-    let repetitions = if smoke { 3 } else { 5 };
-    let iterations = if smoke { 2_000 } else { 50_000 };
+    fx.verify_equivalence()?;
+    let warmup_iterations = (iterations / 10).max(100);
     let mut encode_buf = [0u8; 512];
 
     let workloads = vec![
         compare(
             "B01a",
             "presentation name parse",
+            "owned_vs_owned",
+            warmup_iterations,
             iterations,
             repetitions,
             || {
@@ -261,6 +370,8 @@ fn run_suite(smoke: bool) -> Result<CompareReport, String> {
         compare(
             "B01b-borrowed",
             "wire name parse (borrowed NameRef vs hickory owned)",
+            "borrowed_vs_owned",
+            warmup_iterations,
             iterations,
             repetitions,
             || {
@@ -273,6 +384,8 @@ fn run_suite(smoke: bool) -> Result<CompareReport, String> {
         compare(
             "B01b-owned",
             "wire name parse (owned Name vs hickory owned)",
+            "owned_vs_owned",
+            warmup_iterations,
             iterations,
             repetitions,
             || {
@@ -285,6 +398,8 @@ fn run_suite(smoke: bool) -> Result<CompareReport, String> {
         compare(
             "B01c",
             "case-insensitive name equality",
+            "owned_vs_owned",
+            warmup_iterations,
             iterations,
             repetitions,
             || {
@@ -297,6 +412,8 @@ fn run_suite(smoke: bool) -> Result<CompareReport, String> {
         compare(
             "B02a-borrowed",
             "small query decode (borrowed MessageView vs hickory owned)",
+            "borrowed_vs_owned",
+            warmup_iterations,
             iterations,
             repetitions,
             || {
@@ -312,6 +429,8 @@ fn run_suite(smoke: bool) -> Result<CompareReport, String> {
         compare(
             "B02a-owned",
             "small query decode (owned Message vs hickory owned)",
+            "owned_vs_owned",
+            warmup_iterations,
             iterations,
             repetitions,
             || {
@@ -328,6 +447,8 @@ fn run_suite(smoke: bool) -> Result<CompareReport, String> {
         compare(
             "B02b-borrowed",
             "compressed response decode (borrowed MessageView vs hickory owned)",
+            "borrowed_vs_owned",
+            warmup_iterations,
             iterations,
             repetitions,
             || {
@@ -343,6 +464,8 @@ fn run_suite(smoke: bool) -> Result<CompareReport, String> {
         compare(
             "B02b-owned",
             "compressed response decode (owned Message vs hickory owned)",
+            "owned_vs_owned",
+            warmup_iterations,
             iterations,
             repetitions,
             || {
@@ -359,6 +482,8 @@ fn run_suite(smoke: bool) -> Result<CompareReport, String> {
         compare(
             "B03",
             "compressed multi-record response encode",
+            "encode_caller_buf_vs_alloc",
+            warmup_iterations,
             iterations,
             repetitions,
             || {
@@ -383,16 +508,69 @@ fn run_suite(smoke: bool) -> Result<CompareReport, String> {
     Ok(CompareReport {
         reference_implementation: "hickory-proto 0.24.4",
         smoke,
+        warmup_iterations,
         repetitions,
         iterations_per_sample: iterations,
+        alternating_ab_order: true,
+        equivalence_verified: true,
         reproduction_command: "cargo run --release -p dnsr-bench --features compare-hickory --bin proto_compare_bench",
         workloads,
     })
 }
 
+fn parse_args() -> Result<(bool, usize, usize), String> {
+    let mut smoke = false;
+    let mut iterations: Option<usize> = None;
+    let mut repetitions: Option<usize> = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--smoke" => smoke = true,
+            "--iterations" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| String::from("missing value for --iterations"))?;
+                let parsed: usize = val
+                    .parse()
+                    .map_err(|err| format!("invalid --iterations `{val}`: {err}"))?;
+                if parsed == 0 {
+                    return Err(String::from("--iterations must be greater than zero"));
+                }
+                iterations = Some(parsed);
+            }
+            "--repetitions" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| String::from("missing value for --repetitions"))?;
+                let parsed: usize = val
+                    .parse()
+                    .map_err(|err| format!("invalid --repetitions `{val}`: {err}"))?;
+                if parsed == 0 {
+                    return Err(String::from("--repetitions must be greater than zero"));
+                }
+                repetitions = Some(parsed);
+            }
+            other => return Err(format!("unknown argument `{other}`")),
+        }
+    }
+    let default_iters = if smoke { 2_000 } else { 50_000 };
+    let default_reps = if smoke { 3 } else { 5 };
+    Ok((
+        smoke,
+        iterations.unwrap_or(default_iters),
+        repetitions.unwrap_or(default_reps),
+    ))
+}
+
 fn main() -> ExitCode {
-    let smoke = std::env::args().skip(1).any(|arg| arg == "--smoke");
-    match run_suite(smoke) {
+    let (smoke, iterations, repetitions) = match parse_args() {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match run_suite(smoke, iterations, repetitions) {
         Ok(report) => match serde_json::to_string_pretty(&report) {
             Ok(json) => {
                 println!("{json}");
