@@ -17,3 +17,4 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Hot-reloadable daemon with rollback, SOA serial policies, and self-contained recovery bundles.
 - Opt-in HTTP metrics, health, and privacy-redacted diagnostics with Bearer authentication.
 - Runnable enterprise deployment example, multi-process failover tests, and server benchmarks.
+- Multi-worker UDP listeners, pooled sockets, zero-alloc exact hits, and load generator.

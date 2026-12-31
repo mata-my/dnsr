@@ -71,16 +71,19 @@ Recorded measurements reflect real local runs with zero fabricated entries. Unme
 
 ### Full-server loopback and scaling baseline
 
-Evidence: [coverage/evidence/r4-server-baseline.json](coverage/evidence/r4-server-baseline.json) (commit `b78558d`). Reproduce with `cargo run --release -p dnsr-bench --bin server_bench`.
+Evidence: [coverage/evidence/r4-server-baseline.json](coverage/evidence/r4-server-baseline.json) (commit `f688c8e`). Reproduce with `cargo run --release -p dnsr-bench --bin server_bench`.
 
 | Workload | Median latency | p95 latency | Throughput |
 |---|---:|---:|---:|
-| Authoritative UDP loopback (1,000-record zone) | 47.5 us | 66.4 us | 10,756 QPS |
-| Authoritative TCP loopback (1,000-record zone) | 52.2 us | 1,995.2 us | 4,223 QPS |
-| Protective RPZ block hit (10,000 rules, UDP) | 44.1 us | 60.3 us | 19,243 QPS |
-| Warm cached forwarded hit (UDP) | 45.0 us | 67.0 us | 5,993 QPS |
-| Sharded cache hit scaling (1 / 4 / 8 threads) | — | — | 1.57M / 2.84M (1.81x) / 2.82M (1.80x) ops/s |
-| Policy evaluation (100,000 rules, 93.7 ms compile) | 383.2 ns | — | 2.61M QPS |
+| Authoritative UDP multi-worker (4 workers, 16 clients, 10,000 queries) | 75.4 us | 291.8 us | 142,753 QPS (0.0% loss) |
+| Authoritative UDP loopback (1,000-record zone) | 29.6 us | 43.8 us | 29,034 QPS |
+| Authoritative TCP loopback (1,000-record zone) | 46.7 us | 74.6 us | 16,717 QPS |
+| Protective RPZ block hit (10,000 rules, UDP) | 30.0 us | 42.9 us | 26,143 QPS |
+| Warm cached forwarded hit (UDP) | 30.4 us | 43.1 us | 28,229 QPS |
+| Sharded cache hit scaling (1 / 4 / 8 threads) | — | — | 2.01M / 4.01M (2.00x) / 6.44M (3.20x) ops/s |
+| Policy evaluation (100,000 rules, 52.7 ms compile) | 299.3 ns | — | 3.34M QPS |
+
+Multi-worker UDP loopback (16 clients, 10,000 queries, 0.0% loss) measured 111,071 QPS at 1 worker, 142,753 QPS (329.7 us p99) at 4 workers, and 106,506 QPS at 8 workers.
 
 ### Wire codec comparison vs Hickory Proto 0.24.4
 
@@ -98,7 +101,7 @@ Evidence: [coverage/evidence/r4-proto-vs-hickory.json](coverage/evidence/r4-prot
 | Compressed response decode (owned) | Owned vs owned | 640.0 ns | 593.8 ns | 0.93x |
 | Compressed multi-record encode | Caller buffer vs alloc | 535.1 ns | 632.2 ns | 1.18x |
 
-See [benchmarks/README.md](benchmarks/README.md) for methodology. Full-server competitor comparisons against BIND, Knot, Unbound, and PowerDNS remain unrecorded.
+See [benchmarks/README.md](benchmarks/README.md) for methodology. Run reproducible external server comparisons against BIND 9, Knot DNS, NSD, and Unbound with [benchmarks/compare_servers.sh](benchmarks/compare_servers.sh) and `dnsr_loadgen`. Full-server competitor results remain unrecorded.
 
 ## Project status
 

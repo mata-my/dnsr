@@ -23,7 +23,7 @@ name = "Transport & Client"
 crate = "dnsr-net"
 version = "0.1.0"
 readiness = "R2"
-notes = "Deterministic InMemoryTransport, RFC 7766 persistent/pipelined TCP, RFC 9715 UDP with TC=1 TCP fallback, DualTransport routing UDP and TCP on shared addresses, and shared sync/async BoundDnsServer/RunningDnsServer loop engine pass unit and loopback tests. R3 requires dnsr-net client interop against an independent external server."
+notes = "Deterministic InMemoryTransport, RFC 7766 persistent/pipelined TCP, RFC 9715 UDP with TC=1 TCP fallback and bounded RAII idle socket pooling (16/peer, 64 total), DualTransport routing UDP and TCP on shared addresses, and shared sync/async BoundDnsServer/RunningDnsServer loop engine with Unix SO_REUSEPORT multi-worker UDP listeners and bounded RAII buffer pooling pass unit and loopback tests. R3 requires dnsr-net client interop against an independent external server."
 
 [[component]]
 id = "zone"
@@ -39,7 +39,7 @@ name = "Authoritative Server"
 crate = "dnsr-authoritative"
 version = "0.1.0"
 readiness = "R3"
-notes = "Pure RFC 1034 authoritative engine, isolated DNS views, RFC 4035 NSEC+RRSIG proofs under DO=1, unified dnsr-net::server UDP/TCP runtime with atomic reload, and live /usr/bin/dig wire interop verified (coverage/evidence/r3-dig-interop.json)."
+notes = "Pure RFC 1034 authoritative engine with zero-alloc exact-hit fast path (borrowed lookup guarded against delegation cuts and RFC 6672 DNAME, RFC 0x20 casing preserved, RRset-atomic MessageBuilder ref helpers), isolated DNS views, RFC 4035 NSEC+RRSIG proofs under DO=1, unified dnsr-net::server UDP/TCP runtime with atomic reload, and live /usr/bin/dig wire interop verified (coverage/evidence/r3-dig-interop.json)."
 
 [[component]]
 id = "secondary"
@@ -95,7 +95,7 @@ name = "Server Runtime & Daemon"
 crate = "dnsrd"
 version = "0.1.0"
 readiness = "R2"
-notes = "Versioned TOML config, single canonical compile_candidate path with strict CompilationSource::Embedded isolation and normalized bundle keys, ValidatedDeployment, atomic ServingSnapshot with unique runtime_epoch_id and preserved recovery revisions, unchanged zone snapshot reuse, SerialPolicy (AcceptDocument/MonotonicEnforce/AutoBumpOnRollback), CAS reload, rollback, strict ConfigDiff rejecting restart-required edits including pipeline_mode, deterministic client admission matrix, named upstream groups with explicit resolver_group/cache_partition separation and conditional rule specificity override, fail-closed missing-group SERVFAIL, per-group warm cache preservation, symmetric-limit fsynced secret-free LkgBundle recovery wired into dnsrd (--lkg-path > DNSR_LKG_PATH > config precedence, DNSR_ADMIN_AUTH_TOKEN), opt-in authenticated HTTP endpoints (/metrics, /readyz, /healthz with epoch/recovery fields, redacted /diagnostics/decisions), streaming TCP AXFR serving, enterprise and two-node E2E tests, two-process automatic client failover E2E test, server_bench baseline, and validated examples/enterprise/ deployment config pass."
+notes = "Versioned TOML config, single canonical compile_candidate path with strict CompilationSource::Embedded isolation and normalized bundle keys, ValidatedDeployment, atomic ServingSnapshot with unique runtime_epoch_id and preserved recovery revisions, unchanged zone snapshot reuse, SerialPolicy (AcceptDocument/MonotonicEnforce/AutoBumpOnRollback), CAS reload, rollback, strict ConfigDiff rejecting restart-required edits including pipeline_mode and listeners.udp_workers (1..=64), deterministic client admission matrix, named upstream groups with explicit resolver_group/cache_partition separation and conditional rule specificity override, fail-closed missing-group SERVFAIL, per-group warm cache preservation, symmetric-limit fsynced secret-free LkgBundle recovery wired into dnsrd (--lkg-path > DNSR_LKG_PATH > config precedence, DNSR_ADMIN_AUTH_TOKEN), opt-in authenticated HTTP endpoints (/metrics, /readyz, /healthz with epoch/recovery fields, redacted /diagnostics/decisions), streaming TCP AXFR serving, enterprise and two-node E2E tests, two-process automatic client failover E2E test, server_bench baseline (142,753 QPS multi-worker UDP at 4 workers), dnsr_loadgen, benchmarks/compare_servers.sh, and validated examples/enterprise/ deployment config pass."
 
 [[component]]
 id = "axp"
