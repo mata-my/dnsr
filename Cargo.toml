@@ -28,6 +28,7 @@ dnsr-net = { version = "0.1.0", path = "crates/dnsr-net" }
 dnsr-conformance = { version = "0.1.0", path = "tools/dnsr-conformance" }
 
 # Tooling dependencies (never imported by dnsr-proto)
+getrandom = "0.4"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
