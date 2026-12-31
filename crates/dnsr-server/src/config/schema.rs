@@ -41,6 +41,9 @@ pub(super) const fn default_udp_workers() -> usize {
 /// Maximum allowed UDP receive workers per configured listener address.
 pub const MAX_UDP_WORKERS: usize = 64;
 
+/// Maximum allowed Tokio runtime worker threads configured via `listeners.worker_threads`.
+pub const MAX_WORKER_THREADS: usize = 256;
+
 pub(super) const fn default_tcp_idle_timeout_ms() -> u64 {
     10_000
 }
@@ -695,6 +698,9 @@ pub struct ListenersConfig {
     /// Number of UDP receive worker tasks per configured UDP listener address (`1..=64`).
     #[serde(default = "default_udp_workers")]
     pub udp_workers: usize,
+    /// Optional explicit Tokio runtime worker thread count (`1..=256`).
+    #[serde(default)]
+    pub worker_threads: Option<usize>,
 }
 
 /// Named upstream forwarding group inheriting unset defaults from `[forwarding]`.

@@ -168,6 +168,7 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
         tcp_idle_timeout_ms: old_tcp_idle_timeout_ms,
         tcp_read_timeout_ms: old_tcp_read_timeout_ms,
         udp_workers: old_udp_workers,
+        worker_threads: old_worker_threads,
     } = old_listeners;
     let ListenersConfig {
         udp: new_udp,
@@ -182,6 +183,7 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
         tcp_idle_timeout_ms: new_tcp_idle_timeout_ms,
         tcp_read_timeout_ms: new_tcp_read_timeout_ms,
         udp_workers: new_udp_workers,
+        worker_threads: new_worker_threads,
     } = new_listeners;
 
     let ObservabilityConfig {
@@ -279,7 +281,14 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
     if udp_workers_changed {
         restart_required_fields.push("listeners.udp_workers");
     }
-    let limits_changed = max_in_flight_changed || max_tcp_conns_changed || udp_workers_changed;
+    let worker_threads_changed = old_worker_threads != new_worker_threads;
+    if worker_threads_changed {
+        restart_required_fields.push("listeners.worker_threads");
+    }
+    let limits_changed = max_in_flight_changed
+        || max_tcp_conns_changed
+        || udp_workers_changed
+        || worker_threads_changed;
 
     let idle_timeout_changed = old_tcp_idle_timeout_ms != new_tcp_idle_timeout_ms;
     if idle_timeout_changed {

@@ -2,22 +2,26 @@
 
 use std::path::PathBuf;
 
+use dnsr_server::MAX_WORKER_THREADS;
+
 /// Usage text printed for `--help` and CLI usage errors.
 pub const USAGE_TEXT: &str = "\
 Usage:
-  dnsrd --config <PATH> [--lkg-path <PATH>] [--check | --dry-run]
+  dnsrd --config <PATH> [--lkg-path <PATH>] [--workers <N>] [--check | --dry-run]
   dnsrd --version
   dnsrd --help
 
 Options:
   -c, --config <PATH>  Path to versioned dnsrd TOML configuration file (required)
   --lkg-path <PATH>    Path to self-contained last-known-good bundle (fallback: DNSR_LKG_PATH)
+  --workers <N>        Explicit Tokio worker thread count (1..=256; fallback: DNSR_WORKERS, config)
   --check, --dry-run   Validate config and all configured zone files without binding sockets
   -V, --version        Print daemon version and exit
   -h, --help           Show this help text
 
 Environment:
   DNSR_LKG_PATH          Default last-known-good bundle path when --lkg-path is omitted
+  DNSR_WORKERS           Default Tokio worker thread count when --workers is omitted
   DNSR_ADMIN_AUTH_TOKEN  Bearer token injected for admin HTTP endpoints (never saved in LKG)
 
 Exit codes:
@@ -43,7 +47,23 @@ pub enum DaemonCommand {
         config_path: PathBuf,
         /// Optional path to the self-contained last-known-good recovery bundle.
         lkg_path: Option<PathBuf>,
+        /// Optional explicit Tokio runtime worker thread count (`1..=256`).
+        workers: Option<usize>,
     },
+}
+
+/// Parses and validates a worker thread count string (`1..=MAX_WORKER_THREADS`).
+pub fn parse_worker_threads(raw: &str, source: &str) -> Result<usize, String> {
+    let parsed: usize = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid integer for {source}: `{raw}`"))?;
+    if parsed == 0 || parsed > MAX_WORKER_THREADS {
+        return Err(format!(
+            "{source} must be between 1 and {MAX_WORKER_THREADS}, got {parsed}"
+        ));
+    }
+    Ok(parsed)
 }
 
 /// Parses command-line arguments (excluding `argv[0]`).
@@ -54,6 +74,7 @@ where
     let mut iter = args.into_iter();
     let mut config_path: Option<PathBuf> = None;
     let mut lkg_path: Option<PathBuf> = None;
+    let mut workers: Option<usize> = None;
     let mut check_only = false;
 
     while let Some(arg) = iter.next() {
@@ -78,6 +99,12 @@ where
                 }
                 lkg_path = Some(PathBuf::from(value));
             }
+            "--workers" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| format!("missing value for `{arg}`"))?;
+                workers = Some(parse_worker_threads(&value, "`--workers`")?);
+            }
             "--check" | "--dry-run" => {
                 check_only = true;
             }
@@ -97,6 +124,7 @@ where
         Ok(DaemonCommand::Run {
             config_path,
             lkg_path,
+            workers,
         })
     }
 }
@@ -125,6 +153,7 @@ mod tests {
             Ok(DaemonCommand::Run {
                 config_path: PathBuf::from("/etc/dnsrd.toml"),
                 lkg_path: None,
+                workers: None,
             })
         );
         assert_eq!(
@@ -132,11 +161,14 @@ mod tests {
                 "--config",
                 "/etc/dnsrd.toml",
                 "--lkg-path",
-                "/var/lib/dnsr/lkg.toml"
+                "/var/lib/dnsr/lkg.toml",
+                "--workers",
+                "4"
             ])),
             Ok(DaemonCommand::Run {
                 config_path: PathBuf::from("/etc/dnsrd.toml"),
                 lkg_path: Some(PathBuf::from("/var/lib/dnsr/lkg.toml")),
+                workers: Some(4),
             })
         );
         assert_eq!(
@@ -154,13 +186,17 @@ mod tests {
     }
 
     #[test]
-    fn rejects_missing_config_missing_value_and_unknown_flags() {
+    fn rejects_missing_config_missing_value_invalid_workers_and_unknown_flags() {
         assert!(parse_args(vec_args(&[])).is_err());
         assert!(parse_args(vec_args(&["--check"])).is_err());
         assert!(parse_args(vec_args(&["--config"])).is_err());
         assert!(parse_args(vec_args(&["--config", ""])).is_err());
         assert!(parse_args(vec_args(&["--lkg-path"])).is_err());
         assert!(parse_args(vec_args(&["--lkg-path", ""])).is_err());
+        assert!(parse_args(vec_args(&["--config", "a.toml", "--workers"])).is_err());
+        assert!(parse_args(vec_args(&["--config", "a.toml", "--workers", "0"])).is_err());
+        assert!(parse_args(vec_args(&["--config", "a.toml", "--workers", "257"])).is_err());
+        assert!(parse_args(vec_args(&["--config", "a.toml", "--workers", "abc"])).is_err());
         assert!(parse_args(vec_args(&["--bogus"])).is_err());
         assert!(parse_args(vec_args(&["extra"])).is_err());
     }

@@ -306,9 +306,37 @@ async fn bench_authoritative_udp_multicore(
              file = \"bench.zone\"\n"
         );
         let cfg = parse_config_str(&cfg_text, &dir.path).map_err(|err| format!("mc cfg: {err}"))?;
-        let rt = DnsRuntime::start(cfg)
+        // Isolate the server on its own Tokio runtime so multi-worker UDP drain loops never starve
+        // the client load-generator tasks sharing the benchmark runtime.
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_thread = std::thread::spawn(move || {
+            let mut builder = tokio::runtime::Builder::new_multi_thread();
+            builder.worker_threads(udp_workers).enable_all();
+            let server_rt = match builder.build() {
+                Ok(rt) => rt,
+                Err(err) => {
+                    let _ = ready_tx.send(Err(format!("mc runtime build ({udp_workers}): {err}")));
+                    return;
+                }
+            };
+            server_rt.block_on(async move {
+                let rt = match DnsRuntime::start(cfg).await {
+                    Ok(rt) => rt,
+                    Err(err) => {
+                        let _ =
+                            ready_tx.send(Err(format!("mc start ({udp_workers} workers): {err}")));
+                        return;
+                    }
+                };
+                let _ = ready_tx.send(Ok(()));
+                let _ = stop_rx.await;
+                rt.shutdown().await;
+            });
+        });
+        ready_rx
             .await
-            .map_err(|err| format!("mc start ({udp_workers} workers): {err}"))?;
+            .map_err(|_| format!("mc server thread exited early ({udp_workers} workers)"))??;
 
         let run_batch = |count: usize, record: bool| {
             let tpl = Arc::clone(&q_template);
@@ -375,7 +403,10 @@ async fn bench_authoritative_udp_multicore(
 
         let _ = run_batch(warmup, false).await;
         let (ok_total, mut lats, elapsed) = run_batch(queries, true).await;
-        rt.shutdown().await;
+        let _ = stop_tx.send(());
+        server_thread
+            .join()
+            .map_err(|_| format!("mc server thread panicked ({udp_workers} workers)"))?;
 
         lats.sort_by(f64::total_cmp);
         let secs = elapsed.as_secs_f64();

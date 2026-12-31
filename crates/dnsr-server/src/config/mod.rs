@@ -27,8 +27,8 @@ pub use load::{
 };
 pub use schema::{
     AccessControlConfig, CONFIG_SCHEMA_VERSION, ConditionalForwardConfig, ForwardingConfig,
-    IdentityConfig, ListenersConfig, MAX_CONFIG_FILE_BYTES, MAX_UDP_WORKERS, ObservabilityConfig,
-    ProfileConfig, ReloadSerialPolicy, ResolvedAccessControl, ResolvedConfig,
+    IdentityConfig, ListenersConfig, MAX_CONFIG_FILE_BYTES, MAX_UDP_WORKERS, MAX_WORKER_THREADS,
+    ObservabilityConfig, ProfileConfig, ReloadSerialPolicy, ResolvedAccessControl, ResolvedConfig,
     ResolvedProfileConfig, ResolvedSecondaryZoneConfig, ResolvedSecurityConfig,
     ResolvedUpdateAclConfig, ResolvedViewConfig, ResolvedZoneEntry, RollbackSerialPolicy,
     SecondaryZoneConfig, SecurityConfig, SerialPolicy, ServerFileConfig, TomlClientRedaction,

@@ -13,11 +13,11 @@ use dnsr_zone::parse_record_class;
 
 use super::compile::read_bounded_utf8;
 use super::schema::{
-    CONFIG_SCHEMA_VERSION, MAX_CONFIG_FILE_BYTES, MAX_UDP_WORKERS, ReloadSerialPolicy,
-    ResolvedAccessControl, ResolvedConfig, ResolvedProfileConfig, ResolvedSecondaryZoneConfig,
-    ResolvedSecurityConfig, ResolvedUpdateAclConfig, ResolvedViewConfig, ResolvedZoneEntry,
-    RollbackSerialPolicy, SerialPolicy, ServerFileConfig, TomlDecisionLogMode,
-    TomlUnmatchedClientPolicy,
+    CONFIG_SCHEMA_VERSION, MAX_CONFIG_FILE_BYTES, MAX_UDP_WORKERS, MAX_WORKER_THREADS,
+    ReloadSerialPolicy, ResolvedAccessControl, ResolvedConfig, ResolvedProfileConfig,
+    ResolvedSecondaryZoneConfig, ResolvedSecurityConfig, ResolvedUpdateAclConfig,
+    ResolvedViewConfig, ResolvedZoneEntry, RollbackSerialPolicy, SerialPolicy, ServerFileConfig,
+    TomlDecisionLogMode, TomlUnmatchedClientPolicy,
 };
 use crate::error::ServerError;
 
@@ -142,6 +142,13 @@ pub(super) fn resolve_config(
     if raw.listeners.udp_workers == 0 || raw.listeners.udp_workers > MAX_UDP_WORKERS {
         return Err(ServerError::ConfigValidation(format!(
             "listeners.udp_workers must be between 1 and {MAX_UDP_WORKERS}"
+        )));
+    }
+    if let Some(worker_threads) = raw.listeners.worker_threads
+        && (worker_threads == 0 || worker_threads > MAX_WORKER_THREADS)
+    {
+        return Err(ServerError::ConfigValidation(format!(
+            "listeners.worker_threads must be between 1 and {MAX_WORKER_THREADS}"
         )));
     }
     if !raw.listeners.dot.is_empty()

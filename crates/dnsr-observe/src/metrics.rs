@@ -1,11 +1,25 @@
 //! Fixed-cardinality lock-free DNS metrics registry and serializable snapshots.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use dnsr_proto::{RecordType, ResponseCode};
 use serde::Serialize;
 
 use crate::observer::{QueryObservation, TransportKind};
+
+/// Number of cache-line-aligned counter shards eliminating cross-core MESI contention.
+const METRIC_SHARDS: usize = 16;
+
+static NEXT_METRIC_SHARD: AtomicUsize = AtomicUsize::new(0);
+
+std::thread_local! {
+    static THREAD_METRIC_SHARD: usize =
+        NEXT_METRIC_SHARD.fetch_add(1, Ordering::Relaxed) % METRIC_SHARDS;
+}
+
+fn current_shard_index() -> usize {
+    THREAD_METRIC_SHARD.with(|idx| *idx)
+}
 
 /// Upper bounds (in microseconds) for the query-latency histogram buckets.
 pub const LATENCY_BUCKET_BOUNDS_US: [u64; 9] =
@@ -111,18 +125,15 @@ pub struct MetricsSnapshot {
     pub lkg_persist_failures_total: u64,
 }
 
-/// Lock-free fixed-cardinality DNS metrics registry backed by relaxed atomics.
-///
-/// Never stores domain names or client IP addresses as labels.
+/// Cache-line-aligned hot-path counter shard preventing false sharing across CPU cores.
+#[repr(align(64))]
 #[derive(Debug)]
-pub struct MetricsRegistry {
+struct MetricShard {
     queries_total: AtomicU64,
     responses_total: AtomicU64,
     udp_queries: AtomicU64,
     tcp_queries: AtomicU64,
     in_memory_queries: AtomicU64,
-    dropped_queries: AtomicU64,
-    errors_total: AtomicU64,
     truncated_responses: AtomicU64,
     response_bytes_total: AtomicU64,
 
@@ -150,33 +161,16 @@ pub struct MetricsRegistry {
     latency_buckets: [AtomicU64; LATENCY_BUCKET_COUNT],
     latency_sum_us: AtomicU64,
     latency_count: AtomicU64,
-
-    zone_reloads_total: AtomicU64,
-    zone_reload_errors_total: AtomicU64,
-    active_zones: AtomicU64,
-    telemetry_dropped_events: AtomicU64,
-    lkg_persist_success_total: AtomicU64,
-    lkg_persist_failures_total: AtomicU64,
 }
 
-impl Default for MetricsRegistry {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl MetricsRegistry {
-    /// Creates a zero-initialized `MetricsRegistry`.
-    #[must_use]
-    pub fn new() -> Self {
+impl MetricShard {
+    fn new() -> Self {
         Self {
             queries_total: AtomicU64::new(0),
             responses_total: AtomicU64::new(0),
             udp_queries: AtomicU64::new(0),
             tcp_queries: AtomicU64::new(0),
             in_memory_queries: AtomicU64::new(0),
-            dropped_queries: AtomicU64::new(0),
-            errors_total: AtomicU64::new(0),
             truncated_responses: AtomicU64::new(0),
             response_bytes_total: AtomicU64::new(0),
 
@@ -204,7 +198,40 @@ impl MetricsRegistry {
             latency_buckets: core::array::from_fn(|_| AtomicU64::new(0)),
             latency_sum_us: AtomicU64::new(0),
             latency_count: AtomicU64::new(0),
+        }
+    }
+}
 
+/// Lock-free fixed-cardinality DNS metrics registry backed by cache-line-aligned shards.
+///
+/// Never stores domain names or client IP addresses as labels.
+#[derive(Debug)]
+pub struct MetricsRegistry {
+    shards: [MetricShard; METRIC_SHARDS],
+    dropped_queries: AtomicU64,
+    errors_total: AtomicU64,
+    zone_reloads_total: AtomicU64,
+    zone_reload_errors_total: AtomicU64,
+    active_zones: AtomicU64,
+    telemetry_dropped_events: AtomicU64,
+    lkg_persist_success_total: AtomicU64,
+    lkg_persist_failures_total: AtomicU64,
+}
+
+impl Default for MetricsRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MetricsRegistry {
+    /// Creates a zero-initialized `MetricsRegistry`.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            shards: core::array::from_fn(|_| MetricShard::new()),
+            dropped_queries: AtomicU64::new(0),
+            errors_total: AtomicU64::new(0),
             zone_reloads_total: AtomicU64::new(0),
             zone_reload_errors_total: AtomicU64::new(0),
             active_zones: AtomicU64::new(0),
@@ -216,41 +243,50 @@ impl MetricsRegistry {
 
     /// Records a single completed DNS query observation with zero heap allocations.
     pub fn record_query(&self, obs: &QueryObservation) {
-        inc(&self.queries_total);
-        inc(&self.responses_total);
+        let Some(shard) = self
+            .shards
+            .get(current_shard_index())
+            .or_else(|| self.shards.first())
+        else {
+            return;
+        };
+
+        inc(&shard.queries_total);
+        inc(&shard.responses_total);
 
         match obs.transport {
-            TransportKind::Udp => inc(&self.udp_queries),
-            TransportKind::Tcp => inc(&self.tcp_queries),
-            TransportKind::InMemory => inc(&self.in_memory_queries),
+            TransportKind::Udp => inc(&shard.udp_queries),
+            TransportKind::Tcp => inc(&shard.tcp_queries),
+            TransportKind::InMemory => inc(&shard.in_memory_queries),
         }
         if obs.truncated {
-            inc(&self.truncated_responses);
+            inc(&shard.truncated_responses);
         }
-        self.response_bytes_total
+        shard
+            .response_bytes_total
             .fetch_add(obs.response_bytes as u64, Ordering::Relaxed);
 
         match obs.rcode {
-            ResponseCode::NOERROR => inc(&self.rcode_noerror),
-            ResponseCode::FORMERR => inc(&self.rcode_formerr),
-            ResponseCode::SERVFAIL => inc(&self.rcode_servfail),
-            ResponseCode::NXDOMAIN => inc(&self.rcode_nxdomain),
-            ResponseCode::NOTIMP => inc(&self.rcode_notimp),
-            ResponseCode::REFUSED => inc(&self.rcode_refused),
-            ResponseCode::BADVERS => inc(&self.rcode_badvers),
-            _ => inc(&self.rcode_other),
+            ResponseCode::NOERROR => inc(&shard.rcode_noerror),
+            ResponseCode::FORMERR => inc(&shard.rcode_formerr),
+            ResponseCode::SERVFAIL => inc(&shard.rcode_servfail),
+            ResponseCode::NXDOMAIN => inc(&shard.rcode_nxdomain),
+            ResponseCode::NOTIMP => inc(&shard.rcode_notimp),
+            ResponseCode::REFUSED => inc(&shard.rcode_refused),
+            ResponseCode::BADVERS => inc(&shard.rcode_badvers),
+            _ => inc(&shard.rcode_other),
         }
 
         match obs.qtype {
-            Some(RecordType::A) => inc(&self.qtype_a),
-            Some(RecordType::AAAA) => inc(&self.qtype_aaaa),
-            Some(RecordType::NS) => inc(&self.qtype_ns),
-            Some(RecordType::CNAME) => inc(&self.qtype_cname),
-            Some(RecordType::SOA) => inc(&self.qtype_soa),
-            Some(RecordType::MX) => inc(&self.qtype_mx),
-            Some(RecordType::TXT) => inc(&self.qtype_txt),
-            Some(RecordType::SRV) => inc(&self.qtype_srv),
-            Some(RecordType::SVCB | RecordType::HTTPS) => inc(&self.qtype_svcb_https),
+            Some(RecordType::A) => inc(&shard.qtype_a),
+            Some(RecordType::AAAA) => inc(&shard.qtype_aaaa),
+            Some(RecordType::NS) => inc(&shard.qtype_ns),
+            Some(RecordType::CNAME) => inc(&shard.qtype_cname),
+            Some(RecordType::SOA) => inc(&shard.qtype_soa),
+            Some(RecordType::MX) => inc(&shard.qtype_mx),
+            Some(RecordType::TXT) => inc(&shard.qtype_txt),
+            Some(RecordType::SRV) => inc(&shard.qtype_srv),
+            Some(RecordType::SVCB | RecordType::HTTPS) => inc(&shard.qtype_svcb_https),
             Some(
                 RecordType::DNSKEY
                 | RecordType::DS
@@ -260,17 +296,18 @@ impl MetricsRegistry {
                 | RecordType::NSEC3PARAM
                 | RecordType::CDS
                 | RecordType::CDNSKEY,
-            ) => inc(&self.qtype_dnssec),
-            _ => inc(&self.qtype_other),
+            ) => inc(&shard.qtype_dnssec),
+            _ => inc(&shard.qtype_other),
         }
 
         let bucket_idx = latency_bucket_index(obs.latency_us);
-        if let Some(bucket) = self.latency_buckets.get(bucket_idx) {
+        if let Some(bucket) = shard.latency_buckets.get(bucket_idx) {
             inc(bucket);
         }
-        self.latency_sum_us
+        shard
+            .latency_sum_us
             .fetch_add(obs.latency_us, Ordering::Relaxed);
-        inc(&self.latency_count);
+        inc(&shard.latency_count);
     }
 
     /// Increments the dropped-query counter.
@@ -310,57 +347,82 @@ impl MetricsRegistry {
         }
     }
 
-    /// Captures an immutable snapshot of all current metric values.
+    /// Captures an immutable snapshot of all current metric values by summing across all shards.
     #[must_use]
     pub fn snapshot(&self) -> MetricsSnapshot {
-        let mut latency_buckets = [0u64; LATENCY_BUCKET_COUNT];
-        for (dst, src) in latency_buckets.iter_mut().zip(self.latency_buckets.iter()) {
-            *dst = load(src);
-        }
-
-        MetricsSnapshot {
-            queries_total: load(&self.queries_total),
-            responses_total: load(&self.responses_total),
-            udp_queries: load(&self.udp_queries),
-            tcp_queries: load(&self.tcp_queries),
-            in_memory_queries: load(&self.in_memory_queries),
+        let mut snap = MetricsSnapshot {
             dropped_queries: load(&self.dropped_queries),
             errors_total: load(&self.errors_total),
-            truncated_responses: load(&self.truncated_responses),
-            response_bytes_total: load(&self.response_bytes_total),
-            rcodes: RcodeCounts {
-                noerror: load(&self.rcode_noerror),
-                formerr: load(&self.rcode_formerr),
-                servfail: load(&self.rcode_servfail),
-                nxdomain: load(&self.rcode_nxdomain),
-                notimp: load(&self.rcode_notimp),
-                refused: load(&self.rcode_refused),
-                badvers: load(&self.rcode_badvers),
-                other: load(&self.rcode_other),
-            },
-            qtypes: QtypeCounts {
-                a: load(&self.qtype_a),
-                aaaa: load(&self.qtype_aaaa),
-                ns: load(&self.qtype_ns),
-                cname: load(&self.qtype_cname),
-                soa: load(&self.qtype_soa),
-                mx: load(&self.qtype_mx),
-                txt: load(&self.qtype_txt),
-                srv: load(&self.qtype_srv),
-                svcb_https: load(&self.qtype_svcb_https),
-                dnssec: load(&self.qtype_dnssec),
-                other: load(&self.qtype_other),
-            },
-            latency_buckets,
-            latency_sum_us: load(&self.latency_sum_us),
-            latency_count: load(&self.latency_count),
             zone_reloads_total: load(&self.zone_reloads_total),
             zone_reload_errors_total: load(&self.zone_reload_errors_total),
             active_zones: load(&self.active_zones),
             telemetry_dropped_events: load(&self.telemetry_dropped_events),
             lkg_persist_success_total: load(&self.lkg_persist_success_total),
             lkg_persist_failures_total: load(&self.lkg_persist_failures_total),
+            ..MetricsSnapshot::default()
+        };
+
+        for shard in &self.shards {
+            snap.queries_total = snap.queries_total.wrapping_add(load(&shard.queries_total));
+            snap.responses_total = snap
+                .responses_total
+                .wrapping_add(load(&shard.responses_total));
+            snap.udp_queries = snap.udp_queries.wrapping_add(load(&shard.udp_queries));
+            snap.tcp_queries = snap.tcp_queries.wrapping_add(load(&shard.tcp_queries));
+            snap.in_memory_queries = snap
+                .in_memory_queries
+                .wrapping_add(load(&shard.in_memory_queries));
+            snap.truncated_responses = snap
+                .truncated_responses
+                .wrapping_add(load(&shard.truncated_responses));
+            snap.response_bytes_total = snap
+                .response_bytes_total
+                .wrapping_add(load(&shard.response_bytes_total));
+
+            snap.rcodes.noerror = snap.rcodes.noerror.wrapping_add(load(&shard.rcode_noerror));
+            snap.rcodes.formerr = snap.rcodes.formerr.wrapping_add(load(&shard.rcode_formerr));
+            snap.rcodes.servfail = snap
+                .rcodes
+                .servfail
+                .wrapping_add(load(&shard.rcode_servfail));
+            snap.rcodes.nxdomain = snap
+                .rcodes
+                .nxdomain
+                .wrapping_add(load(&shard.rcode_nxdomain));
+            snap.rcodes.notimp = snap.rcodes.notimp.wrapping_add(load(&shard.rcode_notimp));
+            snap.rcodes.refused = snap.rcodes.refused.wrapping_add(load(&shard.rcode_refused));
+            snap.rcodes.badvers = snap.rcodes.badvers.wrapping_add(load(&shard.rcode_badvers));
+            snap.rcodes.other = snap.rcodes.other.wrapping_add(load(&shard.rcode_other));
+
+            snap.qtypes.a = snap.qtypes.a.wrapping_add(load(&shard.qtype_a));
+            snap.qtypes.aaaa = snap.qtypes.aaaa.wrapping_add(load(&shard.qtype_aaaa));
+            snap.qtypes.ns = snap.qtypes.ns.wrapping_add(load(&shard.qtype_ns));
+            snap.qtypes.cname = snap.qtypes.cname.wrapping_add(load(&shard.qtype_cname));
+            snap.qtypes.soa = snap.qtypes.soa.wrapping_add(load(&shard.qtype_soa));
+            snap.qtypes.mx = snap.qtypes.mx.wrapping_add(load(&shard.qtype_mx));
+            snap.qtypes.txt = snap.qtypes.txt.wrapping_add(load(&shard.qtype_txt));
+            snap.qtypes.srv = snap.qtypes.srv.wrapping_add(load(&shard.qtype_srv));
+            snap.qtypes.svcb_https = snap
+                .qtypes
+                .svcb_https
+                .wrapping_add(load(&shard.qtype_svcb_https));
+            snap.qtypes.dnssec = snap.qtypes.dnssec.wrapping_add(load(&shard.qtype_dnssec));
+            snap.qtypes.other = snap.qtypes.other.wrapping_add(load(&shard.qtype_other));
+
+            for (dst, src) in snap
+                .latency_buckets
+                .iter_mut()
+                .zip(shard.latency_buckets.iter())
+            {
+                *dst = dst.wrapping_add(load(src));
+            }
+            snap.latency_sum_us = snap
+                .latency_sum_us
+                .wrapping_add(load(&shard.latency_sum_us));
+            snap.latency_count = snap.latency_count.wrapping_add(load(&shard.latency_count));
         }
+
+        snap
     }
 }
 
@@ -471,5 +533,53 @@ mod tests {
         let json: serde_json::Value = serde_json::to_value(&snap).unwrap();
         assert_eq!(json["queries_total"], 4);
         assert_eq!(json["rcodes"]["badvers"], 1);
+    }
+
+    #[test]
+    fn sharded_registry_sums_concurrent_threads_exactly() {
+        let reg = Arc::new(MetricsRegistry::new());
+        let threads = 8usize;
+        let per_thread = 1_000usize;
+        let mut handles = Vec::with_capacity(threads);
+
+        for tid in 0..threads {
+            let r = Arc::clone(&reg);
+            handles.push(std::thread::spawn(move || {
+                for i in 0..per_thread {
+                    let obs = QueryObservation {
+                        transport: TransportKind::Udp,
+                        qtype: Some(if i % 2 == 0 {
+                            RecordType::A
+                        } else {
+                            RecordType::AAAA
+                        }),
+                        rcode: ResponseCode::NOERROR,
+                        truncated: false,
+                        latency_us: 25 + (tid as u64),
+                        response_bytes: 64,
+                    };
+                    r.record_query(&obs);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let expected_queries = (threads * per_thread) as u64;
+        let expected_sum: u64 = (0..threads)
+            .map(|tid| (per_thread as u64) * (25 + tid as u64))
+            .sum();
+        let snap = reg.snapshot();
+        assert_eq!(snap.queries_total, expected_queries);
+        assert_eq!(snap.responses_total, expected_queries);
+        assert_eq!(snap.udp_queries, expected_queries);
+        assert_eq!(snap.response_bytes_total, expected_queries * 64);
+        assert_eq!(snap.rcodes.noerror, expected_queries);
+        assert_eq!(snap.qtypes.a, expected_queries / 2);
+        assert_eq!(snap.qtypes.aaaa, expected_queries / 2);
+        assert_eq!(snap.latency_count, expected_queries);
+        assert_eq!(snap.latency_sum_us, expected_sum);
+        assert_eq!(snap.latency_buckets[0], expected_queries);
     }
 }

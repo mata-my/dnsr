@@ -27,8 +27,8 @@ use dnsr_zone::{
 
 use super::load::{cidr_covers, effective_profile_networks};
 use super::schema::{
-    CONFIG_SCHEMA_VERSION, ForwardingConfig, MAX_UDP_WORKERS, ReloadSerialPolicy, ResolvedConfig,
-    TomlDecisionLogMode,
+    CONFIG_SCHEMA_VERSION, ForwardingConfig, MAX_UDP_WORKERS, MAX_WORKER_THREADS,
+    ReloadSerialPolicy, ResolvedConfig, TomlDecisionLogMode,
 };
 use crate::error::ServerError;
 
@@ -211,6 +211,13 @@ pub(super) fn validate_resolved_invariants(cfg: &ResolvedConfig) -> Result<(), S
     if cfg.listeners.udp_workers == 0 || cfg.listeners.udp_workers > MAX_UDP_WORKERS {
         return Err(ServerError::ConfigValidation(format!(
             "listeners.udp_workers must be between 1 and {MAX_UDP_WORKERS}"
+        )));
+    }
+    if let Some(worker_threads) = cfg.listeners.worker_threads
+        && (worker_threads == 0 || worker_threads > MAX_WORKER_THREADS)
+    {
+        return Err(ServerError::ConfigValidation(format!(
+            "listeners.worker_threads must be between 1 and {MAX_WORKER_THREADS}"
         )));
     }
 
