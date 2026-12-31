@@ -290,11 +290,11 @@ if command -v unbound >/dev/null 2>&1; then
     VER_UNBOUND="${VER_UNBOUND:-unknown}"
 fi
 if command -v dnsperf >/dev/null 2>&1; then
-    VER_DNSPERF="$(dnsperf -V 2>&1 | head -n 1 || true)"
-    if [[ -z "${VER_DNSPERF}" || "${VER_DNSPERF}" == Usage:* ]]; then
-        VER_DNSPERF="$(dnsperf -h 2>&1 | grep -m1 -i version || true)"
+    VER_DNSPERF="$(dpkg-query -W -f='dnsperf ${Version}\n' dnsperf 2>/dev/null | head -n 1 || true)"
+    if [[ -z "${VER_DNSPERF}" ]]; then
+        VER_DNSPERF="$(dnsperf -h 2>&1 | head -n 1 || true)"
     fi
-    VER_DNSPERF="${VER_DNSPERF:-dnsperf (unknown)}"
+    VER_DNSPERF="${VER_DNSPERF:-dnsperf}"
 fi
 
 PORT_DNSRD_AUTH=$((PORT_BASE + 0))

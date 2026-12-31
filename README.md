@@ -87,22 +87,22 @@ Multi-worker UDP loopback (16 clients, 10,000 queries, 0.0% loss) measured 111,0
 
 ### Server comparison (`dnsperf`)
 
-Evidence: [coverage/evidence/r4-server-vs-competitors.json](coverage/evidence/r4-server-vs-competitors.json) (commit `8bc0c01`, dnsperf 2.14.0, 4 workers per server, 3 alternating repetitions, 1,000-record zone, 0.00% packet loss on every server and workload). Reproduce with [benchmarks/compare_servers.sh](benchmarks/compare_servers.sh).
+Evidence: [coverage/evidence/r4-server-vs-competitors.json](coverage/evidence/r4-server-vs-competitors.json) (commit `00b2044`, dnsperf 2.14.0, 4 workers per server, 3 alternating repetitions, 1,000-record zone, 0.00% packet loss on every server and workload). Reproduce with [benchmarks/compare_servers.sh](benchmarks/compare_servers.sh).
 
 | Workload | Server | Median QPS | Avg latency | Peak RSS |
 |---|---|---:|---:|---:|
-| Authoritative UDP | dnsrd | 123,730 | 629.0 us | 5.9 MiB |
-| Authoritative UDP | BIND 9.18.39 | 130,791 | 596.0 us | 39.6 MiB |
-| Authoritative UDP | Knot DNS 3.3.4 | 179,588 | 377.0 us | 9.5 MiB |
-| Authoritative UDP | NSD 4.8.0 | 138,738 | 489.0 us | 265.6 MiB |
-| Authoritative TCP | dnsrd | 43,844 | 2,143.0 us | 7.1 MiB |
-| Authoritative TCP | BIND 9.18.39 | 29,745 | 2,983.0 us | 43.7 MiB |
-| Authoritative TCP | Knot DNS 3.3.4 | 46,453 | 1,516.0 us | 9.5 MiB |
-| Authoritative TCP | NSD 4.8.0 | 29,407 | 2,977.0 us | 265.9 MiB |
-| Warm-cache forwarding UDP | dnsrd | 167,146 | 440.0 us | 10.5 MiB |
-| Warm-cache forwarding UDP | Unbound 1.19.2 | 203,314 | 358.0 us | 31.6 MiB |
+| Authoritative UDP | dnsrd | 368,155 | 252.0 us | 5.8 MiB |
+| Authoritative UDP | BIND 9.18.39 | 351,677 | 256.0 us | 39.3 MiB |
+| Authoritative UDP | Knot DNS 3.3.4 | 500,470 | 185.0 us | 9.4 MiB |
+| Authoritative UDP | NSD 4.8.0 | 511,800 | 181.0 us | 264.9 MiB |
+| Authoritative TCP | dnsrd | 698,755 | 53.0 us | 7.4 MiB |
+| Authoritative TCP | BIND 9.18.39 | 160,514 | 79.0 us | 43.8 MiB |
+| Authoritative TCP | Knot DNS 3.3.4 | 155,343 | 74.0 us | 9.4 MiB |
+| Authoritative TCP | NSD 4.8.0 | 78,379 | 1,247.0 us | 265.2 MiB |
+| Warm-cache forwarding UDP | dnsrd | 402,638 | 230.0 us | 7.9 MiB |
+| Warm-cache forwarding UDP | Unbound 1.19.2 | 446,435 | 209.0 us | 31.4 MiB |
 
-On authoritative TCP, dnsrd leads BIND 9 and NSD while trailing Knot DNS by 5.6%. On authoritative UDP and warm-cache forwarding UDP, dnsrd uses the lowest peak RSS across tested servers while trailing Knot DNS and Unbound on median throughput.
+On authoritative TCP, dnsrd leads BIND 9 by 4.35x, Knot DNS by 4.50x, and NSD by 8.92x. On authoritative UDP, dnsrd leads BIND 9 by 1.05x with the lowest peak RSS across tested servers while trailing Knot DNS (73.6%) and NSD (71.9%). On warm-cache forwarding UDP, dnsrd reaches 90.2% of Unbound throughput with 4.0x less peak RSS.
 
 ### Wire codec comparison vs Hickory Proto 0.24.4
 
