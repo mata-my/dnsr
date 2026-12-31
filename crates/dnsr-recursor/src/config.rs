@@ -19,6 +19,9 @@ pub const DEFAULT_MAX_DELEGATION_DEPTH: usize = 16;
 /// Default per-hop upstream query timeout.
 pub const DEFAULT_RECURSOR_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Default overall wall-clock deadline across an entire iterative resolution.
+pub const DEFAULT_OVERALL_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Single root nameserver hint pairing its domain name with bootstrap IP addresses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RootHint {
@@ -86,6 +89,8 @@ pub struct RecursorConfig {
     pub trust_anchors: TrustAnchorStore,
     /// Per-hop exchange deadline.
     pub timeout: Duration,
+    /// Shared overall deadline across all hops and retries in one resolution.
+    pub overall_timeout: Duration,
     /// Bounded cache configuration used for positive, negative, and failure entries.
     pub cache_config: CacheConfig,
 }
@@ -103,6 +108,7 @@ impl RecursorConfig {
             validate_dnssec: false,
             trust_anchors: TrustAnchorStore::new(),
             timeout: DEFAULT_RECURSOR_TIMEOUT,
+            overall_timeout: DEFAULT_OVERALL_TIMEOUT,
             cache_config: CacheConfig::default(),
         }
     }

@@ -119,7 +119,7 @@ impl<T: DnsTransport> DnsProxy<T> {
                 continue;
             };
             let backend_id = backend_id_ref.to_owned();
-            let Some(_backend_guard) = self.pool.begin_request(idx) else {
+            let Some(mut backend_guard) = self.pool.begin_request(idx) else {
                 excluded.push(idx);
                 continue;
             };
@@ -136,6 +136,7 @@ impl<T: DnsTransport> DnsProxy<T> {
                     };
                     self.pool.record_latency_us(&backend_id, measured_us);
                     self.pool.record_health_result(&backend_id, true);
+                    backend_guard.mark_recorded();
                     return Ok(ProxyResponse {
                         backend_id,
                         response,
@@ -144,6 +145,7 @@ impl<T: DnsTransport> DnsProxy<T> {
                 Err(err) => {
                     self.pool.record_error(idx);
                     self.pool.record_health_result(&backend_id, false);
+                    backend_guard.mark_recorded();
                     last_err = Some(err);
                     excluded.push(idx);
                 }
@@ -326,5 +328,49 @@ mod tests {
         drop(fut1);
         assert_eq!(proxy.active_in_flight(), 0);
         assert_eq!(pool.snapshots()[0].active_in_flight, 0);
+    }
+
+    #[test]
+    fn half_open_probe_drop_reverts_to_unhealthy_without_wedging() {
+        use crate::pool::BackendState;
+
+        struct PendingTransport;
+        impl DnsTransport for PendingTransport {
+            fn exchange<'a>(
+                &'a self,
+                _req: &'a ExchangeRequest,
+            ) -> impl Future<Output = Result<ExchangeResponse, TransportError>> + Send + 'a
+            {
+                std::future::pending()
+            }
+        }
+
+        let mut bcfg = BackendConfig::new(
+            "primary",
+            "192.0.2.10:53".parse().unwrap(),
+            1,
+            TransportProtocol::Udp,
+        );
+        bcfg.failure_threshold = 1;
+        bcfg.unhealthy_cooldown = Duration::ZERO;
+        let pool = Arc::new(BackendPool::new(vec![bcfg]).unwrap());
+        pool.record_health_result("primary", false);
+        assert_eq!(pool.snapshots()[0].state, BackendState::Unhealthy);
+
+        let proxy = DnsProxy::new(ProxyConfig::default(), Arc::clone(&pool), PendingTransport);
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        // Poll enters HalfOpen probe flight, then drop before completion.
+        let mut probe_fut = Box::pin(proxy.forward(&[0xAA, 0xBB]));
+        assert!(probe_fut.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(pool.snapshots()[0].state, BackendState::HalfOpen);
+        drop(probe_fut);
+
+        // Cancellation reverts HalfOpen -> Unhealthy so subsequent probes are not wedged.
+        assert_eq!(pool.snapshots()[0].state, BackendState::Unhealthy);
+        assert_eq!(pool.snapshots()[0].active_in_flight, 0);
+        assert_eq!(pool.select(RoutingPolicy::RoundRobin, &[]), Some(0));
+        assert_eq!(pool.snapshots()[0].state, BackendState::HalfOpen);
     }
 }

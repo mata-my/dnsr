@@ -42,6 +42,10 @@ pub struct ResolverConfig {
     pub dnssec_ok: bool,
     /// Optional EDNS(0) UDP payload size advertised to upstreams.
     pub edns_udp_payload_size: Option<u16>,
+    /// Retries remaining upstreams when an upstream returns `SERVFAIL`.
+    pub failover_on_servfail: bool,
+    /// Retries remaining upstreams when an upstream returns `REFUSED`.
+    pub failover_on_refused: bool,
 }
 
 impl ResolverConfig {
@@ -59,6 +63,8 @@ impl ResolverConfig {
             allow_stale_on_error: false,
             dnssec_ok: false,
             edns_udp_payload_size: Some(DEFAULT_RESOLVER_UDP_PAYLOAD_SIZE),
+            failover_on_servfail: true,
+            failover_on_refused: true,
         }
     }
 }

@@ -6,6 +6,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Instant;
 
 use dnsr_cache::{
     CacheClock, CacheKey, CacheLookup, CacheValidationMeta, CachedValidation, DnsCache,
@@ -59,20 +60,36 @@ struct QueryCtx {
     cname_chain: Vec<Name>,
     delegation_depth: usize,
     now_epoch_secs: u32,
+    deadline: Option<Instant>,
     trace: RecursorTrace,
     next_id: u16,
 }
 
 impl QueryCtx {
-    fn new(max_queries: usize, now_epoch_secs: u32) -> Self {
+    fn new(max_queries: usize, now_epoch_secs: u32, overall_timeout: std::time::Duration) -> Self {
         Self {
             remaining_queries: max_queries,
             cname_chain: Vec::new(),
             delegation_depth: 0,
             now_epoch_secs,
+            deadline: Instant::now().checked_add(overall_timeout),
             trace: RecursorTrace::default(),
             next_id: 0x1000,
         }
+    }
+
+    fn remaining_time(
+        &self,
+        hop_timeout: std::time::Duration,
+    ) -> Result<std::time::Duration, RecursorError> {
+        let Some(deadline) = self.deadline else {
+            return Ok(hop_timeout);
+        };
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(RecursorError::Timeout);
+        }
+        Ok(hop_timeout.min(deadline.saturating_duration_since(now)))
     }
 
     fn alloc_id(&mut self) -> u16 {
@@ -159,7 +176,11 @@ impl<T: DnsTransport> IterativeRecursor<T> {
         qtype: RecordType,
         now_epoch_secs: u32,
     ) -> Result<RecursorOutcome, RecursorError> {
-        let mut ctx = QueryCtx::new(self.config.max_queries, now_epoch_secs);
+        let mut ctx = QueryCtx::new(
+            self.config.max_queries,
+            now_epoch_secs,
+            self.config.overall_timeout,
+        );
         self.resolve_inner(qname.clone(), qtype, &mut ctx).await
     }
 
@@ -723,6 +744,7 @@ impl<T: DnsTransport> IterativeRecursor<T> {
             if ctx.remaining_queries == 0 {
                 return Err(RecursorError::QueryBudgetExceeded);
             }
+            let hop_timeout = ctx.remaining_time(self.config.timeout)?;
             ctx.remaining_queries = ctx.remaining_queries.saturating_sub(1);
             ctx.trace.queries_sent = ctx.trace.queries_sent.saturating_add(1);
 
@@ -734,9 +756,30 @@ impl<T: DnsTransport> IterativeRecursor<T> {
                 self.config.validate_dnssec,
             )?;
             let req =
-                ExchangeRequest::new(wire, server, self.config.timeout, TransportProtocol::Udp);
+                ExchangeRequest::new(wire.clone(), server, hop_timeout, TransportProtocol::Udp);
             match self.transport.exchange(&req).await {
-                Ok(resp) => return Ok((server, resp.wire)),
+                Ok(resp) => {
+                    let is_truncated = MessageView::parse(&resp.wire, ResourceLimits::DEFAULT)
+                        .is_ok_and(|view| view.header().flags.is_truncated());
+                    if is_truncated {
+                        if ctx.remaining_queries == 0 {
+                            return Err(RecursorError::QueryBudgetExceeded);
+                        }
+                        let tcp_timeout = ctx.remaining_time(self.config.timeout)?;
+                        ctx.remaining_queries = ctx.remaining_queries.saturating_sub(1);
+                        ctx.trace.queries_sent = ctx.trace.queries_sent.saturating_add(1);
+                        let tcp_req =
+                            ExchangeRequest::new(wire, server, tcp_timeout, TransportProtocol::Tcp);
+                        match self.transport.exchange(&tcp_req).await {
+                            Ok(tcp_resp) => return Ok((server, tcp_resp.wire)),
+                            Err(err) => {
+                                last_err = Some(err);
+                                continue;
+                            }
+                        }
+                    }
+                    return Ok((server, resp.wire));
+                }
                 Err(err) => last_err = Some(err),
             }
         }
@@ -1851,5 +1894,101 @@ mod tests {
             assert_eq!(n2.trace.cache_hits, 1);
             assert_eq!(neg_seen.lock().unwrap().len(), n_q);
         }
+    }
+
+    #[test]
+    fn udp_truncation_falls_back_to_tcp_and_overall_timeout_terminates() {
+        // 1. TC=1 UDP response retries over TCP to the same server and returns the full answer.
+        #[derive(Clone)]
+        struct TruncatingTransport {
+            seen_protos: Arc<Mutex<Vec<TransportProtocol>>>,
+            delay: std::time::Duration,
+        }
+
+        impl DnsTransport for TruncatingTransport {
+            fn exchange<'a>(
+                &'a self,
+                req: &'a ExchangeRequest,
+            ) -> impl Future<Output = Result<ExchangeResponse, dnsr_net::TransportError>> + Send + 'a
+            {
+                if !self.delay.is_zero() {
+                    std::thread::sleep(self.delay);
+                }
+                self.seen_protos.lock().unwrap().push(req.protocol);
+                let qv = MessageView::parse(&req.query_wire, ResourceLimits::DEFAULT).unwrap();
+                let q = qv.questions().next().unwrap().to_owned_question();
+                let mut flags =
+                    HeaderFlags::response_from(qv.header().flags, ResponseCode::NOERROR);
+                flags.set_authoritative(true);
+                flags.set_truncated(req.protocol == TransportProtocol::Udp);
+                let mut buf = vec![0u8; 512];
+                let mut b = MessageBuilder::new(
+                    WireWriter::new(&mut buf, ResourceLimits::DEFAULT),
+                    qv.header().id,
+                    flags,
+                    true,
+                )
+                .unwrap();
+                b.push_question(&q).unwrap();
+                if req.protocol == TransportProtocol::Tcp {
+                    assert!(
+                        b.try_push_answer(&a_rr(
+                            &q.qname.to_string(),
+                            Ipv4Addr::new(203, 0, 113, 7),
+                            120
+                        ))
+                        .unwrap()
+                    );
+                }
+                let len = b.finish().unwrap();
+                buf.truncate(len);
+                std::future::ready(Ok(ExchangeResponse {
+                    wire: buf,
+                    protocol: req.protocol,
+                    elapsed: std::time::Duration::ZERO,
+                }))
+            }
+        }
+
+        let protos = Arc::new(Mutex::new(Vec::new()));
+        let t = TruncatingTransport {
+            seen_protos: Arc::clone(&protos),
+            delay: std::time::Duration::ZERO,
+        };
+        let mut cfg = RecursorConfig::new(hints("192.0.2.1".parse().unwrap()));
+        cfg.qname_minimisation = false;
+        let rec = IterativeRecursor::new(cfg, t, Arc::new(ManualClock::new(0))).unwrap();
+        let out =
+            block_on_ready(rec.resolve(&name("app.example.my."), RecordType::A, 1_700_000_000))
+                .unwrap();
+        assert_eq!(out.status, RecursorStatus::Answer);
+        assert_eq!(
+            out.records[0].rdata,
+            RData::A(Ipv4Addr::new(203, 0, 113, 7))
+        );
+        assert_eq!(
+            *protos.lock().unwrap(),
+            vec![TransportProtocol::Udp, TransportProtocol::Tcp]
+        );
+
+        // 2. Overall deadline terminates slow multi-hop resolution before max_queries exhausts.
+        let slow_seen = Arc::new(Mutex::new(Vec::new()));
+        let slow_t = TruncatingTransport {
+            seen_protos: Arc::clone(&slow_seen),
+            delay: std::time::Duration::from_millis(25),
+        };
+        let mut slow_cfg = RecursorConfig::new(hints("192.0.2.1".parse().unwrap()));
+        slow_cfg.qname_minimisation = true;
+        slow_cfg.max_queries = 100;
+        slow_cfg.overall_timeout = std::time::Duration::from_millis(10);
+        let slow_rec =
+            IterativeRecursor::new(slow_cfg, slow_t, Arc::new(ManualClock::new(0))).unwrap();
+        let err = block_on_ready(slow_rec.resolve(
+            &name("www.sub.example.my."),
+            RecordType::A,
+            1_700_000_000,
+        ));
+        assert!(matches!(err, Err(RecursorError::Timeout)));
+        assert!(slow_seen.lock().unwrap().len() < 100);
     }
 }

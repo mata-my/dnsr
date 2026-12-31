@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use dnsr_net::TransportProtocol;
 
@@ -14,6 +15,9 @@ pub const DEFAULT_FAILURE_THRESHOLD: u32 = 3;
 
 /// Default consecutive successes required to restore a backend to [`BackendState::Healthy`].
 pub const DEFAULT_RECOVERY_THRESHOLD: u32 = 2;
+
+/// Default cooldown before an [`BackendState::Unhealthy`] backend enters [`BackendState::HalfOpen`].
+pub const DEFAULT_UNHEALTHY_COOLDOWN: Duration = Duration::from_secs(30);
 
 /// Static configuration for one upstream backend node in a [`BackendPool`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,10 +34,13 @@ pub struct BackendConfig {
     pub failure_threshold: u32,
     /// Consecutive successes before recovering to [`BackendState::Healthy`].
     pub recovery_threshold: u32,
+    /// Cooldown duration before an [`BackendState::Unhealthy`] backend allows one probe.
+    pub unhealthy_cooldown: Duration,
 }
 
 impl BackendConfig {
-    /// Creates a `BackendConfig` with default health thresholds (`failure = 3`, `recovery = 2`).
+    /// Creates a `BackendConfig` with default health thresholds (`failure = 3`, `recovery = 2`,
+    /// `cooldown = 30s`).
     #[must_use]
     pub fn new(
         id: impl Into<String>,
@@ -48,6 +55,7 @@ impl BackendConfig {
             protocol,
             failure_threshold: DEFAULT_FAILURE_THRESHOLD,
             recovery_threshold: DEFAULT_RECOVERY_THRESHOLD,
+            unhealthy_cooldown: DEFAULT_UNHEALTHY_COOLDOWN,
         }
     }
 }
@@ -59,8 +67,10 @@ pub enum BackendState {
     Healthy,
     /// Eligible only when zero [`Self::Healthy`] backends are available.
     Degraded,
-    /// Excluded from routing until health checks recover.
+    /// Excluded from routing until cooldown elapses or health checks recover.
     Unhealthy,
+    /// Cooldown elapsed and a single recovery probe request is permitted in flight.
+    HalfOpen,
     /// Excluded from new traffic while existing in-flight exchanges finish.
     Draining,
 }
@@ -105,6 +115,8 @@ struct HealthState {
     state: BackendState,
     consecutive_failures: u32,
     consecutive_successes: u32,
+    unhealthy_since: Option<Instant>,
+    probe_in_flight: bool,
 }
 
 #[derive(Debug)]
@@ -156,6 +168,8 @@ impl BackendPool {
                     state: BackendState::Healthy,
                     consecutive_failures: 0,
                     consecutive_successes: 0,
+                    unhealthy_since: None,
+                    probe_in_flight: false,
                 }),
                 active_in_flight: AtomicUsize::new(0),
                 total_requests: AtomicU64::new(0),
@@ -173,9 +187,21 @@ impl BackendPool {
     /// Selects an eligible backend index according to `policy`, skipping `excluded` indices.
     ///
     /// Prefers [`BackendState::Healthy`] backends and falls back to [`BackendState::Degraded`]
-    /// only when zero healthy candidates remain. Never selects `Unhealthy` or `Draining` nodes.
+    /// only when zero healthy candidates remain. Once an [`BackendState::Unhealthy`] backend's
+    /// cooldown elapses, permits at most one [`BackendState::HalfOpen`] probe request.
     #[must_use]
     pub fn select(&self, policy: RoutingPolicy, excluded: &[usize]) -> Option<usize> {
+        self.select_at(policy, excluded, Instant::now())
+    }
+
+    /// Selects an eligible backend at caller-supplied timestamp `now` (deterministic recovery).
+    #[must_use]
+    pub fn select_at(
+        &self,
+        policy: RoutingPolicy,
+        excluded: &[usize],
+        now: Instant,
+    ) -> Option<usize> {
         let mut healthy = Vec::with_capacity(self.slots.len());
         let mut degraded = Vec::with_capacity(self.slots.len());
 
@@ -183,15 +209,27 @@ impl BackendPool {
             if excluded.contains(&idx) {
                 continue;
             }
-            let state = slot
-                .health
-                .read()
-                .unwrap_or_else(|err| err.into_inner())
-                .state;
+            let state = {
+                let guard = slot.health.read().unwrap_or_else(|err| err.into_inner());
+                guard.state
+            };
             match state {
                 BackendState::Healthy => healthy.push(idx),
                 BackendState::Degraded => degraded.push(idx),
-                BackendState::Unhealthy | BackendState::Draining => {}
+                BackendState::Unhealthy => {
+                    let mut guard = slot.health.write().unwrap_or_else(|err| err.into_inner());
+                    if guard.state == BackendState::Unhealthy
+                        && !guard.probe_in_flight
+                        && guard.unhealthy_since.is_some_and(|t| {
+                            now.saturating_duration_since(t) >= slot.config.unhealthy_cooldown
+                        })
+                    {
+                        guard.state = BackendState::HalfOpen;
+                        guard.probe_in_flight = true;
+                        return Some(idx);
+                    }
+                }
+                BackendState::HalfOpen | BackendState::Draining => {}
             }
         }
 
@@ -292,6 +330,12 @@ impl BackendPool {
         guard.state = state;
         guard.consecutive_failures = 0;
         guard.consecutive_successes = 0;
+        guard.probe_in_flight = false;
+        guard.unhealthy_since = if state == BackendState::Unhealthy {
+            Some(Instant::now())
+        } else {
+            None
+        };
         Ok(())
     }
 
@@ -299,11 +343,35 @@ impl BackendPool {
     ///
     /// Never overrides [`BackendState::Draining`].
     pub fn record_health_result(&self, id: &str, ok: bool) {
+        self.record_health_result_at(id, ok, Instant::now());
+    }
+
+    /// Records a health probe or request outcome at caller-supplied timestamp `now`.
+    ///
+    /// On [`BackendState::HalfOpen`], a single success restores [`BackendState::Healthy`] while a
+    /// failure returns the backend to [`BackendState::Unhealthy`] and resets the cooldown timer.
+    /// Never overrides [`BackendState::Draining`].
+    pub fn record_health_result_at(&self, id: &str, ok: bool, now: Instant) {
         let Some(slot) = self.find_slot(id) else {
             return;
         };
         let mut guard = slot.health.write().unwrap_or_else(|err| err.into_inner());
         if guard.state == BackendState::Draining {
+            return;
+        }
+        if guard.state == BackendState::HalfOpen {
+            guard.probe_in_flight = false;
+            if ok {
+                guard.state = BackendState::Healthy;
+                guard.consecutive_failures = 0;
+                guard.consecutive_successes = slot.config.recovery_threshold;
+                guard.unhealthy_since = None;
+            } else {
+                guard.state = BackendState::Unhealthy;
+                guard.consecutive_successes = 0;
+                guard.consecutive_failures = slot.config.failure_threshold;
+                guard.unhealthy_since = Some(now);
+            }
             return;
         }
         if ok {
@@ -313,12 +381,16 @@ impl BackendPool {
                 && guard.consecutive_successes >= slot.config.recovery_threshold
             {
                 guard.state = BackendState::Healthy;
+                guard.unhealthy_since = None;
+                guard.probe_in_flight = false;
             }
         } else {
             guard.consecutive_successes = 0;
             guard.consecutive_failures = guard.consecutive_failures.saturating_add(1);
             if guard.consecutive_failures >= slot.config.failure_threshold {
                 guard.state = BackendState::Unhealthy;
+                guard.unhealthy_since = Some(now);
+                guard.probe_in_flight = false;
             } else if guard.state == BackendState::Healthy {
                 guard.state = BackendState::Degraded;
             }
@@ -383,9 +455,17 @@ impl BackendPool {
 
     pub(crate) fn begin_request(&self, idx: usize) -> Option<BackendGuard<'_>> {
         let slot = self.slots.get(idx)?;
+        let is_probe = {
+            let guard = slot.health.read().unwrap_or_else(|err| err.into_inner());
+            guard.state == BackendState::HalfOpen && guard.probe_in_flight
+        };
         let _ = slot.active_in_flight.fetch_add(1, Ordering::AcqRel);
         let _ = slot.total_requests.fetch_add(1, Ordering::Relaxed);
-        Some(BackendGuard { slot })
+        Some(BackendGuard {
+            slot,
+            is_probe,
+            outcome_recorded: false,
+        })
     }
 
     pub(crate) fn record_error(&self, idx: usize) {
@@ -401,11 +481,33 @@ impl BackendPool {
 
 pub(crate) struct BackendGuard<'a> {
     slot: &'a BackendSlot,
+    is_probe: bool,
+    outcome_recorded: bool,
+}
+
+impl BackendGuard<'_> {
+    pub(crate) const fn mark_recorded(&mut self) {
+        self.outcome_recorded = true;
+    }
 }
 
 impl Drop for BackendGuard<'_> {
     fn drop(&mut self) {
         let _ = self.slot.active_in_flight.fetch_sub(1, Ordering::AcqRel);
+        if self.is_probe && !self.outcome_recorded {
+            let mut guard = self
+                .slot
+                .health
+                .write()
+                .unwrap_or_else(|err| err.into_inner());
+            if guard.state == BackendState::HalfOpen {
+                guard.state = BackendState::Unhealthy;
+                guard.probe_in_flight = false;
+                guard.consecutive_successes = 0;
+                guard.consecutive_failures = self.slot.config.failure_threshold;
+                guard.unhealthy_since = Some(Instant::now());
+            }
+        }
     }
 }
 
@@ -487,5 +589,47 @@ mod tests {
             pool.drain_backend("missing"),
             Err(ProxyError::BackendNotFound(_))
         ));
+    }
+
+    #[test]
+    fn half_open_cooldown_single_probe_reset_and_recovery() {
+        let mut b0 = cfg("b0", 53, 1);
+        b0.failure_threshold = 2;
+        b0.unhealthy_cooldown = Duration::from_secs(10);
+        let pool = BackendPool::new(vec![b0]).unwrap();
+        let t0 = Instant::now();
+
+        // Healthy -> Unhealthy at t0.
+        pool.record_health_result_at("b0", false, t0);
+        pool.record_health_result_at("b0", false, t0);
+        assert_eq!(pool.snapshots()[0].state, BackendState::Unhealthy);
+
+        // Before cooldown elapses: no probe selected.
+        assert_eq!(
+            pool.select_at(RoutingPolicy::RoundRobin, &[], t0 + Duration::from_secs(9)),
+            None
+        );
+
+        // After cooldown elapses: exactly one HalfOpen probe is selected.
+        let t1 = t0 + Duration::from_secs(10);
+        assert_eq!(pool.select_at(RoutingPolicy::RoundRobin, &[], t1), Some(0));
+        assert_eq!(pool.snapshots()[0].state, BackendState::HalfOpen);
+        assert_eq!(pool.select_at(RoutingPolicy::RoundRobin, &[], t1), None);
+
+        // Probe failure resets cooldown back to Unhealthy.
+        pool.record_health_result_at("b0", false, t1);
+        assert_eq!(pool.snapshots()[0].state, BackendState::Unhealthy);
+        assert_eq!(
+            pool.select_at(RoutingPolicy::RoundRobin, &[], t1 + Duration::from_secs(9)),
+            None
+        );
+
+        // Next cooldown elapses -> HalfOpen probe succeeds -> Healthy.
+        let t2 = t1 + Duration::from_secs(10);
+        assert_eq!(pool.select_at(RoutingPolicy::RoundRobin, &[], t2), Some(0));
+        assert_eq!(pool.snapshots()[0].state, BackendState::HalfOpen);
+        pool.record_health_result_at("b0", true, t2);
+        assert_eq!(pool.snapshots()[0].state, BackendState::Healthy);
+        assert_eq!(pool.select_at(RoutingPolicy::RoundRobin, &[], t2), Some(0));
     }
 }

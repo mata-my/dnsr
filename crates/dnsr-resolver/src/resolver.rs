@@ -440,6 +440,7 @@ where
     ) -> Result<ResolveOutcome, ResolverError> {
         let mut upstreams_tried = Vec::with_capacity(self.config.upstreams.len());
         let mut saw_timeout = false;
+        let mut last_retryable_status: Option<ResolveStatus> = None;
 
         for &upstream in &self.config.upstreams {
             upstreams_tried.push(upstream);
@@ -472,12 +473,12 @@ where
             let authority: Vec<ResourceRecord> =
                 view.authorities().map(|rr| rr.to_owned_record()).collect();
 
-            let (status, is_stale) = match rcode {
+            let status = match rcode {
                 ResponseCode::NOERROR if !answers.is_empty() => {
                     let _ = self
                         .cache
                         .insert_positive(key.clone(), answers.clone(), None);
-                    (ResolveStatus::Answer, false)
+                    ResolveStatus::Answer
                 }
                 ResponseCode::NOERROR => {
                     if let Some(soa) = find_soa(&authority) {
@@ -488,7 +489,7 @@ where
                             soa.ttl.as_seconds(),
                         );
                     }
-                    (ResolveStatus::NoData, false)
+                    ResolveStatus::NoData
                 }
                 ResponseCode::NXDOMAIN => {
                     if let Some(soa) = find_soa(&authority) {
@@ -499,9 +500,13 @@ where
                             soa.ttl.as_seconds(),
                         );
                     }
-                    (ResolveStatus::NxDomain, false)
+                    ResolveStatus::NxDomain
                 }
                 ResponseCode::SERVFAIL => {
+                    if self.config.failover_on_servfail {
+                        last_retryable_status = Some(ResolveStatus::ServFail);
+                        continue;
+                    }
                     if let Some(stale) =
                         self.check_stale_cache(key, upstreams_tried.clone(), started)
                     {
@@ -512,10 +517,16 @@ where
                         FailureKind::ServFail,
                         self.config.cache_config.max_failure_ttl_secs,
                     );
-                    (ResolveStatus::ServFail, false)
+                    ResolveStatus::ServFail
                 }
-                ResponseCode::REFUSED => (ResolveStatus::Refused, false),
-                _ => (ResolveStatus::ServFail, false),
+                ResponseCode::REFUSED => {
+                    if self.config.failover_on_refused {
+                        last_retryable_status = Some(ResolveStatus::Refused);
+                        continue;
+                    }
+                    ResolveStatus::Refused
+                }
+                _ => ResolveStatus::ServFail,
             };
 
             return Ok(ResolveOutcome {
@@ -523,7 +534,7 @@ where
                 records: answers,
                 authority,
                 from_cache: false,
-                is_stale,
+                is_stale: false,
                 coalesced: false,
                 trace: ResolutionTrace {
                     profile: key.partition.clone(),
@@ -537,8 +548,35 @@ where
             });
         }
 
-        if let Some(stale) = self.check_stale_cache(key, upstreams_tried, started) {
+        if let Some(stale) = self.check_stale_cache(key, upstreams_tried.clone(), started) {
             return Ok(stale);
+        }
+
+        if let Some(final_status) = last_retryable_status {
+            if final_status == ResolveStatus::ServFail {
+                let _ = self.cache.insert_failure(
+                    key.clone(),
+                    FailureKind::ServFail,
+                    self.config.cache_config.max_failure_ttl_secs,
+                );
+            }
+            return Ok(ResolveOutcome {
+                status: final_status,
+                records: Vec::new(),
+                authority: Vec::new(),
+                from_cache: false,
+                is_stale: false,
+                coalesced: false,
+                trace: ResolutionTrace {
+                    profile: key.partition.clone(),
+                    qname: key.qname.clone(),
+                    qtype: key.qtype,
+                    cache_status: CacheTraceStatus::Miss,
+                    upstreams_tried,
+                    coalesced: false,
+                    elapsed_us: elapsed_us(started),
+                },
+            });
         }
 
         let failure_kind = if saw_timeout {
@@ -822,6 +860,101 @@ mod tests {
         assert!(r2.is_stale);
         assert_eq!(r2.trace.cache_status, CacheTraceStatus::StaleHit);
         assert_eq!(r2.records[0].ttl.as_seconds(), 10);
+    }
+
+    #[test]
+    fn failover_on_servfail_skips_nxdomain_and_falls_back_to_stale() {
+        let u1: SocketAddr = "192.0.2.1:53".parse().unwrap();
+        let u2: SocketAddr = "192.0.2.2:53".parse().unwrap();
+        let all_servfail = Arc::new(AtomicUsize::new(0));
+        let u1_nx = Arc::new(AtomicUsize::new(0));
+
+        #[derive(Clone)]
+        struct RcodeTransport {
+            u1: SocketAddr,
+            all_servfail: Arc<AtomicUsize>,
+            u1_nx: Arc<AtomicUsize>,
+        }
+
+        impl DnsTransport for RcodeTransport {
+            fn exchange<'a>(
+                &'a self,
+                req: &'a ExchangeRequest,
+            ) -> impl Future<Output = Result<ExchangeResponse, TransportError>> + Send + 'a
+            {
+                let wire = if req.server == self.u1 {
+                    if self.u1_nx.load(Ordering::Relaxed) == 1 {
+                        build_response(
+                            &req.query_wire,
+                            ResponseCode::NXDOMAIN,
+                            &[],
+                            &[soa_rr("example.my.", 60, 30)],
+                        )
+                    } else {
+                        build_response(&req.query_wire, ResponseCode::SERVFAIL, &[], &[])
+                    }
+                } else if self.all_servfail.load(Ordering::Relaxed) == 1 {
+                    build_response(&req.query_wire, ResponseCode::SERVFAIL, &[], &[])
+                } else {
+                    build_response(
+                        &req.query_wire,
+                        ResponseCode::NOERROR,
+                        &[a_rr("svc.example.my.", Ipv4Addr::new(192, 0, 2, 77), 30)],
+                        &[],
+                    )
+                };
+                std::future::ready(Ok(ExchangeResponse {
+                    wire,
+                    protocol: req.protocol,
+                    elapsed: std::time::Duration::ZERO,
+                }))
+            }
+        }
+
+        let transport = RcodeTransport {
+            u1,
+            all_servfail: Arc::clone(&all_servfail),
+            u1_nx: Arc::clone(&u1_nx),
+        };
+        let clock = Arc::new(ManualClock::new(0));
+        let mut cfg = ResolverConfig::new(vec![u1, u2]);
+        cfg.coalesce_in_flight = false;
+        cfg.allow_stale_on_error = true;
+        cfg.cache_config = CacheConfig {
+            max_stale_secs: 120,
+            stale_ttl_secs: 10,
+            ..CacheConfig::default()
+        };
+        let resolver =
+            EmbeddedResolver::with_transports(cfg, transport.clone(), transport, clock.clone())
+                .unwrap();
+
+        let svc = Name::from_presentation("svc.example.my.").unwrap();
+        // (a) u1 SERVFAIL + u2 NOERROR -> succeeds from u2 without caching failure.
+        let r1 = block_on_ready(resolver.resolve("p1", &svc, RecordType::A)).unwrap();
+        assert_eq!(r1.status, ResolveStatus::Answer);
+        assert_eq!(r1.trace.upstreams_tried, vec![u1, u2]);
+        assert_eq!(resolver.cache().stats().failure.entries, 0);
+
+        // (b) u1 NXDOMAIN -> MUST NOT query u2.
+        u1_nx.store(1, Ordering::Relaxed);
+        let missing = Name::from_presentation("missing.example.my.").unwrap();
+        let rnx = block_on_ready(resolver.resolve("p2", &missing, RecordType::A)).unwrap();
+        assert_eq!(rnx.status, ResolveStatus::NxDomain);
+        assert_eq!(rnx.trace.upstreams_tried, vec![u1]);
+
+        // (c) All upstreams SERVFAIL -> serves stale for expired cached entry; caches failure on miss.
+        u1_nx.store(0, Ordering::Relaxed);
+        all_servfail.store(1, Ordering::Relaxed);
+        clock.advance_secs(45);
+        let rstale = block_on_ready(resolver.resolve("p1", &svc, RecordType::A)).unwrap();
+        assert_eq!(rstale.status, ResolveStatus::Answer);
+        assert!(rstale.is_stale);
+
+        let cold = Name::from_presentation("cold.example.my.").unwrap();
+        let rcold = block_on_ready(resolver.resolve("p3", &cold, RecordType::A)).unwrap();
+        assert_eq!(rcold.status, ResolveStatus::ServFail);
+        assert_eq!(resolver.cache().stats().failure.entries, 1);
     }
 
     #[test]
