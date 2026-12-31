@@ -22,16 +22,16 @@ id = "transport"
 name = "Transport & Client"
 crate = "dnsr-net"
 version = "0.1.0"
-readiness = "R2"
-notes = "Deterministic InMemoryTransport, RFC 7766 persistent/pipelined TCP, RFC 9715 UDP with TC=1 TCP fallback and bounded RAII idle socket pooling (16/peer, 64 total), DualTransport routing UDP and TCP on shared addresses, and shared sync/async BoundDnsServer/RunningDnsServer loop engine with Unix SO_REUSEPORT multi-worker UDP listeners and bounded RAII buffer pooling pass unit and loopback tests. R3 requires dnsr-net client interop against an independent external server."
+readiness = "R3"
+notes = "Deterministic InMemoryTransport, RFC 7766 persistent/pipelined TCP, RFC 9715 UDP with TC=1 TCP fallback, bounded RAII idle socket pooling, DualTransport, DoT, and shared sync/async BoundDnsServer/RunningDnsServer loop engine verified live against Knot DNS 3.3.4 and NSD 4.8.0 (coverage/evidence/r3-reference-interop.json). BIND 9 test requires operator-writable BIND_WORKDIR under /var/cache/bind due to AppArmor."
 
 [[component]]
 id = "zone"
 name = "Zone Infrastructure"
 crate = "dnsr-zone"
 version = "0.1.0"
-readiness = "R2"
-notes = "RFC 1035 master file parser/writer, text codecs, semantic validator, canonical ZoneSnapshot (RFC 4592 wildcards, RFC 9471 glue, RFC 4034 NSEC covering helpers), ZoneDiff, AtomicZone, ZoneCatalog, and dnsr-cli zone subcommands pass automated suites. R3 requires independent interop against BIND/Knot/NSD."
+readiness = "R3"
+notes = "RFC 1035 master file parser/writer, text codecs, semantic validator, canonical ZoneSnapshot (RFC 4592 wildcards, RFC 9471 glue, RFC 4034 NSEC/NSEC3 helpers), ZoneDiff, AtomicZone, ZoneCatalog, RFC 9432 catalog zones, and FileZoneSource; wildcard, ENT NODATA, NXDOMAIN, and RFC 9471 glue parity verified live against Knot DNS 3.3.4 and NSD 4.8.0 (coverage/evidence/r3-reference-interop.json)."
 
 [[component]]
 id = "authoritative"
@@ -46,8 +46,8 @@ id = "secondary"
 name = "Secondary & Transfers"
 crate = "dnsr-authoritative"
 version = "0.1.0"
-readiness = "R2"
-notes = "TSIG (RFC 8945), lazy streaming AXFR (RFC 5936) via AxfrMessageIter and shared handle_tcp_axfr_query serving path, condensed IXFR (RFC 1995) with AXFR fallback, NOTIFY (RFC 1996), bounded ZoneJournal, deterministic SecondaryState, and loopback replication integration suites pass. R3 requires independent interop against BIND/Knot/NSD."
+readiness = "R3"
+notes = "TSIG (RFC 8945), lazy streaming AXFR (RFC 5936) via AxfrMessageIter and shared handle_tcp_axfr_query serving path, condensed IXFR (RFC 1995) with AXFR fallback, NOTIFY (RFC 1996), bounded ZoneJournal, deterministic SecondaryState, and automated replication scheduler; HMAC-SHA256 TSIG AXFR and bad-secret rejection verified live against Knot DNS 3.3.4 and NSD 4.8.0 (coverage/evidence/r3-reference-interop.json). DNSR-XFER-002 (IXFR) remains tested."
 
 [[component]]
 id = "resolver"

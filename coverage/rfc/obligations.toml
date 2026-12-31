@@ -166,13 +166,13 @@ rfc = 4592
 section = "2.2"
 role = "zone"
 level = "required"
-status = "tested"
+status = "verified"
 summary = "Apply RFC 4592 wildcard synthesis and empty non-terminal suppression semantics."
 implementation = ["crates/dnsr-zone/src/snapshot.rs", "crates/dnsr-zone/src/builder.rs"]
 positive_tests = ["dnsr_zone::builder::tests::rfc4592_wildcard_ent_literal_and_cname_semantics"]
 negative_tests = ["dnsr_zone::builder::tests::rfc4592_wildcard_ent_literal_and_cname_semantics"]
-interop_tests = []
-evidence = []
+interop_tests = ["crates/dnsr-server/tests/reference_interop.rs::interop_wildcard_ent_and_glue_parity_vs_knot_and_nsd"]
+evidence = ["coverage/evidence/r3-reference-interop.json"]
 
 [[obligation]]
 id = "DNSR-ZONE-002"
@@ -181,13 +181,13 @@ rfc = 9471
 section = "3"
 role = "zone"
 level = "required"
-status = "tested"
+status = "verified"
 summary = "Include required in-domain and sibling glue records in delegation referrals."
 implementation = ["crates/dnsr-zone/src/snapshot.rs", "crates/dnsr-zone/src/builder.rs"]
 positive_tests = ["dnsr_zone::builder::tests::rfc9471_glue_ds_at_cut_occlusion_and_dname_semantics"]
 negative_tests = ["dnsr_zone::builder::tests::rfc9471_glue_ds_at_cut_occlusion_and_dname_semantics"]
-interop_tests = []
-evidence = []
+interop_tests = ["crates/dnsr-server/tests/reference_interop.rs::interop_wildcard_ent_and_glue_parity_vs_knot_and_nsd"]
+evidence = ["coverage/evidence/r3-reference-interop.json"]
 
 [[obligation]]
 id = "DNSR-ZONE-003"
@@ -241,13 +241,13 @@ rfc = 5936
 section = "2"
 role = "transfers"
 level = "required"
-status = "tested"
+status = "verified"
 summary = "Support standards-compliant AXFR full zone transfer framing, SOA bracketing, and atomic activation."
 implementation = ["crates/dnsr-authoritative/src/transfer/axfr.rs", "crates/dnsr-authoritative/src/server.rs", "crates/dnsr-authoritative/src/engine.rs"]
 positive_tests = ["dnsr_authoritative::transfer::axfr::tests::single_and_multi_message_axfr_with_tsig_chaining", "dnsr_authoritative::server::tests::axfr_udp_notimp_unauthorized_refused_and_tsig_loopback_fetch", "transfer_integration::initial_tsig_axfr_sync_activates_secondary_snapshot"]
 negative_tests = ["dnsr_authoritative::transfer::axfr::tests::receiver_rejects_bad_soa_bracketing_premature_eof_and_limits", "dnsr_authoritative::server::tests::axfr_udp_notimp_unauthorized_refused_and_tsig_loopback_fetch", "transfer_integration::unauthorized_and_wrong_tsig_axfr_preserve_secondary_state", "transfer_integration::tampered_tsig_axfr_and_ixfr_messages_preserve_live_secondary"]
-interop_tests = []
-evidence = []
+interop_tests = ["crates/dnsr-server/tests/reference_interop.rs::interop_axfr_and_tsig_vs_knot_and_nsd"]
+evidence = ["coverage/evidence/r3-reference-interop.json"]
 
 [[obligation]]
 id = "DNSR-XFER-002"
@@ -271,13 +271,13 @@ rfc = 2308
 section = "5"
 role = "recursive"
 level = "required"
-status = "tested"
+status = "verified"
 summary = "Cache NXDOMAIN and NODATA negative responses with SOA-bounded TTLs separately from positive cache."
 implementation = ["crates/dnsr-cache/src/store.rs", "crates/dnsr-resolver/src/resolver.rs"]
 positive_tests = ["dnsr_cache::store::tests::negative_cache_rfc2308_caps_ttl_and_isolates_from_positive", "dnsr_resolver::resolver::tests::positive_negative_failure_caching_and_profile_isolation", "resolver_integration::nxdomain_negative_cache_hit"]
 negative_tests = ["dnsr_cache::store::tests::negative_cache_rfc2308_caps_ttl_and_isolates_from_positive"]
-interop_tests = []
-evidence = []
+interop_tests = ["crates/dnsr-server/tests/reference_interop.rs::interop_forwarding_and_negative_cache_vs_knot"]
+evidence = ["coverage/evidence/r3-reference-interop.json"]
 
 [[obligation]]
 id = "DNSR-REC-002"
@@ -331,13 +331,13 @@ rfc = 8945
 section = "5"
 role = "dnssec"
 level = "required"
-status = "tested"
+status = "verified"
 summary = "Authenticate and verify TSIG transaction signatures using constant-time MAC comparisons."
 implementation = ["crates/dnsr-dnssec/src/tsig.rs", "crates/dnsr-dnssec/src/error.rs"]
 positive_tests = ["dnsr_dnssec::tsig::tests::sign_and_verify_round_trip_all_algorithms_and_chaining", "transfer_integration::initial_tsig_axfr_sync_activates_secondary_snapshot"]
 negative_tests = ["dnsr_dnssec::tsig::tests::badkey_badsig_badtime_and_truncation_checks", "dnsr_dnssec::tsig::tests::debug_redacts_secret_and_empty_secret_rejected", "transfer_integration::unauthorized_and_wrong_tsig_axfr_preserve_secondary_state", "transfer_integration::tampered_tsig_axfr_and_ixfr_messages_preserve_live_secondary"]
-interop_tests = []
-evidence = []
+interop_tests = ["crates/dnsr-server/tests/reference_interop.rs::interop_axfr_and_tsig_vs_knot_and_nsd"]
+evidence = ["coverage/evidence/r3-reference-interop.json"]
 
 [[obligation]]
 id = "DNSR-TRANS-001"
@@ -346,13 +346,13 @@ rfc = 7766
 section = "6"
 role = "transport"
 level = "required"
-status = "tested"
+status = "verified"
 summary = "Support persistent TCP connections, 2-octet length framing, pipelining, and graceful idle closing."
 implementation = ["crates/dnsr-net/src/framing.rs", "crates/dnsr-net/src/tcp.rs"]
 positive_tests = ["dnsr_net::framing::tests::tcp_frame_round_trip_min_and_max", "dnsr_net::tcp::tests::reuses_persistent_connection_and_handles_large_and_ipv6", "dnsr_net::tcp::tests::pipelines_out_of_order_responses_on_single_connection", "transport_integration::tcp_reuse_and_four_way_out_of_order_pipelining"]
 negative_tests = ["dnsr_net::framing::tests::rejects_empty_oversize_truncated_and_small_buffer", "dnsr_net::tcp::tests::handles_zero_length_frame_and_server_close_mid_flight", "dnsr_net::tcp::tests::timeout_cleanup_idle_close_and_malformed_query", "transport_integration::pool_exhaustion_on_duplicate_in_flight_id"]
-interop_tests = []
-evidence = []
+interop_tests = ["crates/dnsr-server/tests/reference_interop.rs::interop_tcp_pipelining_and_tc_fallback_vs_knot_and_nsd"]
+evidence = ["coverage/evidence/r3-reference-interop.json"]
 
 [[obligation]]
 id = "DNSR-TRANS-002"
@@ -361,13 +361,13 @@ rfc = 9715
 section = "3"
 role = "transport"
 level = "required"
-status = "tested"
+status = "verified"
 summary = "Apply IP fragmentation avoidance defaults for UDP EDNS buffer sizes and TCP fallback on truncation."
 implementation = ["crates/dnsr-net/src/config.rs", "crates/dnsr-net/src/udp.rs", "crates/dnsr-net/src/client.rs"]
 positive_tests = ["dnsr_net::udp::tests::ipv4_and_ipv6_round_trips", "dnsr_net::udp::tests::preserves_truncated_tc_response", "dnsr_net::client::tests::fallback_normal_and_truncated_responses", "transport_integration::udp_tc_falls_back_to_tcp_end_to_end"]
 negative_tests = ["dnsr_net::udp::tests::ignores_stray_mismatched_id_then_accepts_valid_reply", "dnsr_net::udp::tests::timeout_cancellation_queue_full_and_oversized_query", "dnsr_net::client::tests::retries_only_on_timeout_and_emits_edns_config", "transport_integration::cancellation_releases_udp_and_tcp_permits"]
-interop_tests = []
-evidence = []
+interop_tests = ["crates/dnsr-server/tests/reference_interop.rs::interop_tcp_pipelining_and_tc_fallback_vs_knot_and_nsd"]
+evidence = ["coverage/evidence/r3-reference-interop.json"]
 
 [[obligation]]
 id = "DNSR-POLICY-001"

@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "kind": "live_wire_interop",
+  "reference_implementation": "Knot DNS 3.3.4 (/usr/sbin/knotd), NSD 4.8.0 (/usr/sbin/nsd)",
+  "commit": "5a91011",
+  "rustc": "1.100.0 (0ef1bc386 2026-11-09)",
+  "command": "cargo nextest run -p dnsr-server --test reference_interop --run-ignored all --locked interop_tcp_pipelining_and_tc_fallback_vs_knot_and_nsd interop_axfr_and_tsig_vs_knot_and_nsd interop_wildcard_ent_and_glue_parity_vs_knot_and_nsd interop_forwarding_and_negative_cache_vs_knot",
+  "outcome": "pass",
+  "obligations": [
+    "DNSR-TRANS-001",
+    "DNSR-TRANS-002",
+    "DNSR-XFER-001",
+    "DNSR-DNSSEC-002",
+    "DNSR-ZONE-001",
+    "DNSR-ZONE-002",
+    "DNSR-REC-001"
+  ],
+  "tests": [
+    "interop_tcp_pipelining_and_tc_fallback_vs_knot_and_nsd",
+    "interop_axfr_and_tsig_vs_knot_and_nsd",
+    "interop_wildcard_ent_and_glue_parity_vs_knot_and_nsd",
+    "interop_forwarding_and_negative_cache_vs_knot"
+  ]
+}
