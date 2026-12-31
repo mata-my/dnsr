@@ -11,12 +11,12 @@ use dnsr_observe::{Observer, QueryObservation, TransportKind};
 use dnsr_policy::{ClientCidr, PolicyAction, PolicyDecision, PolicyQuery, PolicySnapshot};
 use dnsr_proto::{
     DEFAULT_EDNS_UDP_PAYLOAD_SIZE, EdnsOption, EncodeError, ExtendedDnsError, ExtendedDnsErrorCode,
-    HEADER_LEN, HeaderFlags, MessageBuilder, OptRecord, Question, RecordType, ResourceLimits,
+    HEADER_LEN, HeaderFlags, MessageBuilder, Name, OptRecord, Question, RecordType, ResourceLimits,
     ResourceRecord, ResponseCode, Ttl, WireWriter,
 };
 use dnsr_resolver::{EmbeddedResolver, ResolveRequest, ResolveStatus};
 
-use crate::decisions::{DecisionLog, DecisionRecord};
+use crate::decisions::{DecisionLog, DecisionRecord, redact_client_ip};
 use crate::service::{AsyncQueryService, QueryContext, ServiceFuture, ServiceResponse};
 use crate::validated::{QueryValidationError, ValidatedQuery};
 
@@ -127,12 +127,11 @@ pub struct DnsPipeline<U, T> {
 
 struct DecisionMeta<'a> {
     profile: &'a str,
-    qname: String,
+    qname: Option<&'a Name>,
     action: &'static str,
     matched_rule_id: Option<String>,
     ede_code: Option<u16>,
     served_stale: bool,
-    reason: String,
 }
 
 impl<U, T> DnsPipeline<U, T>
@@ -248,25 +247,35 @@ where
         elapsed_us: u64,
         resp: ServiceResponse,
         meta: DecisionMeta<'_>,
+        reason: impl FnOnce() -> String,
     ) {
-        let ts = if ctx.received_at_us > 0 {
-            ctx.received_at_us / 1_000_000
-        } else {
-            current_epoch_secs()
-        };
-        self.decisions.record(DecisionRecord {
-            timestamp_epoch_secs: ts,
-            client_ip: ctx.client_ip,
-            profile: meta.profile.to_owned(),
-            qname: meta.qname,
-            qtype: resp.qtype,
-            action: meta.action,
-            matched_rule_id: meta.matched_rule_id,
-            ede_code: meta.ede_code,
-            rcode: resp.rcode,
-            served_stale: meta.served_stale,
-            reason: meta.reason,
-        });
+        let is_blocked = matches!(meta.action, "refuse" | "nxdomain" | "nodata" | "redirect");
+        if self.decisions.should_record(is_blocked) {
+            let cfg = self.decisions.config();
+            let ts = if ctx.received_at_us > 0 {
+                ctx.received_at_us / 1_000_000
+            } else {
+                current_epoch_secs()
+            };
+            let qname = if cfg.redact_qname {
+                String::from("[redacted]")
+            } else {
+                meta.qname.map_or_else(String::new, ToString::to_string)
+            };
+            self.decisions.record(DecisionRecord {
+                timestamp_epoch_secs: ts,
+                client_ip: redact_client_ip(ctx.client_ip, cfg.client_redaction),
+                profile: meta.profile.to_owned(),
+                qname,
+                qtype: resp.qtype,
+                action: meta.action,
+                matched_rule_id: meta.matched_rule_id,
+                ede_code: meta.ede_code,
+                rcode: resp.rcode,
+                served_stale: meta.served_stale,
+                reason: reason(),
+            });
+        }
         self.observer.on_query(&QueryObservation {
             transport: ctx.transport,
             qtype: resp.qtype,
@@ -297,13 +306,13 @@ where
                     resp,
                     DecisionMeta {
                         profile: "default",
-                        qname: String::new(),
+                        qname: None,
                         action: "local_error",
                         matched_rule_id: None,
                         ede_code: None,
                         served_stale: false,
-                        reason: String::from("malformed DNS query"),
                     },
+                    || String::from("malformed DNS query"),
                 );
                 return Ok(Some(resp));
             }
@@ -315,13 +324,13 @@ where
                     resp,
                     DecisionMeta {
                         profile: "default",
-                        qname: String::new(),
+                        qname: None,
                         action: "local_error",
                         matched_rule_id: None,
                         ede_code: None,
                         served_stale: false,
-                        reason: String::from("unsupported DNS opcode"),
                     },
+                    || String::from("unsupported DNS opcode"),
                 );
                 return Ok(Some(resp));
             }
@@ -333,13 +342,13 @@ where
                     resp,
                     DecisionMeta {
                         profile: "default",
-                        qname: String::new(),
+                        qname: None,
                         action: "local_error",
                         matched_rule_id: None,
                         ede_code: None,
                         served_stale: false,
-                        reason: String::from("unsupported EDNS version"),
                     },
+                    || String::from("unsupported EDNS version"),
                 );
                 return Ok(Some(resp));
             }
@@ -356,7 +365,6 @@ where
         );
 
         let qname = vq.qname;
-        let qname_str = qname.to_string();
         let qtype = vq.qtype;
         let qclass = vq.qclass;
         let question = Question::new(qname.clone(), qtype, qclass);
@@ -373,13 +381,13 @@ where
                 resp,
                 DecisionMeta {
                     profile: "unmatched",
-                    qname: qname_str,
+                    qname: Some(&qname),
                     action: "refuse",
                     matched_rule_id: None,
                     ede_code: None,
                     served_stale: false,
-                    reason: String::from("unmatched client refused by admission policy"),
                 },
+                || String::from("unmatched client refused by admission policy"),
             );
             return Ok(Some(resp));
         }
@@ -431,13 +439,13 @@ where
                         resp,
                         DecisionMeta {
                             profile: profile_name,
-                            qname: qname_str,
+                            qname: Some(&qname),
                             action: "refuse",
                             matched_rule_id: decision.matched_rule_id,
                             ede_code: decision.ede.map(ExtendedDnsErrorCode::to_u16),
                             served_stale: false,
-                            reason: decision.reason,
                         },
+                        || decision.reason,
                     );
                     return Ok(Some(resp));
                 }
@@ -461,13 +469,13 @@ where
                         resp,
                         DecisionMeta {
                             profile: profile_name,
-                            qname: qname_str,
+                            qname: Some(&qname),
                             action: "nxdomain",
                             matched_rule_id: decision.matched_rule_id,
                             ede_code: decision.ede.map(ExtendedDnsErrorCode::to_u16),
                             served_stale: false,
-                            reason: decision.reason,
                         },
+                        || decision.reason,
                     );
                     return Ok(Some(resp));
                 }
@@ -491,13 +499,13 @@ where
                         resp,
                         DecisionMeta {
                             profile: profile_name,
-                            qname: qname_str,
+                            qname: Some(&qname),
                             action: "nodata",
                             matched_rule_id: decision.matched_rule_id,
                             ede_code: decision.ede.map(ExtendedDnsErrorCode::to_u16),
                             served_stale: false,
-                            reason: decision.reason,
                         },
+                        || decision.reason,
                     );
                     return Ok(Some(resp));
                 }
@@ -533,13 +541,13 @@ where
                         resp,
                         DecisionMeta {
                             profile: profile_name,
-                            qname: qname_str,
+                            qname: Some(&qname),
                             action: "redirect",
                             matched_rule_id: decision.matched_rule_id,
                             ede_code: decision.ede.map(ExtendedDnsErrorCode::to_u16),
                             served_stale: false,
-                            reason: decision.reason,
                         },
+                        || decision.reason,
                     );
                     return Ok(Some(resp));
                 }
@@ -561,13 +569,13 @@ where
                     resp,
                     DecisionMeta {
                         profile: profile_name,
-                        qname: qname_str,
+                        qname: Some(&qname),
                         action: "refuse",
                         matched_rule_id: policy_decision.and_then(|d| d.matched_rule_id),
                         ede_code: None,
                         served_stale: false,
-                        reason: String::from("client not permitted for authoritative queries"),
                     },
+                    || String::from("client not permitted for authoritative queries"),
                 );
                 return Ok(Some(resp));
             }
@@ -583,27 +591,26 @@ where
                     truncated: meta.truncated,
                     qtype: meta.qtype,
                 };
-                let (rule_id, reason) = policy_decision.map_or_else(
-                    || (None, String::from("matched local authoritative zone")),
-                    |d| {
-                        (
-                            d.matched_rule_id,
-                            format!("{} (authoritative zone)", d.reason),
-                        )
-                    },
-                );
+                let rule_id = policy_decision
+                    .as_ref()
+                    .and_then(|d| d.matched_rule_id.clone());
                 self.record_and_observe(
                     ctx,
                     elapsed_us,
                     resp,
                     DecisionMeta {
                         profile: profile_name,
-                        qname: qname_str,
+                        qname: Some(&qname),
                         action: "authoritative",
                         matched_rule_id: rule_id,
                         ede_code: None,
                         served_stale: false,
-                        reason,
+                    },
+                    || {
+                        policy_decision.map_or_else(
+                            || String::from("matched local authoritative zone"),
+                            |d| format!("{} (authoritative zone)", d.reason),
+                        )
                     },
                 );
                 return Ok(Some(resp));
@@ -617,7 +624,7 @@ where
             && self.access_control.unmatched_client_policy
                 == UnmatchedClientPolicy::AuthoritativeOnly;
         if unmatched_disallows_forward || !self.is_recursive_permitted(ctx.client_ip) {
-            let reason = if unmatched_disallows_forward {
+            let reason_str = if unmatched_disallows_forward {
                 "unmatched client not permitted for forwarding"
             } else {
                 "client not permitted for recursive forwarding"
@@ -629,13 +636,13 @@ where
                 resp,
                 DecisionMeta {
                     profile: profile_name,
-                    qname: qname_str,
+                    qname: Some(&qname),
                     action: "refuse",
                     matched_rule_id: policy_decision.and_then(|d| d.matched_rule_id),
                     ede_code: None,
                     served_stale: false,
-                    reason: String::from(reason),
                 },
+                || String::from(reason_str),
             );
             return Ok(Some(resp));
         }
@@ -649,21 +656,20 @@ where
                 resp,
                 DecisionMeta {
                     profile: profile_name,
-                    qname: qname_str,
+                    qname: Some(&qname),
                     action: "refuse",
                     matched_rule_id: policy_decision.and_then(|d| d.matched_rule_id),
                     ede_code: None,
                     served_stale: false,
-                    reason: String::from("no forwarding resolver configured"),
                 },
+                || String::from("no forwarding resolver configured"),
             );
             return Ok(Some(resp));
         };
 
-        let (rule_id, policy_reason) = policy_decision.map_or_else(
-            || (None, String::from("forwarded upstream")),
-            |d| (d.matched_rule_id, d.reason),
-        );
+        let rule_id = policy_decision
+            .as_ref()
+            .and_then(|d| d.matched_rule_id.clone());
 
         let req = ResolveRequest {
             profile: &target_resolver_profile,
@@ -713,25 +719,28 @@ where
                     opt.as_ref(),
                     opt_reserve,
                 )?;
-                let reason = if outcome.is_stale {
-                    format!("served stale from cache ({policy_reason})")
-                } else if outcome.from_cache {
-                    format!("served from cache ({policy_reason})")
-                } else {
-                    policy_reason
-                };
                 self.record_and_observe(
                     ctx,
                     elapsed_us,
                     resp,
                     DecisionMeta {
                         profile: profile_name,
-                        qname: qname_str,
+                        qname: Some(&qname),
                         action: "forward",
                         matched_rule_id: rule_id,
                         ede_code: ede_code.map(ExtendedDnsErrorCode::to_u16),
                         served_stale: outcome.is_stale,
-                        reason,
+                    },
+                    || {
+                        let base = policy_decision
+                            .map_or_else(|| String::from("forwarded upstream"), |d| d.reason);
+                        if outcome.is_stale {
+                            format!("served stale from cache ({base})")
+                        } else if outcome.from_cache {
+                            format!("served from cache ({base})")
+                        } else {
+                            base
+                        }
                     },
                 );
                 Ok(Some(resp))
@@ -745,13 +754,13 @@ where
                     resp,
                     DecisionMeta {
                         profile: profile_name,
-                        qname: qname_str,
+                        qname: Some(&qname),
                         action: "forward",
                         matched_rule_id: rule_id,
                         ede_code: None,
                         served_stale: false,
-                        reason: format!("upstream resolution error: {err}"),
                     },
+                    || format!("upstream resolution error: {err}"),
                 );
                 Ok(Some(resp))
             }
@@ -1039,9 +1048,7 @@ mod tests {
     use dnsr_authoritative::{AuthoritativeConfig, AuthoritativeEngine};
     use dnsr_observe::{MetricsObserver, MetricsRegistry};
     use dnsr_policy::{DomainMatch, PolicyRule};
-    use dnsr_proto::{
-        EdnsOptionRef, MessageView, Name, OperationCode, RData, RDataRef, RecordClass,
-    };
+    use dnsr_proto::{EdnsOptionRef, MessageView, OperationCode, RData, RDataRef, RecordClass};
     use dnsr_resolver::ResolverConfig;
     use dnsr_zone::{ZoneCatalog, ZoneGeneration, ZoneLimits, compile_snapshot, parse_zone};
     use tokio::net::UdpSocket;
@@ -1761,5 +1768,41 @@ app IN A 192.0.2.50
             .unwrap();
         assert_eq!(r_ok.rcode, ResponseCode::NOERROR);
         assert_eq!(hits.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn pipeline_redacts_qname_when_configured() {
+        let log = Arc::new(DecisionLog::with_config(
+            crate::decisions::DecisionLogConfig {
+                capacity: 16,
+                mode: crate::decisions::DecisionLogMode::Full,
+                client_redaction: crate::decisions::ClientRedaction::SubnetPrefix,
+                redact_qname: true,
+            },
+        ));
+        let pipeline =
+            DnsPipeline::<dnsr_net::UdpTransport, dnsr_net::TcpTransport>::with_shared_state(
+                PipelineConfig::default(),
+                Arc::new(make_local_router()),
+                None,
+                None,
+                Vec::new(),
+                Arc::new(MetricsObserver::new(Arc::new(MetricsRegistry::new()))),
+                Arc::clone(&log),
+            );
+        let ctx = QueryContext::new("192.0.2.44".parse().unwrap(), TransportKind::Udp, 10);
+        let q = build_query("app.local.test.", RecordType::A, Some(1232));
+        let mut out = [0u8; 4096];
+        let resp = pipeline
+            .handle_async(&ctx, &q, &mut out, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resp.rcode, ResponseCode::NOERROR);
+
+        let entries = log.snapshot();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].qname, "[redacted]");
+        assert_eq!(entries[0].client_ip, "192.0.2.0/24");
     }
 }

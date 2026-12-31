@@ -13,9 +13,10 @@ pub use config::{
     AccessControlConfig, CONFIG_SCHEMA_VERSION, CompiledZoneState, ConfigDiff, ForwardingConfig,
     ListenersConfig, MAX_CONFIG_FILE_BYTES, ObservabilityConfig, ProfileConfig, ReloadClass,
     ResolvedAccessControl, ResolvedConfig, ResolvedProfileConfig, ResolvedViewConfig,
-    ResolvedZoneEntry, ServerFileConfig, TomlUnmatchedClientPolicy, ViewConfig, ZoneEntry,
-    ZoneGenMap, ZoneStateMap, diff_configs, dry_run_validate, dry_run_validate_with_history,
-    dry_run_validate_with_state, load_config, parse_config_str,
+    ResolvedZoneEntry, ServerFileConfig, TomlClientRedaction, TomlDecisionLogMode,
+    TomlUnmatchedClientPolicy, ViewConfig, ZoneEntry, ZoneGenMap, ZoneStateMap, diff_configs,
+    dry_run_validate, dry_run_validate_with_history, dry_run_validate_with_state, load_config,
+    parse_config_str,
 };
 pub use error::ServerError;
 pub use runtime::{DnsRuntime, ReadinessState, ServingSnapshot};

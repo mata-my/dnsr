@@ -28,6 +28,8 @@ pub(crate) struct AdminHttpState {
     pub metrics: Arc<MetricsRegistry>,
     pub readiness: Arc<AtomicU8>,
     pub decisions: Arc<DecisionLog>,
+    pub diagnostics_enabled: bool,
+    pub admin_auth_token: Option<Arc<str>>,
 }
 
 /// Control handle for the spawned operational HTTP/1.1 endpoint task.
@@ -128,10 +130,12 @@ async fn handle_connection(
         return;
     };
     let path = raw_target.split_once('?').map_or(raw_target, |(p, _)| p);
+    let auth_header = extract_header_value(&header_str, "authorization");
 
-    let (status, content_type, body) = route_request(method, path, &state);
+    let (status, content_type, extra_header, body) =
+        route_request(method, path, auth_header, &state);
     let response_head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n{extra_header}Content-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let _ = tokio::time::timeout(HTTP_READ_TIMEOUT, async {
@@ -178,46 +182,102 @@ async fn read_http_headers(
     }
 }
 
+fn extract_header_value<'a>(headers: &'a str, target_name: &str) -> Option<&'a str> {
+    for line in headers.lines().skip(1) {
+        let Some((name, val)) = line.split_once(':') else {
+            continue;
+        };
+        if name.trim().eq_ignore_ascii_case(target_name) {
+            return Some(val.trim());
+        }
+    }
+    None
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    let max_len = a.len().max(b.len());
+    for i in 0..max_len {
+        let ab = a.get(i).copied().unwrap_or(0);
+        let bb = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(ab ^ bb);
+    }
+    diff == 0
+}
+
+fn is_authorized(auth_header: Option<&str>, expected_token: Option<&str>) -> bool {
+    let Some(expected) = expected_token else {
+        return true;
+    };
+    let Some(header) = auth_header else {
+        return false;
+    };
+    let Some((scheme, token)) = header.split_once(' ') else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return false;
+    }
+    ct_eq(token.trim().as_bytes(), expected.as_bytes())
+}
+
 fn route_request(
     method: &str,
     path: &str,
+    auth_header: Option<&str>,
     state: &AdminHttpState,
-) -> (&'static str, &'static str, String) {
+) -> (&'static str, &'static str, &'static str, String) {
     if method != "GET" {
         return (
             "405 Method Not Allowed",
             "text/plain; charset=utf-8",
+            "",
             String::from("method not allowed\n"),
         );
     }
 
     match path {
-        "/metrics" => (
-            "200 OK",
-            "text/plain; version=0.0.4; charset=utf-8",
-            render_prometheus(&state.metrics.snapshot()),
-        ),
+        "/metrics" => {
+            if !is_authorized(auth_header, state.admin_auth_token.as_deref()) {
+                return (
+                    "401 Unauthorized",
+                    "text/plain; charset=utf-8",
+                    "WWW-Authenticate: Bearer\r\n",
+                    String::from("unauthorized\n"),
+                );
+            }
+            (
+                "200 OK",
+                "text/plain; version=0.0.4; charset=utf-8",
+                "",
+                render_prometheus(&state.metrics.snapshot()),
+            )
+        }
         "/readyz" => {
             let ready = ReadinessState::from_u8(state.readiness.load(Ordering::Acquire));
             match ready {
                 ReadinessState::Ready => (
                     "200 OK",
                     "text/plain; charset=utf-8",
+                    "",
                     String::from("ready\n"),
                 ),
                 ReadinessState::Draining => (
                     "503 Service Unavailable",
                     "text/plain; charset=utf-8",
+                    "",
                     String::from("draining\n"),
                 ),
                 ReadinessState::Starting => (
                     "503 Service Unavailable",
                     "text/plain; charset=utf-8",
+                    "",
                     String::from("starting\n"),
                 ),
                 ReadinessState::Degraded => (
                     "503 Service Unavailable",
                     "text/plain; charset=utf-8",
+                    "",
                     String::from("degraded\n"),
                 ),
             }
@@ -230,6 +290,7 @@ fn route_request(
             (
                 "200 OK",
                 "application/json",
+                "",
                 format!(
                     "{{\"status\":\"ok\",\"revision\":{},\"publication_revision\":{},\"content_revision\":{},\"published_at_epoch_secs\":{}}}",
                     snap.revision,
@@ -239,14 +300,34 @@ fn route_request(
                 ),
             )
         }
-        "/diagnostics/decisions" => (
-            "200 OK",
-            "application/json",
-            state.decisions.to_json_recent(DECISIONS_JSON_LIMIT),
-        ),
+        "/diagnostics/decisions" => {
+            if !is_authorized(auth_header, state.admin_auth_token.as_deref()) {
+                return (
+                    "401 Unauthorized",
+                    "text/plain; charset=utf-8",
+                    "WWW-Authenticate: Bearer\r\n",
+                    String::from("unauthorized\n"),
+                );
+            }
+            if !state.diagnostics_enabled {
+                return (
+                    "403 Forbidden",
+                    "text/plain; charset=utf-8",
+                    "",
+                    String::from("diagnostics disabled\n"),
+                );
+            }
+            (
+                "200 OK",
+                "application/json",
+                "",
+                state.decisions.to_json_recent(DECISIONS_JSON_LIMIT),
+            )
+        }
         _ => (
             "404 Not Found",
             "text/plain; charset=utf-8",
+            "",
             String::from("not found\n"),
         ),
     }

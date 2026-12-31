@@ -15,7 +15,10 @@ pub mod validated;
 
 #[cfg(feature = "authoritative")]
 pub use authoritative::AuthoritativeService;
-pub use decisions::{DecisionLog, DecisionRecord};
+pub use decisions::{
+    ClientRedaction, DecisionLog, DecisionLogConfig, DecisionLogMode, DecisionRecord,
+    redact_client_ip,
+};
 #[cfg(feature = "pipeline")]
 pub use pipeline::{
     AccessControl, ClientProfile, DnsPipeline, PipelineConfig, UnmatchedClientPolicy,

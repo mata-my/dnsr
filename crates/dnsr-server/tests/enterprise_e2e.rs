@@ -147,9 +147,11 @@ fn extract_ede(view: &MessageView<'_>) -> Option<ExtendedDnsErrorCode> {
     None
 }
 
-async fn http_get(addr: SocketAddr, path: &str) -> (String, String) {
+async fn http_get(addr: SocketAddr, path: &str, token: Option<&str>) -> (String, String) {
     let mut stream = TcpStream::connect(addr).await.unwrap();
-    let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    let auth_line = token.map_or_else(String::new, |t| format!("Authorization: Bearer {t}\r\n"));
+    let req =
+        format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n{auth_line}Connection: close\r\n\r\n");
     stream.write_all(req.as_bytes()).await.unwrap();
     stream.flush().await.unwrap();
     let mut resp = String::new();
@@ -180,6 +182,9 @@ async fn enterprise_forwarding_policy_reload_and_http_endpoints_e2e() {
          [observability]\n\
          enabled = true\n\
          event_queue_capacity = 64\n\
+         diagnostics_enabled = true\n\
+         decision_log_mode = \"full\"\n\
+         admin_auth_token = \"campus-secret-token\"\n\
          [forwarding]\n\
          upstreams = [\"{upstream_a}\", \"{upstream_b}\"]\n\
          timeout_ms = 1000\n\
@@ -292,28 +297,43 @@ async fn enterprise_forwarding_policy_reload_and_http_endpoints_e2e() {
         RDataRef::A(Ipv4Addr::new(198, 51, 100, 42))
     );
 
-    // 5. Verify live HTTP operational endpoints.
-    let (metrics_status, metrics_body) = http_get(http_addr, "/metrics").await;
+    // 5. Verify live HTTP operational endpoints (unauth 401 + auth 200 + IP redaction).
+    let (unauth_metrics, _) = http_get(http_addr, "/metrics", None).await;
+    assert_eq!(unauth_metrics, "HTTP/1.1 401 Unauthorized");
+    let (unauth_dec, _) = http_get(http_addr, "/diagnostics/decisions", None).await;
+    assert_eq!(unauth_dec, "HTTP/1.1 401 Unauthorized");
+
+    let (metrics_status, metrics_body) =
+        http_get(http_addr, "/metrics", Some("campus-secret-token")).await;
     assert_eq!(metrics_status, "HTTP/1.1 200 OK");
     assert!(metrics_body.contains("dnsr_queries_total 6\n"));
 
-    let (ready_status, ready_body) = http_get(http_addr, "/readyz").await;
+    let (ready_status, ready_body) = http_get(http_addr, "/readyz", None).await;
     assert_eq!(ready_status, "HTTP/1.1 200 OK");
     assert_eq!(ready_body, "ready\n");
 
-    let (health_status, health_body) = http_get(http_addr, "/healthz").await;
+    let (health_status, health_body) = http_get(http_addr, "/healthz", None).await;
     assert_eq!(health_status, "HTTP/1.1 200 OK");
     assert!(health_body.contains("\"status\":\"ok\""));
     assert!(health_body.contains("\"revision\":2"));
+    assert!(health_body.contains("\"publication_revision\":2"));
+    assert!(health_body.contains("\"content_revision\":2"));
 
-    let (dec_status, dec_body) = http_get(http_addr, "/diagnostics/decisions").await;
+    let (dec_status, dec_body) = http_get(
+        http_addr,
+        "/diagnostics/decisions",
+        Some("campus-secret-token"),
+    )
+    .await;
     assert_eq!(dec_status, "HTTP/1.1 200 OK");
+    assert!(dec_body.contains("\"client_ip\":\"127.0.0.0/24\""));
+    assert!(!dec_body.contains("127.0.0.1"));
     assert!(dec_body.contains("\"action\":\"authoritative\""));
     assert!(dec_body.contains("\"action\":\"forward\""));
     assert!(dec_body.contains("\"action\":\"nxdomain\""));
     assert!(dec_body.contains("\"ede_code\":15"));
 
-    let (nf_status, _) = http_get(http_addr, "/nope").await;
+    let (nf_status, _) = http_get(http_addr, "/nope", None).await;
     assert_eq!(nf_status, "HTTP/1.1 404 Not Found");
 
     // 6. Clean shutdown.

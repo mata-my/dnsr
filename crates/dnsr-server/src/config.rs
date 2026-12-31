@@ -17,7 +17,9 @@ use dnsr_policy::{
 };
 use dnsr_proto::{ExtendedDnsErrorCode, Name, RData, RecordClass, RecordType, Serial};
 use dnsr_resolver::{EmbeddedResolver, ResolverConfig};
-use dnsr_service::{ClientProfile, UnmatchedClientPolicy};
+use dnsr_service::{
+    ClientProfile, ClientRedaction, DecisionLogConfig, DecisionLogMode, UnmatchedClientPolicy,
+};
 use dnsr_zone::{
     ZoneCatalog, ZoneDocument, ZoneGeneration, ZoneLimits, ZoneSnapshot, compile_snapshot,
     parse_record_class, parse_zone, validate_zone,
@@ -50,6 +52,39 @@ const fn default_tcp_read_timeout_ms() -> u64 {
 
 const fn default_event_queue_capacity() -> usize {
     1024
+}
+
+const fn default_decision_sample_rate() -> u32 {
+    100
+}
+
+/// Serde representation of [`DecisionLogMode`] in TOML configuration.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TomlDecisionLogMode {
+    /// Disable decision recording and counters.
+    Disabled,
+    /// Increment lock-free counters without buffering entries.
+    CountersOnly,
+    /// Buffer blocked/policy-enforced decisions only.
+    BlockedOnly,
+    /// Buffer one in every `decision_sample_rate` decisions.
+    Sampled,
+    /// Buffer every decision up to capacity.
+    Full,
+}
+
+/// Serde representation of [`ClientRedaction`] in TOML configuration.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TomlClientRedaction {
+    /// Retain raw client IP addresses.
+    None,
+    /// Truncate IPv4 to `/24` and IPv6 to `/48` (default).
+    #[default]
+    SubnetPrefix,
+    /// Replace client IP addresses with `"[redacted]"`.
+    Omitted,
 }
 
 const fn default_forwarding_timeout_ms() -> u64 {
@@ -260,7 +295,7 @@ pub struct ZoneEntry {
 }
 
 /// Optional observability configuration (disabled by default per invariant #29).
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ObservabilityConfig {
     /// Enables lock-free metrics collection when `true`.
@@ -269,6 +304,72 @@ pub struct ObservabilityConfig {
     /// Maximum buffered operational events before dropping excess entries.
     #[serde(default = "default_event_queue_capacity")]
     pub event_queue_capacity: usize,
+    /// Enables the `/diagnostics/decisions` HTTP endpoint when `true` (`403` when `false`).
+    #[serde(default)]
+    pub diagnostics_enabled: bool,
+    /// Decision log recording mode (defaults to `blocked_only` when diagnostics enabled, else `disabled`).
+    #[serde(default)]
+    pub decision_log_mode: Option<TomlDecisionLogMode>,
+    /// Sampling interval when `decision_log_mode = "sampled"` (must be `>= 1`).
+    #[serde(default = "default_decision_sample_rate")]
+    pub decision_sample_rate: u32,
+    /// Client IP redaction policy applied before buffering decisions (defaults to `subnet_prefix`).
+    #[serde(default)]
+    pub client_redaction: TomlClientRedaction,
+    /// Replaces queried domain names with `"[redacted]"` when `true`.
+    #[serde(default)]
+    pub redact_qname: bool,
+    /// Optional Bearer authentication token protecting `/metrics` and `/diagnostics/decisions`.
+    /// Required whenever `listeners.admin_http` binds a non-loopback address.
+    #[serde(default)]
+    pub admin_auth_token: Option<String>,
+}
+
+impl std::fmt::Debug for ObservabilityConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ObservabilityConfig")
+            .field("enabled", &self.enabled)
+            .field("event_queue_capacity", &self.event_queue_capacity)
+            .field("diagnostics_enabled", &self.diagnostics_enabled)
+            .field("decision_log_mode", &self.decision_log_mode)
+            .field("decision_sample_rate", &self.decision_sample_rate)
+            .field("client_redaction", &self.client_redaction)
+            .field("redact_qname", &self.redact_qname)
+            .field(
+                "admin_auth_token",
+                &self.admin_auth_token.as_ref().map(|_| "[redacted]"),
+            )
+            .finish()
+    }
+}
+
+impl ObservabilityConfig {
+    /// Builds the runtime [`DecisionLogConfig`] from these observability controls.
+    #[must_use]
+    pub fn decision_log_config(&self, capacity: usize) -> DecisionLogConfig {
+        let mode = match self.decision_log_mode {
+            Some(TomlDecisionLogMode::Disabled) => DecisionLogMode::Disabled,
+            Some(TomlDecisionLogMode::CountersOnly) => DecisionLogMode::CountersOnly,
+            Some(TomlDecisionLogMode::BlockedOnly) => DecisionLogMode::BlockedOnly,
+            Some(TomlDecisionLogMode::Sampled) => DecisionLogMode::Sampled {
+                one_in: self.decision_sample_rate.max(1),
+            },
+            Some(TomlDecisionLogMode::Full) => DecisionLogMode::Full,
+            None if self.diagnostics_enabled => DecisionLogMode::BlockedOnly,
+            None => DecisionLogMode::Disabled,
+        };
+        let client_redaction = match self.client_redaction {
+            TomlClientRedaction::None => ClientRedaction::None,
+            TomlClientRedaction::SubnetPrefix => ClientRedaction::SubnetPrefix,
+            TomlClientRedaction::Omitted => ClientRedaction::Omitted,
+        };
+        DecisionLogConfig {
+            capacity,
+            mode,
+            client_redaction,
+            redact_qname: self.redact_qname,
+        }
+    }
 }
 
 impl Default for ObservabilityConfig {
@@ -276,6 +377,12 @@ impl Default for ObservabilityConfig {
         Self {
             enabled: false,
             event_queue_capacity: default_event_queue_capacity(),
+            diagnostics_enabled: false,
+            decision_log_mode: None,
+            decision_sample_rate: default_decision_sample_rate(),
+            client_redaction: TomlClientRedaction::SubnetPrefix,
+            redact_qname: false,
+            admin_auth_token: None,
         }
     }
 }
@@ -692,6 +799,26 @@ fn resolve_config(raw: ServerFileConfig, base_dir: &Path) -> Result<ResolvedConf
         default_profile: raw.access_control.default_profile,
     };
 
+    if raw.observability.decision_log_mode == Some(TomlDecisionLogMode::Sampled)
+        && raw.observability.decision_sample_rate == 0
+    {
+        return Err(ServerError::ConfigValidation(String::from(
+            "observability.decision_sample_rate must be greater than zero when decision_log_mode = \"sampled\"",
+        )));
+    }
+    if let Some(admin_addr) = raw.listeners.admin_http
+        && !admin_addr.ip().is_loopback()
+        && raw
+            .observability
+            .admin_auth_token
+            .as_deref()
+            .is_none_or(|t| t.trim().is_empty())
+    {
+        return Err(ServerError::ConfigValidation(String::from(
+            "observability.admin_auth_token is required when listeners.admin_http binds a non-loopback address",
+        )));
+    }
+
     Ok(ResolvedConfig {
         schema_version: raw.schema_version,
         listeners: raw.listeners,
@@ -782,10 +909,22 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
     let ObservabilityConfig {
         enabled: old_obs_enabled,
         event_queue_capacity: old_obs_cap,
+        diagnostics_enabled: old_diag_enabled,
+        decision_log_mode: old_dec_mode,
+        decision_sample_rate: old_dec_sample,
+        client_redaction: old_client_redaction,
+        redact_qname: old_redact_qname,
+        admin_auth_token: old_auth_token,
     } = old_observability;
     let ObservabilityConfig {
         enabled: new_obs_enabled,
         event_queue_capacity: new_obs_cap,
+        diagnostics_enabled: new_diag_enabled,
+        decision_log_mode: new_dec_mode,
+        decision_sample_rate: new_dec_sample,
+        client_redaction: new_client_redaction,
+        redact_qname: new_redact_qname,
+        admin_auth_token: new_auth_token,
     } = new_observability;
 
     let mut restart_required_fields = Vec::new();
@@ -843,7 +982,38 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
     if obs_cap_changed {
         restart_required_fields.push("observability.event_queue_capacity");
     }
-    let observability_changed = obs_enabled_changed || obs_cap_changed;
+    let diag_changed = old_diag_enabled != new_diag_enabled;
+    if diag_changed {
+        restart_required_fields.push("observability.diagnostics_enabled");
+    }
+    let dec_mode_changed = old_dec_mode != new_dec_mode;
+    if dec_mode_changed {
+        restart_required_fields.push("observability.decision_log_mode");
+    }
+    let dec_sample_changed = old_dec_sample != new_dec_sample;
+    if dec_sample_changed {
+        restart_required_fields.push("observability.decision_sample_rate");
+    }
+    let redaction_changed = old_client_redaction != new_client_redaction;
+    if redaction_changed {
+        restart_required_fields.push("observability.client_redaction");
+    }
+    let redact_qname_changed = old_redact_qname != new_redact_qname;
+    if redact_qname_changed {
+        restart_required_fields.push("observability.redact_qname");
+    }
+    let auth_token_changed = old_auth_token != new_auth_token;
+    if auth_token_changed {
+        restart_required_fields.push("observability.admin_auth_token");
+    }
+    let observability_changed = obs_enabled_changed
+        || obs_cap_changed
+        || diag_changed
+        || dec_mode_changed
+        || dec_sample_changed
+        || redaction_changed
+        || redact_qname_changed
+        || auth_token_changed;
 
     let mut views_added = Vec::new();
     let mut views_removed = Vec::new();

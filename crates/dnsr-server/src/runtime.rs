@@ -442,7 +442,16 @@ impl DnsRuntime {
             cfg.observability.event_queue_capacity,
             Arc::clone(&metrics),
         ));
-        let decision_log = Arc::new(DecisionLog::new(DEFAULT_DECISION_LOG_CAPACITY));
+        let decision_log = Arc::new(DecisionLog::with_config(
+            cfg.observability
+                .decision_log_config(DEFAULT_DECISION_LOG_CAPACITY),
+        ));
+        let diagnostics_enabled = cfg.observability.diagnostics_enabled;
+        let admin_auth_token = cfg
+            .observability
+            .admin_auth_token
+            .as_deref()
+            .map(Arc::<str>::from);
 
         let now = current_epoch_secs();
         let (router, zone_states, zone_generations) = dry_run_validate_with_state(&cfg, None, now)?;
@@ -510,6 +519,8 @@ impl DnsRuntime {
                 metrics: Arc::clone(&metrics),
                 readiness: Arc::clone(&readiness),
                 decisions: Arc::clone(&decision_log),
+                diagnostics_enabled,
+                admin_auth_token,
             };
             match RunningAdminHttp::bind_and_spawn(addr, http_state).await {
                 Ok(handle) => Some(handle),
@@ -1956,6 +1967,80 @@ file = \"example.zone\"
             RDataRef::A(Ipv4Addr::new(198, 51, 100, 11))
         );
 
+        rt.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn privacy_controls_non_loopback_auth_requirement_diagnostics_403_and_redacted_debug() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let dir = TempDirGuard::create();
+        dir.write("example.zone", &zone_text(1, "192.0.2.77"));
+
+        // 1. Non-loopback admin_http without admin_auth_token is rejected.
+        let non_loopback_toml = "\
+schema_version = 1
+[listeners]
+udp = [\"127.0.0.1:0\"]
+admin_http = \"0.0.0.0:0\"
+";
+        assert!(matches!(
+            parse_config_str(non_loopback_toml, dir.path()),
+            Err(ServerError::ConfigValidation(msg)) if msg.contains("admin_auth_token")
+        ));
+
+        // 2. Sampled mode with decision_sample_rate = 0 is rejected.
+        let bad_sample_toml = "\
+schema_version = 1
+[listeners]
+udp = [\"127.0.0.1:0\"]
+[observability]
+decision_log_mode = \"sampled\"
+decision_sample_rate = 0
+";
+        assert!(matches!(
+            parse_config_str(bad_sample_toml, dir.path()),
+            Err(ServerError::ConfigValidation(msg)) if msg.contains("decision_sample_rate")
+        ));
+
+        // 3. Debug formatting of ObservabilityConfig MUST NOT leak admin_auth_token.
+        let auth_toml = "\
+schema_version = 1
+[listeners]
+udp = [\"127.0.0.1:0\"]
+admin_http = \"127.0.0.1:0\"
+[observability]
+enabled = true
+diagnostics_enabled = false
+admin_auth_token = \"super-secret-value-xyz\"
+[[views]]
+name = \"default\"
+default = true
+[[views.zones]]
+origin = \"example.my.\"
+file = \"example.zone\"
+";
+        let cfg = parse_config_str(auth_toml, dir.path()).unwrap();
+        let dbg = format!("{:?}", cfg.observability);
+        assert!(!dbg.contains("super-secret-value-xyz"));
+        assert!(dbg.contains("[redacted]"));
+
+        // 4. diagnostics_enabled = false returns 403 Forbidden even when authenticated.
+        let rt = DnsRuntime::start(cfg).await.unwrap();
+        let http_addr = rt.admin_http_addr().unwrap();
+        let mut stream = TcpStream::connect(http_addr).await.unwrap();
+        stream
+            .write_all(
+                b"GET /diagnostics/decisions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer super-secret-value-xyz\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        stream.flush().await.unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 403 Forbidden"));
+        assert!(resp.ends_with("diagnostics disabled\n"));
         rt.shutdown().await;
     }
 }
