@@ -32,6 +32,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod codes;
+pub mod edns;
 pub mod error;
 pub mod header;
 pub mod label;
@@ -44,6 +45,10 @@ pub mod ttl;
 pub mod wire;
 
 pub use codes::{OperationCode, RecordClass, RecordType, ResponseCode};
+pub use edns::{
+    DEFAULT_EDNS_UDP_PAYLOAD_SIZE, EdnsOption, EdnsOptionCode, EdnsOptionIter, EdnsOptionRef,
+    ExtendedDnsError, ExtendedDnsErrorCode, ExtendedDnsErrorRef, OptFlags, OptRecord, OptRecordRef,
+};
 pub use error::{DecodeError, EncodeError};
 pub use header::{HEADER_LEN, Header, HeaderFlags};
 pub use label::{Label, LabelRef, MAX_LABEL_LEN};

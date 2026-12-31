@@ -73,6 +73,15 @@ pub enum DecodeError {
         /// Reason the bitmap failed validation.
         reason: &'static str,
     },
+    /// An EDNS(0) `OPT` pseudo-record had a non-root owner name (RFC 6891 section 6.1.2).
+    InvalidOptOwner,
+    /// An EDNS(0) option inside an `OPT` record was malformed.
+    InvalidEdnsOption {
+        /// Numeric EDNS option code.
+        code: u16,
+        /// Reason the option failed validation.
+        reason: &'static str,
+    },
     /// An input violated a configured [`crate::ResourceLimits`] bound.
     ResourceLimitExceeded {
         /// Name of the exceeded resource limit.
@@ -139,6 +148,12 @@ impl fmt::Display for DecodeError {
             }
             Self::InvalidTypeBitmap { reason } => {
                 write!(f, "invalid DNSSEC type bitmap: {reason}")
+            }
+            Self::InvalidOptOwner => {
+                f.write_str("EDNS OPT pseudo-record owner name must be root (.)")
+            }
+            Self::InvalidEdnsOption { code, reason } => {
+                write!(f, "invalid EDNS option {code}: {reason}")
             }
             Self::ResourceLimitExceeded { limit } => {
                 write!(f, "DNS resource limit exceeded: {limit}")
