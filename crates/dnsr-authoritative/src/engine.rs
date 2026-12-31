@@ -1,0 +1,891 @@
+//! Pure RFC 1034 section 4.3.2 authoritative DNS query processor.
+
+use dnsr_proto::{
+    EncodeError, HEADER_LEN, HeaderFlags, MAX_NAME_LEN, MessageBuilder, MessageView, Name,
+    OperationCode, OptRecord, Question, RData, RecordType, ResourceLimits, ResourceRecord,
+    ResponseCode, WireWriter,
+};
+use dnsr_zone::{LookupOutcome, Rrset, ZoneCatalog};
+
+use crate::config::{AuthoritativeConfig, MIN_UDP_PAYLOAD_SIZE};
+
+/// Fixed wire size of an empty EDNS(0) `OPT` pseudo-record (`0x00` + type + class + ttl + rdlen).
+const EDNS_OPT_WIRE_LEN: usize = 11;
+
+/// Pure, socket-free authoritative DNS query engine backed by a [`ZoneCatalog`].
+#[derive(Debug, Clone)]
+pub struct AuthoritativeEngine {
+    catalog: ZoneCatalog,
+    config: AuthoritativeConfig,
+}
+
+impl AuthoritativeEngine {
+    /// Constructs a new `AuthoritativeEngine` serving zones from `catalog` under `config`.
+    #[must_use]
+    pub const fn new(catalog: ZoneCatalog, config: AuthoritativeConfig) -> Self {
+        Self { catalog, config }
+    }
+
+    /// Returns a reference to the backing [`ZoneCatalog`].
+    #[must_use]
+    pub const fn catalog(&self) -> &ZoneCatalog {
+        &self.catalog
+    }
+
+    /// Returns the active [`AuthoritativeConfig`].
+    #[must_use]
+    pub const fn config(&self) -> &AuthoritativeConfig {
+        &self.config
+    }
+
+    /// Handles a raw wire DNS query, writing the authoritative response into `out_buf`.
+    ///
+    /// Returns `Ok(None)` for runt packets shorter than 12 bytes (RFC 1035 silent drop).
+    /// Malformed packets with a readable 12-byte header return a `FORMERR` response.
+    pub fn handle_query(
+        &self,
+        query_wire: &[u8],
+        out_buf: &mut [u8],
+        is_tcp: bool,
+    ) -> Result<Option<usize>, EncodeError> {
+        if query_wire.len() < HEADER_LEN {
+            return Ok(None);
+        }
+        let view = match MessageView::parse(query_wire, self.config.decode_limits) {
+            Ok(v) => v,
+            Err(_) => {
+                let id = read_u16_be(query_wire, 0).unwrap_or(0);
+                let qflags = HeaderFlags::from_u16(read_u16_be(query_wire, 2).unwrap_or(0));
+                let len = write_simple_error(out_buf, id, qflags, ResponseCode::FORMERR, None)?;
+                return Ok(Some(len));
+            }
+        };
+        self.handle_query_view(&view, out_buf, is_tcp).map(Some)
+    }
+
+    /// Handles an already-parsed [`MessageView`], writing the authoritative response into `out_buf`.
+    pub fn handle_query_view(
+        &self,
+        query: &MessageView<'_>,
+        out_buf: &mut [u8],
+        is_tcp: bool,
+    ) -> Result<usize, EncodeError> {
+        let qheader = query.header();
+        let qflags = qheader.flags;
+        let server_udp_size = self.config.clamped_udp_payload_size();
+
+        let client_opt = query.edns();
+        let dnssec_ok = client_opt.is_some_and(|opt| opt.dnssec_ok());
+
+        let (response_opt, udp_cap) = match client_opt {
+            Some(opt) => {
+                if opt.version() > 0 {
+                    let badvers_opt = OptRecord::default()
+                        .with_udp_payload_size(server_udp_size)
+                        .with_extended_rcode(ResponseCode::BADVERS.extended_part())
+                        .with_dnssec_ok(dnssec_ok);
+                    let question = if qheader.qdcount == 1 {
+                        query.questions().next().map(|q| q.to_owned_question())
+                    } else {
+                        None
+                    };
+                    return write_badvers(
+                        out_buf,
+                        qheader.id,
+                        qflags,
+                        question.as_ref(),
+                        &badvers_opt,
+                    );
+                }
+                let negotiated = opt
+                    .udp_payload_size()
+                    .clamp(MIN_UDP_PAYLOAD_SIZE, server_udp_size);
+                let resp_opt = OptRecord::default()
+                    .with_udp_payload_size(server_udp_size)
+                    .with_dnssec_ok(dnssec_ok);
+                (Some(resp_opt), usize::from(negotiated))
+            }
+            None => (None, usize::from(MIN_UDP_PAYLOAD_SIZE)),
+        };
+
+        let effective_cap = if is_tcp {
+            out_buf.len().min(usize::from(u16::MAX))
+        } else {
+            out_buf.len().min(udp_cap)
+        };
+        let available = out_buf.len();
+        let effective_buf =
+            out_buf
+                .get_mut(..effective_cap)
+                .ok_or(EncodeError::BufferTooSmall {
+                    required: effective_cap,
+                    available,
+                })?;
+
+        if qflags.opcode() != OperationCode::QUERY {
+            let question = if qheader.qdcount == 1 {
+                query.questions().next().map(|q| q.to_owned_question())
+            } else {
+                None
+            };
+            return write_simple_error_with_opt(
+                effective_buf,
+                qheader.id,
+                qflags,
+                ResponseCode::NOTIMP,
+                question.as_ref(),
+                response_opt.as_ref(),
+            );
+        }
+
+        if qheader.qdcount != 1 {
+            return write_simple_error_with_opt(
+                effective_buf,
+                qheader.id,
+                qflags,
+                ResponseCode::FORMERR,
+                None,
+                response_opt.as_ref(),
+            );
+        }
+
+        let Some(qref) = query.questions().next() else {
+            return write_simple_error_with_opt(
+                effective_buf,
+                qheader.id,
+                qflags,
+                ResponseCode::FORMERR,
+                None,
+                response_opt.as_ref(),
+            );
+        };
+        let question = qref.to_owned_question();
+
+        let assembled = self.resolve_authoritative(&question, dnssec_ok);
+        let mut rflags = HeaderFlags::response_from(qflags, assembled.rcode);
+        rflags.set_authoritative(assembled.authoritative);
+        rflags.set_recursion_available(false);
+
+        write_response(
+            effective_buf,
+            qheader.id,
+            rflags,
+            Some(&question),
+            &assembled.answers,
+            &assembled.authorities,
+            &assembled.additionals,
+            response_opt.as_ref(),
+        )
+    }
+
+    fn resolve_authoritative(&self, question: &Question, dnssec_ok: bool) -> AssembledResponse {
+        let mut current_qname = question.qname.clone();
+        let qtype = question.qtype;
+        let qclass = question.qclass;
+
+        let mut visited: Vec<Name> = Vec::with_capacity(self.config.max_cname_depth.min(16));
+        let mut answers: Vec<Vec<ResourceRecord>> = Vec::new();
+        let mut authorities: Vec<Vec<ResourceRecord>> = Vec::new();
+        let mut additionals: Vec<Vec<ResourceRecord>> = Vec::new();
+        let mut authoritative = false;
+        let mut rcode = ResponseCode::NOERROR;
+
+        for step in 0..=self.config.max_cname_depth {
+            let Some(snap) = self.catalog.find_zone_for_class(&current_qname, qclass) else {
+                if step == 0 {
+                    rcode = ResponseCode::REFUSED;
+                    authoritative = false;
+                }
+                break;
+            };
+
+            match snap.lookup(&current_qname, qtype) {
+                LookupOutcome::OutOfZone => {
+                    if step == 0 {
+                        rcode = ResponseCode::REFUSED;
+                        authoritative = false;
+                    }
+                    break;
+                }
+                LookupOutcome::Exact { rrset, rrsig } => {
+                    authoritative = true;
+                    answers.push(rrset.to_records());
+                    if dnssec_ok && let Some(sig) = rrsig {
+                        answers.push(sig.to_records());
+                    }
+                    break;
+                }
+                LookupOutcome::Wildcard {
+                    synthesized, rrsig, ..
+                } => {
+                    authoritative = true;
+                    answers.push(synthesized.to_records());
+                    if dnssec_ok && let Some(sig) = rrsig {
+                        answers.push(sig.to_records());
+                    }
+                    break;
+                }
+                LookupOutcome::NoData { soa, .. } | LookupOutcome::WildcardNoData { soa, .. } => {
+                    authoritative = true;
+                    rcode = ResponseCode::NOERROR;
+                    authorities.push(cap_negative_soa(&soa));
+                    break;
+                }
+                LookupOutcome::NxDomain { soa, .. } => {
+                    authoritative = true;
+                    rcode = ResponseCode::NXDOMAIN;
+                    authorities.push(cap_negative_soa(&soa));
+                    break;
+                }
+                LookupOutcome::Delegation(referral) => {
+                    if step == 0 {
+                        authoritative = false;
+                        rcode = ResponseCode::NOERROR;
+                        authorities.push(referral.ns.to_records());
+                        if let Some(ds) = referral.ds {
+                            authorities.push(ds.to_records());
+                        }
+                        if !self.config.minimal_responses {
+                            for glue_rrset in referral.glue {
+                                additionals.push(glue_rrset.to_records());
+                            }
+                        }
+                    }
+                    break;
+                }
+                LookupOutcome::Cname { rrset, rrsig, .. }
+                | LookupOutcome::WildcardCname {
+                    synthesized: rrset,
+                    rrsig,
+                    ..
+                } => {
+                    authoritative = true;
+                    answers.push(rrset.to_records());
+                    if dnssec_ok && let Some(sig) = rrsig {
+                        answers.push(sig.to_records());
+                    }
+                    let Some(target) = extract_cname_target(&rrset) else {
+                        break;
+                    };
+                    if step == self.config.max_cname_depth
+                        || target == current_qname
+                        || visited.iter().any(|n| n == &target)
+                    {
+                        break;
+                    }
+                    visited.push(current_qname);
+                    current_qname = target;
+                }
+                LookupOutcome::Dname {
+                    owner,
+                    rrset,
+                    rrsig,
+                } => {
+                    authoritative = true;
+                    answers.push(rrset.to_records());
+                    if dnssec_ok && let Some(sig) = rrsig {
+                        answers.push(sig.to_records());
+                    }
+                    let Some(dname_target) = extract_dname_target(&rrset) else {
+                        break;
+                    };
+                    let Some(cname_target) =
+                        substitute_dname(&current_qname, &owner, &dname_target)
+                    else {
+                        rcode = ResponseCode::YXDOMAIN;
+                        break;
+                    };
+                    let synth_cname = ResourceRecord::new(
+                        current_qname.clone(),
+                        qclass,
+                        rrset.ttl(),
+                        RData::CNAME(cname_target.clone()),
+                    );
+                    answers.push(vec![synth_cname]);
+                    if qtype == RecordType::CNAME
+                        || step == self.config.max_cname_depth
+                        || cname_target == current_qname
+                        || visited.iter().any(|n| n == &cname_target)
+                    {
+                        break;
+                    }
+                    visited.push(current_qname);
+                    current_qname = cname_target;
+                }
+            }
+        }
+
+        AssembledResponse {
+            rcode,
+            authoritative,
+            answers,
+            authorities,
+            additionals,
+        }
+    }
+}
+
+struct AssembledResponse {
+    rcode: ResponseCode,
+    authoritative: bool,
+    answers: Vec<Vec<ResourceRecord>>,
+    authorities: Vec<Vec<ResourceRecord>>,
+    additionals: Vec<Vec<ResourceRecord>>,
+}
+
+fn read_u16_be(bytes: &[u8], offset: usize) -> Option<u16> {
+    let b0 = bytes.get(offset).copied()?;
+    let b1 = bytes.get(offset.checked_add(1)?).copied()?;
+    Some(u16::from_be_bytes([b0, b1]))
+}
+
+fn cap_negative_soa(soa: &Rrset) -> Vec<ResourceRecord> {
+    soa.to_records()
+        .into_iter()
+        .map(|mut rr| {
+            if let RData::SOA(ref s) = rr.rdata {
+                rr.ttl = rr.ttl.min(s.minimum_ttl());
+            }
+            rr
+        })
+        .collect()
+}
+
+fn extract_cname_target(rrset: &Rrset) -> Option<Name> {
+    rrset.rdata().iter().find_map(|d| match d {
+        RData::CNAME(target) => Some(target.clone()),
+        _ => None,
+    })
+}
+
+fn extract_dname_target(rrset: &Rrset) -> Option<Name> {
+    rrset.rdata().iter().find_map(|d| match d {
+        RData::DNAME(target) => Some(target.clone()),
+        _ => None,
+    })
+}
+
+/// Replaces the `dname_owner` suffix of `qname` with `dname_target` per RFC 6672 section 2.2.
+///
+/// Returns `None` if the synthesized domain name exceeds 255 wire octets (`YXDOMAIN`).
+fn substitute_dname(qname: &Name, dname_owner: &Name, dname_target: &Name) -> Option<Name> {
+    if qname == dname_owner || !qname.is_subdomain_of(dname_owner) {
+        return None;
+    }
+    let owner_wire = dname_owner.as_wire();
+    let qname_wire = qname.as_wire();
+    if qname_wire.len() < owner_wire.len() {
+        return None;
+    }
+    let prefix_len = qname_wire.len().checked_sub(owner_wire.len())?;
+    let target_wire = dname_target.as_wire();
+    let total_len = prefix_len.checked_add(target_wire.len())?;
+    if total_len > MAX_NAME_LEN {
+        return None;
+    }
+    let prefix = qname_wire.get(..prefix_len)?;
+    let mut wire = Vec::with_capacity(total_len);
+    wire.extend_from_slice(prefix);
+    wire.extend_from_slice(target_wire);
+    Name::from_wire_uncompressed(&wire).ok()
+}
+
+fn write_simple_error(
+    out_buf: &mut [u8],
+    id: u16,
+    qflags: HeaderFlags,
+    rcode: ResponseCode,
+    question: Option<&Question>,
+) -> Result<usize, EncodeError> {
+    write_simple_error_with_opt(out_buf, id, qflags, rcode, question, None)
+}
+
+fn write_simple_error_with_opt(
+    out_buf: &mut [u8],
+    id: u16,
+    qflags: HeaderFlags,
+    rcode: ResponseCode,
+    question: Option<&Question>,
+    opt: Option<&OptRecord>,
+) -> Result<usize, EncodeError> {
+    let mut flags = HeaderFlags::response_from(qflags, rcode);
+    flags.set_authoritative(false);
+    flags.set_recursion_available(false);
+    write_response(out_buf, id, flags, question, &[], &[], &[], opt)
+}
+
+fn write_badvers(
+    out_buf: &mut [u8],
+    id: u16,
+    qflags: HeaderFlags,
+    question: Option<&Question>,
+    opt: &OptRecord,
+) -> Result<usize, EncodeError> {
+    let mut flags = HeaderFlags::response_from(qflags, ResponseCode::NOERROR);
+    flags.set_authoritative(false);
+    flags.set_recursion_available(false);
+    write_response(out_buf, id, flags, question, &[], &[], &[], Some(opt))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_response(
+    out_buf: &mut [u8],
+    id: u16,
+    flags: HeaderFlags,
+    question: Option<&Question>,
+    answers: &[Vec<ResourceRecord>],
+    authorities: &[Vec<ResourceRecord>],
+    additionals: &[Vec<ResourceRecord>],
+    opt: Option<&OptRecord>,
+) -> Result<usize, EncodeError> {
+    let body_cap = if opt.is_some() {
+        if out_buf.len() < EDNS_OPT_WIRE_LEN {
+            return Err(EncodeError::BufferTooSmall {
+                required: EDNS_OPT_WIRE_LEN,
+                available: out_buf.len(),
+            });
+        }
+        out_buf.len().saturating_sub(EDNS_OPT_WIRE_LEN)
+    } else {
+        out_buf.len()
+    };
+
+    let body_len = {
+        let available = out_buf.len();
+        let body_slice = out_buf
+            .get_mut(..body_cap)
+            .ok_or(EncodeError::BufferTooSmall {
+                required: body_cap,
+                available,
+            })?;
+        let writer = WireWriter::new(body_slice, ResourceLimits::DEFAULT);
+        let mut builder = MessageBuilder::new(writer, id, flags, true)?;
+        if let Some(q) = question {
+            builder.push_question(q)?;
+        }
+        let mut truncated = false;
+        for rrset in answers {
+            if !builder.try_push_answer_rrset(rrset)? {
+                truncated = true;
+                break;
+            }
+        }
+        if !truncated {
+            for rrset in authorities {
+                if !builder.try_push_authority_rrset(rrset)? {
+                    truncated = true;
+                    break;
+                }
+            }
+        }
+        if !truncated {
+            for rrset in additionals {
+                if !builder.try_push_additional_rrset(rrset)? {
+                    break;
+                }
+            }
+        }
+        builder.finish()?
+    };
+
+    if let Some(opt_rec) = opt {
+        let tail = out_buf
+            .get_mut(body_len..)
+            .ok_or(EncodeError::BufferTooSmall {
+                required: EDNS_OPT_WIRE_LEN,
+                available: 0,
+            })?;
+        let mut opt_writer = WireWriter::new(tail, ResourceLimits::DEFAULT);
+        opt_rec.encode(&mut opt_writer)?;
+        let opt_len = opt_writer.position();
+        let existing_ar = read_u16_be(out_buf, 10).unwrap_or(0);
+        let new_ar = existing_ar
+            .checked_add(1)
+            .ok_or(EncodeError::ResourceLimitExceeded {
+                limit: "max_section_records",
+            })?;
+        let [ar_hi, ar_lo] = new_ar.to_be_bytes();
+        if let Some(slot) = out_buf.get_mut(10) {
+            *slot = ar_hi;
+        }
+        if let Some(slot) = out_buf.get_mut(11) {
+            *slot = ar_lo;
+        }
+        Ok(body_len.saturating_add(opt_len))
+    } else {
+        Ok(body_len)
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use dnsr_proto::{RDataRef, RecordClass, Serial};
+    use dnsr_zone::{ZoneGeneration, ZoneLimits, compile_snapshot, parse_zone};
+
+    use super::*;
+
+    fn make_engine(minimal_responses: bool) -> AuthoritativeEngine {
+        let origin = Name::from_presentation("example.my.").unwrap();
+        let src = "\
+$TTL 600
+@ IN SOA ns1.example.my. hostmaster.example.my. 2026123101 3600 900 1209600 120
+@ IN NS ns1.example.my.
+ns1 IN A 192.0.2.1
+www IN A 192.0.2.10
+www IN RRSIG A 13 2 600 20261231235959 20260101000000 12345 example.my. AQIDBA==
+*.wild IN TXT \"wild-answer\"
+sub.ent IN A 192.0.2.20
+sub IN NS ns1.sub.example.my.
+sub IN NS ns1.sib.example.my.
+sub IN DS 12345 13 2 DEADBEEF
+ns1.sub IN A 198.51.100.1
+sib IN NS ns1.sib.example.my.
+ns1.sib IN A 203.0.113.1
+c1 IN CNAME c2.example.my.
+c2 IN CNAME www.example.my.
+loop1 IN CNAME loop2.example.my.
+loop2 IN CNAME loop1.example.my.
+ext IN CNAME target.external.org.
+d1 IN DNAME dest.example.my.
+dest IN A 192.0.2.30
+sub.dest IN A 192.0.2.31
+";
+        let doc = parse_zone(src, &origin, RecordClass::IN, ZoneLimits::DEFAULT).unwrap();
+        let snap = compile_snapshot(
+            &doc,
+            ZoneGeneration::new(0, Serial::new(2026123101), 1_700_000_000),
+            ZoneLimits::DEFAULT,
+        )
+        .unwrap();
+        let catalog = ZoneCatalog::new();
+        catalog.insert_or_publish(snap).unwrap();
+        let cfg = AuthoritativeConfig {
+            minimal_responses,
+            ..AuthoritativeConfig::default()
+        };
+        AuthoritativeEngine::new(catalog, cfg)
+    }
+
+    fn build_query(
+        qname: &str,
+        qtype: RecordType,
+        opcode: OperationCode,
+        opt: Option<OptRecord>,
+    ) -> Vec<u8> {
+        let mut buf = vec![0u8; 512];
+        let mut flags = HeaderFlags::query(true);
+        flags.set_opcode(opcode);
+        let mut b = MessageBuilder::new(
+            WireWriter::new(&mut buf, ResourceLimits::DEFAULT),
+            0x4242,
+            flags,
+            false,
+        )
+        .unwrap();
+        b.push_question(&Question::new(
+            Name::from_presentation(qname).unwrap(),
+            qtype,
+            RecordClass::IN,
+        ))
+        .unwrap();
+        if let Some(o) = opt {
+            b.set_edns(&o).unwrap();
+        }
+        let len = b.finish().unwrap();
+        buf.truncate(len);
+        buf
+    }
+
+    fn query_and_parse(engine: &AuthoritativeEngine, query: &[u8], is_tcp: bool) -> Vec<u8> {
+        let mut out = vec![0u8; 4096];
+        let len = engine
+            .handle_query(query, &mut out, is_tcp)
+            .unwrap()
+            .unwrap();
+        out.truncate(len);
+        out
+    }
+
+    #[test]
+    fn exact_wildcard_ent_and_dnssec_do_bit() {
+        let engine = make_engine(false);
+
+        // Exact A without DO omits RRSIG; AA=1, RA=0.
+        let q = build_query("www.example.my.", RecordType::A, OperationCode::QUERY, None);
+        let raw = query_and_parse(&engine, &q, false);
+        let view = MessageView::parse(&raw, ResourceLimits::DEFAULT).unwrap();
+        assert!(view.header().flags.is_authoritative());
+        assert!(!view.header().flags.recursion_available());
+        assert_eq!(view.header().flags.rcode(), ResponseCode::NOERROR);
+        assert_eq!(view.answers().count(), 1);
+
+        // Exact A with DO=1 includes covering RRSIG and echoes OPT.
+        let q_do = build_query(
+            "www.example.my.",
+            RecordType::A,
+            OperationCode::QUERY,
+            Some(OptRecord::default().with_dnssec_ok(true)),
+        );
+        let raw_do = query_and_parse(&engine, &q_do, false);
+        let view_do = MessageView::parse(&raw_do, ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(view_do.answers().count(), 2);
+        assert!(view_do.edns().unwrap().dnssec_ok());
+
+        // Wildcard synthesis rewrites owner to qname.
+        let qw = build_query(
+            "hit.wild.example.my.",
+            RecordType::TXT,
+            OperationCode::QUERY,
+            None,
+        );
+        let raw_w = query_and_parse(&engine, &qw, false);
+        let view_w = MessageView::parse(&raw_w, ResourceLimits::DEFAULT).unwrap();
+        assert!(view_w.header().flags.is_authoritative());
+        assert_eq!(
+            view_w.answers().next().unwrap().name(),
+            Name::from_presentation("hit.wild.example.my.").unwrap()
+        );
+
+        // ENT returns NOERROR + SOA (RFC 2308 negative TTL capped to minimum=120).
+        let qent = build_query("ent.example.my.", RecordType::A, OperationCode::QUERY, None);
+        let raw_ent = query_and_parse(&engine, &qent, false);
+        let view_ent = MessageView::parse(&raw_ent, ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(view_ent.header().flags.rcode(), ResponseCode::NOERROR);
+        assert_eq!(view_ent.answers().count(), 0);
+        let soa = view_ent.authorities().next().unwrap();
+        assert_eq!(soa.ttl().as_seconds(), 120);
+
+        // NXDOMAIN returns NXDOMAIN + capped SOA.
+        let qnx = build_query(
+            "missing.example.my.",
+            RecordType::A,
+            OperationCode::QUERY,
+            None,
+        );
+        let raw_nx = query_and_parse(&engine, &qnx, false);
+        let view_nx = MessageView::parse(&raw_nx, ResourceLimits::DEFAULT).unwrap();
+        assert!(view_nx.header().flags.is_authoritative());
+        assert_eq!(view_nx.header().flags.rcode(), ResponseCode::NXDOMAIN);
+        assert_eq!(
+            view_nx.authorities().next().unwrap().ttl().as_seconds(),
+            120
+        );
+    }
+
+    #[test]
+    fn delegation_glue_ds_at_cut_and_minimal_responses() {
+        let engine = make_engine(false);
+        let q = build_query(
+            "www.sub.example.my.",
+            RecordType::A,
+            OperationCode::QUERY,
+            None,
+        );
+        let raw = query_and_parse(&engine, &q, false);
+        let view = MessageView::parse(&raw, ResourceLimits::DEFAULT).unwrap();
+        assert!(!view.header().flags.is_authoritative());
+        assert!(!view.header().flags.recursion_available());
+        assert_eq!(view.answers().count(), 0);
+        assert_eq!(view.authorities().count(), 3); // 2 NS + 1 DS
+        assert_eq!(view.additionals().count(), 2); // in-domain + sibling glue
+
+        // DS at delegation cut answered authoritatively (AA=1).
+        let qds = build_query(
+            "sub.example.my.",
+            RecordType::DS,
+            OperationCode::QUERY,
+            None,
+        );
+        let raw_ds = query_and_parse(&engine, &qds, false);
+        let view_ds = MessageView::parse(&raw_ds, ResourceLimits::DEFAULT).unwrap();
+        assert!(view_ds.header().flags.is_authoritative());
+        assert_eq!(view_ds.answers().count(), 1);
+
+        // minimal_responses omits additional glue.
+        let minimal = make_engine(true);
+        let raw_m = query_and_parse(&minimal, &q, false);
+        let view_m = MessageView::parse(&raw_m, ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(view_m.additionals().count(), 0);
+    }
+
+    #[test]
+    fn cname_chaining_loop_external_and_dname_yxdomain() {
+        let engine = make_engine(false);
+
+        // In-zone CNAME chain resolves to www A record.
+        let q = build_query("c1.example.my.", RecordType::A, OperationCode::QUERY, None);
+        let raw = query_and_parse(&engine, &q, false);
+        let view = MessageView::parse(&raw, ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(view.header().flags.rcode(), ResponseCode::NOERROR);
+        assert_eq!(view.answers().count(), 3); // c1 CNAME c2, c2 CNAME www, www A
+        let last = view.answers().last().unwrap();
+        assert_eq!(last.rdata(), RDataRef::A(Ipv4Addr::new(192, 0, 2, 10)));
+
+        // CNAME loop terminates cleanly with 2 records.
+        let qloop = build_query(
+            "loop1.example.my.",
+            RecordType::A,
+            OperationCode::QUERY,
+            None,
+        );
+        let raw_l = query_and_parse(&engine, &qloop, false);
+        let view_l = MessageView::parse(&raw_l, ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(view_l.answers().count(), 2);
+
+        // Out-of-zone CNAME target stops without recursing (AA=1, RA=0).
+        let qext = build_query("ext.example.my.", RecordType::A, OperationCode::QUERY, None);
+        let raw_e = query_and_parse(&engine, &qext, false);
+        let view_e = MessageView::parse(&raw_e, ResourceLimits::DEFAULT).unwrap();
+        assert!(view_e.header().flags.is_authoritative());
+        assert!(!view_e.header().flags.recursion_available());
+        assert_eq!(view_e.answers().count(), 1);
+
+        // DNAME synthesizes CNAME and chases in-zone target for non-CNAME queries.
+        let qd = build_query(
+            "sub.d1.example.my.",
+            RecordType::A,
+            OperationCode::QUERY,
+            None,
+        );
+        let raw_d = query_and_parse(&engine, &qd, false);
+        let view_d = MessageView::parse(&raw_d, ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(view_d.header().flags.rcode(), ResponseCode::NOERROR);
+        assert_eq!(view_d.answers().count(), 3); // DNAME + synthesized CNAME + sub.dest A
+
+        // RFC 6672 §2.2: querying CNAME under DNAME stops after DNAME + synthesized CNAME.
+        let qd_cname = build_query(
+            "sub.d1.example.my.",
+            RecordType::CNAME,
+            OperationCode::QUERY,
+            None,
+        );
+        let raw_dc = query_and_parse(&engine, &qd_cname, false);
+        let view_dc = MessageView::parse(&raw_dc, ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(view_dc.header().flags.rcode(), ResponseCode::NOERROR);
+        assert_eq!(view_dc.answers().count(), 2); // DNAME + synthesized CNAME only
+
+        // DNAME synthesis exceeding 255 octets returns YXDOMAIN.
+        let lbl = "a".repeat(60);
+        let long_target = format!("{lbl}.{lbl}.{lbl}.org.");
+        let yx_origin = Name::from_presentation("example.my.").unwrap();
+        let yx_src = format!(
+            "$TTL 300\n\
+             @ IN SOA ns1.example.my. hostmaster.example.my. 1 3600 900 1209600 300\n\
+             @ IN NS ns1.example.my.\n\
+             longdname IN DNAME {long_target}\n"
+        );
+        let yx_doc = parse_zone(&yx_src, &yx_origin, RecordClass::IN, ZoneLimits::DEFAULT).unwrap();
+        let yx_snap = compile_snapshot(
+            &yx_doc,
+            ZoneGeneration::new(0, Serial::new(1), 1_700_000_000),
+            ZoneLimits::DEFAULT,
+        )
+        .unwrap();
+        let yx_cat = ZoneCatalog::new();
+        yx_cat.insert_or_publish(yx_snap).unwrap();
+        let yx_engine = AuthoritativeEngine::new(yx_cat, AuthoritativeConfig::default());
+
+        let long_qname = format!("{lbl}.{lbl}.longdname.example.my.");
+        let q_long = build_query(&long_qname, RecordType::A, OperationCode::QUERY, None);
+        let raw_long = query_and_parse(&yx_engine, &q_long, false);
+        let view_long = MessageView::parse(&raw_long, ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(view_long.header().flags.rcode(), ResponseCode::YXDOMAIN);
+    }
+
+    #[test]
+    fn errors_badvers_runt_drop_and_udp_truncation_keeps_opt() {
+        let engine = make_engine(false);
+
+        // Out-of-zone -> REFUSED.
+        let qref = build_query("other.org.", RecordType::A, OperationCode::QUERY, None);
+        let raw_ref = query_and_parse(&engine, &qref, false);
+        let view_ref = MessageView::parse(&raw_ref, ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(view_ref.header().flags.rcode(), ResponseCode::REFUSED);
+        assert!(!view_ref.header().flags.is_authoritative());
+
+        // Non-QUERY opcode -> NOTIMP.
+        let qni = build_query(
+            "www.example.my.",
+            RecordType::A,
+            OperationCode::NOTIFY,
+            None,
+        );
+        let raw_ni = query_and_parse(&engine, &qni, false);
+        let view_ni = MessageView::parse(&raw_ni, ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(view_ni.header().flags.rcode(), ResponseCode::NOTIMP);
+
+        // EDNS version 1 -> BADVERS.
+        let qbv = build_query(
+            "www.example.my.",
+            RecordType::A,
+            OperationCode::QUERY,
+            Some(OptRecord::default().with_version(1)),
+        );
+        let raw_bv = query_and_parse(&engine, &qbv, false);
+        let view_bv = MessageView::parse(&raw_bv, ResourceLimits::DEFAULT).unwrap();
+        let opt = view_bv.edns().unwrap();
+        assert_eq!(
+            view_bv.header().extended_rcode(opt.extended_rcode()),
+            ResponseCode::BADVERS
+        );
+        assert_eq!(opt.version(), 0);
+
+        // Runt packet (< 12 bytes) -> Ok(None).
+        let mut out = [0u8; 512];
+        assert_eq!(engine.handle_query(&[1, 2, 3], &mut out, false), Ok(None));
+
+        // 12+-byte malformed packet -> FORMERR echoing ID.
+        let bad = [0x11, 0x22, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0x05];
+        let raw_bad = query_and_parse(&engine, &bad, false);
+        let view_bad = MessageView::parse(&raw_bad, ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(view_bad.header().id, 0x1122);
+        assert_eq!(view_bad.header().flags.rcode(), ResponseCode::FORMERR);
+
+        // UDP TC=1 truncation preserves OPT when buffer is tight, while TCP returns full answer.
+        let origin = Name::from_presentation("big.my.").unwrap();
+        let mut src = String::from(
+            "$TTL 300\n@ IN SOA ns1.big.my. hm.big.my. 1 3600 900 1209600 300\n@ IN NS ns1.big.my.\n",
+        );
+        for i in 0..40u8 {
+            src.push_str(&format!("big IN A 10.0.0.{}\n", i + 1));
+        }
+        let doc = parse_zone(&src, &origin, RecordClass::IN, ZoneLimits::DEFAULT).unwrap();
+        let snap = compile_snapshot(
+            &doc,
+            ZoneGeneration::new(0, Serial::new(1), 1_700_000_000),
+            ZoneLimits::DEFAULT,
+        )
+        .unwrap();
+        let cat = ZoneCatalog::new();
+        cat.insert_or_publish(snap).unwrap();
+        let big_engine = AuthoritativeEngine::new(cat, AuthoritativeConfig::default());
+
+        let qbig = build_query(
+            "big.big.my.",
+            RecordType::A,
+            OperationCode::QUERY,
+            Some(OptRecord::default().with_udp_payload_size(512)),
+        );
+        let mut small_udp = [0u8; 512];
+        let udp_len = big_engine
+            .handle_query(&qbig, &mut small_udp, false)
+            .unwrap()
+            .unwrap();
+        let udp_view = MessageView::parse(&small_udp[..udp_len], ResourceLimits::DEFAULT).unwrap();
+        assert!(udp_view.header().flags.is_truncated());
+        assert!(udp_view.edns().is_some());
+
+        let tcp_raw = query_and_parse(&big_engine, &qbig, true);
+        let tcp_view = MessageView::parse(&tcp_raw, ResourceLimits::DEFAULT).unwrap();
+        assert!(!tcp_view.header().flags.is_truncated());
+        assert_eq!(tcp_view.answers().count(), 40);
+    }
+}

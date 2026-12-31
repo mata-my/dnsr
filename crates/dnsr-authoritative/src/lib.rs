@@ -1,0 +1,14 @@
+//! Pure, runtime-independent authoritative DNS query engine (`L6`).
+//!
+//! Executes RFC 1034 section 4.3.2 resolution against an immutable [`dnsr_zone::ZoneCatalog`]
+//! with RFC 4592 wildcards, RFC 6672 `DNAME` synthesis, RFC 9471 glue referrals, EDNS(0)
+//! negotiation, and RRset-atomic truncation. Never performs recursion (`RA = 0`).
+
+pub mod config;
+pub mod engine;
+
+pub use config::{
+    AuthoritativeConfig, DEFAULT_MAX_CNAME_DEPTH, DEFAULT_UDP_PAYLOAD_SIZE, MAX_UDP_PAYLOAD_SIZE,
+    MIN_UDP_PAYLOAD_SIZE,
+};
+pub use engine::AuthoritativeEngine;

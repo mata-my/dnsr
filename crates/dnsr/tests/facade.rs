@@ -144,3 +144,57 @@ ns1 IN A 192.0.2.1
     let reparsed = parse_zone(&formatted, &origin, RecordClass::IN, ZoneLimits::DEFAULT).unwrap();
     assert_eq!(reparsed, doc);
 }
+
+#[cfg(feature = "authoritative")]
+#[test]
+fn facade_authoritative_engine_answers_exact_query() {
+    use dnsr::authoritative::{AuthoritativeConfig, AuthoritativeEngine};
+    use dnsr::zone::{ZoneCatalog, ZoneGeneration, ZoneLimits, compile_snapshot, parse_zone};
+
+    let origin = Name::from_presentation("example.my.").unwrap();
+    let src = "\
+$TTL 300
+@ IN SOA ns1.example.my. hostmaster.example.my. 1 3600 900 1209600 300
+@ IN NS ns1.example.my.
+www IN A 192.0.2.42
+";
+    let doc = parse_zone(src, &origin, RecordClass::IN, ZoneLimits::DEFAULT).unwrap();
+    let snap = compile_snapshot(
+        &doc,
+        ZoneGeneration::new(0, dnsr::proto::Serial::new(1), 1_700_000_000),
+        ZoneLimits::DEFAULT,
+    )
+    .unwrap();
+    let catalog = ZoneCatalog::new();
+    catalog.insert_or_publish(snap).unwrap();
+    let engine = AuthoritativeEngine::new(catalog, AuthoritativeConfig::default());
+
+    let mut qbuf = [0u8; 512];
+    let mut qb = MessageBuilder::new(
+        WireWriter::new(&mut qbuf, ResourceLimits::DEFAULT),
+        0x1111,
+        HeaderFlags::query(true),
+        true,
+    )
+    .unwrap();
+    qb.push_question(&Question::new(
+        Name::from_presentation("www.example.my.").unwrap(),
+        RecordType::A,
+        RecordClass::IN,
+    ))
+    .unwrap();
+    let qlen = qb.finish().unwrap();
+
+    let mut rbuf = [0u8; 512];
+    let rlen = engine
+        .handle_query(&qbuf[..qlen], &mut rbuf, false)
+        .unwrap()
+        .unwrap();
+    let view = MessageView::parse(&rbuf[..rlen], ResourceLimits::DEFAULT).unwrap();
+    assert!(view.header().flags.is_authoritative());
+    assert!(!view.header().flags.recursion_available());
+    assert_eq!(
+        view.answers().next().unwrap().rdata(),
+        RDataRef::A(Ipv4Addr::new(192, 0, 2, 42))
+    );
+}

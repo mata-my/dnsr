@@ -37,6 +37,7 @@ Active crates (expanded incrementally per phase; no empty placeholders):
 | `crates/dnsr-proto` | L0/L1 | Fundamental DNS types, limits, and wire protocol (`no_std + alloc`) |
 | `crates/dnsr-net` | L2 | DNS transport contracts, RFC 7766 TCP framing, and in-memory transport |
 | `crates/dnsr-zone` | L3 | Zone data model, RRset invariants, master file parsing, and snapshots |
+| `crates/dnsr-authoritative` | L6 | Runtime-independent authoritative DNS query engine |
 | `crates/dnsr` | L9 | Public facade crate with explicit feature gates |
 | `apps/dnsr-cli` | L9 | `dnsr` command-line query and version tool |
 | `tools/dnsr-testkit` | Cross-cutting | Deterministic virtual clock, RNG, event recorder, resource budgets |
