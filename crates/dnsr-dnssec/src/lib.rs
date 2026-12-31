@@ -5,8 +5,10 @@
 
 pub mod error;
 pub mod lifecycle;
+pub mod nsec3;
 pub mod proof;
 pub mod provider;
+pub mod sign;
 pub mod trust;
 pub mod tsig;
 pub mod validate;
@@ -17,6 +19,12 @@ pub use lifecycle::{
     AnchorState, DEFAULT_ADD_HOLD_DOWN_SECS, DEFAULT_REMOVE_HOLD_DOWN_SECS, DNSKEY_FLAG_REVOKE,
     NegativeTrustAnchor, NegativeTrustAnchorStore, Rfc5011Tracker, TrackedAnchor,
 };
+pub use nsec3::{
+    DEFAULT_MAX_NSEC3_ITERATIONS, NSEC3_HASH_SHA1, NSEC3_SHA1_LEN, Nsec3Params,
+    Nsec3ValidationConfig, RFC9276_DEFAULT_ITERATIONS, SignedNsec3Rrset, decode_base32hex_no_pad,
+    encode_base32hex_no_pad, extract_nsec3_owner_hash, nsec3_covers, nsec3_hash, nsec3_owner_name,
+    validate_nsec3_denial,
+};
 pub use proof::{
     AuthenticatedDnskeySet, DelegationSecurity, DenialKind, InsecureReason, SignedNsecRrset,
     ValidatedDenialProof, ValidatedRrset, authenticate_dnskey_set, classify_delegation_ds,
@@ -24,6 +32,11 @@ pub use proof::{
 };
 pub use provider::{
     DnssecCryptoProvider, RingCryptoProvider, verify_ds_matches_dnskey_with_provider,
+};
+pub use sign::{
+    KeyRolloverStateMachine, NsecMode, RolloverKind, RolloverState, SignedZoneOutput,
+    SigningKeyPair, ZoneSigner, ZoneSignerConfig, decode_base64_strict, encode_base64_strict,
+    import_bind_key,
 };
 pub use trust::{
     DigestType, DnssecAlgorithm, TrustAnchor, TrustAnchorStore, compute_ds_digest, compute_key_tag,

@@ -385,7 +385,8 @@ pub fn validate_rrset_with_keys(
     }
 }
 
-/// Kind of DNSSEC denial-of-existence proof verified by [`validate_nsec_denial`].
+/// Kind of DNSSEC denial-of-existence proof verified by [`validate_nsec_denial`] or
+/// `validate_nsec3_denial`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DenialKind {
     /// Target owner name does not exist and no wildcard synthesizes it.
@@ -394,6 +395,8 @@ pub enum DenialKind {
     NoData,
     /// A covering `NSEC` excludes `qname` while the matching wildcard lacks the queried type.
     WildcardNoCloser,
+    /// A covering `NSEC`/`NSEC3` proves no closer match exists for a synthesized wildcard answer.
+    WildcardExpansion,
     /// Delegation cut carries `NS` without `SOA` or `DS`, proving an unsigned child zone.
     UnsignedDelegation,
 }
@@ -411,6 +414,22 @@ pub struct ValidatedDenialProof {
 }
 
 impl ValidatedDenialProof {
+    pub(crate) const fn new_verified(
+        kind: DenialKind,
+        qname: Name,
+        qtype: RecordType,
+        zone: Name,
+        min_expiration: u32,
+    ) -> Self {
+        Self {
+            kind,
+            qname,
+            qtype,
+            zone,
+            min_expiration,
+        }
+    }
+
     /// Returns the verified denial kind.
     #[must_use]
     pub const fn kind(&self) -> DenialKind {
@@ -605,6 +624,18 @@ pub fn verify_nsec_denial_semantics(
             } else {
                 Err(ValidationStatus::Bogus(
                     "missing wildcard NSEC proving absent type",
+                ))
+            }
+        }
+        DenialKind::WildcardExpansion => {
+            let covers_qname = nsecs
+                .iter()
+                .any(|(owner, nsec)| nsec_covers(owner, &nsec.next_domain_name, qname, zone));
+            if covers_qname {
+                Ok(DenialKind::WildcardExpansion)
+            } else {
+                Err(ValidationStatus::Bogus(
+                    "no NSEC interval covers wildcard expansion qname",
                 ))
             }
         }

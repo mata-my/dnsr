@@ -401,12 +401,20 @@ impl AuthoritativeEngine {
                         if let Some(sig) = rrsig {
                             answers.push(sig.to_records());
                         }
-                        let mut seen_nsec = Vec::new();
-                        push_nsec_proof(
-                            &mut authorities,
-                            &mut seen_nsec,
-                            snap.covering_nsec_with_sig(&current_qname),
-                        );
+                        let mut seen = Vec::new();
+                        if let Some(param) = snap.nsec3_param() {
+                            let ce = snap.closest_encloser(&current_qname);
+                            push_nsec3_exact(&mut authorities, &mut seen, &snap, param, &ce);
+                            if let Some(nc) = next_closer_name(&current_qname, &ce) {
+                                push_nsec3_covering(&mut authorities, &mut seen, &snap, param, &nc);
+                            }
+                        } else {
+                            push_nsec_proof(
+                                &mut authorities,
+                                &mut seen,
+                                snap.covering_nsec_with_sig(&current_qname),
+                            );
+                        }
                     }
                     break;
                 }
@@ -415,11 +423,28 @@ impl AuthoritativeEngine {
                     rcode = ResponseCode::NOERROR;
                     push_negative_soa(&mut authorities, &snap, &soa, dnssec_ok);
                     if dnssec_ok {
-                        let mut seen_nsec = Vec::new();
-                        let proof = snap
-                            .nsec_with_sig(&owner)
-                            .or_else(|| snap.covering_nsec_with_sig(&owner));
-                        push_nsec_proof(&mut authorities, &mut seen_nsec, proof);
+                        let mut seen = Vec::new();
+                        if let Some(param) = snap.nsec3_param() {
+                            if !push_nsec3_exact(&mut authorities, &mut seen, &snap, param, &owner)
+                            {
+                                let ce = snap.closest_encloser(&owner);
+                                push_nsec3_exact(&mut authorities, &mut seen, &snap, param, &ce);
+                                if let Some(nc) = next_closer_name(&owner, &ce) {
+                                    push_nsec3_covering(
+                                        &mut authorities,
+                                        &mut seen,
+                                        &snap,
+                                        param,
+                                        &nc,
+                                    );
+                                }
+                            }
+                        } else {
+                            let proof = snap
+                                .nsec_with_sig(&owner)
+                                .or_else(|| snap.covering_nsec_with_sig(&owner));
+                            push_nsec_proof(&mut authorities, &mut seen, proof);
+                        }
                     }
                     break;
                 }
@@ -431,17 +456,32 @@ impl AuthoritativeEngine {
                     rcode = ResponseCode::NOERROR;
                     push_negative_soa(&mut authorities, &snap, &soa, dnssec_ok);
                     if dnssec_ok {
-                        let mut seen_nsec = Vec::new();
-                        push_nsec_proof(
-                            &mut authorities,
-                            &mut seen_nsec,
-                            snap.nsec_with_sig(&source_of_synthesis),
-                        );
-                        push_nsec_proof(
-                            &mut authorities,
-                            &mut seen_nsec,
-                            snap.covering_nsec_with_sig(&current_qname),
-                        );
+                        let mut seen = Vec::new();
+                        if let Some(param) = snap.nsec3_param() {
+                            let ce = snap.closest_encloser(&current_qname);
+                            push_nsec3_exact(&mut authorities, &mut seen, &snap, param, &ce);
+                            if let Some(nc) = next_closer_name(&current_qname, &ce) {
+                                push_nsec3_covering(&mut authorities, &mut seen, &snap, param, &nc);
+                            }
+                            push_nsec3_exact(
+                                &mut authorities,
+                                &mut seen,
+                                &snap,
+                                param,
+                                &source_of_synthesis,
+                            );
+                        } else {
+                            push_nsec_proof(
+                                &mut authorities,
+                                &mut seen,
+                                snap.nsec_with_sig(&source_of_synthesis),
+                            );
+                            push_nsec_proof(
+                                &mut authorities,
+                                &mut seen,
+                                snap.covering_nsec_with_sig(&current_qname),
+                            );
+                        }
                     }
                     break;
                 }
@@ -453,18 +493,40 @@ impl AuthoritativeEngine {
                     rcode = ResponseCode::NXDOMAIN;
                     push_negative_soa(&mut authorities, &snap, &soa, dnssec_ok);
                     if dnssec_ok {
-                        let mut seen_nsec = Vec::new();
-                        push_nsec_proof(
-                            &mut authorities,
-                            &mut seen_nsec,
-                            snap.covering_nsec_with_sig(&current_qname),
-                        );
-                        if let Some(wildcard) = make_wildcard_name(&closest_encloser) {
+                        let mut seen = Vec::new();
+                        if let Some(param) = snap.nsec3_param() {
+                            push_nsec3_exact(
+                                &mut authorities,
+                                &mut seen,
+                                &snap,
+                                param,
+                                &closest_encloser,
+                            );
+                            if let Some(nc) = next_closer_name(&current_qname, &closest_encloser) {
+                                push_nsec3_covering(&mut authorities, &mut seen, &snap, param, &nc);
+                            }
+                            if let Some(wildcard) = make_wildcard_name(&closest_encloser) {
+                                push_nsec3_covering(
+                                    &mut authorities,
+                                    &mut seen,
+                                    &snap,
+                                    param,
+                                    &wildcard,
+                                );
+                            }
+                        } else {
                             push_nsec_proof(
                                 &mut authorities,
-                                &mut seen_nsec,
-                                snap.covering_nsec_with_sig(&wildcard),
+                                &mut seen,
+                                snap.covering_nsec_with_sig(&current_qname),
                             );
+                            if let Some(wildcard) = make_wildcard_name(&closest_encloser) {
+                                push_nsec_proof(
+                                    &mut authorities,
+                                    &mut seen,
+                                    snap.covering_nsec_with_sig(&wildcard),
+                                );
+                            }
                         }
                     }
                     break;
@@ -483,12 +545,40 @@ impl AuthoritativeEngine {
                                 authorities.push(ds_sig.to_records());
                             }
                         } else if dnssec_ok {
-                            let mut seen_nsec = Vec::new();
-                            push_nsec_proof(
-                                &mut authorities,
-                                &mut seen_nsec,
-                                snap.nsec_with_sig(&referral.zone_cut),
-                            );
+                            let mut seen = Vec::new();
+                            if let Some(param) = snap.nsec3_param() {
+                                if !push_nsec3_exact(
+                                    &mut authorities,
+                                    &mut seen,
+                                    &snap,
+                                    param,
+                                    &referral.zone_cut,
+                                ) {
+                                    let ce = snap.closest_encloser(&referral.zone_cut);
+                                    push_nsec3_exact(
+                                        &mut authorities,
+                                        &mut seen,
+                                        &snap,
+                                        param,
+                                        &ce,
+                                    );
+                                    if let Some(nc) = next_closer_name(&referral.zone_cut, &ce) {
+                                        push_nsec3_covering(
+                                            &mut authorities,
+                                            &mut seen,
+                                            &snap,
+                                            param,
+                                            &nc,
+                                        );
+                                    }
+                                }
+                            } else {
+                                push_nsec_proof(
+                                    &mut authorities,
+                                    &mut seen,
+                                    snap.nsec_with_sig(&referral.zone_cut),
+                                );
+                            }
                         }
                         if !self.config.minimal_responses {
                             for glue_rrset in referral.glue {
@@ -632,6 +722,60 @@ fn push_nsec_proof(
     if let Some(rrsig) = sig {
         authorities.push(rrsig.to_records());
     }
+}
+
+fn push_nsec3_exact(
+    authorities: &mut Vec<Vec<ResourceRecord>>,
+    seen_owners: &mut Vec<Name>,
+    snap: &dnsr_zone::ZoneSnapshot,
+    param: &dnsr_proto::Nsec3Param,
+    name: &Name,
+) -> bool {
+    let Ok(digest) =
+        dnsr_dnssec::nsec3_hash(name, param.hash_algorithm, param.iterations, &param.salt)
+    else {
+        return false;
+    };
+    let proof = snap.nsec3_by_hash(&digest);
+    let found = proof.is_some();
+    push_nsec_proof(authorities, seen_owners, proof);
+    found
+}
+
+fn push_nsec3_covering(
+    authorities: &mut Vec<Vec<ResourceRecord>>,
+    seen_owners: &mut Vec<Name>,
+    snap: &dnsr_zone::ZoneSnapshot,
+    param: &dnsr_proto::Nsec3Param,
+    name: &Name,
+) {
+    let Ok(digest) =
+        dnsr_dnssec::nsec3_hash(name, param.hash_algorithm, param.iterations, &param.salt)
+    else {
+        return;
+    };
+    push_nsec_proof(
+        authorities,
+        seen_owners,
+        snap.covering_nsec3_with_sig(&digest),
+    );
+}
+
+fn next_closer_name(qname: &Name, closest_encloser: &Name) -> Option<Name> {
+    let q_labels = qname.label_count();
+    let ce_labels = closest_encloser.label_count();
+    if q_labels <= ce_labels {
+        return None;
+    }
+    let skip = q_labels.saturating_sub(ce_labels.saturating_add(1));
+    let mut wire = Vec::with_capacity(qname.wire_len());
+    for label in qname.as_name_ref().labels().skip(skip) {
+        let raw = label.as_bytes();
+        wire.push(u8::try_from(raw.len()).ok()?);
+        wire.extend_from_slice(raw);
+    }
+    wire.push(0);
+    Name::from_wire_uncompressed(&wire).ok()
 }
 
 fn make_wildcard_name(closest_encloser: &Name) -> Option<Name> {

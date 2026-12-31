@@ -4,12 +4,13 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use dnsr_proto::{
-    MAX_NAME_LEN, Name, NameRef, RData, RecordClass, RecordType, ResourceRecord, Serial,
+    MAX_NAME_LEN, Name, NameRef, Nsec3Param, RData, RecordClass, RecordType, ResourceRecord, Serial,
 };
 
 use crate::error::ZoneError;
 use crate::generation::ZoneGeneration;
 use crate::rrset::{Rrset, TtlPolicy};
+use crate::text_codec::decode_base32hex;
 
 /// One domain-name node inside a [`ZoneSnapshot`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,7 +155,20 @@ pub struct ZoneSnapshot {
     soa: Rrset,
     nodes: Vec<ZoneNode>,
     nsec_indices: Vec<usize>,
+    nsec3_indices: Vec<([u8; 20], usize)>,
     rrset_count: usize,
+}
+
+fn decode_nsec3_node_hash(origin: &Name, owner: &Name) -> Option<[u8; 20]> {
+    if owner.label_count() != origin.label_count().saturating_add(1)
+        || !owner.as_name_ref().is_subdomain_of(origin.as_name_ref())
+    {
+        return None;
+    }
+    let first = owner.as_name_ref().labels().next()?;
+    let label = core::str::from_utf8(first.as_bytes()).ok()?;
+    let bytes = decode_base32hex(label).ok()?;
+    <[u8; 20]>::try_from(bytes.as_slice()).ok()
 }
 
 impl ZoneSnapshot {
@@ -171,6 +185,16 @@ impl ZoneSnapshot {
             .enumerate()
             .filter_map(|(idx, node)| node.rrset(RecordType::NSEC).map(|_| idx))
             .collect();
+        let mut nsec3_indices: Vec<([u8; 20], usize)> = nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, node)| {
+                node.rrset(RecordType::NSEC3)?;
+                let digest = decode_nsec3_node_hash(&origin, &node.owner)?;
+                Some((digest, idx))
+            })
+            .collect();
+        nsec3_indices.sort_by_key(|a| a.0);
         Self {
             origin,
             class,
@@ -178,6 +202,7 @@ impl ZoneSnapshot {
             soa,
             nodes,
             nsec_indices,
+            nsec3_indices,
             rrset_count,
         }
     }
@@ -249,6 +274,7 @@ impl ZoneSnapshot {
             soa: new_soa_rrset,
             nodes,
             nsec_indices: self.nsec_indices.clone(),
+            nsec3_indices: self.nsec3_indices.clone(),
             rrset_count: self.rrset_count,
         }))
     }
@@ -346,6 +372,69 @@ impl ZoneSnapshot {
         let nsec = node.rrset(RecordType::NSEC)?.clone();
         let sig = node.rrsig_for(RecordType::NSEC);
         Some((nsec, sig))
+    }
+
+    /// Returns the zone apex `NSEC3PARAM` parameters when signed with `NSEC3`.
+    #[must_use]
+    pub fn nsec3_param(&self) -> Option<&Nsec3Param> {
+        let apex = self.find_node(&self.origin)?;
+        let rrset = apex.rrset(RecordType::NSEC3PARAM)?;
+        match rrset.rdata().first()? {
+            RData::NSEC3PARAM(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    /// Returns the `NSEC3` RRset and its covering `RRSIG(NSEC3)` matching exact 20-byte
+    /// `target_hash` using `O(log M)` binary search over sorted `nsec3_indices`.
+    #[must_use]
+    pub fn nsec3_by_hash(&self, target_hash: &[u8; 20]) -> Option<(Rrset, Option<Rrset>)> {
+        let idx = self
+            .nsec3_indices
+            .binary_search_by(|(h, _)| h.cmp(target_hash))
+            .ok()?;
+        let &(_, node_idx) = self.nsec3_indices.get(idx)?;
+        let node = self.nodes.get(node_idx)?;
+        let nsec3 = node.rrset(RecordType::NSEC3)?.clone();
+        let sig = node.rrsig_for(RecordType::NSEC3);
+        Some((nsec3, sig))
+    }
+
+    /// Finds the canonical `NSEC3` RRset whose circular `(owner_hash, next_hash)` interval
+    /// strictly covers `target_hash` per RFC 5155 section 7.1 using `O(log M)` binary search.
+    #[must_use]
+    pub fn covering_nsec3_with_sig(
+        &self,
+        target_hash: &[u8; 20],
+    ) -> Option<(Rrset, Option<Rrset>)> {
+        if self.nsec3_indices.is_empty() {
+            return None;
+        }
+        let pos = self.nsec3_indices.partition_point(|(h, _)| h < target_hash);
+        let candidate_pos = if pos == 0 {
+            self.nsec3_indices.len().checked_sub(1)?
+        } else {
+            pos.checked_sub(1)?
+        };
+        let (owner_hash, node_idx) = self.nsec3_indices.get(candidate_pos)?;
+        let node = self.nodes.get(*node_idx)?;
+        let nsec3 = node.rrset(RecordType::NSEC3)?;
+        let RData::NSEC3(n3) = nsec3.rdata().first()? else {
+            return None;
+        };
+        let next_hash = n3.next_hashed_owner_name.as_ref();
+        let covers = if owner_hash.as_slice() == next_hash {
+            target_hash.as_slice() != owner_hash.as_slice()
+        } else if owner_hash.as_slice() < next_hash {
+            target_hash.as_slice() > owner_hash.as_slice() && target_hash.as_slice() < next_hash
+        } else {
+            target_hash.as_slice() > owner_hash.as_slice() || target_hash.as_slice() < next_hash
+        };
+        if covers {
+            Some((nsec3.clone(), node.rrsig_for(RecordType::NSEC3)))
+        } else {
+            None
+        }
     }
 
     /// Finds the canonical `NSEC` RRset whose `(owner, next_domain_name)` interval strictly covers
