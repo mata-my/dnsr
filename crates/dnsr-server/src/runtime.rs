@@ -25,11 +25,12 @@ use dnsr_service::{
 #[cfg(test)]
 use crate::config::compile_profiles;
 use crate::config::{
-    ResolvedConfig, ResolverCacheMap, ZoneGenMap, ZoneStateMap, build_resolvers_with_cache,
-    compile_candidate, current_epoch_secs, diff_configs, write_lkg_atomic,
+    CompiledCandidate, ResolvedConfig, ResolverCacheMap, ZoneGenMap, ZoneStateMap,
+    build_resolvers_with_cache, compile_candidate, current_epoch_secs, diff_configs,
 };
 use crate::error::ServerError;
 use crate::http::{AdminHttpState, RunningAdminHttp};
+use crate::recovery::{LkgBundle, write_lkg_bundle_atomic};
 
 const DEFAULT_DECISION_LOG_CAPACITY: usize = 256;
 
@@ -56,6 +57,10 @@ pub struct ServingSnapshot {
     pub pipeline: Option<Arc<DnsPipeline<UdpTransport, TcpTransport>>>,
     /// Snapshot-scoped warm forwarding caches per group, restored automatically on rollback.
     pub(crate) resolver_caches: ResolverCacheMap,
+    /// Inlined zone file contents captured for self-contained LKG bundle persistence.
+    pub(crate) inlined_zones: Arc<BTreeMap<String, String>>,
+    /// Inlined RPZ file contents captured for self-contained LKG bundle persistence.
+    pub(crate) inlined_rpz: Arc<BTreeMap<String, String>>,
 }
 
 impl std::fmt::Debug for ServingSnapshot {
@@ -427,6 +432,29 @@ pub struct DnsRuntime {
     server: RunningDnsServer,
 }
 
+fn persist_lkg_snapshot(events: &BoundedEventQueue, snap: &ServingSnapshot, now: u64) {
+    let Some(ref lkg_path) = snap.config.lkg_state_path else {
+        return;
+    };
+    let res = LkgBundle::from_parts(
+        &snap.config,
+        &snap.inlined_zones,
+        &snap.inlined_rpz,
+        snap.publication_revision,
+        snap.content_revision,
+        now,
+    )
+    .and_then(|bundle| write_lkg_bundle_atomic(lkg_path, &bundle));
+    if let Err(err) = res {
+        let _ = events.push(OperationalEvent {
+            timestamp_epoch_secs: now,
+            level: EventLevel::Error,
+            category: "lkg",
+            message: format!("failed to persist LKG bundle: {err}"),
+        });
+    }
+}
+
 impl DnsRuntime {
     /// Validates `cfg` and every configured zone, binds listeners, and spawns listener tasks.
     pub async fn start(cfg: ResolvedConfig) -> Result<Self, ServerError> {
@@ -438,6 +466,17 @@ impl DnsRuntime {
     pub async fn start_with_axfr(
         cfg: ResolvedConfig,
         axfr_policy: Option<AxfrServePolicy>,
+    ) -> Result<Self, ServerError> {
+        let candidate = compile_candidate(&cfg, None, current_epoch_secs())?;
+        Self::start_from_compiled(cfg, candidate, axfr_policy.map(Arc::new)).await
+    }
+
+    /// Starts listeners from an already-compiled [`CompiledCandidate`] (for example, loaded via
+    /// [`crate::load_and_compile_with_lkg_fallback`]).
+    pub async fn start_from_compiled(
+        cfg: ResolvedConfig,
+        candidate: CompiledCandidate,
+        axfr_policy: Option<Arc<AxfrServePolicy>>,
     ) -> Result<Self, ServerError> {
         let readiness = Arc::new(AtomicU8::new(ReadinessState::Starting as u8));
         let metrics = Arc::new(MetricsRegistry::new());
@@ -457,7 +496,6 @@ impl DnsRuntime {
             .map(Arc::<str>::from);
 
         let now = current_epoch_secs();
-        let candidate = compile_candidate(&cfg, None, now)?;
         let empty_caches = BTreeMap::new();
         let (pipeline, initial_caches) = build_pipeline(
             &cfg,
@@ -482,7 +520,6 @@ impl DnsRuntime {
             transport_limits: TransportLimits::DEFAULT,
             udp_buf_bytes: DEFAULT_UDP_BUF_BYTES,
         };
-        let lkg_to_persist = cfg.lkg_state_path.clone();
         let cfg_arc = Arc::new(cfg);
         let initial_snapshot = Arc::new(ServingSnapshot {
             revision: 1,
@@ -495,15 +532,16 @@ impl DnsRuntime {
             zone_states: Arc::new(candidate.zone_states),
             pipeline,
             resolver_caches: initial_caches,
+            inlined_zones: Arc::new(candidate.inlined_zones),
+            inlined_rpz: Arc::new(candidate.inlined_rpz),
         });
-        let snapshot = Arc::new(RwLock::new(initial_snapshot));
-        let axfr_arc = axfr_policy.map(Arc::new);
+        let snapshot = Arc::new(RwLock::new(Arc::clone(&initial_snapshot)));
         let server = if use_async {
             let handler = Arc::new(AsyncRuntimeHandler {
                 snapshot: Arc::clone(&snapshot),
                 metrics: Arc::clone(&metrics),
                 observability_enabled,
-                axfr_policy: axfr_arc,
+                axfr_policy,
             });
             BoundDnsServer::bind_async(listener_cfg, handler)
                 .await?
@@ -513,7 +551,7 @@ impl DnsRuntime {
                 snapshot: Arc::clone(&snapshot),
                 metrics: Arc::clone(&metrics),
                 observability_enabled,
-                axfr_policy: axfr_arc,
+                axfr_policy,
             });
             BoundDnsServer::bind(listener_cfg, handler).await?.spawn()
         };
@@ -539,16 +577,7 @@ impl DnsRuntime {
         };
 
         readiness.store(ReadinessState::Ready as u8, Ordering::Release);
-        if let Some(ref lkg_path) = lkg_to_persist
-            && let Err(err) = write_lkg_atomic(lkg_path, &cfg_arc)
-        {
-            let _ = events.push(OperationalEvent {
-                timestamp_epoch_secs: now,
-                level: EventLevel::Error,
-                category: "lkg",
-                message: format!("failed to persist LKG snapshot: {err}"),
-            });
-        }
+        persist_lkg_snapshot(&events, &initial_snapshot, now);
         let _ = events.push(OperationalEvent {
             timestamp_epoch_secs: now,
             level: EventLevel::Info,
@@ -698,6 +727,8 @@ impl DnsRuntime {
             zone_states: Arc::new(candidate.zone_states),
             pipeline,
             resolver_caches: next_caches,
+            inlined_zones: Arc::new(candidate.inlined_zones),
+            inlined_rpz: Arc::new(candidate.inlined_rpz),
         });
         let _ = self.next_content_revision.fetch_add(1, Ordering::Relaxed);
         {
@@ -711,16 +742,7 @@ impl DnsRuntime {
 
         self.metrics.set_active_zones(zone_count as u64);
         self.metrics.record_zone_reload(true);
-        if let Some(ref lkg_path) = next_snapshot.config.lkg_state_path
-            && let Err(err) = write_lkg_atomic(lkg_path, &next_snapshot.config)
-        {
-            let _ = self.events.push(OperationalEvent {
-                timestamp_epoch_secs: now,
-                level: EventLevel::Error,
-                category: "lkg",
-                message: format!("failed to persist LKG snapshot: {err}"),
-            });
-        }
+        persist_lkg_snapshot(&self.events, &next_snapshot, now);
         let _ = self.events.push(OperationalEvent {
             timestamp_epoch_secs: now,
             level: EventLevel::Info,
@@ -774,6 +796,8 @@ impl DnsRuntime {
             zone_states: Arc::clone(&prev.zone_states),
             pipeline: prev.pipeline.clone(),
             resolver_caches: prev.resolver_caches.clone(),
+            inlined_zones: Arc::clone(&prev.inlined_zones),
+            inlined_rpz: Arc::clone(&prev.inlined_rpz),
         });
         {
             let mut guard = self.snapshot.write().unwrap_or_else(|err| err.into_inner());
@@ -786,16 +810,7 @@ impl DnsRuntime {
 
         self.metrics.set_active_zones(zone_count as u64);
         self.metrics.record_zone_reload(true);
-        if let Some(ref lkg_path) = restored.config.lkg_state_path
-            && let Err(err) = write_lkg_atomic(lkg_path, &restored.config)
-        {
-            let _ = self.events.push(OperationalEvent {
-                timestamp_epoch_secs: now,
-                level: EventLevel::Error,
-                category: "lkg",
-                message: format!("failed to persist LKG snapshot: {err}"),
-            });
-        }
+        persist_lkg_snapshot(&self.events, &restored, now);
         let _ = self.events.push(OperationalEvent {
             timestamp_epoch_secs: now,
             level: EventLevel::Info,

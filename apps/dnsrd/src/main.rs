@@ -2,11 +2,15 @@
 
 mod args;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use args::{DaemonCommand, USAGE_TEXT, parse_args};
-use dnsr_server::{DnsRuntime, dry_run_validate, load_config};
+use dnsr_server::{
+    DnsRuntime, dry_run_validate, load_and_compile_with_lkg_fallback,
+    load_config_with_token_override,
+};
 
 /// Exit code on success (or valid config under `--check`/`--dry-run`).
 const EXIT_OK: u8 = 0;
@@ -15,9 +19,22 @@ const EXIT_RUNTIME_ERROR: u8 = 1;
 /// Exit code on CLI usage error.
 const EXIT_USAGE_ERROR: u8 = 2;
 
+fn env_non_empty(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+}
+
+fn current_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 /// Validates a configuration file and all referenced zone files without binding sockets.
 fn run_check(config_path: &Path) -> Result<String, String> {
-    let cfg = load_config(config_path).map_err(|err| err.to_string())?;
+    let env_token = env_non_empty("DNSR_ADMIN_AUTH_TOKEN");
+    let cfg = load_config_with_token_override(config_path, env_token.as_deref())
+        .map_err(|err| err.to_string())?;
     let (_router, zone_count) = dry_run_validate(&cfg).map_err(|err| err.to_string())?;
     Ok(format!(
         "config valid: {} view(s), {zone_count} zone(s), {} udp listener(s), {} tcp listener(s)",
@@ -56,19 +73,60 @@ async fn main() -> ExitCode {
                 ExitCode::from(EXIT_RUNTIME_ERROR)
             }
         },
-        DaemonCommand::Run { config_path } => {
-            let cfg = match load_config(&config_path) {
-                Ok(c) => c,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    return ExitCode::from(EXIT_RUNTIME_ERROR);
+        DaemonCommand::Run {
+            config_path,
+            lkg_path,
+        } => {
+            let effective_lkg_path: Option<PathBuf> =
+                lkg_path.or_else(|| env_non_empty("DNSR_LKG_PATH").map(PathBuf::from));
+            let env_auth_token = env_non_empty("DNSR_ADMIN_AUTH_TOKEN");
+            let runtime = if let Some(ref lkg) = effective_lkg_path {
+                let mut loaded = match load_and_compile_with_lkg_fallback(
+                    &config_path,
+                    lkg,
+                    env_auth_token.as_deref(),
+                    current_epoch_secs(),
+                ) {
+                    Ok(res) => res,
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        return ExitCode::from(EXIT_RUNTIME_ERROR);
+                    }
+                };
+                if loaded.used_lkg_fallback {
+                    eprintln!(
+                        "dnsrd: recovered from last-known-good bundle `{}` ({})",
+                        lkg.display(),
+                        loaded.fallback_reason.as_deref().unwrap_or("primary error")
+                    );
                 }
-            };
-            let runtime = match DnsRuntime::start(cfg).await {
-                Ok(rt) => rt,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    return ExitCode::from(EXIT_RUNTIME_ERROR);
+                if loaded.config.lkg_state_path.is_none() {
+                    loaded.config.lkg_state_path = Some(lkg.clone());
+                }
+                match DnsRuntime::start_from_compiled(loaded.config, loaded.candidate, None).await {
+                    Ok(rt) => rt,
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        return ExitCode::from(EXIT_RUNTIME_ERROR);
+                    }
+                }
+            } else {
+                let cfg = match load_config_with_token_override(
+                    &config_path,
+                    env_auth_token.as_deref(),
+                ) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        return ExitCode::from(EXIT_RUNTIME_ERROR);
+                    }
+                };
+                match DnsRuntime::start(cfg).await {
+                    Ok(rt) => rt,
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        return ExitCode::from(EXIT_RUNTIME_ERROR);
+                    }
                 }
             };
             if let Some(http_addr) = runtime.admin_http_addr() {
@@ -86,7 +144,13 @@ async fn main() -> ExitCode {
             }
             let _ = std::io::Write::flush(&mut std::io::stdout());
 
-            run_until_shutdown(&config_path, &runtime).await;
+            run_until_shutdown(
+                &config_path,
+                effective_lkg_path.as_deref(),
+                env_auth_token.as_deref(),
+                &runtime,
+            )
+            .await;
             runtime.shutdown().await;
             ExitCode::from(EXIT_OK)
         }
@@ -94,7 +158,12 @@ async fn main() -> ExitCode {
 }
 
 #[cfg(unix)]
-async fn run_until_shutdown(config_path: &Path, runtime: &DnsRuntime) {
+async fn run_until_shutdown(
+    config_path: &Path,
+    effective_lkg_path: Option<&Path>,
+    env_auth_token: Option<&str>,
+    runtime: &DnsRuntime,
+) {
     use tokio::signal::unix::{SignalKind, signal};
 
     let mut sigterm = signal(SignalKind::terminate()).ok();
@@ -123,7 +192,15 @@ async fn run_until_shutdown(config_path: &Path, runtime: &DnsRuntime) {
                     std::future::pending::<()>().await;
                 }
             } => {
-                match load_config(config_path).and_then(|next| runtime.reload_from_config(&next)) {
+                let res = load_config_with_token_override(config_path, env_auth_token).and_then(
+                    |mut next| {
+                        if next.lkg_state_path.is_none() {
+                            next.lkg_state_path = effective_lkg_path.map(Path::to_path_buf);
+                        }
+                        runtime.reload_from_config(&next)
+                    },
+                );
+                match res {
                     Ok(()) => eprintln!("reloaded configuration from `{}`", config_path.display()),
                     Err(err) => eprintln!("reload failed (keeping previous generation): {err}"),
                 }
@@ -133,7 +210,12 @@ async fn run_until_shutdown(config_path: &Path, runtime: &DnsRuntime) {
 }
 
 #[cfg(not(unix))]
-async fn run_until_shutdown(_config_path: &Path, _runtime: &DnsRuntime) {
+async fn run_until_shutdown(
+    _config_path: &Path,
+    _effective_lkg_path: Option<&Path>,
+    _env_auth_token: Option<&str>,
+    _runtime: &DnsRuntime,
+) {
     let _ = tokio::signal::ctrl_c().await;
     eprintln!("received shutdown signal; shutting down");
 }

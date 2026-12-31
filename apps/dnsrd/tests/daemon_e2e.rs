@@ -266,3 +266,154 @@ async fn dnsrd_serves_reloads_rejects_broken_zone_and_shuts_down_cleanly() {
         .unwrap();
     assert_eq!(status.code(), Some(0), "expected exit 0, got {status}");
 }
+
+#[tokio::test]
+async fn dnsrd_recovers_from_lkg_bundle_after_corrupting_config_zone_and_rpz() {
+    use dnsr_proto::ResponseCode;
+
+    let dir = TempDirGuard::create();
+    dir.write_atomic(
+        "campus.edu.my.zone",
+        "$ORIGIN campus.edu.my.\n\
+         $TTL 300\n\
+         @ IN SOA ns1.campus.edu.my. hm.campus.edu.my. 1 3600 900 1209600 300\n\
+         @ IN NS ns1.campus.edu.my.\n\
+         ns1 IN A 10.1.0.1\n\
+         www IN A 10.1.0.10\n",
+    );
+    dir.write_atomic("block.rpz", "blocked.example CNAME .\n");
+    let cfg_path = dir.write_atomic(
+        "primary.toml",
+        "schema_version = 1\n\
+         [listeners]\n\
+         udp = [\"127.0.0.1:0\"]\n\
+         admin_http = \"127.0.0.1:0\"\n\
+         [observability]\n\
+         enabled = true\n\
+         diagnostics_enabled = true\n\
+         [[profiles]]\n\
+         name = \"campus\"\n\
+         rpz_file = \"block.rpz\"\n\
+         [[views]]\n\
+         name = \"default\"\n\
+         default = true\n\
+         [[views.zones]]\n\
+         origin = \"campus.edu.my.\"\n\
+         file = \"campus.edu.my.zone\"\n",
+    );
+    let lkg_path = dir.path.join("lkg.toml");
+    let campus_name = Name::from_presentation("www.campus.edu.my.").unwrap();
+    let blocked_name = Name::from_presentation("blocked.example.").unwrap();
+
+    // 1. First boot with valid files persists a secret-free self-contained LKG bundle.
+    let mut child1 = Command::new(env!("CARGO_BIN_EXE_dnsrd"))
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--lkg-path",
+            lkg_path.to_str().unwrap(),
+        ])
+        .env("DNSR_ADMIN_AUTH_TOKEN", "super-secret-token")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout1 = child1.stdout.take().unwrap();
+    let _stderr1 = spawn_stderr_reader(child1.stderr.take().unwrap());
+    let mut guard1 = ChildGuard::new(child1);
+
+    let mut banner1 = String::new();
+    BufReader::new(stdout1).read_line(&mut banner1).unwrap();
+    let udp1 = parse_first_addr(&banner1, "udp=[");
+
+    assert_eq!(
+        query_a(udp1, QueryMode::UdpOnly, &campus_name).await,
+        Ipv4Addr::new(10, 1, 0, 10)
+    );
+    let mut bcfg1 = ClientConfig::new(udp1);
+    bcfg1.mode = QueryMode::UdpOnly;
+    let blocked_resp1 = Client::new(bcfg1)
+        .query(&blocked_name, RecordType::A, RecordClass::IN)
+        .await
+        .unwrap();
+    assert_eq!(
+        MessageView::parse(&blocked_resp1.wire, ResourceLimits::DEFAULT)
+            .unwrap()
+            .header()
+            .flags
+            .rcode(),
+        ResponseCode::NXDOMAIN
+    );
+
+    send_signal(guard1.id(), "-TERM");
+    let mut raw1 = guard1.take();
+    let status1 = tokio::task::spawn_blocking(move || raw1.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status1.code(), Some(0));
+
+    // 2. Confirm LKG bundle exists and contains zero bearer secrets.
+    let lkg_text = std::fs::read_to_string(&lkg_path).unwrap();
+    assert!(!lkg_text.contains("super-secret-token"));
+    assert!(lkg_text.contains("inlined_zones"));
+    assert!(lkg_text.contains("inlined_rpz"));
+
+    // 3. Corrupt primary config, zone file, AND RPZ file on disk.
+    dir.write_atomic("primary.toml", "schema_version = 999\nbroken = [");
+    dir.write_atomic("campus.edu.my.zone", "NOT A VALID ZONE FILE");
+    dir.write_atomic("block.rpz", "invalid rpz line without rdata");
+
+    // 4. Restart dnsrd with the same flags -> recovers automatically from LKG bundle.
+    let mut child2 = Command::new(env!("CARGO_BIN_EXE_dnsrd"))
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--lkg-path",
+            lkg_path.to_str().unwrap(),
+        ])
+        .env("DNSR_ADMIN_AUTH_TOKEN", "super-secret-token")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout2 = child2.stdout.take().unwrap();
+    let stderr2_rx = spawn_stderr_reader(child2.stderr.take().unwrap());
+    let mut guard2 = ChildGuard::new(child2);
+
+    wait_for_stderr_substring(
+        &stderr2_rx,
+        "recovered from last-known-good bundle",
+        Duration::from_secs(5),
+    );
+    let mut banner2 = String::new();
+    BufReader::new(stdout2).read_line(&mut banner2).unwrap();
+    let udp2 = parse_first_addr(&banner2, "udp=[");
+
+    assert_eq!(
+        query_a(udp2, QueryMode::UdpOnly, &campus_name).await,
+        Ipv4Addr::new(10, 1, 0, 10)
+    );
+    let mut bcfg2 = ClientConfig::new(udp2);
+    bcfg2.mode = QueryMode::UdpOnly;
+    let blocked_resp2 = Client::new(bcfg2)
+        .query(&blocked_name, RecordType::A, RecordClass::IN)
+        .await
+        .unwrap();
+    assert_eq!(
+        MessageView::parse(&blocked_resp2.wire, ResourceLimits::DEFAULT)
+            .unwrap()
+            .header()
+            .flags
+            .rcode(),
+        ResponseCode::NXDOMAIN
+    );
+
+    send_signal(guard2.id(), "-TERM");
+    let mut raw2 = guard2.take();
+    let status2 = tokio::task::spawn_blocking(move || raw2.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status2.code(), Some(0));
+}

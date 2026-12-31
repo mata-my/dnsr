@@ -674,17 +674,25 @@ impl ConfigDiff {
 }
 
 /// Loads `primary_path`, falling back to `lkg_path` if loading or validating `primary_path`
-/// fails. Returns `(config, used_lkg)`.
+/// fails. Supports both self-contained [`crate::LkgBundle`] files and raw TOML LKG snapshots.
+/// Returns `(config, used_lkg)`.
 pub fn load_config_with_lkg_fallback(
     primary_path: &Path,
     lkg_path: &Path,
 ) -> Result<(ResolvedConfig, bool), ServerError> {
     match load_config(primary_path) {
         Ok(cfg) => Ok((cfg, false)),
-        Err(primary_err) => match load_config(lkg_path) {
-            Ok(lkg_cfg) => Ok((lkg_cfg, true)),
-            Err(_) => Err(primary_err),
-        },
+        Err(primary_err) => {
+            if let Ok(bundle) = crate::recovery::read_lkg_bundle(lkg_path)
+                && let Ok(cfg) = parse_config_str(&bundle.config_toml, Path::new("."))
+            {
+                return Ok((cfg, true));
+            }
+            match load_config(lkg_path) {
+                Ok(lkg_cfg) => Ok((lkg_cfg, true)),
+                Err(_) => Err(primary_err),
+            }
+        }
     }
 }
 
@@ -717,17 +725,39 @@ pub fn write_lkg_atomic(path: &Path, cfg: &ResolvedConfig) -> Result<(), ServerE
 
 /// Loads, bounds-checks, parses, and validates a TOML configuration file from disk.
 pub fn load_config(path: &Path) -> Result<ResolvedConfig, ServerError> {
+    load_config_with_token_override(path, None)
+}
+
+/// Loads and validates a TOML configuration file, injecting `admin_auth_token_override` when
+/// provided so bearer secrets can be supplied via environment variable instead of on disk.
+pub fn load_config_with_token_override(
+    path: &Path,
+    admin_auth_token_override: Option<&str>,
+) -> Result<ResolvedConfig, ServerError> {
     let text = read_bounded_utf8(path, MAX_CONFIG_FILE_BYTES).map_err(|msg| {
         ServerError::ConfigParse(format!("failed to read `{}`: {msg}", path.display()))
     })?;
     let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
-    parse_config_str(&text, base_dir)
+    parse_config_str_with_token_override(&text, base_dir, admin_auth_token_override)
 }
 
 /// Parses and validates a TOML configuration string, anchoring relative zone paths to `base_dir`.
 pub fn parse_config_str(text: &str, base_dir: &Path) -> Result<ResolvedConfig, ServerError> {
-    let raw: ServerFileConfig =
+    parse_config_str_with_token_override(text, base_dir, None)
+}
+
+pub(crate) fn parse_config_str_with_token_override(
+    text: &str,
+    base_dir: &Path,
+    admin_auth_token_override: Option<&str>,
+) -> Result<ResolvedConfig, ServerError> {
+    let mut raw: ServerFileConfig =
         toml::from_str(text).map_err(|err| ServerError::ConfigParse(err.to_string()))?;
+    if let Some(tok) = admin_auth_token_override
+        && !tok.trim().is_empty()
+    {
+        raw.observability.admin_auth_token = Some(tok.to_owned());
+    }
     resolve_config(raw, base_dir)
 }
 
@@ -1980,7 +2010,7 @@ pub fn dry_run_validate(cfg: &ResolvedConfig) -> Result<(ViewRouter, usize), Ser
         .map(|(router, gens)| (router, gens.len()))
 }
 
-fn read_bounded_utf8(path: &Path, max_bytes: usize) -> Result<String, String> {
+pub(crate) fn read_bounded_utf8(path: &Path, max_bytes: usize) -> Result<String, String> {
     let file = File::open(path).map_err(|err| err.to_string())?;
     let max_u64 = max_bytes as u64;
     if let Ok(meta) = file.metadata()

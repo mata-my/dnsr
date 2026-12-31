@@ -5,15 +5,20 @@ use std::path::PathBuf;
 /// Usage text printed for `--help` and CLI usage errors.
 pub const USAGE_TEXT: &str = "\
 Usage:
-  dnsrd --config <PATH> [--check | --dry-run]
+  dnsrd --config <PATH> [--lkg-path <PATH>] [--check | --dry-run]
   dnsrd --version
   dnsrd --help
 
 Options:
   -c, --config <PATH>  Path to versioned dnsrd TOML configuration file (required)
+  --lkg-path <PATH>    Path to self-contained last-known-good bundle (fallback: DNSR_LKG_PATH)
   --check, --dry-run   Validate config and all configured zone files without binding sockets
   -V, --version        Print daemon version and exit
   -h, --help           Show this help text
+
+Environment:
+  DNSR_LKG_PATH          Default last-known-good bundle path when --lkg-path is omitted
+  DNSR_ADMIN_AUTH_TOKEN  Bearer token injected for admin HTTP endpoints (never saved in LKG)
 
 Exit codes:
   0  Success (or valid config under --check/--dry-run)
@@ -36,6 +41,8 @@ pub enum DaemonCommand {
     Run {
         /// Path to the TOML configuration file.
         config_path: PathBuf,
+        /// Optional path to the self-contained last-known-good recovery bundle.
+        lkg_path: Option<PathBuf>,
     },
 }
 
@@ -46,6 +53,7 @@ where
 {
     let mut iter = args.into_iter();
     let mut config_path: Option<PathBuf> = None;
+    let mut lkg_path: Option<PathBuf> = None;
     let mut check_only = false;
 
     while let Some(arg) = iter.next() {
@@ -60,6 +68,15 @@ where
                     return Err(format!("empty path passed to `{arg}`"));
                 }
                 config_path = Some(PathBuf::from(value));
+            }
+            "--lkg-path" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| format!("missing value for `{arg}`"))?;
+                if value.is_empty() {
+                    return Err(format!("empty path passed to `{arg}`"));
+                }
+                lkg_path = Some(PathBuf::from(value));
             }
             "--check" | "--dry-run" => {
                 check_only = true;
@@ -77,7 +94,10 @@ where
     if check_only {
         Ok(DaemonCommand::Check { config_path })
     } else {
-        Ok(DaemonCommand::Run { config_path })
+        Ok(DaemonCommand::Run {
+            config_path,
+            lkg_path,
+        })
     }
 }
 
@@ -104,6 +124,19 @@ mod tests {
             parse_args(vec_args(&["--config", "/etc/dnsrd.toml"])),
             Ok(DaemonCommand::Run {
                 config_path: PathBuf::from("/etc/dnsrd.toml"),
+                lkg_path: None,
+            })
+        );
+        assert_eq!(
+            parse_args(vec_args(&[
+                "--config",
+                "/etc/dnsrd.toml",
+                "--lkg-path",
+                "/var/lib/dnsr/lkg.toml"
+            ])),
+            Ok(DaemonCommand::Run {
+                config_path: PathBuf::from("/etc/dnsrd.toml"),
+                lkg_path: Some(PathBuf::from("/var/lib/dnsr/lkg.toml")),
             })
         );
         assert_eq!(
@@ -126,6 +159,8 @@ mod tests {
         assert!(parse_args(vec_args(&["--check"])).is_err());
         assert!(parse_args(vec_args(&["--config"])).is_err());
         assert!(parse_args(vec_args(&["--config", ""])).is_err());
+        assert!(parse_args(vec_args(&["--lkg-path"])).is_err());
+        assert!(parse_args(vec_args(&["--lkg-path", ""])).is_err());
         assert!(parse_args(vec_args(&["--bogus"])).is_err());
         assert!(parse_args(vec_args(&["extra"])).is_err());
     }
