@@ -19,11 +19,13 @@ Update this file in the same pull request whenever commands, workspace crates, o
 ```bash
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo nextest run --workspace --all-targets --no-fail-fast
-cargo test --workspace --doc
-cargo check -p dnsr-proto --no-default-features
+cargo nextest run --workspace --all-targets --all-features --locked
+cargo nextest run -p dnsr-authoritative --features server --test dig_interop --run-ignored all --locked
+cargo test --workspace --doc --locked
+cargo check -p dnsr-proto --no-default-features --locked
 cargo xtask check-deps
 cargo xtask check-ledger
+cargo xtask check-evidence
 cargo xtask scoreboard
 cargo xtask verify
 ```
@@ -49,7 +51,7 @@ Active crates (expanded incrementally per phase; no empty placeholders):
 | `crates/dnsr-observe` | L8 | Lock-free metrics, bounded operational events, and Prometheus export |
 | `crates/dnsr` | L9 | Public facade crate with explicit feature gates |
 | `crates/dnsr-axp` | L9 | Shared administrative contracts, role enforcement, capability inventory, and redacted diagnostics |
-| `apps/dnsr-cli` | L9 | `dnsr` command-line query and version tool |
+| `apps/dnsr-cli` | L9 | `dnsr` command-line tool (`query`, `zone`, `policy`, `resolve`, `version`) |
 | `apps/dnsrd` | L9 | Standalone DNS server daemon binary |
 | `tools/dnsr-testkit` | Cross-cutting | Deterministic virtual clock, RNG, event recorder, resource budgets |
 | `tools/dnsr-conformance` | Cross-cutting | RFC registry and obligation ledger validator and scoreboard generator |
@@ -60,23 +62,28 @@ Active crates (expanded incrementally per phase; no empty placeholders):
 
 Enforced automatically by `cargo xtask check-deps` against [docs/architecture/dependency-rules.md](docs/architecture/dependency-rules.md):
 
-| Crate | Allowed dependencies | Forbidden dependencies |
+| Crate | Allowed internal dependencies | Forbidden external prefixes / notes |
 |---|---|---|
-| `dnsr-proto` | Minimal foundational `no_std`-compatible libraries | `tokio`, filesystem, network, AXP, `serde_json` |
-| `dnsr-net` | `dnsr-proto`, transport libraries | Zones, engines, server |
-| `dnsr-zone` | `dnsr-proto`, indexing libraries | Async runtime, networking, database |
-| `dnsr-dnssec` | `dnsr-proto`, established cryptographic providers | Server, management |
-| `dnsr-cache` | `dnsr-proto`, clock contracts | Networking, server, database |
-| `dnsr-policy` | `dnsr-proto`, policy data types | Network fetching, management |
-| `dnsr-resolver` | `dnsr-net`, `dnsr-cache`, `dnsr-dnssec` | Authoritative server, AXP |
-| `dnsr-authoritative` | `dnsr-zone`, `dnsr-dnssec`, optional transfers | Recursive engine, management |
-| `dnsr-recursor` | `dnsr-net`, `dnsr-cache`, `dnsr-dnssec` | Authoritative server, database |
-| `dnsr-proxy` | `dnsr-net`, routing contracts | Enterprise management |
-| `dnsr-service` | Engine interfaces, policies | Concrete infrastructure management |
-| `dnsr-server` | Services, runtime, config | Commercial components |
-| `dnsr-axp` | Administrative contracts, AXP SDK | Direct engine internals |
-| `dnsr` | Public facade and selected library APIs | Daemon lifecycle |
-| `dnsrd` | Composition root | Business-specific logic |
+| `dnsr-proto` | None | `tokio`, `async-std`, `smol`, `futures`, `reqwest`, `hyper`, `axum`, `quinn`, `rustls`, `serde_json`, `axp-`, `sqlx` |
+| `dnsr-net` | `dnsr-proto` | `axp-`, `sqlx` |
+| `dnsr-zone` | `dnsr-proto` | `tokio`, `async-std`, `reqwest`, `axp-`, `sqlx` |
+| `dnsr-dnssec` | `dnsr-proto` | `axp-`, `sqlx` |
+| `dnsr-cache` | `dnsr-proto` | `reqwest`, `axp-`, `sqlx` |
+| `dnsr-policy` | `dnsr-proto` | `reqwest`, `axp-`, `sqlx` |
+| `dnsr-resolver` | `dnsr-proto`, `dnsr-net`, `dnsr-cache`, `dnsr-dnssec` | `axp-` |
+| `dnsr-authoritative` | `dnsr-proto`, `dnsr-zone`, `dnsr-dnssec`, `dnsr-net` (optional `server` feature) | `axp-` |
+| `dnsr-recursor` | `dnsr-proto`, `dnsr-net`, `dnsr-cache`, `dnsr-dnssec` | `axp-`, `sqlx` |
+| `dnsr-proxy` | `dnsr-proto`, `dnsr-net` | `axp-` |
+| `dnsr-observe` | `dnsr-proto` | None |
+| `dnsr-service` | `dnsr-proto`, `dnsr-net`, `dnsr-zone`, `dnsr-dnssec`, `dnsr-policy`, `dnsr-observe`, `dnsr-resolver`, `dnsr-authoritative`, `dnsr-recursor`, `dnsr-proxy` | Engine deps stay feature-gated |
+| `dnsr-server` | `dnsr-proto`, `dnsr-net`, `dnsr-zone`, `dnsr-dnssec`, `dnsr-authoritative`, `dnsr-service`, `dnsr-observe` | None |
+| `dnsr-axp` | `dnsr-proto`, `dnsr-service`, `dnsr-observe` | Preparation contracts and RBAC only (no live AXP SDK) |
+| `dnsr` | All library crates behind feature flags | Never depends on `dnsrd` or `dnsr-cli` |
+| `dnsr-cli`, `dnsrd` | Composition roots (all library crates) | Business-specific external logic |
+| `dnsr-testkit` | `dnsr-proto` | `reqwest` |
+| `dnsr-conformance` | `dnsr-proto`, `dnsr-testkit` | None |
+| `dnsr-bench` | `dnsr-proto`, `dnsr-net`, `dnsr-zone`, `dnsr-dnssec`, `dnsr-policy`, `dnsr-authoritative`, `dnsr-testkit` | None |
+| `dnsr-xtask` | `dnsr-conformance` | None |
 
 Dependency cycles are prohibited.
 

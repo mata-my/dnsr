@@ -37,9 +37,9 @@ Read [docs/architecture/overview.md](docs/architecture/overview.md), [docs/archi
 |---|---|---|---|
 | `dnsr-proto` | L0/L1 | `R3` | `no_std + alloc` names, labels, TTL, RFC 1982 serials, wire codecs, EDNS(0), RDATA |
 | `dnsr-net` | L2 | `R2` | Transport contracts, RFC 7766 TCP framing/pipelining, UDP/TCP client, shared `BoundDnsServer` engine |
-| `dnsr-zone` | L3 | `R2` | Master file parser/writer, validator, canonical `ZoneSnapshot`, `ZoneDiff`, `ZoneCatalog` |
+| `dnsr-zone` | L3 | `R2` | Master file parser/writer, validator, canonical `ZoneSnapshot`, `ZoneDiff`, O(L) `ZoneCatalog` |
 | `dnsr-dnssec` | L4 | `R2` | RFC 4034/4035 validation (`ring`), trust anchors with DS matching, RFC 8945 TSIG |
-| `dnsr-cache` | L5 | `R2` | Positive, RFC 2308 negative, RFC 9520 failure, and RFC 8767 serve-stale caches with validation metadata |
+| `dnsr-cache` | L5 | `R2` | Sharded positive, RFC 2308 negative, RFC 9520 failure, and RFC 8767 serve-stale caches with validation metadata |
 | `dnsr-policy` | L5 | `R2` | Exact/suffix/CIDR policy compiler, RPZ parser, RFC 8914 EDE codes, atomic reload |
 | `dnsr-resolver` | L6 | `R2` | Embedded stub/forwarding resolver, failover, search domains, in-flight coalescing |
 | `dnsr-authoritative` | L6 | `R3` | Authoritative query engine, views, RFC 4035 `NSEC`+`RRSIG` proofs, AXFR/IXFR/NOTIFY, server handle |
@@ -48,13 +48,13 @@ Read [docs/architecture/overview.md](docs/architecture/overview.md), [docs/archi
 | `dnsr-service` | L7 | `R2` | Runtime-independent query service composition layer |
 | `dnsr-observe` | L8 | `R2` | Lock-free metrics registry, bounded operational events, Prometheus exposition |
 | `dnsr-server` | L8 | `R2` | Versioned TOML config, strict reload classification, unified runtime with optional TCP AXFR |
-| `dnsr-axp` | L8 | `R1` | Experimental admin command contracts, RBAC, capability inventory, redacted diagnostics |
+| `dnsr-axp` | L9 | `R1` | Experimental admin command contracts, RBAC, capability inventory, redacted diagnostics |
 | `dnsr` | L9 | `R2` | Feature-gated public library facade |
-| `dnsr-cli` | L9 | `R2` | `dnsr` CLI utility (`zone`, `policy`, `resolve`, `version`) |
+| `dnsr-cli` | L9 | `R2` | `dnsr` CLI utility (`query`, `zone`, `policy`, `resolve`, `version`) |
 | `dnsrd` | L9 | `R2` | Standalone authoritative daemon (`SIGHUP` reload, `SIGTERM` graceful exit) |
 | `dnsr-testkit` | Cross-cutting | `R1` | `VirtualClock`, `DeterministicRng`, `EventRecorder`, `ResourceBudget` |
 | `dnsr-conformance` | Cross-cutting | `R2` | RFC registry, obligation ledger, strict JSON evidence validator, scoreboard generator |
-| `dnsr-bench` | Cross-cutting | `R2` | Comparative benchmark harness (`proto_compare_bench`, `zone_bench`, `auth_bench`, `policy_bench`) |
+| `dnsr-bench` | Cross-cutting | `R2` | Benchmark binaries (`proto_bench`, `proto_compare_bench`, `zone_bench`, `auth_bench`, `policy_bench`) |
 | `dnsr-xtask` | Cross-cutting | `R2` | Governance automation (`check-deps`, `check-ledger`, `check-evidence`, `scoreboard`, `verify`) |
 
 ## Engineering scoreboard
@@ -79,7 +79,7 @@ Source of truth: [coverage/capabilities/readiness.toml](coverage/capabilities/re
 | Traffic Proxy (`L6`) | `0.1.0` | `R2` Tested | Automated tests pass; `dnsdist` interop is pending |
 | Observability (`L8`) | `0.1.0` | `R2` Tested | Unit tests pass for metrics, event queue, and Prometheus output |
 | Server Runtime & Daemon (`L8`/`L9`) | `0.1.0` | `R2` Tested | Strict config reload, unified `dnsr-net::server`, `SIGHUP`/`SIGTERM` E2E pass |
-| AXP Admin Contracts (`L8`) | `0.1.0` | `R1` Experimental | Contracts and RBAC only; no live AXP provider is wired |
+| AXP Admin Contracts (`L9`) | `0.1.0` | `R1` Experimental | Contracts and RBAC only; no live AXP provider is wired |
 
 ### RFC conformance ledger
 
@@ -100,13 +100,27 @@ cargo xtask verify
 
 ### Comparative benchmark scoreboard
 
-Recorded evidence exists only for wire/protocol microbenchmarks against `hickory-proto 0.24.4` ([coverage/evidence/r4-proto-vs-hickory.json](coverage/evidence/r4-proto-vs-hickory.json), commit `3148f94`, `B01`–`B03`: `dnsr` faster on all 9 measured cases, including `B03` response encode at `420.6 ns` vs `535.9 ns`).
+Recorded evidence covers wire and protocol microbenchmarks against `hickory-proto 0.24.4` ([coverage/evidence/r4-proto-vs-hickory.json](coverage/evidence/r4-proto-vs-hickory.json), commit `0802ff2`, 50,000 iterations/sample, 5,000 warm-up iterations, 5 alternating A/B repetitions, pre-timing equivalence verified).
 Full-server competitor measurements remain unrecorded (`—`). See [benchmarks/README.md](benchmarks/README.md).
+
+| Workload | Category | `dnsr` median | `hickory-proto` median | Throughput ratio |
+|---|---|---:|---:|---:|
+| `B01a` presentation name parse | `owned_vs_owned` | `49.9 ns` | `529.1 ns` | `10.59x` |
+| `B01b-borrowed` wire name parse | `borrowed_vs_owned` | `6.6 ns` | `43.3 ns` | `6.57x` |
+| `B01b-owned` wire name parse | `owned_vs_owned` | `18.0 ns` | `45.5 ns` | `2.53x` |
+| `B01c` case-insensitive name eq | `owned_vs_owned` | `38.0 ns` | `184.4 ns` | `4.86x` |
+| `B02a-borrowed` small query decode | `borrowed_vs_owned` | `37.2 ns` | `151.2 ns` | `4.07x` |
+| `B02a-owned` small query decode | `owned_vs_owned` | `126.7 ns` | `153.6 ns` | `1.21x` |
+| `B02b-borrowed` compressed response decode | `borrowed_vs_owned` | `165.6 ns` | `630.0 ns` | `3.80x` |
+| `B02b-owned` compressed response decode | `owned_vs_owned` | `640.0 ns` | `593.8 ns` | `0.93x` |
+| `B03` compressed multi-record encode | `encode_caller_buf_vs_alloc` | `535.1 ns` | `632.2 ns` | `1.18x` |
+
+Competitor matrix (full-server workloads remain unmeasured):
 
 | Workload | dnsr | BIND | Knot | Unbound | PowerDNS | Hickory | Ratio |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Wire decode (`B02b` borrowed / owned) | `98.6 ns` / `426.1 ns` | — | — | — | — | `424.7 ns` / `426.5 ns` | `4.31x` / `1.00x` |
-| Wire encode (`B03` compressed) | `420.6 ns` | — | — | — | — | `535.9 ns` | `1.27x` |
+| Wire decode (`B02b-owned`) | `640.0 ns` | — | — | — | — | `593.8 ns` | `0.93x` |
+| Wire encode (`B03`) | `535.1 ns` | — | — | — | — | `632.2 ns` | `1.18x` |
 | Authoritative UDP | — | — | — | — | — | — | — |
 | Authoritative TCP | — | — | — | — | — | — | — |
 | Cached resolution | — | — | — | — | — | — | — |
@@ -120,10 +134,20 @@ Full-server competitor measurements remain unrecorded (`—`). See [benchmarks/R
 git clone https://github.com/mata-my/dnsr.git
 cd dnsr
 
+cargo check -p dnsr-proto --no-default-features --locked
 cargo nextest run --workspace --all-targets --all-features --locked
 cargo nextest run -p dnsr-authoritative --features server --test dig_interop --run-ignored all --locked
 cargo test --workspace --doc --locked
 cargo xtask verify
+
+# CLI and daemon entry points
+cargo run -p dnsr-cli -- --help
+cargo run -p dnsr-cli -- query example.com --server 127.0.0.1 --port 5353 --type A
+cargo run -p dnsr-cli -- zone --help
+cargo run -p dnsr-cli -- policy --help
+cargo run -p dnsr-cli -- resolve --help
+cargo run -p dnsrd -- --check --config /path/to/dnsrd.toml
+cargo run -p dnsrd -- --config /path/to/dnsrd.toml
 ```
 
 ## Contributing

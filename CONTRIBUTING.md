@@ -15,9 +15,11 @@ Run these commands before opening a pull request:
 ```bash
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo nextest run --workspace --all-targets --no-fail-fast
-cargo test --workspace --doc
-cargo check -p dnsr-proto --no-default-features
+cargo nextest run --workspace --all-targets --all-features --locked
+cargo nextest run -p dnsr-authoritative --features server --test dig_interop --run-ignored all --locked
+cargo test --workspace --doc --locked
+cargo check -p dnsr-proto --no-default-features --locked
+cargo xtask check-evidence
 cargo xtask verify
 ```
 

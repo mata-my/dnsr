@@ -8,9 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- Phase 0 workspace foundation with `dnsr-proto`, `dnsr`, `dnsr-testkit`, `dnsr-conformance`, `dnsr-bench`, and `dnsr-xtask`.
-- L0 fundamental DNS types (`LabelRef`, `Label`, `NameRef`, `Name`, `Ttl`, `Serial`, `RecordType`, `RecordClass`, `ResponseCode`, `OperationCode`, `ResourceLimits`, `DecodeError`, `EncodeError`) with `no_std + alloc` support and RFC 1982 serial arithmetic.
-- Deterministic testing foundations (`Clock`, `VirtualClock`, `DeterministicRng`, `EventRecorder`, `ResourceBudget`).
-- Machine-readable RFC standards registry, obligation ledger, component readiness ledger, and automated conformance scoreboard checks.
-- Automated crate dependency boundary enforcement via `cargo xtask check-deps`.
-- GitHub Actions CI, security auditing, tag validation, release preparation, and manual release workflows.
+- Complete 21-package workspace covering protocol types and wire codecs, async transports and shared server loops, zone parsing and immutable snapshots, DNSSEC validation and transaction signatures, sharded caching, protective policy and RPZ matching, embedded resolution, authoritative serving, secondary replication (AXFR, IXFR, NOTIFY, TSIG), iterative recursion with query-name minimisation, traffic proxying, service composition, observability, server runtime, administrative contracts, public facade, CLI utility, standalone daemon, testkit, conformance tooling, benchmarks, and workspace governance.
+- Operator CLI supporting query, zone, policy, resolve, and version commands, plus standalone authoritative daemon supporting dry-run config checks, hot reloads on hangup signal, and graceful termination.
+- Differential wire interoperability suite against Hickory Proto, live wire interoperability suite against BIND `dig` (gated in CI on a dedicated Linux job), daemon lifecycle end-to-end tests, and concurrent authoritative soak tests.
+- Comparative protocol benchmark suite measuring presentation parsing, wire decoding, case-insensitive comparison, and compressed response encoding with warm-up iterations, alternating execution order, and pre-timing equivalence checks.
+- Strict JSON evidence schema validation in the conformance tool and a new evidence-checking governance command wired into workspace verification.
+- Authenticated denial of existence for signed authoritative responses under DNSSEC OK requests, emitting negative SOA, NSEC, and covering signature records across nodata, nonexistent-domain, wildcard, and delegation paths.
+- Hash-indexed zone catalog providing ancestor-walk lookup independent of catalog size, and sharded caching reducing lock contention across concurrent reads and writes.
+
+### Fixed
+- Workspace dependency default-feature inheritance for strict MSRV 1.95 locked builds across all 21 packages.
+- Preserved DNSSEC validation metadata across positive and negative cache hits with trust-anchor generation tracking, trust-anchor delegation checks across all covered record types, and RFC 1982 signature expiration enforcement.
+- Rejected restart-required configuration changes (listeners, connection limits, timeouts, observability, and schema version) during live reloads while preserving the active runtime and recording failed reload metrics.
+- Consolidated duplicate UDP and TCP listener, framing, concurrency, timeout, and shutdown loops into a single shared transport server engine, adding optional TCP AXFR serving to the server runtime.
+- Reclassified transport obligations to tested status until client-side interoperability runs against an independent external server, and aligned README, readiness, and evidence ledgers with verified repository state.

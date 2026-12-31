@@ -14,7 +14,7 @@
 | L5 | `dnsr-cache`, `dnsr-policy` | Positive/negative/failure caching, request coalescing, RPZ and view policies |
 | L6 | `dnsr-resolver`, `dnsr-authoritative`, `dnsr-recursor`, `dnsr-proxy` | Independently compilable DNS engines |
 | L7 | `dnsr-service` | Explicit query pipelines, view routing, admission, and policy hooks |
-| L8 | `dnsr-server`, `dnsr-observe` | Socket ownership, atomic reload, graceful shutdown, privacy-preserving metrics |
+| L8 | `dnsr-server`, `dnsr-observe` | Versioned config, strict reload, graceful shutdown, metrics (delegates UDP/TCP socket loops to `dnsr-net::server`) |
 | L9 | `dnsr`, `dnsr-cli`, `dnsrd`, `dnsr-axp` | Public facade, operator CLI, standalone daemon, shared admin operations |
 | Cross-cutting | `dnsr-testkit`, `dnsr-conformance`, `dnsr-bench`, `dnsr-xtask` | Deterministic simulation, RFC verification, benchmarks, workspace governance |
 
@@ -29,16 +29,16 @@
 
 ## Roadmap phases
 
-| Phase | Target | Scope |
-|---|---|---|
-| Phase 0 | Foundation | Workspace, dependency rules, ADRs, RFC ledger, testkit, bench harness, CI/CD |
-| Phase 1 | `v0.1` | `L0` and `L1` protocol foundation (`dnsr-proto`, `dnsr`) |
-| Phase 2 | `v0.2` | `L2` UDP/TCP/in-memory transport, exchange client, query CLI |
-| Phase 3 | `v0.3` | `L3` zone parser, writer, semantic checks, indexed immutable snapshots |
-| Phase 4 | `v0.4` | `L6`/`L8` authoritative server, atomic reload, observability, `dnsrd` |
-| Phase 5 | `v0.5` | Secondary DNS (`AXFR`, `IXFR`, `NOTIFY`, `TSIG`, journal, recovery) |
-| Phase 6 | `v0.6` | Embedded resolver, cache, forwarding, profile isolation, encrypted transports |
-| Phase 7 | `v0.7` | Protective DNS (`dnsr-policy`, RPZ, views, explainable decisions) |
-| Phase 8 | `v0.8` | DNSSEC validation and iterative recursive resolver |
-| Phase 9 | `v0.9` | DNS traffic proxy (`dnsr-proxy`), health checks, routing, draining |
-| Phase 10 | `v1.0` | Stable public interfaces, qualification evidence, operational guarantees |
+| Phase | Target | Status | Scope |
+|---|---|---|---|
+| Phase 0 | Foundation | Complete | Workspace, dependency rules, ADRs, RFC ledger, testkit, bench harness, CI/CD |
+| Phase 1 | `v0.1` | Implemented (`R3`) | `L0` and `L1` protocol foundation (`dnsr-proto`, `dnsr`) |
+| Phase 2 | `v0.2` | Implemented (`R2`) | `L2` UDP/TCP/in-memory transport, shared server loops, exchange client, query CLI |
+| Phase 3 | `v0.3` | Implemented (`R2`) | `L3` zone parser, writer, semantic checks, O(L) catalog, immutable snapshots |
+| Phase 4 | `v0.4` | Implemented (`R3`/`R2`) | `L6`/`L8` authoritative server (`R3` vs `dig`), atomic reload, observability, `dnsrd` (`R2`) |
+| Phase 5 | `v0.5` | Implemented (`R2`) | Secondary DNS (`AXFR`, `IXFR`, `NOTIFY`, `TSIG`, journal, recovery) |
+| Phase 6 | `v0.6` | Implemented (`R2`) | Embedded resolver, sharded cache, forwarding, profile isolation |
+| Phase 7 | `v0.7` | Implemented (`R2`) | Protective DNS (`dnsr-policy`, RPZ, views, explainable decisions) |
+| Phase 8 | `v0.8` | Implemented (`R2` experimental) | DNSSEC validation and iterative recursive resolver |
+| Phase 9 | `v0.9` | Implemented (`R2`) | DNS traffic proxy (`dnsr-proxy`), health checks, routing, draining |
+| Phase 10 | `v1.0` | In progress (`R1`/`R2`) | Preparation AXP contracts (`R1`); external Docker reference interop (BIND/Knot/NSD/Unbound/`dnsdist`) pending |
