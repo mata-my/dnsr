@@ -23,11 +23,11 @@ pub use config::{
     SecondaryZoneConfig, SecurityConfig, SerialPolicy, ServerFileConfig, TomlClientRedaction,
     TomlCookieConfig, TomlDecisionLogMode, TomlDohConfig, TomlEcsConfig, TomlRebindingConfig,
     TomlRrlConfig, TomlUnmatchedClientPolicy, UpdateAclConfig, UpstreamGroupConfig,
-    ValidatedDeployment, ViewConfig, ZoneEntry, ZoneGenMap, ZoneStateMap, compile_candidate,
-    compile_candidate_from_source, compile_candidate_with_inlined, compile_deployment,
-    diff_configs, dry_run_validate, dry_run_validate_with_history, dry_run_validate_with_state,
-    load_config, load_config_with_lkg_fallback, load_config_with_token_override,
-    normalize_bundle_key, parse_config_str, write_lkg_atomic,
+    ValidatedDeployment, ViewConfig, ZoneEntry, ZoneGenMap, ZoneOwnership, ZoneStateMap,
+    compile_candidate, compile_candidate_from_source, compile_candidate_with_inlined,
+    compile_deployment, diff_configs, dry_run_validate, dry_run_validate_with_history,
+    dry_run_validate_with_state, load_config, load_config_with_lkg_fallback,
+    load_config_with_token_override, normalize_bundle_key, parse_config_str, write_lkg_atomic,
 };
 pub use doh::{
     BoundDohServer, DOH_MEDIA_TYPE, DOH_READ_TIMEOUT, DohListenerConfig, MAX_DOH_BODY_BYTES,

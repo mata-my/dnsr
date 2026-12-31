@@ -1,21 +1,315 @@
 //! Live RFC 2136 dynamic DNS `UPDATE` handler wired into [`crate::DnsRuntime`].
 
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::net::IpAddr;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use dnsr_authoritative::{DnsView, UpdateAcl, apply_rfc2136_update};
+use dnsr_authoritative::{DnsView, UpdateAcl, ViewRouter, apply_rfc2136_update};
 use dnsr_dnssec::{TsigAlgorithm, TsigKey};
+use dnsr_observe::EventLevel;
 use dnsr_proto::{
-    HeaderFlags, MessageBuilder, Name, OperationCode, RecordClass, ResourceLimits, ResponseCode,
-    WireCursor, WireWriter,
+    HeaderFlags, MessageBuilder, Name, OperationCode, RData, RecordClass, RecordType,
+    ResourceLimits, ResponseCode, Serial, WireCursor, WireWriter,
 };
 use dnsr_service::DecisionLog;
-use dnsr_zone::{ZoneDocument, ZoneLimits, ZoneSnapshot, decode_base64, format_zone};
+use dnsr_zone::{
+    ZoneDocument, ZoneGeneration, ZoneLimits, ZoneSnapshot, compile_snapshot, decode_base64,
+    format_zone, parse_zone,
+};
 
-use crate::config::{ResolvedUpdateAclConfig, current_epoch_secs, normalize_bundle_key};
+use crate::config::{
+    CompiledZoneState, ResolvedConfig, ResolvedUpdateAclConfig, ZoneGenMap, ZoneOwnership,
+    ZoneStateMap, current_epoch_secs, normalize_bundle_key,
+};
+use crate::error::ServerError;
 use crate::publish::PublicationCoordinator;
+use crate::recovery::write_text_atomic_durable;
 use crate::runtime::{ServingSnapshot, build_pipeline};
-use crate::secondary::apply_one_secondary_snapshot;
+use crate::secondary::{apply_one_secondary_snapshot, sanitized_zone_filename};
+
+/// Live dynamic primary snapshots paired with their formatted master-file text.
+pub(crate) type DynamicSnapshotMap = BTreeMap<(String, Name), (Arc<ZoneSnapshot>, String)>;
+
+/// Returns the durable on-disk path for a dynamic primary zone `(view_name, origin)`.
+pub(crate) fn dynamic_zone_path(dir: &Path, view_name: &str, origin: &Name) -> PathBuf {
+    let view_safe: String = view_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    dir.join(format!("{view_safe}__{}", sanitized_zone_filename(origin)))
+}
+
+fn extract_snapshot_soa_serial(snap: &ZoneSnapshot) -> Option<Serial> {
+    let rrset = snap.lookup_exact_borrowed(snap.origin().as_name_ref(), RecordType::SOA)?;
+    rrset.rdata().iter().find_map(|rd| match rd {
+        RData::SOA(soa) => Some(soa.serial),
+        _ => None,
+    })
+}
+
+/// Loads persisted dynamic primary zone files from `cfg.effective_dynamic_state_dir()` on startup
+/// whenever their SOA serial is `>=` the compiled static seed serial (RFC 1982).
+///
+/// Surfaces unreadable, unparseable, or invalid persisted files as `EventLevel::Error` entries
+/// rather than silently discarding them.
+#[allow(clippy::type_complexity)]
+pub(crate) fn load_persisted_dynamic_snapshots(
+    cfg: &ResolvedConfig,
+    base_router: &ViewRouter,
+    base_gens: &ZoneGenMap,
+    base_states: &ZoneStateMap,
+    base_inlined: &BTreeMap<String, String>,
+    now: u64,
+) -> Result<
+    (
+        ViewRouter,
+        ZoneGenMap,
+        ZoneStateMap,
+        DynamicSnapshotMap,
+        BTreeMap<String, String>,
+        Vec<(EventLevel, String)>,
+    ),
+    ServerError,
+> {
+    let mut router = base_router.clone();
+    let mut gens = base_gens.clone();
+    let mut states = base_states.clone();
+    let mut dyn_map: DynamicSnapshotMap = BTreeMap::new();
+    let mut inlined = base_inlined.clone();
+    let mut notes = Vec::new();
+
+    let Some(dir) = cfg.effective_dynamic_state_dir() else {
+        return Ok((router, gens, states, dyn_map, inlined, notes));
+    };
+    if !dir.is_dir() {
+        return Ok((router, gens, states, dyn_map, inlined, notes));
+    }
+
+    for view_cfg in &cfg.views {
+        for z in &view_cfg.zones {
+            if z.class != RecordClass::IN
+                || cfg.zone_ownership(&view_cfg.name, &z.origin) != ZoneOwnership::DynamicPrimary
+            {
+                continue;
+            }
+            let path = dynamic_zone_path(&dir, &view_cfg.name, &z.origin);
+            if !path.is_file() {
+                continue;
+            }
+            let text = match std::fs::read_to_string(&path) {
+                Ok(t) => t,
+                Err(err) => {
+                    notes.push((
+                        EventLevel::Error,
+                        format!(
+                            "failed to read persisted dynamic zone `{}`: {err}",
+                            path.display()
+                        ),
+                    ));
+                    continue;
+                }
+            };
+            let doc = match parse_zone(&text, &z.origin, RecordClass::IN, ZoneLimits::DEFAULT) {
+                Ok(d) => d,
+                Err(err) => {
+                    notes.push((
+                        EventLevel::Error,
+                        format!(
+                            "failed to parse persisted dynamic zone `{}`: {err}",
+                            path.display()
+                        ),
+                    ));
+                    continue;
+                }
+            };
+            let Some(persisted_serial) = doc.records().iter().find_map(|rr| match &rr.rdata {
+                RData::SOA(soa) if rr.name == z.origin => Some(soa.serial),
+                _ => None,
+            }) else {
+                notes.push((
+                    EventLevel::Error,
+                    format!(
+                        "persisted dynamic zone `{}` is missing an apex SOA record",
+                        path.display()
+                    ),
+                ));
+                continue;
+            };
+            let key = (view_cfg.name.clone(), z.origin.clone(), RecordClass::IN);
+            let seed_serial = states.get(&key).map(|s| s.generation.serial);
+            let should_load = match seed_serial {
+                Some(seed) => matches!(
+                    persisted_serial.rfc1982_cmp(seed),
+                    Some(Ordering::Greater | Ordering::Equal)
+                ),
+                None => true,
+            };
+            if !should_load {
+                continue;
+            }
+            let gen_id = states
+                .get(&key)
+                .map_or(1, |s| s.generation.id.saturating_add(1));
+            let generation = ZoneGeneration::new(gen_id, persisted_serial, now);
+            let snap = match compile_snapshot(&doc, generation, ZoneLimits::DEFAULT) {
+                Ok(s) => s,
+                Err(err) => {
+                    notes.push((
+                        EventLevel::Error,
+                        format!(
+                            "failed to compile persisted dynamic zone `{}`: {err}",
+                            path.display()
+                        ),
+                    ));
+                    continue;
+                }
+            };
+            let (next_router, _) = apply_one_secondary_snapshot(
+                &router,
+                cfg,
+                Some(&view_cfg.name),
+                &z.origin,
+                Arc::clone(&snap),
+            )?;
+            router = next_router;
+            gens.insert(key.clone(), generation);
+            states.insert(
+                key,
+                CompiledZoneState {
+                    content: Arc::from(text.as_str()),
+                    generation,
+                    snapshot: Arc::clone(&snap),
+                },
+            );
+            inlined.insert(normalize_bundle_key(&z.file), text.clone());
+            dyn_map.insert((view_cfg.name.clone(), z.origin.clone()), (snap, text));
+            notes.push((
+                EventLevel::Info,
+                format!(
+                    "restored dynamic primary `{}` in view `{}` at serial {}",
+                    z.origin,
+                    view_cfg.name,
+                    persisted_serial.to_u32()
+                ),
+            ));
+        }
+    }
+
+    Ok((router, gens, states, dyn_map, inlined, notes))
+}
+
+/// Preserves live dynamic primary snapshots across config/policy reloads unless the static seed
+/// file carries a strictly greater RFC 1982 SOA serial.
+///
+/// Returns deferred `(path, content)` writes to be flushed ONLY after all reload validation
+/// (including `build_pipeline` and TLS `prepare_cert`) succeeds.
+#[allow(clippy::type_complexity)]
+pub(crate) fn apply_dynamic_snapshots_on_reload(
+    current_dyn: &DynamicSnapshotMap,
+    new_cfg: &ResolvedConfig,
+    base_router: &ViewRouter,
+    base_gens: &ZoneGenMap,
+    base_states: &ZoneStateMap,
+    base_inlined: &BTreeMap<String, String>,
+) -> Result<
+    (
+        ViewRouter,
+        ZoneGenMap,
+        ZoneStateMap,
+        DynamicSnapshotMap,
+        BTreeMap<String, String>,
+        Vec<(PathBuf, String)>,
+    ),
+    ServerError,
+> {
+    let mut router = base_router.clone();
+    let mut gens = base_gens.clone();
+    let mut states = base_states.clone();
+    let mut next_dyn: DynamicSnapshotMap = BTreeMap::new();
+    let mut inlined = base_inlined.clone();
+    let mut pending_writes: Vec<(PathBuf, String)> = Vec::new();
+    let durable_dir = new_cfg.effective_dynamic_state_dir();
+
+    for ((view_name, origin), (dyn_snap, dyn_text)) in current_dyn {
+        if new_cfg.zone_ownership(view_name, origin) != ZoneOwnership::DynamicPrimary {
+            continue;
+        }
+        let key = (view_name.clone(), origin.clone(), RecordClass::IN);
+        let dyn_serial =
+            extract_snapshot_soa_serial(dyn_snap).unwrap_or_else(|| dyn_snap.generation().serial);
+        let seed_state = states.get(&key);
+        let seed_is_newer = seed_state.is_some_and(|seed| {
+            seed.generation.serial.rfc1982_cmp(dyn_serial) == Some(Ordering::Greater)
+        });
+        if seed_is_newer {
+            // Defer durable overwrite until pipeline + TLS certificate preparation succeed.
+            if let (Some(dir), Some(seed)) = (&durable_dir, seed_state) {
+                pending_writes.push((
+                    dynamic_zone_path(dir, view_name, origin),
+                    seed.content.to_string(),
+                ));
+            }
+            continue;
+        }
+
+        let (next_router, _) = apply_one_secondary_snapshot(
+            &router,
+            new_cfg,
+            Some(view_name),
+            origin,
+            Arc::clone(dyn_snap),
+        )?;
+        router = next_router;
+        gens.insert(key.clone(), dyn_snap.generation());
+        states.insert(
+            key,
+            CompiledZoneState {
+                content: Arc::from(dyn_text.as_str()),
+                generation: dyn_snap.generation(),
+                snapshot: Arc::clone(dyn_snap),
+            },
+        );
+        if let Some(bundle_key) = find_zone_bundle_key_in_cfg(new_cfg, view_name, origin) {
+            inlined.insert(bundle_key, dyn_text.clone());
+        }
+        next_dyn.insert(
+            (view_name.clone(), origin.clone()),
+            (Arc::clone(dyn_snap), dyn_text.clone()),
+        );
+    }
+
+    Ok((router, gens, states, next_dyn, inlined, pending_writes))
+}
+
+/// Synchronizes durable dynamic zone files on disk after a rollback so an ordinary restart
+/// reflects the rolled-back dynamic zone state.
+pub(crate) fn sync_dynamic_files_on_rollback(
+    dir: &Path,
+    replaced: &DynamicSnapshotMap,
+    restored: &DynamicSnapshotMap,
+) -> std::io::Result<()> {
+    for (view_name, origin) in replaced.keys() {
+        if !restored.contains_key(&(view_name.clone(), origin.clone())) {
+            let path = dynamic_zone_path(dir, view_name, origin);
+            if path.exists() {
+                std::fs::remove_file(&path)?;
+            }
+        }
+    }
+    for ((view_name, origin), (_snap, text)) in restored {
+        let path = dynamic_zone_path(dir, view_name, origin);
+        write_text_atomic_durable(&path, text)?;
+    }
+    Ok(())
+}
 
 /// Shared mutable publication context for live RFC 2136 dynamic updates.
 pub(crate) struct UpdateContext<'a> {
@@ -138,18 +432,44 @@ pub(crate) fn handle_inbound_update(
             (None, current.resolver_caches.clone())
         };
 
+        let Some(zone_text) = format_snapshot_text(&updated_snap) else {
+            return encode_simple_update_reply(req_id, ResponseCode::SERVFAIL, resp_buf);
+        };
+
+        // Persist durably BEFORE publishing when dynamic persistence is enabled.
+        if let Some(ref dyn_dir) = current.config.effective_dynamic_state_dir() {
+            let path = dynamic_zone_path(dyn_dir, &view_name_key, &zname);
+            if write_text_atomic_durable(&path, &zone_text).is_err() {
+                return encode_simple_update_reply(req_id, ResponseCode::SERVFAIL, resp_buf);
+            }
+        }
+
         let mut next_gens = current.zone_generations.as_ref().clone();
-        next_gens.insert(
-            (view_name_key.clone(), zname.clone(), RecordClass::IN),
-            updated_snap.generation(),
+        let state_key = (view_name_key.clone(), zname.clone(), RecordClass::IN);
+        next_gens.insert(state_key.clone(), updated_snap.generation());
+
+        let mut next_zone_states = current.zone_states.as_ref().clone();
+        next_zone_states.insert(
+            state_key,
+            CompiledZoneState {
+                content: Arc::from(zone_text.as_str()),
+                generation: updated_snap.generation(),
+                snapshot: Arc::clone(&updated_snap),
+            },
         );
 
         let mut next_inlined_zones = current.inlined_zones.as_ref().clone();
-        if let Some(zone_text) = format_snapshot_text(&updated_snap)
-            && let Some(bundle_key) = find_zone_bundle_key(&current, &view_name_key, &zname)
+        if let Some(bundle_key) =
+            find_zone_bundle_key_in_cfg(&current.config, &view_name_key, &zname)
         {
-            next_inlined_zones.insert(bundle_key, zone_text);
+            next_inlined_zones.insert(bundle_key, zone_text.clone());
         }
+
+        let mut next_dynamic = current.dynamic_snapshots.as_ref().clone();
+        next_dynamic.insert(
+            (view_name_key, zname.clone()),
+            (Arc::clone(&updated_snap), zone_text),
+        );
 
         let zone_count = next_gens.len();
         let next_snapshot = ServingSnapshot {
@@ -160,10 +480,11 @@ pub(crate) fn handle_inbound_update(
             config: Arc::clone(&current.config),
             router: next_router,
             zone_generations: Arc::new(next_gens),
-            zone_states: Arc::clone(&current.zone_states),
+            zone_states: Arc::new(next_zone_states),
             pipeline,
             resolver_caches: next_caches,
             secondary_snapshots: Arc::clone(&current.secondary_snapshots),
+            dynamic_snapshots: Arc::new(next_dynamic),
             compiled_profiles: Arc::clone(&current.compiled_profiles),
             inlined_zones: Arc::new(next_inlined_zones),
             inlined_rpz: Arc::clone(&current.inlined_rpz),
@@ -195,8 +516,12 @@ fn extract_update_zone_name(query_wire: &[u8]) -> Option<Name> {
     Some(cursor.read_name().ok()?.to_owned_name())
 }
 
-fn find_zone_bundle_key(snap: &ServingSnapshot, view_name: &str, origin: &Name) -> Option<String> {
-    for view in &snap.config.views {
+fn find_zone_bundle_key_in_cfg(
+    cfg: &ResolvedConfig,
+    view_name: &str,
+    origin: &Name,
+) -> Option<String> {
+    for view in &cfg.views {
         if view.name == view_name {
             for z in &view.zones {
                 if z.origin == *origin && z.class == RecordClass::IN {

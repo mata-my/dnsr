@@ -113,27 +113,9 @@ pub fn write_lkg_bundle_atomic(path: &Path, bundle: &LkgBundle) -> Result<(), Se
     write_lkg_bundle_atomic_with_limit(path, bundle, MAX_LKG_BUNDLE_BYTES)
 }
 
-/// Atomically persists `bundle` to `path` while enforcing symmetric `max_bytes` size limits and
-/// pre-rename readability verification.
-///
-/// Rejects oversized or unreadable bundles before modifying `path`, preserving any previous valid
-/// recovery bundle intact. On Unix, fsyncs the parent directory after rename for crash durability.
-pub fn write_lkg_bundle_atomic_with_limit(
-    path: &Path,
-    bundle: &LkgBundle,
-    max_bytes: usize,
-) -> Result<(), ServerError> {
-    let body = toml::to_string_pretty(bundle).map_err(|err| {
-        ServerError::ConfigValidation(format!("failed to serialize LKG bundle: {err}"))
-    })?;
-    if body.len() > max_bytes {
-        return Err(ServerError::ConfigValidation(format!(
-            "serialized LKG bundle ({} bytes) exceeds limit ({max_bytes} bytes)",
-            body.len()
-        )));
-    }
-    let _ = parse_lkg_bundle_str(&body)?;
-
+/// Writes `body` to `path` atomically using a sibling temp file, `sync_all`, rename, and Unix
+/// parent-directory `sync_all`. Removes the temporary file on error.
+pub(crate) fn write_text_atomic_durable(path: &Path, body: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -142,7 +124,7 @@ pub fn write_lkg_bundle_atomic_with_limit(
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("dnsrd-lkg.toml");
+        .unwrap_or("dnsrd-state.tmp");
     let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
     let write_res = (|| -> Result<(), std::io::Error> {
@@ -163,9 +145,32 @@ pub fn write_lkg_bundle_atomic_with_limit(
     })();
     if let Err(err) = write_res {
         let _ = std::fs::remove_file(&tmp_path);
-        return Err(ServerError::Io(err));
+        return Err(err);
     }
     Ok(())
+}
+
+/// Atomically persists `bundle` to `path` while enforcing symmetric `max_bytes` size limits and
+/// pre-rename readability verification.
+///
+/// Rejects oversized or unreadable bundles before modifying `path`, preserving any previous valid
+/// recovery bundle intact. On Unix, fsyncs the parent directory after rename for crash durability.
+pub fn write_lkg_bundle_atomic_with_limit(
+    path: &Path,
+    bundle: &LkgBundle,
+    max_bytes: usize,
+) -> Result<(), ServerError> {
+    let body = toml::to_string_pretty(bundle).map_err(|err| {
+        ServerError::ConfigValidation(format!("failed to serialize LKG bundle: {err}"))
+    })?;
+    if body.len() > max_bytes {
+        return Err(ServerError::ConfigValidation(format!(
+            "serialized LKG bundle ({} bytes) exceeds limit ({max_bytes} bytes)",
+            body.len()
+        )));
+    }
+    let _ = parse_lkg_bundle_str(&body)?;
+    write_text_atomic_durable(path, &body).map_err(ServerError::Io)
 }
 
 /// Reads, bounds-checks, parses, and version-validates an [`LkgBundle`] from disk.

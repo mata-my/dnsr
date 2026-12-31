@@ -37,12 +37,15 @@ use crate::doh::{BoundDohServer, DohListenerConfig, RunningDohServer};
 use crate::error::ServerError;
 use crate::http::{AdminHttpState, RunningAdminHttp};
 use crate::publish::PublicationCoordinator;
-use crate::recovery::{LkgBundle, write_lkg_bundle_atomic};
+use crate::recovery::{LkgBundle, write_lkg_bundle_atomic, write_text_atomic_durable};
 use crate::secondary::{
     SecondaryContext, SecondaryRuntimeHandle, SecondarySnapshotMap, apply_secondary_snapshots,
     handle_inbound_notify, spawn_secondary_scheduler,
 };
-use crate::update::{UpdateContext, handle_inbound_update};
+use crate::update::{
+    DynamicSnapshotMap, UpdateContext, apply_dynamic_snapshots_on_reload, handle_inbound_update,
+    load_persisted_dynamic_snapshots, sync_dynamic_files_on_rollback,
+};
 
 const DEFAULT_DECISION_LOG_CAPACITY: usize = 256;
 
@@ -71,6 +74,8 @@ pub struct ServingSnapshot {
     pub(crate) resolver_caches: ResolverCacheMap,
     /// Active replicated secondary zone snapshots preserved across reloads and rollbacks.
     pub(crate) secondary_snapshots: Arc<SecondarySnapshotMap>,
+    /// Active dynamic primary zone snapshots preserved across unrelated reloads.
+    pub(crate) dynamic_snapshots: Arc<DynamicSnapshotMap>,
     /// Compiled client profiles retained so secondary updates can rebuild `DnsPipeline`.
     pub(crate) compiled_profiles: Arc<[ClientProfile]>,
     /// Inlined zone file contents captured for self-contained LKG bundle persistence.
@@ -924,18 +929,53 @@ impl DnsRuntime {
         let now = current_epoch_secs();
         let empty_caches = BTreeMap::new();
         let compiled_profiles: Arc<[ClientProfile]> = Arc::from(candidate.profiles.as_slice());
+        let (
+            initial_router,
+            initial_gens,
+            initial_states,
+            initial_dynamic,
+            initial_inlined_zones,
+            restored_notes,
+        ) = if !recovered_from_lkg && cfg.effective_dynamic_state_dir().is_some() {
+            load_persisted_dynamic_snapshots(
+                &cfg,
+                &candidate.router,
+                &candidate.zone_generations,
+                &candidate.zone_states,
+                &candidate.inlined_zones,
+                now,
+            )
+            .map(|(r, g, s, d, i, n)| (Arc::new(r), g, s, d, i, n))?
+        } else {
+            (
+                candidate.router,
+                candidate.zone_generations,
+                candidate.zone_states,
+                std::collections::BTreeMap::new(),
+                candidate.inlined_zones,
+                Vec::new(),
+            )
+        };
         let (pipeline, initial_caches) = build_pipeline(
             &cfg,
-            Arc::clone(&candidate.router),
+            Arc::clone(&initial_router),
             candidate.profiles,
             Arc::clone(&decision_log),
             &empty_caches,
         )?;
-        let zone_count = candidate.zone_generations.len();
+        let zone_count = initial_gens.len();
         let observability_enabled = cfg.observability.enabled;
         let admin_http_cfg = cfg.listeners.admin_http;
         let use_async = cfg.uses_async_pipeline();
         metrics.set_active_zones(zone_count as u64);
+        for (level, note) in restored_notes {
+            let _ = events.push(OperationalEvent {
+                timestamp_epoch_secs: now,
+                level,
+                category: "update",
+                message: note,
+            });
+        }
 
         let listener_cfg = ServerListenerConfig {
             udp_addrs: cfg.listeners.udp.clone(),
@@ -961,14 +1001,15 @@ impl DnsRuntime {
             content_revision: initial_content_revision,
             published_at_epoch_secs: now,
             config: Arc::clone(&cfg_arc),
-            router: candidate.router,
-            zone_generations: Arc::new(candidate.zone_generations),
-            zone_states: Arc::new(candidate.zone_states),
+            router: initial_router,
+            zone_generations: Arc::new(initial_gens),
+            zone_states: Arc::new(initial_states),
             pipeline,
             resolver_caches: initial_caches,
             secondary_snapshots: Arc::new(BTreeMap::new()),
+            dynamic_snapshots: Arc::new(initial_dynamic),
             compiled_profiles,
-            inlined_zones: Arc::new(candidate.inlined_zones),
+            inlined_zones: Arc::new(initial_inlined_zones),
             inlined_rpz: Arc::new(candidate.inlined_rpz),
         });
         let runtime_id = NEXT_RUNTIME_EPOCH.fetch_add(1, Ordering::Relaxed);
@@ -1337,6 +1378,39 @@ impl DnsRuntime {
                 }
             }
         };
+        let (
+            effective_router,
+            effective_gens,
+            effective_states,
+            next_dynamic,
+            effective_inlined,
+            pending_dyn_writes,
+        ) = if current.dynamic_snapshots.is_empty() {
+            (
+                effective_router,
+                effective_gens,
+                candidate.zone_states,
+                BTreeMap::new(),
+                candidate.inlined_zones,
+                Vec::new(),
+            )
+        } else {
+            match apply_dynamic_snapshots_on_reload(
+                &current.dynamic_snapshots,
+                cfg,
+                &effective_router,
+                &effective_gens,
+                &candidate.zone_states,
+                &candidate.inlined_zones,
+            ) {
+                Ok((r, g, s, d, i, pending)) => (Arc::new(r), g, s, d, i, pending),
+                Err(err) => {
+                    self.publisher
+                        .record_reload_error(now, format!("reload rejected: {err}"));
+                    return Err(err);
+                }
+            }
+        };
         let zone_count = effective_gens.len();
         let compiled_profiles: Arc<[ClientProfile]> = Arc::from(candidate.profiles.as_slice());
         let (pipeline, next_caches) = match build_pipeline(
@@ -1392,6 +1466,15 @@ impl DnsRuntime {
             None
         };
 
+        // Flush deferred durable dynamic writes ONLY after pipeline and TLS prepare succeed.
+        for (path, content) in pending_dyn_writes {
+            if let Err(err) = write_text_atomic_durable(&path, &content) {
+                self.publisher
+                    .record_reload_error(now, format!("dynamic zone persistence failed: {err}"));
+                return Err(ServerError::Io(err));
+            }
+        }
+
         // Phase 2 (infallible): commit prepared TLS certs and snapshot together.
         if let Some(ref dot) = self.dot_server
             && let Some(p) = prepared_dot
@@ -1412,12 +1495,13 @@ impl DnsRuntime {
             config: Arc::new(cfg.clone()),
             router: effective_router,
             zone_generations: Arc::new(effective_gens),
-            zone_states: Arc::new(candidate.zone_states),
+            zone_states: Arc::new(effective_states),
             pipeline,
             resolver_caches: next_caches,
             secondary_snapshots: Arc::clone(&current.secondary_snapshots),
+            dynamic_snapshots: Arc::new(next_dynamic),
             compiled_profiles,
-            inlined_zones: Arc::new(candidate.inlined_zones),
+            inlined_zones: Arc::new(effective_inlined),
             inlined_rpz: Arc::new(candidate.inlined_rpz),
         };
         let committed = self.publisher.commit_new_content_locked(
@@ -1561,6 +1645,7 @@ impl DnsRuntime {
                     pipeline,
                     resolver_caches: next_caches,
                     secondary_snapshots: Arc::clone(&current.secondary_snapshots),
+                    dynamic_snapshots: Arc::clone(&prev.dynamic_snapshots),
                     compiled_profiles,
                     inlined_zones: Arc::new(next_inlined_zones),
                     inlined_rpz: Arc::clone(&prev.inlined_rpz),
@@ -1607,6 +1692,7 @@ impl DnsRuntime {
                     pipeline,
                     resolver_caches: next_caches,
                     secondary_snapshots: Arc::clone(&current.secondary_snapshots),
+                    dynamic_snapshots: Arc::clone(&prev.dynamic_snapshots),
                     compiled_profiles: Arc::clone(&prev.compiled_profiles),
                     inlined_zones: Arc::clone(&prev.inlined_zones),
                     inlined_rpz: Arc::clone(&prev.inlined_rpz),
@@ -1654,12 +1740,26 @@ impl DnsRuntime {
                 pipeline,
                 resolver_caches: next_caches,
                 secondary_snapshots: Arc::clone(&current.secondary_snapshots),
+                dynamic_snapshots: Arc::clone(&prev.dynamic_snapshots),
                 compiled_profiles: Arc::clone(&prev.compiled_profiles),
                 inlined_zones: Arc::clone(&prev.inlined_zones),
                 inlined_rpz: Arc::clone(&prev.inlined_rpz),
             }
         };
         let zone_count = restored.zone_generations.len();
+        if let Some(ref dyn_dir) = restored.config.effective_dynamic_state_dir()
+            && let Err(err) = sync_dynamic_files_on_rollback(
+                dyn_dir,
+                &current.dynamic_snapshots,
+                &restored.dynamic_snapshots,
+            )
+        {
+            self.publisher.record_reload_error(
+                now,
+                format!("rollback dynamic zone persistence failed: {err}"),
+            );
+            return Err(ServerError::Io(err));
+        }
         let committed = self.publisher.commit_rollback_locked(
             &publish_guard,
             current,

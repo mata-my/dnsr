@@ -588,6 +588,7 @@ fn publish_secondary_snapshot(
         pipeline,
         resolver_caches: next_caches,
         secondary_snapshots: Arc::new(next_secondary),
+        dynamic_snapshots: Arc::clone(&current.dynamic_snapshots),
         compiled_profiles: Arc::clone(&current.compiled_profiles),
         inlined_zones: Arc::clone(&current.inlined_zones),
         inlined_rpz: Arc::clone(&current.inlined_rpz),

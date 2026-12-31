@@ -464,3 +464,372 @@ scope = "zonesub"
 
     runtime.shutdown().await;
 }
+
+#[tokio::test]
+async fn dynamic_update_survives_policy_and_config_reload() {
+    let dir = TempDirGuard::new("survive-reload");
+    let zone_path = dir.0.join("dyn.example.zone");
+    std::fs::write(
+        &zone_path,
+        "$TTL 300\n\
+         @ IN SOA ns1.dyn.example. hm.dyn.example. 10 3600 900 1209600 300\n\
+         @ IN NS ns1.dyn.example.\n\
+         ns1 IN A 127.0.0.1\n",
+    )
+    .unwrap();
+    let rpz_path = dir.0.join("policy.rpz");
+    std::fs::write(&rpz_path, "$TTL 60\n").unwrap();
+
+    let toml = r#"
+schema_version = 1
+dynamic_state_dir = "dynamic-zones"
+
+[listeners]
+udp = ["127.0.0.1:0"]
+tcp = ["127.0.0.1:0"]
+
+[[views]]
+name = "default"
+default = true
+
+[[views.zones]]
+origin = "dyn.example."
+file = "dyn.example.zone"
+
+[[profiles]]
+name = "corp"
+networks = ["127.0.0.1/32"]
+rpz_file = "policy.rpz"
+
+[[update_acls]]
+zone = "dyn.example."
+key_name = "dyn-key."
+tsig_algorithm = "hmac-sha256"
+tsig_secret_b64 = "ZHluLXNlY3JldC1rZXktMTIzNDU2Nzg="
+scope = "zonesub"
+"#;
+    let runtime = DnsRuntime::start(parse_config_str(toml, &dir.0).unwrap())
+        .await
+        .unwrap();
+    let udp = runtime.local_udp_addrs()[0];
+    let zone = Name::from_presentation("dyn.example.").unwrap();
+    let key = TsigKey::new(
+        Name::from_presentation("dyn-key.").unwrap(),
+        TsigAlgorithm::HmacSha256,
+        b"dyn-secret-key-12345678".to_vec(),
+    )
+    .unwrap();
+
+    // 1. Apply RFC 2136 UPDATE adding lease.dyn.example. (serial 10 -> 11).
+    let rr = ResourceRecord::new(
+        Name::from_presentation("lease.dyn.example.").unwrap(),
+        RecordClass::IN,
+        Ttl::from_wire(120),
+        RData::A(Ipv4Addr::new(192, 0, 2, 44)),
+    );
+    let msg = build_update_message(0x0301, &zone, &[], &[rr], Some((&key, now_secs()))).unwrap();
+    let resp = exchange_udp(udp, &msg).await;
+    let view = MessageView::parse(&resp, ResourceLimits::DEFAULT).unwrap();
+    assert_eq!(view.header().flags.rcode(), ResponseCode::NOERROR);
+    assert_eq!(query_soa_serial(udp, "dyn.example.").await, 11);
+    assert_eq!(
+        query_a(udp, "lease.dyn.example.").await,
+        Some(Ipv4Addr::new(192, 0, 2, 44))
+    );
+
+    // 2. Reload an unrelated RPZ policy change while the static seed file stays at serial 10.
+    std::fs::write(&rpz_path, "$TTL 60\nblocked.example IN CNAME .\n").unwrap();
+    runtime
+        .reload_from_config(&parse_config_str(toml, &dir.0).unwrap())
+        .unwrap();
+
+    // Dynamic record AND bumped serial MUST survive the unrelated policy reload.
+    assert_eq!(query_soa_serial(udp, "dyn.example.").await, 11);
+    assert_eq!(
+        query_a(udp, "lease.dyn.example.").await,
+        Some(Ipv4Addr::new(192, 0, 2, 44))
+    );
+
+    // New RPZ rule MUST also be live.
+    let mut qbuf = [0u8; 256];
+    let mut qb = MessageBuilder::new(
+        WireWriter::new(&mut qbuf, ResourceLimits::DEFAULT),
+        0x0302,
+        HeaderFlags::query(true),
+        false,
+    )
+    .unwrap();
+    qb.push_question(&Question::new(
+        Name::from_presentation("blocked.example.").unwrap(),
+        RecordType::A,
+        RecordClass::IN,
+    ))
+    .unwrap();
+    let qlen = qb.finish().unwrap();
+    let blocked_raw = exchange_udp(udp, &qbuf[..qlen]).await;
+    let blocked_view = MessageView::parse(&blocked_raw, ResourceLimits::DEFAULT).unwrap();
+    assert_eq!(blocked_view.header().flags.rcode(), ResponseCode::NXDOMAIN);
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn dynamic_update_survives_ordinary_restart_with_stale_seed() {
+    let dir = TempDirGuard::new("survive-restart");
+    let zone_path = dir.0.join("dyn.example.zone");
+    std::fs::write(
+        &zone_path,
+        "$TTL 300\n\
+         @ IN SOA ns1.dyn.example. hm.dyn.example. 10 3600 900 1209600 300\n\
+         @ IN NS ns1.dyn.example.\n\
+         ns1 IN A 127.0.0.1\n",
+    )
+    .unwrap();
+
+    let toml = r#"
+schema_version = 1
+dynamic_state_dir = "dynamic-zones"
+
+[listeners]
+udp = ["127.0.0.1:0"]
+tcp = ["127.0.0.1:0"]
+
+[[views]]
+name = "default"
+default = true
+
+[[views.zones]]
+origin = "dyn.example."
+file = "dyn.example.zone"
+
+[[update_acls]]
+zone = "dyn.example."
+key_name = "dyn-key."
+tsig_algorithm = "hmac-sha256"
+tsig_secret_b64 = "ZHluLXNlY3JldC1rZXktMTIzNDU2Nzg="
+scope = "zonesub"
+"#;
+    let zone = Name::from_presentation("dyn.example.").unwrap();
+    let key = TsigKey::new(
+        Name::from_presentation("dyn-key.").unwrap(),
+        TsigAlgorithm::HmacSha256,
+        b"dyn-secret-key-12345678".to_vec(),
+    )
+    .unwrap();
+
+    let rt1 = DnsRuntime::start(parse_config_str(toml, &dir.0).unwrap())
+        .await
+        .unwrap();
+    let udp1 = rt1.local_udp_addrs()[0];
+    let rr = ResourceRecord::new(
+        Name::from_presentation("persisted.dyn.example.").unwrap(),
+        RecordClass::IN,
+        Ttl::from_wire(120),
+        RData::A(Ipv4Addr::new(198, 51, 100, 77)),
+    );
+    let msg = build_update_message(0x0401, &zone, &[], &[rr], Some((&key, now_secs()))).unwrap();
+    let resp = exchange_udp(udp1, &msg).await;
+    let view = MessageView::parse(&resp, ResourceLimits::DEFAULT).unwrap();
+    assert_eq!(view.header().flags.rcode(), ResponseCode::NOERROR);
+    assert_eq!(query_soa_serial(udp1, "dyn.example.").await, 11);
+    rt1.shutdown().await;
+
+    // Ordinary restart from the untouched valid static seed file (still serial 10).
+    let rt2 = DnsRuntime::start(parse_config_str(toml, &dir.0).unwrap())
+        .await
+        .unwrap();
+    let udp2 = rt2.local_udp_addrs()[0];
+    assert_eq!(query_soa_serial(udp2, "dyn.example.").await, 11);
+    assert_eq!(
+        query_a(udp2, "persisted.dyn.example.").await,
+        Some(Ipv4Addr::new(198, 51, 100, 77))
+    );
+    rt2.shutdown().await;
+}
+
+#[tokio::test]
+async fn newer_static_seed_serial_supersedes_dynamic_snapshot() {
+    let dir = TempDirGuard::new("seed-supersedes");
+    let zone_path = dir.0.join("dyn.example.zone");
+    std::fs::write(
+        &zone_path,
+        "$TTL 300\n\
+         @ IN SOA ns1.dyn.example. hm.dyn.example. 10 3600 900 1209600 300\n\
+         @ IN NS ns1.dyn.example.\n\
+         ns1 IN A 127.0.0.1\n",
+    )
+    .unwrap();
+
+    let toml = r#"
+schema_version = 1
+dynamic_state_dir = "dynamic-zones"
+
+[listeners]
+udp = ["127.0.0.1:0"]
+tcp = ["127.0.0.1:0"]
+
+[[views]]
+name = "default"
+default = true
+
+[[views.zones]]
+origin = "dyn.example."
+file = "dyn.example.zone"
+
+[[update_acls]]
+zone = "dyn.example."
+key_name = "dyn-key."
+tsig_algorithm = "hmac-sha256"
+tsig_secret_b64 = "ZHluLXNlY3JldC1rZXktMTIzNDU2Nzg="
+scope = "zonesub"
+"#;
+    let runtime = DnsRuntime::start(parse_config_str(toml, &dir.0).unwrap())
+        .await
+        .unwrap();
+    let udp = runtime.local_udp_addrs()[0];
+    let zone = Name::from_presentation("dyn.example.").unwrap();
+    let key = TsigKey::new(
+        Name::from_presentation("dyn-key.").unwrap(),
+        TsigAlgorithm::HmacSha256,
+        b"dyn-secret-key-12345678".to_vec(),
+    )
+    .unwrap();
+
+    let rr = ResourceRecord::new(
+        Name::from_presentation("old-dyn.dyn.example.").unwrap(),
+        RecordClass::IN,
+        Ttl::from_wire(120),
+        RData::A(Ipv4Addr::new(192, 0, 2, 50)),
+    );
+    let msg = build_update_message(0x0501, &zone, &[], &[rr], Some((&key, now_secs()))).unwrap();
+    let resp = exchange_udp(udp, &msg).await;
+    let view = MessageView::parse(&resp, ResourceLimits::DEFAULT).unwrap();
+    assert_eq!(view.header().flags.rcode(), ResponseCode::NOERROR);
+    assert_eq!(query_soa_serial(udp, "dyn.example.").await, 11);
+
+    // Advance static seed file to strictly higher serial 50 -> supersedes dynamic state.
+    std::fs::write(
+        &zone_path,
+        "$TTL 300\n\
+         @ IN SOA ns1.dyn.example. hm.dyn.example. 50 3600 900 1209600 300\n\
+         @ IN NS ns1.dyn.example.\n\
+         ns1 IN A 127.0.0.1\n\
+         seed-v50 IN A 203.0.113.50\n",
+    )
+    .unwrap();
+    runtime
+        .reload_from_config(&parse_config_str(toml, &dir.0).unwrap())
+        .unwrap();
+    assert_eq!(query_soa_serial(udp, "dyn.example.").await, 50);
+    assert_eq!(query_a(udp, "old-dyn.dyn.example.").await, None);
+    assert_eq!(
+        query_a(udp, "seed-v50.dyn.example.").await,
+        Some(Ipv4Addr::new(203, 0, 113, 50))
+    );
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn rejected_reload_with_newer_seed_preserves_persisted_dynamic_file() {
+    let dir = TempDirGuard::new("reject-newer-seed");
+    let zone_path = dir.0.join("dyn.example.zone");
+    std::fs::write(
+        &zone_path,
+        "$TTL 300\n\
+         @ IN SOA ns1.dyn.example. hm.dyn.example. 10 3600 900 1209600 300\n\
+         @ IN NS ns1.dyn.example.\n\
+         ns1 IN A 127.0.0.1\n",
+    )
+    .unwrap();
+    let ck = rcgen::generate_simple_self_signed(vec![String::from("dot.dyn.example")]).unwrap();
+    std::fs::write(dir.0.join("dot.crt"), ck.cert.pem().as_bytes()).unwrap();
+    std::fs::write(
+        dir.0.join("dot.key"),
+        ck.signing_key.serialize_pem().as_bytes(),
+    )
+    .unwrap();
+
+    let toml = r#"
+schema_version = 1
+dynamic_state_dir = "dynamic-zones"
+
+[listeners]
+udp = ["127.0.0.1:0"]
+tcp = ["127.0.0.1:0"]
+dot = ["127.0.0.1:0"]
+dot_cert_file = "dot.crt"
+dot_key_file = "dot.key"
+
+[[views]]
+name = "default"
+default = true
+
+[[views.zones]]
+origin = "dyn.example."
+file = "dyn.example.zone"
+
+[[update_acls]]
+zone = "dyn.example."
+key_name = "dyn-key."
+tsig_algorithm = "hmac-sha256"
+tsig_secret_b64 = "ZHluLXNlY3JldC1rZXktMTIzNDU2Nzg="
+scope = "zonesub"
+"#;
+    let runtime = DnsRuntime::start(parse_config_str(toml, &dir.0).unwrap())
+        .await
+        .unwrap();
+    let udp = runtime.local_udp_addrs()[0];
+    let zone = Name::from_presentation("dyn.example.").unwrap();
+    let key = TsigKey::new(
+        Name::from_presentation("dyn-key.").unwrap(),
+        TsigAlgorithm::HmacSha256,
+        b"dyn-secret-key-12345678".to_vec(),
+    )
+    .unwrap();
+
+    // Apply RFC 2136 UPDATE (serial 10 -> 11) and capture persisted file bytes.
+    let rr = ResourceRecord::new(
+        Name::from_presentation("keep.dyn.example.").unwrap(),
+        RecordClass::IN,
+        Ttl::from_wire(120),
+        RData::A(Ipv4Addr::new(192, 0, 2, 91)),
+    );
+    let msg = build_update_message(0x0601, &zone, &[], &[rr], Some((&key, now_secs()))).unwrap();
+    let resp = exchange_udp(udp, &msg).await;
+    let view = MessageView::parse(&resp, ResourceLimits::DEFAULT).unwrap();
+    assert_eq!(view.header().flags.rcode(), ResponseCode::NOERROR);
+    let persisted_path = dir
+        .0
+        .join("dynamic-zones")
+        .join("default__dyn.example.zone");
+    let before = std::fs::read_to_string(&persisted_path).unwrap();
+
+    // Write a newer static seed (serial 50) AND break dot.crt so TLS prepare_cert fails.
+    std::fs::write(
+        &zone_path,
+        "$TTL 300\n\
+         @ IN SOA ns1.dyn.example. hm.dyn.example. 50 3600 900 1209600 300\n\
+         @ IN NS ns1.dyn.example.\n\
+         ns1 IN A 127.0.0.1\n\
+         seed-v50 IN A 203.0.113.50\n",
+    )
+    .unwrap();
+    std::fs::write(dir.0.join("dot.crt"), b"INVALID PEM").unwrap();
+
+    assert!(
+        runtime
+            .reload_from_config(&parse_config_str(toml, &dir.0).unwrap())
+            .is_err()
+    );
+    // Live serving state AND persisted dynamic file on disk MUST remain untouched.
+    assert_eq!(query_soa_serial(udp, "dyn.example.").await, 11);
+    assert_eq!(
+        query_a(udp, "keep.dyn.example.").await,
+        Some(Ipv4Addr::new(192, 0, 2, 91))
+    );
+    let after = std::fs::read_to_string(&persisted_path).unwrap();
+    assert_eq!(after, before);
+
+    runtime.shutdown().await;
+}

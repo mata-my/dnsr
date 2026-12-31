@@ -116,6 +116,18 @@ const fn default_cache_max_entries() -> usize {
     10_000
 }
 
+/// Explicit authoritative ownership class determining reload and persistence semantics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ZoneOwnership {
+    /// Static master-file zone re-read from disk on config reload.
+    StaticPrimary,
+    /// Dynamic primary zone governed by `update_acls`; live RFC 2136 mutations are durable and
+    /// preserved across unrelated reloads unless the seed file advances its SOA serial.
+    DynamicPrimary,
+    /// Replicated secondary zone fetched from upstream primaries via `AXFR` + `NOTIFY`.
+    Secondary,
+}
+
 /// Policy governing SOA serial checks on zone reload and rollback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -156,6 +168,9 @@ pub struct ServerFileConfig {
     /// Optional path where the runtime atomically persists the last-known-good config snapshot.
     #[serde(default)]
     pub lkg_state_path: Option<PathBuf>,
+    /// Optional directory where accepted RFC 2136 dynamic primary zone state is persisted durably.
+    #[serde(default)]
+    pub dynamic_state_dir: Option<PathBuf>,
     /// SOA serial policy applied during reloads and rollbacks.
     #[serde(default)]
     pub serial_policy: SerialPolicy,
@@ -953,6 +968,8 @@ pub struct ResolvedConfig {
     pub access_control: ResolvedAccessControl,
     /// Optional resolved path for atomic last-known-good configuration persistence.
     pub lkg_state_path: Option<PathBuf>,
+    /// Optional resolved directory for durable dynamic primary zone persistence.
+    pub dynamic_state_dir: Option<PathBuf>,
     /// SOA serial policy applied during reloads and rollbacks.
     pub serial_policy: SerialPolicy,
     /// Validated transport and response security controls.
@@ -968,6 +985,53 @@ pub struct ResolvedConfig {
 }
 
 impl ResolvedConfig {
+    /// Returns the effective durable directory for dynamic primary zone persistence.
+    ///
+    /// Uses explicit `dynamic_state_dir` when set, otherwise derives
+    /// `<lkg_state_path_parent>/dynamic-zones` when `lkg_state_path` is configured.
+    #[must_use]
+    pub fn effective_dynamic_state_dir(&self) -> Option<PathBuf> {
+        if let Some(ref dir) = self.dynamic_state_dir {
+            return Some(dir.clone());
+        }
+        let lkg = self.lkg_state_path.as_ref()?;
+        let parent = lkg.parent().filter(|p| !p.as_os_str().is_empty());
+        Some(match parent {
+            Some(p) => p.join("dynamic-zones"),
+            None => PathBuf::from("dynamic-zones"),
+        })
+    }
+
+    /// Classifies the [`ZoneOwnership`] for `(view_name, origin)` in this configuration.
+    #[must_use]
+    pub fn zone_ownership(&self, view_name: &str, origin: &Name) -> ZoneOwnership {
+        let default_view = self
+            .views
+            .iter()
+            .find(|v| v.is_default)
+            .or_else(|| self.views.first())
+            .map(|v| v.name.as_str());
+        let matches_view = |opt: Option<&str>| match opt {
+            Some(v) => v == view_name,
+            None => default_view == Some(view_name),
+        };
+        if self
+            .secondary_zones
+            .iter()
+            .any(|sz| sz.origin == *origin && matches_view(sz.view.as_deref()))
+        {
+            return ZoneOwnership::Secondary;
+        }
+        if self
+            .update_acls
+            .iter()
+            .any(|acl| acl.zone == *origin && matches_view(acl.view.as_deref()))
+        {
+            return ZoneOwnership::DynamicPrimary;
+        }
+        ZoneOwnership::StaticPrimary
+    }
+
     /// Serializes this validated configuration back into reloadable versioned TOML.
     pub fn to_toml_string(&self) -> Result<String, ServerError> {
         let views = self
@@ -1033,6 +1097,7 @@ impl ResolvedConfig {
                 default_profile: self.access_control.default_profile.clone(),
             },
             lkg_state_path: self.lkg_state_path.clone(),
+            dynamic_state_dir: self.dynamic_state_dir.clone(),
             serial_policy: self.serial_policy,
             security: SecurityConfig {
                 rrl: self.security.rrl,
@@ -2073,6 +2138,9 @@ fn resolve_config(
     let lkg_state_path = raw
         .lkg_state_path
         .map(|p| if p.is_absolute() { p } else { base_dir.join(p) });
+    let dynamic_state_dir = raw
+        .dynamic_state_dir
+        .map(|p| if p.is_absolute() { p } else { base_dir.join(p) });
 
     Ok(ResolvedConfig {
         schema_version: raw.schema_version,
@@ -2083,6 +2151,7 @@ fn resolve_config(
         profiles: resolved_profiles,
         access_control,
         lkg_state_path,
+        dynamic_state_dir,
         serial_policy: raw.serial_policy,
         security,
         identity: raw.identity,
@@ -2139,6 +2208,7 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
         profiles: old_profiles,
         access_control: old_access_control,
         lkg_state_path: old_lkg_state_path,
+        dynamic_state_dir: old_dynamic_state_dir,
         serial_policy: old_serial_policy,
         security: old_security,
         identity: old_identity,
@@ -2155,6 +2225,7 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
         profiles: new_profiles,
         access_control: new_access_control,
         lkg_state_path: new_lkg_state_path,
+        dynamic_state_dir: new_dynamic_state_dir,
         serial_policy: new_serial_policy,
         security: new_security,
         identity: new_identity,
@@ -2253,6 +2324,9 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
     let profiles_changed = old_profiles != new_profiles;
     let access_control_changed = old_access_control != new_access_control;
     let lkg_state_path_changed = old_lkg_state_path != new_lkg_state_path;
+    if old_dynamic_state_dir != new_dynamic_state_dir {
+        restart_required_fields.push("dynamic_state_dir");
+    }
     let serial_policy_changed = old_serial_policy != new_serial_policy;
     if old_security.rrl != new_security.rrl {
         restart_required_fields.push("security.rrl");
