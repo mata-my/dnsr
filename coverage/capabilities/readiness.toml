@@ -22,8 +22,8 @@ id = "transport"
 name = "Transport & Client"
 crate = "dnsr-net"
 version = "0.1.0"
-readiness = "R3"
-notes = "Deterministic InMemoryTransport, RFC 7766 persistent/pipelined TCP, RFC 9715 UDP with TC=1 TCP fallback, and live /usr/bin/dig wire interop verified (coverage/evidence/r3-dig-interop.json)."
+readiness = "R2"
+notes = "Deterministic InMemoryTransport, RFC 7766 persistent/pipelined TCP, RFC 9715 UDP with TC=1 TCP fallback, and shared BoundDnsServer/RunningDnsServer loop engine pass automated unit and loopback tests. R3 requires dnsr-net client interop against an independent external server."
 
 [[component]]
 id = "zone"
@@ -31,7 +31,7 @@ name = "Zone Infrastructure"
 crate = "dnsr-zone"
 version = "0.1.0"
 readiness = "R2"
-notes = "RFC 1035 master file parser/writer, text codecs, semantic validator, canonical ZoneSnapshot (RFC 4592 wildcards, RFC 9471 glue), ZoneDiff, AtomicZone, ZoneCatalog, and dnsr-cli zone subcommands pass automated suites. R3 requires independent interop against BIND/Knot/NSD."
+notes = "RFC 1035 master file parser/writer, text codecs, semantic validator, canonical ZoneSnapshot (RFC 4592 wildcards, RFC 9471 glue, RFC 4034 NSEC covering helpers), ZoneDiff, AtomicZone, ZoneCatalog, and dnsr-cli zone subcommands pass automated suites. R3 requires independent interop against BIND/Knot/NSD."
 
 [[component]]
 id = "authoritative"
@@ -39,7 +39,7 @@ name = "Authoritative Server"
 crate = "dnsr-authoritative"
 version = "0.1.0"
 readiness = "R3"
-notes = "Pure RFC 1034 authoritative engine, isolated DNS views, async UDP/TCP server (RFC 7766, TC=1 fallback, live atomic reload), and live /usr/bin/dig wire interop verified (coverage/evidence/r3-dig-interop.json)."
+notes = "Pure RFC 1034 authoritative engine, isolated DNS views, RFC 4035 NSEC+RRSIG proofs under DO=1, unified dnsr-net::server UDP/TCP runtime with atomic reload, and live /usr/bin/dig wire interop verified (coverage/evidence/r3-dig-interop.json)."
 
 [[component]]
 id = "secondary"
@@ -47,7 +47,7 @@ name = "Secondary & Transfers"
 crate = "dnsr-authoritative"
 version = "0.1.0"
 readiness = "R2"
-notes = "TSIG (RFC 8945), AXFR (RFC 5936), condensed IXFR (RFC 1995) with AXFR fallback, NOTIFY (RFC 1996), bounded ZoneJournal, deterministic SecondaryState, and loopback replication integration suites pass. R3 requires independent interop against BIND/Knot/NSD."
+notes = "TSIG (RFC 8945), AXFR (RFC 5936) with shared handle_tcp_axfr_query serving path, condensed IXFR (RFC 1995) with AXFR fallback, NOTIFY (RFC 1996), bounded ZoneJournal, deterministic SecondaryState, and loopback replication integration suites pass. R3 requires independent interop against BIND/Knot/NSD."
 
 [[component]]
 id = "resolver"
@@ -71,7 +71,7 @@ name = "DNSSEC & Recursive Resolver"
 crate = "dnsr-recursor"
 version = "0.1.0"
 readiness = "R2"
-notes = "RFC 4034/4035 validation (ECDSA P-256/P-384, Ed25519, RSA-SHA256/512 via ring, trust anchors, Secure/Insecure/Bogus/Indeterminate) and deterministic iterative recursor with RFC 9156 QNAME minimisation pass automated simulated-hierarchy tests. R3 requires independent interop against Unbound/PowerDNS."
+notes = "Experimental: RFC 4034/4035 validation (ECDSA P-256/P-384, Ed25519, RSA-SHA256/512 via ring, trust-anchor DS matching, generation tracking, validation-aware cache with RFC 1982 signature expiry bounds, signed negative proofs) and iterative recursor with RFC 9156 QNAME minimisation pass simulated-hierarchy tests. R3 requires independent interop against Unbound/PowerDNS."
 
 [[component]]
 id = "proxy"
@@ -80,6 +80,30 @@ crate = "dnsr-proxy"
 version = "0.1.0"
 readiness = "R2"
 notes = "BackendPool with RoundRobin/Weighted/LeastOutstanding/LowestLatency policies, integer EWMA latency, health transitions, graceful draining, bounded admission quotas with RAII guards, and automatic failover pass automated suites. R3 requires independent interop against dnsdist."
+
+[[component]]
+id = "observe"
+name = "Observability"
+crate = "dnsr-observe"
+version = "0.1.0"
+readiness = "R2"
+notes = "Lock-free MetricsRegistry, bounded operational event queue, and Prometheus text exposition renderer pass automated unit tests."
+
+[[component]]
+id = "server-daemon"
+name = "Server Runtime & Daemon"
+crate = "dnsrd"
+version = "0.1.0"
+readiness = "R2"
+notes = "Versioned TOML config, strict ConfigDiff reload classification rejecting restart-required edits, unified dnsr-net::server runtime with optional TCP AXFR serving, and live SIGHUP/SIGTERM daemon E2E tests pass."
+
+[[component]]
+id = "axp"
+name = "AXP Admin Contracts"
+crate = "dnsr-axp"
+version = "0.1.0"
+readiness = "R1"
+notes = "Experimental preparation layer: shared administrative command contracts, RBAC role enforcement, capability inventory, and redacted diagnostics. No live AXP control-plane provider is wired yet."
 
 [[component]]
 id = "testkit"

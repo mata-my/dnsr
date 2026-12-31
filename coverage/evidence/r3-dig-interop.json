@@ -2,13 +2,13 @@
   "schema_version": 1,
   "kind": "live_wire_interop",
   "reference_implementation": "ISC BIND DiG 9.18.39-0ubuntu0.24.04.9-Ubuntu (/usr/bin/dig)",
-  "base_commit": "66cca8c",
-  "command": "cargo nextest run -p dnsr-authoritative --test dig_interop",
+  "commit": "ec8b416",
+  "rustc": "1.100.0 (0ef1bc386 2026-11-09)",
+  "command": "cargo nextest run -p dnsr-authoritative --features server --test dig_interop --run-ignored all --locked",
+  "outcome": "pass",
   "obligations": [
     "DNSR-AUTH-001",
-    "DNSR-AUTH-002",
-    "DNSR-TRANS-001",
-    "DNSR-TRANS-002"
+    "DNSR-AUTH-002"
   ],
   "tests": [
     "dig_authoritative_exact_wildcard_negative_and_refused",

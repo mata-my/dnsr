@@ -2,9 +2,10 @@
   "schema_version": 1,
   "kind": "differential_wire_interop",
   "reference_implementation": "hickory-proto 0.24.4",
+  "commit": "ec8b416",
   "rustc": "1.100.0 (0ef1bc386 2026-11-09)",
-  "base_commit": "6511068",
-  "command": "cargo nextest run -p dnsr-conformance --test hickory_interop",
+  "command": "cargo nextest run -p dnsr-conformance --test hickory_interop --locked",
+  "outcome": "pass",
   "obligations": [
     "DNSR-PROTO-001",
     "DNSR-PROTO-002",

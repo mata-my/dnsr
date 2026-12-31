@@ -16,10 +16,11 @@ fn repo_root() -> Result<PathBuf, String> {
 fn usage() -> &'static str {
     "Usage: cargo xtask <command>\n\n\
      Commands:\n  \
-       check-deps    Enforce layered crate dependency rules\n  \
-       check-ledger  Validate RFC registry and obligation ledger\n  \
-       scoreboard    Render live Markdown RFC conformance scoreboard\n  \
-       verify        Run all workspace governance checks"
+       check-deps      Enforce layered crate dependency rules\n  \
+       check-ledger    Validate RFC registry and obligation ledger\n  \
+       check-evidence  Validate JSON evidence schemas and obligation cross-references\n  \
+       scoreboard      Render live Markdown RFC conformance scoreboard\n  \
+       verify          Run all workspace governance checks"
 }
 
 fn run_check_deps(root: &Path) -> Result<(), String> {
@@ -37,6 +38,15 @@ fn run_check_ledger(root: &Path) -> Result<(), String> {
         registry.rfc.len(),
         ledger.obligation.len()
     );
+    Ok(())
+}
+
+fn run_check_evidence(root: &Path) -> Result<(), String> {
+    let (_registry, ledger) =
+        dnsr_conformance::load_from_repo(root).map_err(|err| err.to_string())?;
+    let count = dnsr_conformance::validate_evidence(root, &ledger)
+        .map_err(|errs| format!("evidence validation failed:\n- {}", errs.join("\n- ")))?;
+    println!("OK: evidence verified across {count} JSON evidence file(s).");
     Ok(())
 }
 
@@ -66,8 +76,11 @@ fn main() -> ExitCode {
     let result = match cmd.as_str() {
         "check-deps" => run_check_deps(&root),
         "check-ledger" => run_check_ledger(&root),
+        "check-evidence" => run_check_evidence(&root),
         "scoreboard" => run_scoreboard(&root),
-        "verify" => run_check_deps(&root).and_then(|()| run_check_ledger(&root)),
+        "verify" => run_check_deps(&root)
+            .and_then(|()| run_check_ledger(&root))
+            .and_then(|()| run_check_evidence(&root)),
         "-h" | "--help" | "help" => {
             println!("{}", usage());
             Ok(())

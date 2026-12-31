@@ -369,6 +369,102 @@ pub fn validate(
     }
 }
 
+/// Validates schema integrity and obligation cross-references for every JSON evidence file
+/// referenced by a [`ObligationStatus::Verified`] obligation.
+///
+/// Required schema v1 fields: `schema_version == 1`, non-empty `kind`,
+/// `reference_implementation`, `commit`, `command`, `outcome == "pass"`, non-empty `tests`, and
+/// the claiming obligation ID present in `obligations`.
+pub fn validate_evidence(
+    repo_root: &Path,
+    ledger: &ObligationLedger,
+) -> Result<usize, Vec<String>> {
+    let mut errors = Vec::new();
+    let mut validated_files: HashSet<String> = HashSet::new();
+
+    for ob in &ledger.obligation {
+        if !matches!(ob.status, ObligationStatus::Verified) {
+            continue;
+        }
+        for ev in &ob.evidence {
+            if !looks_like_repo_path(ev) || !ev.ends_with(".json") {
+                continue;
+            }
+            let full = repo_root.join(ev);
+            let raw = match fs::read_to_string(&full) {
+                Ok(text) => text,
+                Err(err) => {
+                    errors.push(format!(
+                        "obligation '{}' failed to read evidence '{ev}': {err}",
+                        ob.id
+                    ));
+                    continue;
+                }
+            };
+            let value: serde_json::Value = match serde_json::from_str(&raw) {
+                Ok(v) => v,
+                Err(err) => {
+                    errors.push(format!(
+                        "obligation '{}' references invalid JSON evidence '{ev}': {err}",
+                        ob.id
+                    ));
+                    continue;
+                }
+            };
+            let Some(obj) = value.as_object() else {
+                errors.push(format!("evidence '{ev}' must be a JSON object"));
+                continue;
+            };
+
+            if obj
+                .get("schema_version")
+                .and_then(serde_json::Value::as_u64)
+                != Some(1)
+            {
+                errors.push(format!("evidence '{ev}' must set schema_version = 1"));
+            }
+            for field in ["kind", "reference_implementation", "commit", "command"] {
+                let valid = obj
+                    .get(field)
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                if !valid {
+                    errors.push(format!(
+                        "evidence '{ev}' requires non-empty string field '{field}'"
+                    ));
+                }
+            }
+            if obj.get("outcome").and_then(serde_json::Value::as_str) != Some("pass") {
+                errors.push(format!("evidence '{ev}' must set outcome = \"pass\""));
+            }
+            let has_tests = obj
+                .get("tests")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|arr| !arr.is_empty());
+            if !has_tests {
+                errors.push(format!("evidence '{ev}' requires non-empty 'tests' array"));
+            }
+            let lists_obligation = obj
+                .get("obligations")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|arr| arr.iter().any(|item| item.as_str() == Some(ob.id.as_str())));
+            if !lists_obligation {
+                errors.push(format!(
+                    "evidence '{ev}' does not list claiming obligation '{}'",
+                    ob.id
+                ));
+            }
+            let _ = validated_files.insert(ev.clone());
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(validated_files.len())
+    } else {
+        Err(errors)
+    }
+}
+
 /// Computes per-category conformance scores for a specific requirement level.
 #[must_use]
 pub fn score_by_category(
@@ -533,5 +629,78 @@ mod tests {
             assert_eq!(s.unsupported, 1);
             assert!((s.verified_coverage_pct() - 50.0).abs() < f64::EPSILON);
         }
+    }
+
+    #[test]
+    fn repository_evidence_files_pass_strict_schema_check() {
+        let root = workspace_root();
+        let loaded = load_from_repo(&root);
+        assert!(loaded.is_ok(), "failed to load ledger: {loaded:?}");
+        if let Ok((_registry, ledger)) = loaded {
+            let res = validate_evidence(&root, &ledger);
+            assert!(res.is_ok(), "evidence validation failed: {res:?}");
+            assert!(res.unwrap_or(0) >= 2);
+        }
+    }
+
+    #[test]
+    fn validate_evidence_rejects_missing_fields_wrong_outcome_and_mismatched_id() {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = TempDirGuard(
+            std::env::temp_dir().join(format!("dnsr-conformance-ev-test-{}", std::process::id())),
+        );
+        let _ = fs::create_dir_all(&dir.0);
+
+        let write_and_check = |name: &str, json: &str, ob_id: &str| -> Result<usize, Vec<String>> {
+            let rel = format!("{name}.json");
+            let _ = fs::write(dir.0.join(&rel), json);
+            let ledger = ObligationLedger {
+                obligation: vec![Obligation {
+                    id: ob_id.into(),
+                    category: ScoreboardCategory::Protocol,
+                    rfc: 1035,
+                    section: "1".into(),
+                    role: DnsRole::Protocol,
+                    level: RequirementLevel::Required,
+                    status: ObligationStatus::Verified,
+                    summary: "test".into(),
+                    implementation: vec![],
+                    positive_tests: vec![],
+                    negative_tests: vec![],
+                    interop_tests: vec![],
+                    evidence: vec![rel],
+                }],
+            };
+            validate_evidence(&dir.0, &ledger)
+        };
+
+        // Missing required fields (`commit`, `command`).
+        let missing = write_and_check(
+            "missing",
+            r#"{"schema_version":1,"kind":"wire","reference_implementation":"ref","outcome":"pass","obligations":["T-1"],"tests":["t"]}"#,
+            "T-1",
+        );
+        assert!(missing.is_err());
+
+        // Wrong outcome (`fail`).
+        let wrong_outcome = write_and_check(
+            "wrong_outcome",
+            r#"{"schema_version":1,"kind":"wire","reference_implementation":"ref","commit":"abc","command":"cmd","outcome":"fail","obligations":["T-1"],"tests":["t"]}"#,
+            "T-1",
+        );
+        assert!(wrong_outcome.is_err());
+
+        // Claiming obligation absent from `obligations`.
+        let mismatch = write_and_check(
+            "mismatch",
+            r#"{"schema_version":1,"kind":"wire","reference_implementation":"ref","commit":"abc","command":"cmd","outcome":"pass","obligations":["OTHER"],"tests":["t"]}"#,
+            "T-1",
+        );
+        assert!(mismatch.is_err());
     }
 }

@@ -126,6 +126,7 @@ fn section_lines<'a>(output: &'a str, title: &str) -> Vec<&'a str> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires external dig binary; run with --run-ignored all"]
 async fn dig_authoritative_exact_wildcard_negative_and_refused() {
     let handle = bind_shared_port_v4(build_test_router()).await;
     let port = handle.local_udp_addrs()[0].port().to_string();
@@ -257,6 +258,7 @@ async fn dig_authoritative_exact_wildcard_negative_and_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires external dig binary; run with --run-ignored all"]
 async fn dig_delegation_glue_dname_and_edns_badvers() {
     let handle = bind_shared_port_v4(build_test_router()).await;
     let port = handle.local_udp_addrs()[0].port().to_string();
@@ -388,6 +390,7 @@ async fn dig_delegation_glue_dname_and_edns_badvers() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires external dig binary; run with --run-ignored all"]
 async fn dig_udp_truncation_automatic_tcp_fallback_and_tcp_keepopen() {
     let handle = bind_shared_port_v4(build_test_router()).await;
     let port = handle.local_udp_addrs()[0].port().to_string();

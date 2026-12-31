@@ -4,14 +4,14 @@
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Rust MSRV](https://img.shields.io/badge/MSRV-1.95-orange.svg)](Cargo.toml)
 
-`dnsr` is a modular, high-performance DNS infrastructure framework written in Rust.
+`dnsr` is a modular DNS infrastructure framework written in Rust.
 It provides reusable DNS libraries, embedded resolution, authoritative and recursive servers, protective DNS, traffic management, diagnostics, and deterministic testing infrastructure.
 
 Maintained under the **Malaysia AI Technical Alliance (MATA)** and licensed under **Apache-2.0**.
 
 ## Architecture
 
-`dnsr` uses a strict ten-layer dependency architecture (`L0` through `L9`) with zero dependency cycles, runtime-independent protocol types, and atomic immutable serving snapshots.
+`dnsr` uses a ten-layer dependency architecture (`L0` through `L9`) with zero dependency cycles, runtime-independent protocol types, and atomic immutable serving snapshots.
 
 ```mermaid
 flowchart BT
@@ -31,22 +31,35 @@ flowchart BT
 
 Read [docs/architecture/overview.md](docs/architecture/overview.md), [docs/architecture/dependency-rules.md](docs/architecture/dependency-rules.md), and [docs/adr/README.md](docs/adr/README.md) for the full design.
 
-## Active workspace crates
+## Workspace packages (21)
 
-Empty placeholder crates are prohibited. Crates enter the workspace as each phase delivers tested code.
-
-| Crate | Layer | Status | Description |
+| Package | Layer | Readiness | Role |
 |---|---|---|---|
-| `dnsr-proto` | L0/L1 | Active (`R1`) | Runtime-independent `no_std + alloc` DNS fundamental types, limits, and RFC 1982 serial arithmetic |
-| `dnsr` | L9 | Active (`R1`) | Feature-gated public library facade |
-| `dnsr-testkit` | Cross-cutting | Active (`R1`) | Deterministic virtual clock, seeded RNG, event recorder, and resource budgets |
-| `dnsr-conformance` | Cross-cutting | Active (`R1`) | Machine-readable RFC standards registry, obligation ledger validator, and scoreboard generator |
-| `dnsr-bench` | Cross-cutting | Active (`R1`) | Benchmark evidence metadata schema and comparative ratio calculations |
-| `dnsr-xtask` | Cross-cutting | Active (`R1`) | Automated crate dependency boundary enforcement and workspace verification |
+| `dnsr-proto` | L0/L1 | `R3` | `no_std + alloc` names, labels, TTL, RFC 1982 serials, wire codecs, EDNS(0), RDATA |
+| `dnsr-net` | L2 | `R2` | Transport contracts, RFC 7766 TCP framing/pipelining, UDP/TCP client, shared `BoundDnsServer` engine |
+| `dnsr-zone` | L3 | `R2` | Master file parser/writer, validator, canonical `ZoneSnapshot`, `ZoneDiff`, `ZoneCatalog` |
+| `dnsr-dnssec` | L4 | `R2` | RFC 4034/4035 validation (`ring`), trust anchors with DS matching, RFC 8945 TSIG |
+| `dnsr-cache` | L5 | `R2` | Positive, RFC 2308 negative, RFC 9520 failure, and RFC 8767 serve-stale caches with validation metadata |
+| `dnsr-policy` | L5 | `R2` | Exact/suffix/CIDR policy compiler, RPZ parser, RFC 8914 EDE codes, atomic reload |
+| `dnsr-resolver` | L6 | `R2` | Embedded stub/forwarding resolver, failover, search domains, in-flight coalescing |
+| `dnsr-authoritative` | L6 | `R3` | Authoritative query engine, views, RFC 4035 `NSEC`+`RRSIG` proofs, AXFR/IXFR/NOTIFY, server handle |
+| `dnsr-recursor` | L6 | `R2` | Experimental iterative recursor with RFC 9156 QNAME minimisation and validation-aware caching |
+| `dnsr-proxy` | L6 | `R2` | Backend pools, health checks, admission quotas, failover, graceful draining |
+| `dnsr-service` | L7 | `R2` | Runtime-independent query service composition layer |
+| `dnsr-observe` | L8 | `R2` | Lock-free metrics registry, bounded operational events, Prometheus exposition |
+| `dnsr-server` | L8 | `R2` | Versioned TOML config, strict reload classification, unified runtime with optional TCP AXFR |
+| `dnsr-axp` | L8 | `R1` | Experimental admin command contracts, RBAC, capability inventory, redacted diagnostics |
+| `dnsr` | L9 | `R2` | Feature-gated public library facade |
+| `dnsr-cli` | L9 | `R2` | `dnsr` CLI utility (`zone`, `policy`, `resolve`, `version`) |
+| `dnsrd` | L9 | `R2` | Standalone authoritative daemon (`SIGHUP` reload, `SIGTERM` graceful exit) |
+| `dnsr-testkit` | Cross-cutting | `R1` | `VirtualClock`, `DeterministicRng`, `EventRecorder`, `ResourceBudget` |
+| `dnsr-conformance` | Cross-cutting | `R2` | RFC registry, obligation ledger, strict JSON evidence validator, scoreboard generator |
+| `dnsr-bench` | Cross-cutting | `R2` | Comparative benchmark harness (`proto_compare_bench`, `zone_bench`, `auth_bench`, `policy_bench`) |
+| `dnsr-xtask` | Cross-cutting | `R2` | Governance automation (`check-deps`, `check-ledger`, `check-evidence`, `scoreboard`, `verify`) |
 
 ## Engineering scoreboard
 
-All published readiness, conformance, and benchmark tables track real verified evidence only. Unmeasured values stay blank (`—`).
+Published readiness, conformance, and benchmark tables track recorded evidence only. Unmeasured values stay blank (`—`).
 
 ### Component readiness
 
@@ -54,35 +67,46 @@ Source of truth: [coverage/capabilities/readiness.toml](coverage/capabilities/re
 
 | Component | Version | Readiness | Notes |
 |---|---:|---|---|
-| Protocol (`L0` types) | `0.1.0` | `R1` Experimental | Names, labels, TTL, RFC 1982 serials, limits, typed errors |
-| Protocol (`L1` wire) | — | `R0` Planned | Phase 1 (`v0.1`) |
-| Transport & Client (`L2`) | — | `R0` Planned | Phase 2 (`v0.2`) |
-| Zones (`L3`) | — | `R0` Planned | Phase 3 (`v0.3`) |
-| Authoritative (`L6`) | — | `R0` Planned | Phase 4 (`v0.4`) |
-| Secondary & Transfers (`L6`) | — | `R0` Planned | Phase 5 (`v0.5`) |
-| Embedded Resolver (`L6`) | — | `R0` Planned | Phase 6 (`v0.6`) |
-| Protective Policy (`L5`) | — | `R0` Planned | Phase 7 (`v0.7`) |
-| DNSSEC & Recursion (`L4`/`L6`) | — | `R0` Planned | Phase 8 (`v0.8`) |
-| Traffic Proxy (`L6`) | — | `R0` Planned | Phase 9 (`v0.9`) |
+| Protocol (`L0` types) | `0.1.0` | `R3` Interoperable | Differential interop vs `hickory-proto 0.24.4` (`DNSR-PROTO-003`/`005` remain `tested`) |
+| Protocol (`L1` wire) | `0.1.0` | `R3` Interoperable | Bidirectional wire interop vs `hickory-proto 0.24.4` |
+| Transport & Client (`L2`) | `0.1.0` | `R2` Tested | Loopback tests pass; client interop against an independent external server is pending |
+| Zones (`L3`) | `0.1.0` | `R2` Tested | Automated tests pass; BIND/Knot/NSD interop is pending |
+| Authoritative (`L6`) | `0.1.0` | `R3` Interoperable | Live `/usr/bin/dig` wire interop verified; RFC 4035 `NSEC`+`RRSIG` proofs under `DO=1` |
+| Secondary & Transfers (`L6`) | `0.1.0` | `R2` Tested | Loopback AXFR/IXFR/NOTIFY/TSIG tests pass; BIND/Knot/NSD interop is pending |
+| Embedded Resolver (`L6`) | `0.1.0` | `R2` Tested | Loopback tests pass; independent interop is pending |
+| Protective Policy (`L5`) | `0.1.0` | `R2` Tested | Automated tests and `policy_bench` pass; independent interop is pending |
+| DNSSEC & Recursion (`L4`/`L6`) | `0.1.0` | `R2` Tested (Experimental) | Simulated-hierarchy tests pass; Unbound/PowerDNS interop is pending |
+| Traffic Proxy (`L6`) | `0.1.0` | `R2` Tested | Automated tests pass; `dnsdist` interop is pending |
+| Observability (`L8`) | `0.1.0` | `R2` Tested | Unit tests pass for metrics, event queue, and Prometheus output |
+| Server Runtime & Daemon (`L8`/`L9`) | `0.1.0` | `R2` Tested | Strict config reload, unified `dnsr-net::server`, `SIGHUP`/`SIGTERM` E2E pass |
+| AXP Admin Contracts (`L8`) | `0.1.0` | `R1` Experimental | Contracts and RBAC only; no live AXP provider is wired |
 
 ### RFC conformance ledger
 
 Source of truth: [coverage/rfc/registry.toml](coverage/rfc/registry.toml) and [coverage/rfc/obligations.toml](coverage/rfc/obligations.toml).
 
-Generate the live scoreboard locally with:
+Current recorded ledger: **10 verified** and **15 tested** out of **25 tracked obligations** across **35 registered RFCs**.
+These numbers measure only the recorded obligations in `obligations.toml`, not full RFC suite compliance.
+
+Generate the live scoreboard and run governance checks locally:
 
 ```bash
+cargo xtask check-deps
+cargo xtask check-ledger
+cargo xtask check-evidence
 cargo xtask scoreboard
+cargo xtask verify
 ```
 
 ### Comparative benchmark scoreboard
 
-Baseline competitor measurements have not been recorded yet. See [benchmarks/README.md](benchmarks/README.md) for the hardware profiles, workload catalog, and evidence schema.
+Recorded evidence exists only for wire/protocol microbenchmarks against `hickory-proto 0.24.4` ([coverage/evidence/r4-proto-vs-hickory.json](coverage/evidence/r4-proto-vs-hickory.json), commit `3148f94`, `B01`–`B03`: `dnsr` faster on all 9 measured cases, including `B03` response encode at `420.6 ns` vs `535.9 ns`).
+Full-server competitor measurements remain unrecorded (`—`). See [benchmarks/README.md](benchmarks/README.md).
 
 | Workload | dnsr | BIND | Knot | Unbound | PowerDNS | Hickory | Ratio |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Wire decode | — | — | — | — | — | — | — |
-| Wire encode | — | — | — | — | — | — | — |
+| Wire decode (`B02b` borrowed / owned) | `98.6 ns` / `426.1 ns` | — | — | — | — | `424.7 ns` / `426.5 ns` | `4.31x` / `1.00x` |
+| Wire encode (`B03` compressed) | `420.6 ns` | — | — | — | — | `535.9 ns` | `1.27x` |
 | Authoritative UDP | — | — | — | — | — | — | — |
 | Authoritative TCP | — | — | — | — | — | — | — |
 | Cached resolution | — | — | — | — | — | — | — |
@@ -96,8 +120,9 @@ Baseline competitor measurements have not been recorded yet. See [benchmarks/REA
 git clone https://github.com/mata-my/dnsr.git
 cd dnsr
 
-cargo nextest run --workspace --all-targets
-cargo test --workspace --doc
+cargo nextest run --workspace --all-targets --all-features --locked
+cargo nextest run -p dnsr-authoritative --features server --test dig_interop --run-ignored all --locked
+cargo test --workspace --doc --locked
 cargo xtask verify
 ```
 

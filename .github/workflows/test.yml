@@ -96,6 +96,32 @@ jobs:
       - name: Run tests with nextest
         run: cargo nextest run --workspace --all-targets --no-fail-fast --locked
 
+  interop-dig:
+    name: Live dig Interop (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install dig
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dnsutils
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: interop-dig
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
+        with:
+          tool: nextest
+
+      - name: Run live dig interop tests
+        run: cargo nextest run -p dnsr-authoritative --features server --test dig_interop --run-ignored all --locked
+
   msrv:
     name: MSRV
     runs-on: ubuntu-latest
