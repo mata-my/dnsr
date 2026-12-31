@@ -17,11 +17,18 @@ use tokio::task::{JoinHandle, JoinSet};
 use crate::runtime::{ReadinessState, ServingSnapshot};
 
 const MAX_HTTP_HEADER_BYTES: usize = 4096;
+const MAX_ADMIN_BODY_BYTES: usize = 16_384;
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_HTTP_CONNECTIONS: usize = 64;
 const DECISIONS_JSON_LIMIT: usize = 100;
 
-/// Shared read-only handles served by the operational HTTP endpoint.
+/// Pluggable authenticated handler for `POST /admin/v1/command`.
+///
+/// Arguments are `(optional_role_header, request_body_bytes)` and the return value is
+/// `(http_status_code, json_response_body)`.
+pub type AdminCommandCallback = Arc<dyn Fn(Option<&str>, &[u8]) -> (u16, String) + Send + Sync>;
+
+/// Shared handles served by the operational HTTP endpoint.
 #[derive(Clone)]
 pub(crate) struct AdminHttpState {
     pub snapshot: Arc<RwLock<Arc<ServingSnapshot>>>,
@@ -30,6 +37,7 @@ pub(crate) struct AdminHttpState {
     pub decisions: Arc<DecisionLog>,
     pub diagnostics_enabled: bool,
     pub admin_auth_token: Option<Arc<str>>,
+    pub admin_command_handler: Arc<RwLock<Option<AdminCommandCallback>>>,
     pub runtime_epoch_id: Arc<str>,
     pub recovered_from_lkg: bool,
 }
@@ -117,7 +125,10 @@ async fn handle_connection(
     mut shutdown_rx: watch::Receiver<bool>,
     _permit: OwnedSemaphorePermit,
 ) {
-    let Some(header_bytes) = read_http_headers(&mut stream, &mut shutdown_rx).await else {
+    let deadline = tokio::time::Instant::now() + HTTP_READ_TIMEOUT;
+    let Some((header_bytes, initial_body)) =
+        read_http_headers(&mut stream, &mut shutdown_rx, deadline).await
+    else {
         return;
     };
     let header_str = String::from_utf8_lossy(&header_bytes);
@@ -135,7 +146,20 @@ async fn handle_connection(
     let auth_header = extract_header_value(&header_str, "authorization");
 
     let (status, content_type, extra_header, body) =
-        route_request(method, path, auth_header, &state);
+        if method == "POST" && path == "/admin/v1/command" {
+            handle_admin_command_post(
+                &mut stream,
+                &mut shutdown_rx,
+                deadline,
+                &header_str,
+                auth_header,
+                initial_body,
+                &state,
+            )
+            .await
+        } else {
+            route_request(method, path, auth_header, &state)
+        };
     let response_head = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n{extra_header}Content-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
@@ -151,10 +175,10 @@ async fn handle_connection(
 async fn read_http_headers(
     stream: &mut TcpStream,
     shutdown_rx: &mut watch::Receiver<bool>,
-) -> Option<Vec<u8>> {
+    deadline: tokio::time::Instant,
+) -> Option<(Vec<u8>, Vec<u8>)> {
     let mut buf = Vec::with_capacity(512);
     let mut chunk = [0u8; 512];
-    let deadline = tokio::time::Instant::now() + HTTP_READ_TIMEOUT;
 
     loop {
         if *shutdown_rx.borrow() {
@@ -174,14 +198,155 @@ async fn read_http_headers(
             return None;
         }
         let slice = chunk.get(..n)?;
-        if buf.len().saturating_add(slice.len()) > MAX_HTTP_HEADER_BYTES {
+        if buf.len().saturating_add(slice.len())
+            > MAX_HTTP_HEADER_BYTES.saturating_add(MAX_ADMIN_BODY_BYTES)
+        {
             return None;
         }
         buf.extend_from_slice(slice);
-        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-            return Some(buf);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let split = pos.checked_add(4)?;
+            let header_end = buf.get(..split)?.to_vec();
+            let leftover = buf.get(split..)?.to_vec();
+            return Some((header_end, leftover));
         }
     }
+}
+
+async fn read_exact_body(
+    stream: &mut TcpStream,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    deadline: tokio::time::Instant,
+    mut body: Vec<u8>,
+    content_length: usize,
+) -> Option<Vec<u8>> {
+    let mut chunk = [0u8; 1024];
+    while body.len() < content_length {
+        if *shutdown_rx.borrow() {
+            return None;
+        }
+        let read_res = tokio::select! {
+            changed = shutdown_rx.changed() => {
+                let _ = changed;
+                return None;
+            }
+            res = tokio::time::timeout_at(deadline, stream.read(&mut chunk)) => res,
+        };
+        let Ok(Ok(n)) = read_res else {
+            return None;
+        };
+        if n == 0 {
+            return None;
+        }
+        let slice = chunk.get(..n)?;
+        body.extend_from_slice(slice);
+    }
+    body.truncate(content_length);
+    Some(body)
+}
+
+const fn http_status_line(code: u16) -> &'static str {
+    match code {
+        200 => "200 OK",
+        400 => "400 Bad Request",
+        401 => "401 Unauthorized",
+        403 => "403 Forbidden",
+        404 => "404 Not Found",
+        405 => "405 Method Not Allowed",
+        413 => "413 Payload Too Large",
+        _ => "500 Internal Server Error",
+    }
+}
+
+async fn handle_admin_command_post(
+    stream: &mut TcpStream,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    deadline: tokio::time::Instant,
+    header_str: &str,
+    auth_header: Option<&str>,
+    initial_body: Vec<u8>,
+    state: &AdminHttpState,
+) -> (&'static str, &'static str, &'static str, String) {
+    // Fail-closed: never expose mutating admin commands without a configured Bearer token.
+    if state.admin_auth_token.is_none() {
+        return (
+            "403 Forbidden",
+            "application/json",
+            "",
+            String::from(
+                "{\"ok\":false,\"error\":\"admin command endpoint requires DNSR_ADMIN_AUTH_TOKEN\"}\n",
+            ),
+        );
+    }
+    if !is_authorized(auth_header, state.admin_auth_token.as_deref()) {
+        return (
+            "401 Unauthorized",
+            "application/json",
+            "WWW-Authenticate: Bearer\r\n",
+            String::from("{\"ok\":false,\"error\":\"unauthorized\"}\n"),
+        );
+    }
+
+    let Some(cl_raw) = extract_header_value(header_str, "content-length") else {
+        return (
+            "400 Bad Request",
+            "application/json",
+            "",
+            String::from("{\"ok\":false,\"error\":\"missing Content-Length header\"}\n"),
+        );
+    };
+    let Ok(content_length) = cl_raw.parse::<usize>() else {
+        return (
+            "400 Bad Request",
+            "application/json",
+            "",
+            String::from("{\"ok\":false,\"error\":\"invalid Content-Length header\"}\n"),
+        );
+    };
+    if content_length > MAX_ADMIN_BODY_BYTES {
+        return (
+            "413 Payload Too Large",
+            "application/json",
+            "",
+            String::from("{\"ok\":false,\"error\":\"request body exceeds maximum size\"}\n"),
+        );
+    }
+
+    let Some(body_bytes) =
+        read_exact_body(stream, shutdown_rx, deadline, initial_body, content_length).await
+    else {
+        return (
+            "400 Bad Request",
+            "application/json",
+            "",
+            String::from("{\"ok\":false,\"error\":\"truncated request body\"}\n"),
+        );
+    };
+
+    let handler = {
+        let guard = state
+            .admin_command_handler
+            .read()
+            .unwrap_or_else(|err| err.into_inner());
+        guard.clone()
+    };
+    let Some(callback) = handler else {
+        return (
+            "404 Not Found",
+            "application/json",
+            "",
+            String::from("{\"ok\":false,\"error\":\"admin command handler not configured\"}\n"),
+        );
+    };
+
+    let role_header = extract_header_value(header_str, "x-dnsr-role");
+    let (status_code, resp_body) = callback(role_header, &body_bytes);
+    (
+        http_status_line(status_code),
+        "application/json",
+        "",
+        resp_body,
+    )
 }
 
 fn extract_header_value<'a>(headers: &'a str, target_name: &str) -> Option<&'a str> {

@@ -36,6 +36,7 @@ pub use doh::{
     MAX_DOH_CONNECTIONS, MAX_DOH_HEADER_BYTES, RunningDohServer, decode_base64url_no_pad,
 };
 pub use error::ServerError;
+pub use http::AdminCommandCallback;
 pub use recovery::{
     LKG_BUNDLE_SCHEMA_VERSION, LkgBundle, MAX_LKG_BUNDLE_BYTES, compile_lkg_bundle,
     load_and_compile_with_lkg_fallback, parse_lkg_bundle_str, read_lkg_bundle,

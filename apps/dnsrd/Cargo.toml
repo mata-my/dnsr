@@ -16,6 +16,8 @@ doc = false
 [dependencies]
 dnsr-axp = { workspace = true }
 dnsr-server = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal"] }
 
 [dev-dependencies]

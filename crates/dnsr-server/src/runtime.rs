@@ -31,7 +31,7 @@ use crate::config::{ReloadSerialPolicy, compile_profiles};
 use crate::doh::{BoundDohServer, DohListenerConfig, RunningDohServer};
 use crate::error::ServerError;
 use crate::handlers::{AsyncRuntimeHandler, RuntimeHandler};
-use crate::http::{AdminHttpState, RunningAdminHttp};
+use crate::http::{AdminCommandCallback, AdminHttpState, RunningAdminHttp};
 use crate::publish::PublicationCoordinator;
 use crate::recovery::{LkgBundle, write_lkg_bundle_atomic, write_text_atomic_durable};
 use crate::secondary::{
@@ -197,6 +197,7 @@ pub struct DnsRuntime {
     events: Arc<BoundedEventQueue>,
     decision_log: Arc<DecisionLog>,
     readiness: Arc<AtomicU8>,
+    admin_command_handler: Arc<std::sync::RwLock<Option<AdminCommandCallback>>>,
     admin_http: Option<RunningAdminHttp>,
     secondary_shutdown_tx: Option<tokio::sync::watch::Sender<bool>>,
     secondary_handle: Option<SecondaryRuntimeHandle>,
@@ -624,6 +625,8 @@ impl DnsRuntime {
             (server, dot_server, doh_server)
         };
 
+        let admin_command_handler: Arc<std::sync::RwLock<Option<AdminCommandCallback>>> =
+            Arc::new(std::sync::RwLock::new(None));
         let admin_http = if let Some(addr) = admin_http_cfg {
             let http_state = AdminHttpState {
                 snapshot: publisher.snapshot_arc(),
@@ -632,6 +635,7 @@ impl DnsRuntime {
                 decisions: Arc::clone(&decision_log),
                 diagnostics_enabled,
                 admin_auth_token,
+                admin_command_handler: Arc::clone(&admin_command_handler),
                 runtime_epoch_id: Arc::clone(&runtime_epoch_id),
                 recovered_from_lkg,
             };
@@ -671,6 +675,7 @@ impl DnsRuntime {
             events,
             decision_log,
             readiness,
+            admin_command_handler,
             admin_http,
             secondary_shutdown_tx,
             secondary_handle,
@@ -1241,6 +1246,15 @@ impl DnsRuntime {
     #[must_use]
     pub const fn decision_log(&self) -> &Arc<DecisionLog> {
         &self.decision_log
+    }
+
+    /// Installs or clears the authenticated callback handling `POST /admin/v1/command`.
+    pub fn set_admin_command_handler(&self, handler: Option<AdminCommandCallback>) {
+        let mut guard = self
+            .admin_command_handler
+            .write()
+            .unwrap_or_else(|err| err.into_inner());
+        *guard = handler;
     }
 
     /// Returns the bound local HTTP operational endpoint address, when configured.

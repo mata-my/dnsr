@@ -1,7 +1,7 @@
 //! Shared administrative command contract, roles, responses, and fail-closed authorization.
 
 use dnsr_observe::MetricsSnapshot;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::diagnostics::RedactedDiagnostics;
 use crate::error::AdminError;
@@ -11,7 +11,8 @@ use crate::inventory::CapabilityInventory;
 pub const ADMIN_SCHEMA_VERSION: u32 = 1;
 
 /// Caller authorization role enforced before executing any [`AdminCommand`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum AdminRole {
     /// Read-only access (inspection, metrics, capabilities, redacted diagnostics).
     ReadOnly,
@@ -22,7 +23,8 @@ pub enum AdminRole {
 }
 
 /// Administrative operations shared identically between CLI and AXP surfaces.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum AdminCommand {
     /// Return concise runtime status summary.
     Status,

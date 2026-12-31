@@ -5,8 +5,10 @@ mod args;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use admin::build_admin_http_callback;
 use args::{DaemonCommand, USAGE_TEXT, parse_args, parse_worker_threads};
 use dnsr_server::{
     DnsRuntime, compile_deployment, dry_run_validate, load_and_compile_with_lkg_fallback,
@@ -198,12 +200,17 @@ async fn run_daemon(
         );
     }
     let runtime = match DnsRuntime::start_from_deployment(deployment, None).await {
-        Ok(rt) => rt,
+        Ok(rt) => Arc::new(rt),
         Err(err) => {
             eprintln!("error: {err}");
             return ExitCode::from(EXIT_RUNTIME_ERROR);
         }
     };
+    runtime.set_admin_command_handler(Some(build_admin_http_callback(
+        Arc::clone(&runtime),
+        config_path.clone(),
+        env_auth_token.clone(),
+    )));
     if let Some(http_addr) = runtime.admin_http_addr() {
         println!(
             "dnsrd listening: udp={:?} tcp={:?} admin_http={http_addr}",
@@ -226,7 +233,10 @@ async fn run_daemon(
         &runtime,
     )
     .await;
-    runtime.shutdown().await;
+    runtime.set_admin_command_handler(None);
+    if let Ok(rt) = Arc::try_unwrap(runtime) {
+        rt.shutdown().await;
+    }
     ExitCode::from(EXIT_OK)
 }
 

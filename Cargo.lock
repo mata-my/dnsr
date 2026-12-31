@@ -407,6 +407,8 @@ dependencies = [
  "dnsr-proto",
  "dnsr-resolver",
  "dnsr-server",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 

@@ -1,19 +1,107 @@
 //! Live `dnsr-axp` administrative handler backed by [`DnsRuntime`].
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use dnsr_axp::{
-    AdminCommand, AdminError, AdminHandler, AdminPayload, AdminRequest, AdminResponse,
-    CapabilityInventory, RedactedDiagnostics,
+    AdminCommand, AdminError, AdminHandler, AdminPayload, AdminRequest, AdminResponse, AdminRole,
+    AuthorizedDispatcher, CapabilityInventory, RedactedDiagnostics,
 };
-use dnsr_server::{DnsRuntime, ReadinessState, dry_run_validate, load_config_with_token_override};
+use dnsr_server::{
+    AdminCommandCallback, DnsRuntime, ReadinessState, dry_run_validate,
+    load_config_with_token_override,
+};
+use serde::Deserialize;
+
+/// JSON request payload accepted by `POST /admin/v1/command`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdminHttpRequestBody {
+    command: AdminCommand,
+    #[serde(default)]
+    dry_run: bool,
+    #[serde(default)]
+    expected_revision: Option<u64>,
+}
+
+/// Parses optional `X-DNSR-Role` header; defaults fail-closed to [`AdminRole::ReadOnly`].
+fn parse_role_header(raw: Option<&str>) -> Result<AdminRole, String> {
+    let Some(value) = raw else {
+        return Ok(AdminRole::ReadOnly);
+    };
+    match value.trim().to_ascii_lowercase().as_str() {
+        "read_only" => Ok(AdminRole::ReadOnly),
+        "operator" => Ok(AdminRole::Operator),
+        "admin" => Ok(AdminRole::Admin),
+        other => Err(format!(
+            "invalid X-DNSR-Role `{other}` (expected read_only, operator, or admin)"
+        )),
+    }
+}
+
+fn json_error(message: &str) -> String {
+    serde_json::json!({ "ok": false, "error": message }).to_string()
+}
+
+/// Builds the authenticated callback wired into `POST /admin/v1/command`.
+///
+/// Captures a `Weak<DnsRuntime>` to avoid an ownership cycle with the runtime.
+#[must_use]
+pub fn build_admin_http_callback(
+    runtime: Arc<DnsRuntime>,
+    config_path: PathBuf,
+    env_auth_token: Option<String>,
+) -> AdminCommandCallback {
+    let weak_runtime = Arc::downgrade(&runtime);
+    Arc::new(move |role_header: Option<&str>, body: &[u8]| {
+        let role = match parse_role_header(role_header) {
+            Ok(r) => r,
+            Err(msg) => return (400, json_error(&msg)),
+        };
+        let req_body: AdminHttpRequestBody = match serde_json::from_slice(body) {
+            Ok(parsed) => parsed,
+            Err(err) => return (400, json_error(&format!("invalid JSON body: {err}"))),
+        };
+        let Some(rt) = weak_runtime.upgrade() else {
+            return (500, json_error("runtime shutting down"));
+        };
+        let backend = RuntimeAdminBackend::new(&rt, config_path.clone(), env_auth_token.clone())
+            .with_expected_revision(req_body.expected_revision);
+        let dispatcher = AuthorizedDispatcher::new(backend);
+        match dispatcher.dispatch(&AdminRequest::new(req_body.command, role, req_body.dry_run)) {
+            Ok(resp) => match serde_json::to_string(&resp) {
+                Ok(json) => (200, json),
+                Err(err) => (
+                    500,
+                    json_error(&format!("failed to encode response: {err}")),
+                ),
+            },
+            Err(AdminError::ReadOnlyViolation(op)) => (
+                403,
+                json_error(&format!("read-only role cannot execute `{op}`")),
+            ),
+            Err(AdminError::Unauthorized(op)) => (403, json_error(&format!("unauthorized: {op}"))),
+            Err(AdminError::InvalidRequest(msg)) => (400, json_error(msg)),
+            Err(AdminError::ExecutionFailed(msg)) => {
+                let code = if msg.contains("revision")
+                    || msg.contains("conflict")
+                    || msg.contains("no previous")
+                {
+                    400
+                } else {
+                    500
+                };
+                (code, json_error(&msg))
+            }
+        }
+    })
+}
 
 /// Composition-root [`AdminHandler`] dispatching control-plane commands against a live
 /// [`DnsRuntime`].
 ///
 /// Always wrap in [`dnsr_axp::AuthorizedDispatcher`] so `ReadOnly` callers are fail-closed on
 /// mutating commands (`Reload` and `Rollback`).
-#[allow(dead_code)]
 pub struct RuntimeAdminBackend<'a> {
     runtime: &'a DnsRuntime,
     config_path: PathBuf,
@@ -21,7 +109,6 @@ pub struct RuntimeAdminBackend<'a> {
     expected_revision: Option<u64>,
 }
 
-#[allow(dead_code)]
 impl<'a> RuntimeAdminBackend<'a> {
     /// Creates a new [`RuntimeAdminBackend`] targeting `runtime` and `config_path`.
     #[must_use]
@@ -46,7 +133,6 @@ impl<'a> RuntimeAdminBackend<'a> {
     }
 }
 
-#[allow(dead_code)]
 const fn readiness_label(state: ReadinessState) -> &'static str {
     match state {
         ReadinessState::Starting => "starting",
@@ -349,5 +435,214 @@ mod tests {
         assert!(!runtime.events().is_empty());
 
         runtime.shutdown().await;
+    }
+
+    async fn send_http_post(
+        addr: std::net::SocketAddr,
+        auth: Option<&str>,
+        role: Option<&str>,
+        body: &str,
+    ) -> (u16, String) {
+        use std::io::{Read, Write};
+        let auth = auth.map(String::from);
+        let role = role.map(String::from);
+        let body = String::from(body);
+        tokio::task::spawn_blocking(move || {
+            let mut stream = std::net::TcpStream::connect(addr).unwrap();
+            let mut req = format!(
+                "POST /admin/v1/command HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+                body.len()
+            );
+            if let Some(a) = auth {
+                req.push_str(&format!("Authorization: {a}\r\n"));
+            }
+            if let Some(r) = role {
+                req.push_str(&format!("X-DNSR-Role: {r}\r\n"));
+            }
+            req.push_str("\r\n");
+            req.push_str(&body);
+            stream.write_all(req.as_bytes()).unwrap();
+            stream.flush().unwrap();
+            let mut raw = String::new();
+            stream.read_to_string(&mut raw).unwrap();
+            let (head, resp_body) = raw.split_once("\r\n\r\n").unwrap();
+            let status_line = head.lines().next().unwrap();
+            let code: u16 = status_line.split_whitespace().nth(1).unwrap().parse().unwrap();
+            (code, String::from(resp_body))
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn admin_http_command_enforces_auth_rbac_cas_reload_rollback_and_redaction() {
+        let dir = TempDirGuard::create();
+        dir.write(
+            "example.zone",
+            "$ORIGIN example.my.\n\
+             $TTL 300\n\
+             @ IN SOA ns1.example.my. hm.example.my. 1 3600 900 1209600 300\n\
+             @ IN NS ns1.example.my.\n\
+             ns1 IN A 192.0.2.1\n\
+             www IN A 192.0.2.10\n",
+        );
+        let cfg_path = dir.write(
+            "dnsr.toml",
+            "schema_version = 1\n\
+             [listeners]\n\
+             udp = [\"127.0.0.1:0\"]\n\
+             tcp = [\"127.0.0.1:0\"]\n\
+             admin_http = \"127.0.0.1:0\"\n\
+             [observability]\n\
+             enabled = true\n\
+             diagnostics_enabled = true\n\
+             [[views]]\n\
+             name = \"default\"\n\
+             default = true\n\
+             [[views.zones]]\n\
+             origin = \"example.my.\"\n\
+             file = \"example.zone\"\n",
+        );
+
+        let token = String::from("test-secret-token");
+        let cfg = load_config_with_token_override(&cfg_path, Some(&token)).unwrap();
+        let runtime = Arc::new(DnsRuntime::start(cfg).await.unwrap());
+        runtime.set_admin_command_handler(Some(build_admin_http_callback(
+            Arc::clone(&runtime),
+            cfg_path.clone(),
+            Some(token.clone()),
+        )));
+        let http_addr = runtime.admin_http_addr().unwrap();
+        let initial_rev = runtime.publication_revision();
+        let initial_content = runtime.content_revision();
+
+        // Missing and wrong Bearer tokens are rejected with 401.
+        let (code, _) =
+            send_http_post(http_addr, None, Some("admin"), r#"{"command":"status"}"#).await;
+        assert_eq!(code, 401);
+        let (code, _) = send_http_post(
+            http_addr,
+            Some("Bearer wrong"),
+            Some("admin"),
+            r#"{"command":"status"}"#,
+        )
+        .await;
+        assert_eq!(code, 401);
+
+        // Invalid role header and malformed JSON return 400.
+        let (code, _) = send_http_post(
+            http_addr,
+            Some("Bearer test-secret-token"),
+            Some("superuser"),
+            r#"{"command":"status"}"#,
+        )
+        .await;
+        assert_eq!(code, 400);
+        let (code, _) = send_http_post(
+            http_addr,
+            Some("Bearer test-secret-token"),
+            Some("read_only"),
+            "{not-json",
+        )
+        .await;
+        assert_eq!(code, 400);
+
+        // ReadOnly (and omitted role header defaulting to ReadOnly) are denied on mutating commands.
+        let (code, _) = send_http_post(
+            http_addr,
+            Some("Bearer test-secret-token"),
+            Some("read_only"),
+            r#"{"command":"reload"}"#,
+        )
+        .await;
+        assert_eq!(code, 403);
+        let (code, _) = send_http_post(
+            http_addr,
+            Some("Bearer test-secret-token"),
+            None,
+            r#"{"command":"rollback"}"#,
+        )
+        .await;
+        assert_eq!(code, 403);
+
+        // ReadOnly status and redacted diagnostics succeed with 200.
+        let (code, body) = send_http_post(
+            http_addr,
+            Some("Bearer test-secret-token"),
+            Some("read_only"),
+            r#"{"command":"status"}"#,
+        )
+        .await;
+        assert_eq!(code, 200);
+        let status_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            status_json.get("ok").and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            status_json
+                .get("command")
+                .and_then(serde_json::Value::as_str),
+            Some("status")
+        );
+
+        let (code, body) = send_http_post(
+            http_addr,
+            Some("Bearer test-secret-token"),
+            Some("read_only"),
+            r#"{"command":"diagnostics"}"#,
+        )
+        .await;
+        assert_eq!(code, 200);
+        let diag_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let events = diag_json
+            .get("payload")
+            .and_then(|v| v.get("data"))
+            .and_then(|v| v.get("recent_events"))
+            .and_then(serde_json::Value::as_array)
+            .unwrap();
+        assert!(!events.is_empty());
+        assert!(events.iter().all(|e| {
+            e.get("untrusted_dns_content")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+        }));
+
+        // Operator live reload with matching CAS expected_revision advances revision.
+        dir.write(
+            "example.zone",
+            "$ORIGIN example.my.\n\
+             $TTL 300\n\
+             @ IN SOA ns1.example.my. hm.example.my. 2 3600 900 1209600 300\n\
+             @ IN NS ns1.example.my.\n\
+             ns1 IN A 192.0.2.1\n\
+             www IN A 192.0.2.20\n",
+        );
+        let reload_body = format!(r#"{{"command":"reload","expected_revision":{initial_rev}}}"#);
+        let (code, body) = send_http_post(
+            http_addr,
+            Some("Bearer test-secret-token"),
+            Some("operator"),
+            &reload_body,
+        )
+        .await;
+        assert_eq!(code, 200, "body={body}");
+        assert_eq!(runtime.publication_revision(), initial_rev + 1);
+        assert_eq!(runtime.content_revision(), initial_content + 1);
+
+        // Operator rollback restores prior content revision under a new monotonic publication rev.
+        let (code, body) = send_http_post(
+            http_addr,
+            Some("Bearer test-secret-token"),
+            Some("operator"),
+            r#"{"command":"rollback"}"#,
+        )
+        .await;
+        assert_eq!(code, 200, "body={body}");
+        assert_eq!(runtime.publication_revision(), initial_rev + 2);
+        assert_eq!(runtime.content_revision(), initial_content);
+
+        runtime.set_admin_command_handler(None);
+        Arc::try_unwrap(runtime).ok().unwrap().shutdown().await;
     }
 }

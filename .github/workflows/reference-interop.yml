@@ -1,0 +1,53 @@
+# Weekly and manual live interop suite against independent reference DNS servers
+# (BIND 9, Knot DNS, NSD, and Unbound).
+#
+# Every third-party action is pinned to a commit SHA matching test.yml.
+
+name: Reference Server Interop
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 3 * * 1"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  reference-interop:
+    name: Reference Server Interop (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install reference DNS servers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bind9 knot nsd unbound dnsutils
+          sudo systemctl stop named knot nsd unbound || true
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: reference-interop
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
+        with:
+          tool: nextest
+
+      - name: Run live reference interop tests
+        run: |
+          set -euo pipefail
+          BIND_WORKDIR="/var/cache/bind/dnsr-ci-${{ github.run_id }}"
+          UNBOUND_WORKDIR="/var/lib/unbound/dnsr-ci-${{ github.run_id }}"
+          trap 'sudo rm -rf "$BIND_WORKDIR" "$UNBOUND_WORKDIR"' EXIT
+          sudo mkdir -p "$BIND_WORKDIR" "$UNBOUND_WORKDIR"
+          sudo chown "$(id -u):$(id -g)" "$BIND_WORKDIR" "$UNBOUND_WORKDIR"
+          BIND_WORKDIR="$BIND_WORKDIR" UNBOUND_WORKDIR="$UNBOUND_WORKDIR" \
+            cargo nextest run -p dnsr-server --test reference_interop --run-ignored all --locked
