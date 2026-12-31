@@ -53,9 +53,22 @@ struct ServerBenchReport {
     reproduction_command: &'static str,
     authoritative_udp_loopback: LatencyReport,
     authoritative_tcp_loopback: LatencyReport,
+    authoritative_udp_multicore: Vec<MulticoreUdpReport>,
     protective_forwarding_loopback: ProtectiveForwardReport,
     cache_multicore_scaling: Vec<CacheThreadReport>,
     policy_large_scale: PolicyScaleReport,
+}
+
+#[derive(Debug, Serialize)]
+struct MulticoreUdpReport {
+    udp_workers: usize,
+    clients: usize,
+    queries: usize,
+    qps: f64,
+    loss_pct: f64,
+    p50_us: f64,
+    p95_us: f64,
+    p99_us: f64,
 }
 
 #[derive(Debug, Serialize)]
@@ -236,6 +249,158 @@ async fn bench_loopback_queries(
         samples_us.push(start.elapsed().as_nanos() as f64 / 1_000.0);
     }
     Ok(summarize_latencies(samples_us, total_start.elapsed()))
+}
+
+async fn bench_authoritative_udp_multicore(
+    dir: &TempDirGuard,
+    qname: &Name,
+    smoke: bool,
+) -> Result<Vec<MulticoreUdpReport>, String> {
+    let worker_counts: &[usize] = if smoke { &[1, 2] } else { &[1, 4, 8] };
+    let clients = if smoke { 4usize } else { 16usize };
+    let warmup = if smoke { 20usize } else { 500usize };
+    let queries = if smoke { 100usize } else { 10_000usize };
+
+    let mut q_template = vec![0u8; 512];
+    let mut builder = MessageBuilder::new(
+        WireWriter::new(&mut q_template, ResourceLimits::DEFAULT),
+        0,
+        HeaderFlags::query(true),
+        false,
+    )
+    .map_err(|err| format!("multicore query header: {err}"))?;
+    builder
+        .push_question(&dnsr_proto::Question::new(
+            qname.clone(),
+            RecordType::A,
+            RecordClass::IN,
+        ))
+        .map_err(|err| format!("multicore query question: {err}"))?;
+    let qlen = builder
+        .finish()
+        .map_err(|err| format!("multicore query finish: {err}"))?;
+    q_template.truncate(qlen);
+    let q_template: Arc<[u8]> = Arc::from(q_template);
+
+    let mut reports = Vec::with_capacity(worker_counts.len());
+    for &udp_workers in worker_counts {
+        // Reserve a non-zero loopback port so Unix binds SO_REUSEPORT sockets per worker.
+        let probe = UdpSocket::bind("127.0.0.1:0")
+            .await
+            .map_err(|err| format!("probe port bind: {err}"))?;
+        let fixed_addr = probe
+            .local_addr()
+            .map_err(|err| format!("probe local_addr: {err}"))?;
+        drop(probe);
+
+        let cfg_text = format!(
+            "schema_version = 1\n\
+             [listeners]\n\
+             udp = [\"{fixed_addr}\"]\n\
+             udp_workers = {udp_workers}\n\
+             [[views]]\n\
+             name = \"default\"\n\
+             default = true\n\
+             [[views.zones]]\n\
+             origin = \"bench.local.\"\n\
+             file = \"bench.zone\"\n"
+        );
+        let cfg = parse_config_str(&cfg_text, &dir.path).map_err(|err| format!("mc cfg: {err}"))?;
+        let rt = DnsRuntime::start(cfg)
+            .await
+            .map_err(|err| format!("mc start ({udp_workers} workers): {err}"))?;
+
+        let run_batch = |count: usize, record: bool| {
+            let tpl = Arc::clone(&q_template);
+            async move {
+                let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let mut set = tokio::task::JoinSet::new();
+                let start = Instant::now();
+                for cid in 0..clients {
+                    let t = Arc::clone(&tpl);
+                    let c = Arc::clone(&counter);
+                    set.spawn(async move {
+                        let mut ok = 0usize;
+                        let mut lats = Vec::new();
+                        let Ok(sock) = UdpSocket::bind("127.0.0.1:0").await else {
+                            return (ok, lats);
+                        };
+                        if sock.connect(fixed_addr).await.is_err() {
+                            return (ok, lats);
+                        }
+                        let mut qbuf = t.to_vec();
+                        let mut rbuf = [0u8; 2048];
+                        let mut seq = (cid as u16).wrapping_mul(257);
+                        loop {
+                            let idx = c.fetch_add(1, Ordering::Relaxed);
+                            if idx >= count {
+                                break;
+                            }
+                            seq = seq.wrapping_add(1);
+                            let [hi, lo] = seq.to_be_bytes();
+                            if let Some(hdr) = qbuf.get_mut(..2) {
+                                hdr.copy_from_slice(&[hi, lo]);
+                            }
+                            let qs = Instant::now();
+                            let res = tokio::time::timeout(Duration::from_secs(2), async {
+                                let _ = sock.send(&qbuf).await?;
+                                sock.recv(&mut rbuf).await
+                            })
+                            .await;
+                            if let Ok(Ok(n)) = res
+                                && n >= 12
+                                && rbuf.first() == Some(&hi)
+                                && rbuf.get(1) == Some(&lo)
+                            {
+                                ok = ok.saturating_add(1);
+                                if record {
+                                    lats.push(qs.elapsed().as_nanos() as f64 / 1_000.0);
+                                }
+                            }
+                        }
+                        (ok, lats)
+                    });
+                }
+                let mut ok_total = 0usize;
+                let mut all_lats = Vec::with_capacity(if record { count } else { 0 });
+                while let Some(res) = set.join_next().await {
+                    if let Ok((ok, lats)) = res {
+                        ok_total = ok_total.saturating_add(ok);
+                        all_lats.extend(lats);
+                    }
+                }
+                (ok_total, all_lats, start.elapsed())
+            }
+        };
+
+        let _ = run_batch(warmup, false).await;
+        let (ok_total, mut lats, elapsed) = run_batch(queries, true).await;
+        rt.shutdown().await;
+
+        lats.sort_by(f64::total_cmp);
+        let secs = elapsed.as_secs_f64();
+        let qps = if secs > 0.0 {
+            (ok_total as f64) / secs
+        } else {
+            0.0
+        };
+        let loss_pct = if queries > 0 {
+            (queries.saturating_sub(ok_total) as f64) * 100.0 / (queries as f64)
+        } else {
+            0.0
+        };
+        reports.push(MulticoreUdpReport {
+            udp_workers,
+            clients,
+            queries,
+            qps,
+            loss_pct,
+            p50_us: percentile(&lats, 50, 100),
+            p95_us: percentile(&lats, 95, 100),
+            p99_us: percentile(&lats, 99, 100),
+        });
+    }
+    Ok(reports)
 }
 
 fn bench_cache_multicore(smoke: bool) -> Result<Vec<CacheThreadReport>, String> {
@@ -439,6 +604,9 @@ file = \"bench.zone\"
         bench_loopback_queries(auth_tcp, QueryMode::TcpOnly, &auth_qname, warmup, iters).await?;
     auth_rt.shutdown().await;
 
+    let authoritative_udp_multicore =
+        bench_authoritative_udp_multicore(&dir, &auth_qname, smoke).await?;
+
     let upstream_addr = spawn_mock_upstream().await?;
     let fwd_cfg_text = format!(
         "schema_version = 1\n\
@@ -480,6 +648,7 @@ file = \"bench.zone\"
         reproduction_command: "cargo run --release -p dnsr-bench --bin server_bench",
         authoritative_udp_loopback,
         authoritative_tcp_loopback,
+        authoritative_udp_multicore,
         protective_forwarding_loopback: ProtectiveForwardReport {
             rpz_rules,
             blocked_rpz_hit,
@@ -554,6 +723,14 @@ mod tests {
         assert!(report.smoke);
         assert!(report.authoritative_udp_loopback.queries > 0);
         assert!(report.authoritative_tcp_loopback.queries > 0);
+        assert_eq!(report.authoritative_udp_multicore.len(), 2);
+        assert_eq!(
+            report
+                .authoritative_udp_multicore
+                .first()
+                .map(|r| r.loss_pct),
+            Some(0.0)
+        );
         assert!(
             report
                 .protective_forwarding_loopback
