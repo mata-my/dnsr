@@ -1,0 +1,264 @@
+//! Zero-dependency Prometheus text exposition formatter for [`MetricsSnapshot`].
+
+use std::fmt::Write;
+
+use crate::metrics::{LATENCY_BUCKET_BOUNDS_US, MetricsSnapshot};
+
+/// Renders `snapshot` in Prometheus text exposition format (`version=0.0.4`).
+///
+/// Uses fixed cardinality labels only (`transport`, `rcode`, `qtype`, `le`).
+/// Histogram bucket values are accumulated to satisfy Prometheus monotonicity rules.
+#[must_use]
+pub fn render_prometheus(snapshot: &MetricsSnapshot) -> String {
+    let mut out = String::with_capacity(2048);
+
+    let _ = writeln!(out, "# HELP dnsr_queries_total Total DNS queries observed.");
+    let _ = writeln!(out, "# TYPE dnsr_queries_total counter");
+    let _ = writeln!(out, "dnsr_queries_total {}", snapshot.queries_total);
+
+    let _ = writeln!(
+        out,
+        "# HELP dnsr_responses_total Total DNS responses emitted."
+    );
+    let _ = writeln!(out, "# TYPE dnsr_responses_total counter");
+    let _ = writeln!(out, "dnsr_responses_total {}", snapshot.responses_total);
+
+    let _ = writeln!(
+        out,
+        "# HELP dnsr_queries_by_transport_total DNS queries by transport."
+    );
+    let _ = writeln!(out, "# TYPE dnsr_queries_by_transport_total counter");
+    let _ = writeln!(
+        out,
+        "dnsr_queries_by_transport_total{{transport=\"udp\"}} {}",
+        snapshot.udp_queries
+    );
+    let _ = writeln!(
+        out,
+        "dnsr_queries_by_transport_total{{transport=\"tcp\"}} {}",
+        snapshot.tcp_queries
+    );
+    let _ = writeln!(
+        out,
+        "dnsr_queries_by_transport_total{{transport=\"in_memory\"}} {}",
+        snapshot.in_memory_queries
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP dnsr_dropped_queries_total Queries shed due to limits."
+    );
+    let _ = writeln!(out, "# TYPE dnsr_dropped_queries_total counter");
+    let _ = writeln!(
+        out,
+        "dnsr_dropped_queries_total {}",
+        snapshot.dropped_queries
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP dnsr_errors_total Internal query processing errors."
+    );
+    let _ = writeln!(out, "# TYPE dnsr_errors_total counter");
+    let _ = writeln!(out, "dnsr_errors_total {}", snapshot.errors_total);
+
+    let _ = writeln!(
+        out,
+        "# HELP dnsr_truncated_responses_total Responses emitted with TC=1."
+    );
+    let _ = writeln!(out, "# TYPE dnsr_truncated_responses_total counter");
+    let _ = writeln!(
+        out,
+        "dnsr_truncated_responses_total {}",
+        snapshot.truncated_responses
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP dnsr_response_bytes_total Total response wire bytes emitted."
+    );
+    let _ = writeln!(out, "# TYPE dnsr_response_bytes_total counter");
+    let _ = writeln!(
+        out,
+        "dnsr_response_bytes_total {}",
+        snapshot.response_bytes_total
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP dnsr_responses_by_rcode_total Responses grouped by RCODE."
+    );
+    let _ = writeln!(out, "# TYPE dnsr_responses_by_rcode_total counter");
+    for (label, count) in [
+        ("NOERROR", snapshot.rcodes.noerror),
+        ("FORMERR", snapshot.rcodes.formerr),
+        ("SERVFAIL", snapshot.rcodes.servfail),
+        ("NXDOMAIN", snapshot.rcodes.nxdomain),
+        ("NOTIMP", snapshot.rcodes.notimp),
+        ("REFUSED", snapshot.rcodes.refused),
+        ("BADVERS", snapshot.rcodes.badvers),
+        ("OTHER", snapshot.rcodes.other),
+    ] {
+        let _ = writeln!(
+            out,
+            "dnsr_responses_by_rcode_total{{rcode=\"{label}\"}} {count}"
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP dnsr_queries_by_qtype_total Queries grouped by QTYPE bucket."
+    );
+    let _ = writeln!(out, "# TYPE dnsr_queries_by_qtype_total counter");
+    for (label, count) in [
+        ("A", snapshot.qtypes.a),
+        ("AAAA", snapshot.qtypes.aaaa),
+        ("NS", snapshot.qtypes.ns),
+        ("CNAME", snapshot.qtypes.cname),
+        ("SOA", snapshot.qtypes.soa),
+        ("MX", snapshot.qtypes.mx),
+        ("TXT", snapshot.qtypes.txt),
+        ("SRV", snapshot.qtypes.srv),
+        ("SVCB_HTTPS", snapshot.qtypes.svcb_https),
+        ("DNSSEC", snapshot.qtypes.dnssec),
+        ("OTHER", snapshot.qtypes.other),
+    ] {
+        let _ = writeln!(
+            out,
+            "dnsr_queries_by_qtype_total{{qtype=\"{label}\"}} {count}"
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP dnsr_query_latency_microseconds Query latency histogram in microseconds."
+    );
+    let _ = writeln!(out, "# TYPE dnsr_query_latency_microseconds histogram");
+    let mut cumulative: u64 = 0;
+    for (idx, &bound) in LATENCY_BUCKET_BOUNDS_US.iter().enumerate() {
+        let bucket = snapshot.latency_buckets.get(idx).copied().unwrap_or(0);
+        cumulative = cumulative.saturating_add(bucket);
+        let _ = writeln!(
+            out,
+            "dnsr_query_latency_microseconds_bucket{{le=\"{bound}\"}} {cumulative}"
+        );
+    }
+    let inf_bucket = snapshot
+        .latency_buckets
+        .get(LATENCY_BUCKET_BOUNDS_US.len())
+        .copied()
+        .unwrap_or(0);
+    cumulative = cumulative.saturating_add(inf_bucket);
+    let _ = writeln!(
+        out,
+        "dnsr_query_latency_microseconds_bucket{{le=\"+Inf\"}} {cumulative}"
+    );
+    let _ = writeln!(
+        out,
+        "dnsr_query_latency_microseconds_sum {}",
+        snapshot.latency_sum_us
+    );
+    let _ = writeln!(
+        out,
+        "dnsr_query_latency_microseconds_count {}",
+        snapshot.latency_count
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP dnsr_zone_reloads_total Total zone or config reload attempts."
+    );
+    let _ = writeln!(out, "# TYPE dnsr_zone_reloads_total counter");
+    let _ = writeln!(
+        out,
+        "dnsr_zone_reloads_total {}",
+        snapshot.zone_reloads_total
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP dnsr_zone_reload_errors_total Failed zone or config reload attempts."
+    );
+    let _ = writeln!(out, "# TYPE dnsr_zone_reload_errors_total counter");
+    let _ = writeln!(
+        out,
+        "dnsr_zone_reload_errors_total {}",
+        snapshot.zone_reload_errors_total
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP dnsr_active_zones Number of currently loaded authoritative zones."
+    );
+    let _ = writeln!(out, "# TYPE dnsr_active_zones gauge");
+    let _ = writeln!(out, "dnsr_active_zones {}", snapshot.active_zones);
+
+    let _ = writeln!(
+        out,
+        "# HELP dnsr_telemetry_dropped_events_total Dropped bounded operational events."
+    );
+    let _ = writeln!(out, "# TYPE dnsr_telemetry_dropped_events_total counter");
+    let _ = writeln!(
+        out,
+        "dnsr_telemetry_dropped_events_total {}",
+        snapshot.telemetry_dropped_events
+    );
+
+    out
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use dnsr_proto::{RecordType, ResponseCode};
+
+    use super::*;
+    use crate::metrics::MetricsRegistry;
+    use crate::observer::{QueryObservation, TransportKind};
+
+    #[test]
+    fn prometheus_output_emits_cumulative_buckets_and_fixed_labels() {
+        let reg = MetricsRegistry::new();
+        reg.record_query(&QueryObservation {
+            transport: TransportKind::Udp,
+            qtype: Some(RecordType::A),
+            rcode: ResponseCode::NOERROR,
+            truncated: false,
+            latency_us: 30,
+            response_bytes: 50,
+        });
+        reg.record_query(&QueryObservation {
+            transport: TransportKind::Tcp,
+            qtype: Some(RecordType::AAAA),
+            rcode: ResponseCode::NXDOMAIN,
+            truncated: true,
+            latency_us: 2_000,
+            response_bytes: 120,
+        });
+        reg.record_query(&QueryObservation {
+            transport: TransportKind::Udp,
+            qtype: Some(RecordType::TXT),
+            rcode: ResponseCode::REFUSED,
+            truncated: false,
+            latency_us: 1_000_000,
+            response_bytes: 40,
+        });
+        reg.set_active_zones(2);
+
+        let text = render_prometheus(&reg.snapshot());
+        assert!(text.contains("# TYPE dnsr_queries_total counter\ndnsr_queries_total 3\n"));
+        assert!(text.contains("dnsr_queries_by_transport_total{transport=\"udp\"} 2\n"));
+        assert!(text.contains("dnsr_queries_by_transport_total{transport=\"tcp\"} 1\n"));
+        assert!(text.contains("dnsr_responses_by_rcode_total{rcode=\"NOERROR\"} 1\n"));
+        assert!(text.contains("dnsr_responses_by_rcode_total{rcode=\"NXDOMAIN\"} 1\n"));
+        assert!(text.contains("dnsr_responses_by_rcode_total{rcode=\"REFUSED\"} 1\n"));
+        assert!(text.contains("dnsr_queries_by_qtype_total{qtype=\"A\"} 1\n"));
+        assert!(text.contains("dnsr_queries_by_qtype_total{qtype=\"AAAA\"} 1\n"));
+        assert!(text.contains("dnsr_queries_by_qtype_total{qtype=\"TXT\"} 1\n"));
+        assert!(text.contains("dnsr_query_latency_microseconds_bucket{le=\"50\"} 1\n"));
+        assert!(text.contains("dnsr_query_latency_microseconds_bucket{le=\"5000\"} 2\n"));
+        assert!(text.contains("dnsr_query_latency_microseconds_bucket{le=\"+Inf\"} 3\n"));
+        assert!(text.contains("dnsr_query_latency_microseconds_count 3\n"));
+        assert!(text.contains("dnsr_active_zones 2\n"));
+    }
+}

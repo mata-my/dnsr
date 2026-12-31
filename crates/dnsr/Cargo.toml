@@ -17,6 +17,7 @@ proto = ["dep:dnsr-proto"]
 net = ["dep:dnsr-net", "proto", "std"]
 zone = ["dep:dnsr-zone", "proto", "std"]
 authoritative = ["dep:dnsr-authoritative", "proto", "zone", "std"]
+observe = ["dep:dnsr-observe", "proto", "std"]
 std = ["dnsr-proto?/std"]
 
 [dependencies]
@@ -24,6 +25,7 @@ dnsr-proto = { workspace = true, optional = true }
 dnsr-net = { workspace = true, optional = true }
 dnsr-zone = { workspace = true, optional = true }
 dnsr-authoritative = { workspace = true, optional = true }
+dnsr-observe = { workspace = true, optional = true }
 
 [lints]
 workspace = true

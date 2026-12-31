@@ -198,3 +198,29 @@ www IN A 192.0.2.42
         RDataRef::A(Ipv4Addr::new(192, 0, 2, 42))
     );
 }
+
+#[cfg(feature = "observe")]
+#[test]
+fn facade_observe_records_metrics_and_renders_prometheus() {
+    use std::sync::Arc;
+
+    use dnsr::observe::{
+        MetricsObserver, MetricsRegistry, Observer, QueryObservation, TransportKind,
+        render_prometheus,
+    };
+
+    let registry = Arc::new(MetricsRegistry::new());
+    let observer = MetricsObserver::new(Arc::clone(&registry));
+    observer.on_query(&QueryObservation {
+        transport: TransportKind::Udp,
+        qtype: Some(RecordType::A),
+        rcode: ResponseCode::NOERROR,
+        truncated: false,
+        latency_us: 120,
+        response_bytes: 58,
+    });
+    let snap = registry.snapshot();
+    assert_eq!(snap.queries_total, 1);
+    let prom = render_prometheus(&snap);
+    assert!(prom.contains("dnsr_queries_total 1\n"));
+}

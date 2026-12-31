@@ -4,6 +4,7 @@ members = [
     "crates/dnsr",
     "crates/dnsr-authoritative",
     "crates/dnsr-net",
+    "crates/dnsr-observe",
     "crates/dnsr-proto",
     "crates/dnsr-zone",
     "tools/dnsr-bench",
@@ -31,6 +32,7 @@ dnsr-proto = { version = "0.1.0", path = "crates/dnsr-proto", default-features =
 dnsr-net = { version = "0.1.0", path = "crates/dnsr-net" }
 dnsr-zone = { version = "0.1.0", path = "crates/dnsr-zone" }
 dnsr-authoritative = { version = "0.1.0", path = "crates/dnsr-authoritative" }
+dnsr-observe = { version = "0.1.0", path = "crates/dnsr-observe" }
 dnsr-conformance = { version = "0.1.0", path = "tools/dnsr-conformance" }
 
 # Tooling dependencies (never imported by dnsr-proto)
