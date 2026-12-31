@@ -37,9 +37,11 @@ pub mod error;
 pub mod header;
 pub mod label;
 pub mod limits;
+pub mod message;
 pub mod name;
 pub mod question;
 pub mod rdata;
+pub mod record;
 pub mod serial;
 pub mod ttl;
 pub mod wire;
@@ -53,6 +55,7 @@ pub use error::{DecodeError, EncodeError};
 pub use header::{HEADER_LEN, Header, HeaderFlags};
 pub use label::{Label, LabelRef, MAX_LABEL_LEN};
 pub use limits::ResourceLimits;
+pub use message::{Message, MessageBuilder, MessageView, QuestionIter, RecordIter};
 pub use name::{LabelIter, MAX_NAME_LEN, Name, NameRef};
 pub use question::{Question, QuestionRef};
 pub use rdata::{
@@ -61,6 +64,7 @@ pub use rdata::{
     RrsigRef, Soa, SoaRef, Txt, TxtIter, TxtRef, TypeBitmap, TypeBitmapIter, TypeBitmapRef,
     UnknownRData, UnknownRDataRef,
 };
+pub use record::{ParsedRecord, ResourceRecord, ResourceRecordRef};
 pub use serial::{MAX_SERIAL_INCREMENT, Serial};
 pub use ttl::{MAX_TTL_SECONDS, Ttl};
 pub use wire::{CompressedNameRef, CompressionLabelIter, CompressionTable, WireCursor, WireWriter};

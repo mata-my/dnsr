@@ -82,6 +82,13 @@ pub enum DecodeError {
         /// Reason the option failed validation.
         reason: &'static str,
     },
+    /// More than one EDNS(0) `OPT` pseudo-record appeared in the message.
+    DuplicateOptRecord,
+    /// An EDNS(0) `OPT` pseudo-record appeared outside the Additional section.
+    OptInWrongSection {
+        /// Section name where the `OPT` record was encountered.
+        section: &'static str,
+    },
     /// An input violated a configured [`crate::ResourceLimits`] bound.
     ResourceLimitExceeded {
         /// Name of the exceeded resource limit.
@@ -155,6 +162,15 @@ impl fmt::Display for DecodeError {
             Self::InvalidEdnsOption { code, reason } => {
                 write!(f, "invalid EDNS option {code}: {reason}")
             }
+            Self::DuplicateOptRecord => {
+                f.write_str("message contains more than one EDNS OPT pseudo-record")
+            }
+            Self::OptInWrongSection { section } => {
+                write!(
+                    f,
+                    "EDNS OPT pseudo-record not permitted in {section} section"
+                )
+            }
             Self::ResourceLimitExceeded { limit } => {
                 write!(f, "DNS resource limit exceeded: {limit}")
             }
@@ -179,6 +195,10 @@ pub enum EncodeError {
         /// Encoded RDATA length in bytes.
         len: usize,
     },
+    /// A message builder method was called out of RFC 1035 section order.
+    InvalidSectionOrder,
+    /// Attempted to attach more than one EDNS(0) `OPT` pseudo-record to a message.
+    DuplicateOptRecord,
     /// Encoded output exceeded a configured [`crate::ResourceLimits`] bound.
     ResourceLimitExceeded {
         /// Name of the exceeded resource limit.
@@ -201,6 +221,12 @@ impl fmt::Display for EncodeError {
                     f,
                     "encoded RDATA length {len} exceeds 16-bit wire limit of 65535 bytes"
                 )
+            }
+            Self::InvalidSectionOrder => {
+                f.write_str("DNS message section appended out of RFC 1035 order")
+            }
+            Self::DuplicateOptRecord => {
+                f.write_str("cannot attach more than one EDNS OPT pseudo-record")
             }
             Self::ResourceLimitExceeded { limit } => {
                 write!(f, "DNS encode resource limit exceeded: {limit}")
