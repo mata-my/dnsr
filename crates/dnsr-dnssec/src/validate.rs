@@ -217,7 +217,7 @@ pub fn verify_rrsig(
     verify_raw_signature(algo, &dnskey.public_key, &signed_data, &rrsig.signature)
 }
 
-fn verify_raw_signature(
+pub(crate) fn verify_raw_signature(
     algo: DnssecAlgorithm,
     public_key: &[u8],
     message: &[u8],

@@ -64,6 +64,14 @@ pub enum DnssecError {
     /// Malformed `DNSKEY` public key material.
     #[error("invalid DNSKEY: {0}")]
     InvalidDnskey(&'static str),
+    /// System clock moved backwards relative to a prior RFC 5011 observation timestamp.
+    #[error("clock rollback detected: last observed {last}, got {observed}")]
+    ClockRollback {
+        /// Prior monotonically accepted timestamp (Unix epoch seconds).
+        last: u64,
+        /// Rejected earlier timestamp (Unix epoch seconds).
+        observed: u64,
+    },
     /// Underlying canonical wire encoding error.
     #[error("DNSSEC encode error: {0}")]
     Encode(#[from] EncodeError),
