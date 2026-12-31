@@ -10,7 +10,7 @@ repository.workspace = true
 
 [dependencies]
 dnsr-proto = { workspace = true, features = ["std"] }
-dnsr-net = { workspace = true, features = ["tokio"] }
+dnsr-net = { workspace = true, features = ["tokio", "tls"] }
 dnsr-zone = { workspace = true }
 dnsr-authoritative = { workspace = true, features = ["server"] }
 dnsr-dnssec = { workspace = true }
@@ -25,7 +25,8 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["net", "time", "io-util", "sync", "rt", "macros"] }
 
 [dev-dependencies]
-dnsr-net = { workspace = true, features = ["tokio"] }
+dnsr-net = { workspace = true, features = ["tokio", "tls"] }
+rcgen = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]

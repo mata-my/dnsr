@@ -15,6 +15,8 @@ pub mod rrl;
 pub mod server;
 #[cfg(feature = "tokio")]
 pub mod tcp;
+#[cfg(feature = "tls")]
+pub mod tls;
 pub mod transport;
 #[cfg(feature = "tokio")]
 pub mod udp;
@@ -44,6 +46,11 @@ pub use server::{
 };
 #[cfg(feature = "tokio")]
 pub use tcp::{DEFAULT_TCP_IDLE_TIMEOUT, TcpTransport};
+#[cfg(feature = "tls")]
+pub use tls::{
+    BoundDotServer, DotListenerConfig, RunningDotServer, TlsClientConfig, TlsError,
+    TlsServerCertConfig, TlsTransport,
+};
 pub use transport::{DnsTransport, ExchangeRequest, ExchangeResponse};
 #[cfg(feature = "tokio")]
 pub use udp::UdpTransport;

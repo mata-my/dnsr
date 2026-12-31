@@ -11,15 +11,21 @@ repository.workspace = true
 [features]
 default = ["tokio"]
 tokio = ["dep:tokio", "dep:socket2"]
+tls = ["tokio", "dep:rustls", "dep:tokio-rustls", "dep:rustls-pki-types", "dep:webpki-roots"]
 
 [dependencies]
 dnsr-proto = { workspace = true, features = ["std"] }
 getrandom = { workspace = true }
+rustls = { workspace = true, optional = true }
+rustls-pki-types = { workspace = true, optional = true }
 socket2 = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["net", "time", "io-util", "sync", "rt", "macros"], optional = true }
+tokio-rustls = { workspace = true, optional = true }
+webpki-roots = { workspace = true, optional = true }
 
 [dev-dependencies]
+rcgen = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]

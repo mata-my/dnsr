@@ -1,0 +1,696 @@
+//! RFC 7858 DNS-over-TLS (`DoT`) upstream client transport and downstream `:853` server listener
+//! with strict SNI/certificate verification and atomic certificate reload.
+
+use std::io;
+use std::net::SocketAddr;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::{ClientConfig, RootCertStore, ServerConfig};
+use thiserror::Error;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::task::{JoinHandle, JoinSet};
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+use crate::config::{TransportLimits, TransportProtocol};
+use crate::error::TransportError;
+use crate::framing::{TCP_LEN_PREFIX_BYTES, encode_tcp_frame, read_tcp_frame_len};
+use crate::server::{
+    AsyncDnsServerHandler, DEFAULT_MAX_IN_FLIGHT, DEFAULT_MAX_TCP_CONNECTIONS,
+    DEFAULT_TCP_IDLE_TIMEOUT, DEFAULT_TCP_READ_TIMEOUT, DnsServerHandler, TcpQueryOutcome,
+};
+use crate::transport::{DnsTransport, ExchangeRequest, ExchangeResponse};
+
+/// Error returned while constructing or reloading TLS client/server configurations.
+#[derive(Debug, Error)]
+pub enum TlsError {
+    /// Invalid or empty PEM certificate chain.
+    #[error("invalid TLS certificate chain PEM: {0}")]
+    InvalidCertificate(String),
+    /// Invalid or empty PEM private key.
+    #[error("invalid TLS private key PEM: {0}")]
+    InvalidPrivateKey(String),
+    /// Invalid DNS server name for SNI/hostname verification.
+    #[error("invalid TLS server name `{0}`")]
+    InvalidServerName(String),
+    /// Underlying `rustls` configuration error.
+    #[error("TLS configuration error: {0}")]
+    Rustls(#[from] rustls::Error),
+    /// Underlying socket bind I/O error.
+    #[error("TLS listener I/O error: {0}")]
+    Io(#[from] io::Error),
+}
+
+/// Configuration for [`TlsTransport`] (`TLS_FORWARD` with strict certificate validation).
+#[derive(Debug, Clone)]
+pub struct TlsClientConfig {
+    /// DNS hostname or IP literal verified strictly against the server certificate.
+    pub server_name: String,
+    /// Optional additional PEM root/self-signed CA certificates trusted alongside `webpki-roots`.
+    pub custom_ca_pem: Option<Vec<u8>>,
+    /// Framing, payload, and timeout limits applied to DNS-over-TLS exchanges.
+    pub limits: TransportLimits,
+}
+
+impl TlsClientConfig {
+    /// Creates a [`TlsClientConfig`] trusting standard web PKI roots for `server_name`.
+    #[must_use]
+    pub fn new(server_name: impl Into<String>) -> Self {
+        Self {
+            server_name: server_name.into(),
+            custom_ca_pem: None,
+            limits: TransportLimits::DEFAULT,
+        }
+    }
+}
+
+/// PEM-encoded certificate chain and private key pair for downstream DoT listeners.
+#[derive(Clone)]
+pub struct TlsServerCertConfig {
+    /// PEM-encoded server certificate chain (leaf first).
+    pub cert_chain_pem: Vec<u8>,
+    /// PEM-encoded private key matching the leaf certificate.
+    pub private_key_pem: Vec<u8>,
+}
+
+impl std::fmt::Debug for TlsServerCertConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TlsServerCertConfig")
+            .field("cert_chain_pem_len", &self.cert_chain_pem.len())
+            .field("private_key_pem", &"[redacted]")
+            .finish()
+    }
+}
+
+/// RFC 7858 DNS-over-TLS upstream client transport enforcing strict SNI and hostname verification.
+#[derive(Clone)]
+pub struct TlsTransport {
+    connector: TlsConnector,
+    server_name: ServerName<'static>,
+    limits: TransportLimits,
+}
+
+impl std::fmt::Debug for TlsTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TlsTransport")
+            .field("server_name", &self.server_name)
+            .field("limits", &self.limits)
+            .finish()
+    }
+}
+
+impl TlsTransport {
+    /// Constructs a [`TlsTransport`] using `ring` and strict certificate verification.
+    pub fn new(cfg: &TlsClientConfig) -> Result<Self, TlsError> {
+        let server_name = ServerName::try_from(cfg.server_name.clone())
+            .map_err(|_| TlsError::InvalidServerName(cfg.server_name.clone()))?;
+        let mut root_store = RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        if let Some(ref pem) = cfg.custom_ca_pem {
+            let mut added = 0usize;
+            for item in CertificateDer::pem_slice_iter(pem) {
+                let cert = item.map_err(|err| TlsError::InvalidCertificate(err.to_string()))?;
+                root_store.add(cert)?;
+                added = added.saturating_add(1);
+            }
+            if added == 0 {
+                return Err(TlsError::InvalidCertificate(String::from(
+                    "custom CA PEM contained zero certificates",
+                )));
+            }
+        }
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let client_cfg = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
+        Ok(Self {
+            connector: TlsConnector::from(Arc::new(client_cfg)),
+            server_name,
+            limits: cfg.limits,
+        })
+    }
+
+    /// Executes a single RFC 7858 framed DNS-over-TLS exchange against `server`.
+    pub async fn exchange_tls(
+        &self,
+        server: SocketAddr,
+        query_wire: &[u8],
+        timeout: Duration,
+    ) -> Result<Vec<u8>, TransportError> {
+        self.limits.check_tcp_frame_len(query_wire.len())?;
+        let deadline = Instant::now().checked_add(timeout);
+        let remaining = || -> Result<Duration, TransportError> {
+            let Some(dl) = deadline else {
+                return Ok(timeout);
+            };
+            let now = Instant::now();
+            if now >= dl {
+                return Err(TransportError::Timeout);
+            }
+            Ok(dl.saturating_duration_since(now))
+        };
+
+        let tcp = tokio::time::timeout(remaining()?, TcpStream::connect(server))
+            .await
+            .map_err(|_| TransportError::Timeout)??;
+        let _ = tcp.set_nodelay(true);
+
+        let mut tls = tokio::time::timeout(
+            remaining()?,
+            self.connector.connect(self.server_name.clone(), tcp),
+        )
+        .await
+        .map_err(|_| TransportError::Timeout)??;
+
+        let mut frame = vec![0u8; TCP_LEN_PREFIX_BYTES.saturating_add(query_wire.len())];
+        let flen = encode_tcp_frame(query_wire, &mut frame, &self.limits)?;
+        let out_slice = frame.get(..flen).unwrap_or(&[]);
+
+        tokio::time::timeout(remaining()?, tls.write_all(out_slice))
+            .await
+            .map_err(|_| TransportError::Timeout)??;
+        tokio::time::timeout(remaining()?, tls.flush())
+            .await
+            .map_err(|_| TransportError::Timeout)??;
+
+        let mut len_buf = [0u8; TCP_LEN_PREFIX_BYTES];
+        tokio::time::timeout(remaining()?, tls.read_exact(&mut len_buf))
+            .await
+            .map_err(|_| TransportError::Timeout)??;
+        let resp_len = read_tcp_frame_len(len_buf, &self.limits)?;
+        let mut resp = vec![0u8; resp_len];
+        tokio::time::timeout(remaining()?, tls.read_exact(&mut resp))
+            .await
+            .map_err(|_| TransportError::Timeout)??;
+
+        let _ = tls.shutdown().await;
+        Ok(resp)
+    }
+}
+
+impl DnsTransport for TlsTransport {
+    async fn exchange(&self, req: &ExchangeRequest) -> Result<ExchangeResponse, TransportError> {
+        let started = Instant::now();
+        let wire = self
+            .exchange_tls(req.server, &req.query_wire, req.timeout)
+            .await?;
+        let resp = ExchangeResponse {
+            wire,
+            protocol: TransportProtocol::Tcp,
+            elapsed: started.elapsed(),
+        };
+        resp.validate_for_request(req, &self.limits.decode_limits)?;
+        Ok(resp)
+    }
+}
+
+/// Bind parameters, limits, and timeouts for [`BoundDotServer`].
+#[derive(Debug, Clone)]
+pub struct DotListenerConfig {
+    /// DoT listen socket addresses (supports `:0` ephemeral ports).
+    pub addrs: Vec<SocketAddr>,
+    /// Maximum concurrent in-flight queries.
+    pub max_in_flight: usize,
+    /// Maximum concurrent active TLS connections.
+    pub max_tcp_connections: usize,
+    /// Idle timeout waiting for the next framed query on an established TLS session.
+    pub tcp_idle_timeout: Duration,
+    /// TLS handshake and frame read/write timeout.
+    pub tcp_read_timeout: Duration,
+    /// RFC 7766 framing limits applied to incoming and outgoing DNS messages.
+    pub transport_limits: TransportLimits,
+    /// Initial server certificate chain and private key PEM pair.
+    pub cert: TlsServerCertConfig,
+}
+
+impl DotListenerConfig {
+    /// Creates a [`DotListenerConfig`] with standard limits and timeouts.
+    #[must_use]
+    pub fn new(addrs: Vec<SocketAddr>, cert: TlsServerCertConfig) -> Self {
+        Self {
+            addrs,
+            max_in_flight: DEFAULT_MAX_IN_FLIGHT,
+            max_tcp_connections: DEFAULT_MAX_TCP_CONNECTIONS,
+            tcp_idle_timeout: DEFAULT_TCP_IDLE_TIMEOUT,
+            tcp_read_timeout: DEFAULT_TCP_READ_TIMEOUT,
+            transport_limits: TransportLimits::DEFAULT,
+            cert,
+        }
+    }
+}
+
+fn build_tls_acceptor(cert: &TlsServerCertConfig) -> Result<TlsAcceptor, TlsError> {
+    let mut certs: Vec<CertificateDer<'static>> = Vec::new();
+    for item in CertificateDer::pem_slice_iter(&cert.cert_chain_pem) {
+        certs.push(item.map_err(|err| TlsError::InvalidCertificate(err.to_string()))?);
+    }
+    if certs.is_empty() {
+        return Err(TlsError::InvalidCertificate(String::from(
+            "server certificate chain PEM is empty",
+        )));
+    }
+    let key = PrivateKeyDer::from_pem_slice(&cert.private_key_pem)
+        .map_err(|err| TlsError::InvalidPrivateKey(err.to_string()))?;
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let server_cfg = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)?;
+    Ok(TlsAcceptor::from(Arc::new(server_cfg)))
+}
+
+enum DotDispatch {
+    Sync(Arc<dyn DnsServerHandler>),
+    Async(Arc<dyn AsyncDnsServerHandler>),
+}
+
+/// Bound RFC 7858 DNS-over-TLS listener ready to be spawned.
+pub struct BoundDotServer {
+    listeners: Vec<TcpListener>,
+    local_addrs: Vec<SocketAddr>,
+    acceptor: Arc<RwLock<Arc<TlsAcceptor>>>,
+    cfg: DotListenerConfig,
+    handler: DotDispatch,
+}
+
+impl BoundDotServer {
+    /// Binds all configured DoT addresses for a synchronous [`DnsServerHandler`].
+    pub async fn bind(
+        cfg: DotListenerConfig,
+        handler: Arc<dyn DnsServerHandler>,
+    ) -> Result<Self, TlsError> {
+        Self::bind_inner(cfg, DotDispatch::Sync(handler)).await
+    }
+
+    /// Binds all configured DoT addresses for an [`AsyncDnsServerHandler`].
+    pub async fn bind_async(
+        cfg: DotListenerConfig,
+        handler: Arc<dyn AsyncDnsServerHandler>,
+    ) -> Result<Self, TlsError> {
+        Self::bind_inner(cfg, DotDispatch::Async(handler)).await
+    }
+
+    async fn bind_inner(cfg: DotListenerConfig, handler: DotDispatch) -> Result<Self, TlsError> {
+        let acceptor = Arc::new(RwLock::new(Arc::new(build_tls_acceptor(&cfg.cert)?)));
+        let mut listeners = Vec::with_capacity(cfg.addrs.len());
+        let mut local_addrs = Vec::with_capacity(cfg.addrs.len());
+        for &addr in &cfg.addrs {
+            let listener = TcpListener::bind(addr).await?;
+            local_addrs.push(listener.local_addr()?);
+            listeners.push(listener);
+        }
+        Ok(Self {
+            listeners,
+            local_addrs,
+            acceptor,
+            cfg,
+            handler,
+        })
+    }
+
+    /// Returns the actual bound DoT socket addresses.
+    #[must_use]
+    pub fn local_addrs(&self) -> &[SocketAddr] {
+        &self.local_addrs
+    }
+
+    /// Spawns all accept loops and returns a [`RunningDotServer`] handle.
+    #[must_use]
+    pub fn spawn(self) -> RunningDotServer {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let in_flight = Arc::new(Semaphore::new(self.cfg.max_in_flight.max(1)));
+        let conn_sem = Arc::new(Semaphore::new(self.cfg.max_tcp_connections.max(1)));
+        let handler = Arc::new(self.handler);
+        let mut tasks = Vec::with_capacity(self.listeners.len());
+
+        for listener in self.listeners {
+            let acceptor = Arc::clone(&self.acceptor);
+            let in_flight = Arc::clone(&in_flight);
+            let conn_sem = Arc::clone(&conn_sem);
+            let handler = Arc::clone(&handler);
+            let idle_timeout = self.cfg.tcp_idle_timeout;
+            let read_timeout = self.cfg.tcp_read_timeout;
+            let limits = self.cfg.transport_limits;
+            let rx = shutdown_rx.clone();
+
+            tasks.push(tokio::spawn(run_dot_listener(
+                listener,
+                acceptor,
+                handler,
+                in_flight,
+                conn_sem,
+                idle_timeout,
+                read_timeout,
+                limits,
+                rx,
+            )));
+        }
+
+        RunningDotServer {
+            local_addrs: self.local_addrs,
+            acceptor: self.acceptor,
+            shutdown_tx,
+            tasks,
+        }
+    }
+}
+
+/// Running DNS-over-TLS listener supporting atomic zero-downtime certificate reload.
+pub struct RunningDotServer {
+    local_addrs: Vec<SocketAddr>,
+    acceptor: Arc<RwLock<Arc<TlsAcceptor>>>,
+    shutdown_tx: watch::Sender<bool>,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl RunningDotServer {
+    /// Returns the bound DoT socket addresses.
+    #[must_use]
+    pub fn local_addrs(&self) -> &[SocketAddr] {
+        &self.local_addrs
+    }
+
+    /// Validates `new_cert` and atomically replaces the active [`TlsAcceptor`] for subsequent TLS
+    /// handshakes without dropping the listener socket or active connections.
+    pub fn reload_cert(&self, new_cert: &TlsServerCertConfig) -> Result<(), TlsError> {
+        let next = Arc::new(build_tls_acceptor(new_cert)?);
+        let mut guard = self.acceptor.write().unwrap_or_else(|err| err.into_inner());
+        *guard = next;
+        Ok(())
+    }
+
+    /// Signals graceful shutdown and waits for all accept and session tasks to exit.
+    pub async fn shutdown(self) {
+        let _ = self.shutdown_tx.send(true);
+        for task in self.tasks {
+            let _ = task.await;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_dot_listener(
+    listener: TcpListener,
+    acceptor: Arc<RwLock<Arc<TlsAcceptor>>>,
+    handler: Arc<DotDispatch>,
+    in_flight: Arc<Semaphore>,
+    conn_sem: Arc<Semaphore>,
+    idle_timeout: Duration,
+    read_timeout: Duration,
+    limits: TransportLimits,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut conns = JoinSet::new();
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            Some(_) = conns.join_next(), if !conns.is_empty() => {}
+            accepted = listener.accept() => {
+                let Ok((stream, peer)) = accepted else {
+                    continue;
+                };
+                let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
+                let _ = stream.set_nodelay(true);
+                let active_acceptor = Arc::clone(&acceptor.read().unwrap_or_else(|err| err.into_inner()));
+                let handler = Arc::clone(&handler);
+                let in_flight = Arc::clone(&in_flight);
+                let conn_shutdown = shutdown_rx.clone();
+                conns.spawn(handle_dot_conn(
+                    stream,
+                    peer,
+                    active_acceptor,
+                    handler,
+                    in_flight,
+                    permit,
+                    idle_timeout,
+                    read_timeout,
+                    limits,
+                    conn_shutdown,
+                ));
+            }
+        }
+    }
+    while conns.join_next().await.is_some() {}
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_dot_conn(
+    tcp: TcpStream,
+    peer: SocketAddr,
+    acceptor: Arc<TlsAcceptor>,
+    handler: Arc<DotDispatch>,
+    in_flight: Arc<Semaphore>,
+    _conn_permit: OwnedSemaphorePermit,
+    idle_timeout: Duration,
+    read_timeout: Duration,
+    limits: TransportLimits,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let Ok(Ok(mut stream)) = tokio::time::timeout(read_timeout, acceptor.accept(tcp)).await else {
+        return;
+    };
+
+    let mut len_buf = [0u8; TCP_LEN_PREFIX_BYTES];
+    let mut query_buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut resp_buf = vec![0u8; u16::MAX as usize];
+    let mut frame_buf = vec![0u8; TCP_LEN_PREFIX_BYTES.saturating_add(u16::MAX as usize)];
+
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        let read_prefix = tokio::select! {
+            biased;
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            res = tokio::time::timeout(idle_timeout, stream.read_exact(&mut len_buf)) => res,
+        };
+        let Ok(Ok(_)) = read_prefix else {
+            break;
+        };
+        let Ok(qlen) = read_tcp_frame_len(len_buf, &limits) else {
+            break;
+        };
+        query_buf.resize(qlen, 0);
+        let Ok(Ok(_)) = tokio::time::timeout(read_timeout, stream.read_exact(&mut query_buf)).await
+        else {
+            break;
+        };
+
+        let Ok(_inflight_permit) = Arc::clone(&in_flight).try_acquire_owned() else {
+            break;
+        };
+        let outcome = match handler.as_ref() {
+            DotDispatch::Sync(h) => h.handle_tcp(peer, &query_buf, &mut resp_buf),
+            DotDispatch::Async(h) => h.handle_tcp(peer, &query_buf, &mut resp_buf).await,
+        };
+
+        match outcome {
+            TcpQueryOutcome::Single(rlen) => {
+                let Some(payload) = resp_buf.get(..rlen) else {
+                    break;
+                };
+                let Ok(flen) = encode_tcp_frame(payload, &mut frame_buf, &limits) else {
+                    break;
+                };
+                let Some(out) = frame_buf.get(..flen) else {
+                    break;
+                };
+                if tokio::time::timeout(read_timeout, stream.write_all(out))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                if tokio::time::timeout(read_timeout, stream.flush())
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            TcpQueryOutcome::Stream(frames) => {
+                let mut failed = false;
+                for frame in frames {
+                    let Ok(flen) = encode_tcp_frame(&frame, &mut frame_buf, &limits) else {
+                        failed = true;
+                        break;
+                    };
+                    let Some(out) = frame_buf.get(..flen) else {
+                        failed = true;
+                        break;
+                    };
+                    if tokio::time::timeout(read_timeout, stream.write_all(out))
+                        .await
+                        .is_err()
+                    {
+                        failed = true;
+                        break;
+                    }
+                }
+                if failed
+                    || tokio::time::timeout(read_timeout, stream.flush())
+                        .await
+                        .is_err()
+                {
+                    break;
+                }
+            }
+            TcpQueryOutcome::Drop => {}
+            TcpQueryOutcome::Close => break,
+        }
+    }
+    let _ = stream.shutdown().await;
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use dnsr_proto::{
+        HeaderFlags, MessageBuilder, MessageView, Name, Question, RecordClass, RecordType,
+        ResourceLimits, ResponseCode, WireWriter,
+    };
+
+    use super::*;
+
+    struct EchoHandler;
+
+    impl DnsServerHandler for EchoHandler {
+        fn handle_udp(
+            &self,
+            _peer: SocketAddr,
+            query: &[u8],
+            resp_buf: &mut [u8],
+        ) -> Option<usize> {
+            let view = MessageView::parse(query, ResourceLimits::DEFAULT).ok()?;
+            let q = view.questions().next()?;
+            let mut b = MessageBuilder::new(
+                WireWriter::new(resp_buf, ResourceLimits::DEFAULT),
+                view.header().id,
+                HeaderFlags::response_from(view.header().flags, ResponseCode::NOERROR),
+                false,
+            )
+            .ok()?;
+            b.push_question(&q.to_owned_question()).ok()?;
+            b.finish().ok()
+        }
+
+        fn handle_tcp(
+            &self,
+            peer: SocketAddr,
+            query: &[u8],
+            resp_buf: &mut [u8],
+        ) -> TcpQueryOutcome {
+            match self.handle_udp(peer, query, resp_buf) {
+                Some(n) => TcpQueryOutcome::Single(n),
+                None => TcpQueryOutcome::Close,
+            }
+        }
+    }
+
+    fn gen_self_signed(san: &str) -> TlsServerCertConfig {
+        let ck = rcgen::generate_simple_self_signed(vec![san.to_owned()]).unwrap();
+        TlsServerCertConfig {
+            cert_chain_pem: ck.cert.pem().into_bytes(),
+            private_key_pem: ck.signing_key.serialize_pem().into_bytes(),
+        }
+    }
+
+    fn build_query(id: u16, qname: &str) -> Vec<u8> {
+        let mut buf = [0u8; 256];
+        let mut b = MessageBuilder::new(
+            WireWriter::new(&mut buf, ResourceLimits::DEFAULT),
+            id,
+            HeaderFlags::query(false),
+            false,
+        )
+        .unwrap();
+        b.push_question(&Question::new(
+            Name::from_presentation(qname).unwrap(),
+            RecordType::A,
+            RecordClass::IN,
+        ))
+        .unwrap();
+        let len = b.finish().unwrap();
+        buf[..len].to_vec()
+    }
+
+    #[tokio::test]
+    async fn dot_roundtrip_sni_rejection_and_atomic_cert_reload() {
+        let cert1 = gen_self_signed("dns.corp.example");
+        let server = BoundDotServer::bind(
+            DotListenerConfig::new(
+                vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0))],
+                cert1.clone(),
+            ),
+            Arc::new(EchoHandler),
+        )
+        .await
+        .unwrap()
+        .spawn();
+        let addr = server.local_addrs()[0];
+        let query = build_query(0x4242, "www.corp.example.");
+
+        // 1. Valid SNI + trusted self-signed cert succeeds.
+        let mut ccfg = TlsClientConfig::new("dns.corp.example");
+        ccfg.custom_ca_pem = Some(cert1.cert_chain_pem.clone());
+        let client = TlsTransport::new(&ccfg).unwrap();
+        let resp = client
+            .exchange_tls(addr, &query, Duration::from_secs(2))
+            .await
+            .unwrap();
+        let view = MessageView::parse(&resp, ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(view.header().id, 0x4242);
+        assert_eq!(view.header().flags.rcode(), ResponseCode::NOERROR);
+
+        // 2. Wrong SNI hostname fails strict TLS verification.
+        let mut wrong_sni = TlsClientConfig::new("wrong.example");
+        wrong_sni.custom_ca_pem = Some(cert1.cert_chain_pem);
+        let bad_client = TlsTransport::new(&wrong_sni).unwrap();
+        assert!(
+            bad_client
+                .exchange_tls(addr, &query, Duration::from_secs(2))
+                .await
+                .is_err()
+        );
+
+        // 3. Atomic cert reload swaps to cert2 for new connections.
+        let cert2 = gen_self_signed("dns2.corp.example");
+        server.reload_cert(&cert2).unwrap();
+        let mut ccfg2 = TlsClientConfig::new("dns2.corp.example");
+        ccfg2.custom_ca_pem = Some(cert2.cert_chain_pem);
+        let client2 = TlsTransport::new(&ccfg2).unwrap();
+        let resp2 = client2
+            .exchange_tls(addr, &query, Duration::from_secs(2))
+            .await
+            .unwrap();
+        let view2 = MessageView::parse(&resp2, ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(view2.header().flags.rcode(), ResponseCode::NOERROR);
+
+        server.shutdown().await;
+    }
+}

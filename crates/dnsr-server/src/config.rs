@@ -585,6 +585,15 @@ pub struct ListenersConfig {
     /// TCP bind socket addresses.
     #[serde(default)]
     pub tcp: Vec<SocketAddr>,
+    /// DNS-over-TLS (RFC 7858) bind socket addresses (typically `:853`).
+    #[serde(default)]
+    pub dot: Vec<SocketAddr>,
+    /// PEM certificate chain file path required when `dot` is non-empty.
+    #[serde(default)]
+    pub dot_cert_file: Option<PathBuf>,
+    /// PEM private key file path required when `dot` is non-empty.
+    #[serde(default)]
+    pub dot_key_file: Option<PathBuf>,
     /// Optional HTTP operational endpoint address (`/metrics`, `/readyz`, `/healthz`,
     /// `/diagnostics/decisions`).
     #[serde(default)]
@@ -1280,7 +1289,10 @@ pub(crate) fn parse_config_str_with_token_override(
     resolve_config(raw, base_dir)
 }
 
-fn resolve_config(raw: ServerFileConfig, base_dir: &Path) -> Result<ResolvedConfig, ServerError> {
+fn resolve_config(
+    mut raw: ServerFileConfig,
+    base_dir: &Path,
+) -> Result<ResolvedConfig, ServerError> {
     if raw.schema_version != CONFIG_SCHEMA_VERSION {
         return Err(ServerError::ConfigValidation(format!(
             "unsupported schema_version {} (expected {CONFIG_SCHEMA_VERSION})",
@@ -1311,6 +1323,19 @@ fn resolve_config(raw: ServerFileConfig, base_dir: &Path) -> Result<ResolvedConf
         return Err(ServerError::ConfigValidation(format!(
             "listeners.udp_workers must be between 1 and {MAX_UDP_WORKERS}"
         )));
+    }
+    if !raw.listeners.dot.is_empty()
+        && (raw.listeners.dot_cert_file.is_none() || raw.listeners.dot_key_file.is_none())
+    {
+        return Err(ServerError::ConfigValidation(String::from(
+            "listeners.dot requires both listeners.dot_cert_file and listeners.dot_key_file",
+        )));
+    }
+    if let Some(p) = raw.listeners.dot_cert_file.take() {
+        raw.listeners.dot_cert_file = Some(if p.is_absolute() { p } else { base_dir.join(p) });
+    }
+    if let Some(p) = raw.listeners.dot_key_file.take() {
+        raw.listeners.dot_key_file = Some(if p.is_absolute() { p } else { base_dir.join(p) });
     }
 
     let mut seen_views: BTreeSet<String> = BTreeSet::new();
@@ -1996,6 +2021,9 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
     let ListenersConfig {
         udp: old_udp,
         tcp: old_tcp,
+        dot: old_dot,
+        dot_cert_file: _,
+        dot_key_file: _,
         admin_http: old_admin_http,
         max_in_flight: old_max_in_flight,
         max_tcp_connections: old_max_tcp_connections,
@@ -2006,6 +2034,9 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
     let ListenersConfig {
         udp: new_udp,
         tcp: new_tcp,
+        dot: new_dot,
+        dot_cert_file: _,
+        dot_key_file: _,
         admin_http: new_admin_http,
         max_in_flight: new_max_in_flight,
         max_tcp_connections: new_max_tcp_connections,
@@ -2048,6 +2079,10 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
     let tcp_changed = old_tcp != new_tcp;
     if tcp_changed {
         restart_required_fields.push("listeners.tcp");
+    }
+    let dot_changed = old_dot != new_dot;
+    if dot_changed {
+        restart_required_fields.push("listeners.dot");
     }
     let admin_http_changed = old_admin_http != new_admin_http;
     if admin_http_changed {

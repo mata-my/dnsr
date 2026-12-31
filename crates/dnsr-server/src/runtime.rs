@@ -9,9 +9,10 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use dnsr_authoritative::{AxfrServePolicy, ViewRouter, handle_tcp_axfr_query};
 use dnsr_net::{
-    AsyncDnsServerHandler, BoundDnsServer, CookieEngine, DEFAULT_UDP_BUF_BYTES, DnsServerHandler,
-    RunningDnsServer, ServerHandlerFuture, ServerListenerConfig, SyncFastPath, TcpQueryOutcome,
-    TcpTransport, TransportLimits, UdpTransport, apply_cookie_echo, apply_nsid_echo,
+    AsyncDnsServerHandler, BoundDnsServer, BoundDotServer, CookieEngine, DEFAULT_UDP_BUF_BYTES,
+    DnsServerHandler, DotListenerConfig, RunningDnsServer, RunningDotServer, ServerHandlerFuture,
+    ServerListenerConfig, SyncFastPath, TcpQueryOutcome, TcpTransport, TlsServerCertConfig,
+    TransportLimits, UdpTransport, apply_cookie_echo, apply_nsid_echo,
 };
 use dnsr_observe::{
     BoundedEventQueue, EventLevel, MetricsRegistry, MetricsSnapshot, NoopObserver,
@@ -786,7 +787,22 @@ pub struct DnsRuntime {
     admin_http: Option<RunningAdminHttp>,
     secondary_shutdown_tx: Option<tokio::sync::watch::Sender<bool>>,
     secondary_handle: Option<SecondaryRuntimeHandle>,
+    dot_server: Option<RunningDotServer>,
     server: RunningDnsServer,
+}
+
+fn load_dot_cert(cfg: &ResolvedConfig) -> Result<Option<TlsServerCertConfig>, ServerError> {
+    let (Some(cert_path), Some(key_path)) =
+        (&cfg.listeners.dot_cert_file, &cfg.listeners.dot_key_file)
+    else {
+        return Ok(None);
+    };
+    let cert_chain_pem = std::fs::read(cert_path)?;
+    let private_key_pem = std::fs::read(key_path)?;
+    Ok(Some(TlsServerCertConfig {
+        cert_chain_pem,
+        private_key_pem,
+    }))
 }
 
 pub(crate) fn persist_lkg_snapshot(
@@ -982,7 +998,7 @@ impl DnsRuntime {
             let ntx = handle.notify_sender();
             (Some(sec_tx), Some(handle), Some(ntx))
         };
-        let server = if use_async {
+        let (server, dot_server) = if use_async {
             let handler = Arc::new(AsyncRuntimeHandler {
                 runtime_id,
                 snapshot_epoch: Arc::clone(&snapshot_epoch),
@@ -997,9 +1013,41 @@ impl DnsRuntime {
                 secondary_zones: Arc::clone(&secondary_zones),
                 notify_tx,
             });
-            BoundDnsServer::bind_async(listener_cfg, handler)
+            let server = BoundDnsServer::bind_async(listener_cfg, handler.clone())
                 .await?
-                .spawn()
+                .spawn();
+            let dot_server = if !cfg_arc.listeners.dot.is_empty() {
+                let cert = match load_dot_cert(&cfg_arc) {
+                    Ok(Some(c)) => c,
+                    Ok(None) => {
+                        server.shutdown().await;
+                        return Err(ServerError::ConfigValidation(String::from(
+                            "listeners.dot requires dot_cert_file and dot_key_file",
+                        )));
+                    }
+                    Err(err) => {
+                        server.shutdown().await;
+                        return Err(err);
+                    }
+                };
+                let mut dot_cfg = DotListenerConfig::new(cfg_arc.listeners.dot.clone(), cert);
+                dot_cfg.max_in_flight = cfg_arc.listeners.max_in_flight;
+                dot_cfg.max_tcp_connections = cfg_arc.listeners.max_tcp_connections;
+                dot_cfg.tcp_idle_timeout = cfg_arc.tcp_idle_timeout();
+                dot_cfg.tcp_read_timeout = cfg_arc.tcp_read_timeout();
+                match BoundDotServer::bind_async(dot_cfg, handler).await {
+                    Ok(bound) => Some(bound.spawn()),
+                    Err(err) => {
+                        server.shutdown().await;
+                        return Err(ServerError::ConfigValidation(format!(
+                            "failed to bind DoT listener: {err}"
+                        )));
+                    }
+                }
+            } else {
+                None
+            };
+            (server, dot_server)
         } else {
             let handler = Arc::new(RuntimeHandler {
                 runtime_id,
@@ -1015,7 +1063,41 @@ impl DnsRuntime {
                 secondary_zones: Arc::clone(&secondary_zones),
                 notify_tx,
             });
-            BoundDnsServer::bind(listener_cfg, handler).await?.spawn()
+            let server = BoundDnsServer::bind(listener_cfg, handler.clone())
+                .await?
+                .spawn();
+            let dot_server = if !cfg_arc.listeners.dot.is_empty() {
+                let cert = match load_dot_cert(&cfg_arc) {
+                    Ok(Some(c)) => c,
+                    Ok(None) => {
+                        server.shutdown().await;
+                        return Err(ServerError::ConfigValidation(String::from(
+                            "listeners.dot requires dot_cert_file and dot_key_file",
+                        )));
+                    }
+                    Err(err) => {
+                        server.shutdown().await;
+                        return Err(err);
+                    }
+                };
+                let mut dot_cfg = DotListenerConfig::new(cfg_arc.listeners.dot.clone(), cert);
+                dot_cfg.max_in_flight = cfg_arc.listeners.max_in_flight;
+                dot_cfg.max_tcp_connections = cfg_arc.listeners.max_tcp_connections;
+                dot_cfg.tcp_idle_timeout = cfg_arc.tcp_idle_timeout();
+                dot_cfg.tcp_read_timeout = cfg_arc.tcp_read_timeout();
+                match BoundDotServer::bind(dot_cfg, handler).await {
+                    Ok(bound) => Some(bound.spawn()),
+                    Err(err) => {
+                        server.shutdown().await;
+                        return Err(ServerError::ConfigValidation(format!(
+                            "failed to bind DoT listener: {err}"
+                        )));
+                    }
+                }
+            } else {
+                None
+            };
+            (server, dot_server)
         };
 
         let admin_http = if let Some(addr) = admin_http_cfg {
@@ -1032,6 +1114,9 @@ impl DnsRuntime {
             match RunningAdminHttp::bind_and_spawn(addr, http_state).await {
                 Ok(handle) => Some(handle),
                 Err(err) => {
+                    if let Some(dot) = dot_server {
+                        dot.shutdown().await;
+                    }
                     server.shutdown().await;
                     return Err(ServerError::Io(err));
                 }
@@ -1066,6 +1151,7 @@ impl DnsRuntime {
             admin_http,
             secondary_shutdown_tx,
             secondary_handle,
+            dot_server,
             server,
         })
     }
@@ -1222,6 +1308,21 @@ impl DnsRuntime {
                 return Err(err);
             }
         };
+        if let Some(ref dot) = self.dot_server
+            && let Some(cert) = load_dot_cert(cfg)?
+            && let Err(err) = dot.reload_cert(&cert)
+        {
+            self.metrics.record_zone_reload(false);
+            let _ = self.events.push(OperationalEvent {
+                timestamp_epoch_secs: now,
+                level: EventLevel::Error,
+                category: "reload",
+                message: format!("DoT certificate reload rejected: {err}"),
+            });
+            return Err(ServerError::ConfigValidation(format!(
+                "DoT certificate reload failed: {err}"
+            )));
+        }
         let next_snapshot = Arc::new(ServingSnapshot {
             revision: next_pub_rev,
             publication_revision: next_pub_rev,
@@ -1572,6 +1673,14 @@ impl DnsRuntime {
         self.server.local_tcp_addrs()
     }
 
+    /// Returns the actual bound DNS-over-TLS socket addresses (empty when DoT is disabled).
+    #[must_use]
+    pub fn local_dot_addrs(&self) -> &[SocketAddr] {
+        self.dot_server
+            .as_ref()
+            .map_or(&[], RunningDotServer::local_addrs)
+    }
+
     /// Transitions readiness to [`ReadinessState::Draining`], signals shutdown, and waits for all
     /// listener and connection tasks to exit cleanly.
     pub async fn shutdown(self) {
@@ -1585,6 +1694,9 @@ impl DnsRuntime {
         }
         if let Some(http) = self.admin_http {
             http.shutdown().await;
+        }
+        if let Some(dot) = self.dot_server {
+            dot.shutdown().await;
         }
         self.server.shutdown().await;
     }
