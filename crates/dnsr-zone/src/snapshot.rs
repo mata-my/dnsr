@@ -149,11 +149,12 @@ pub struct ZoneSnapshot {
     generation: ZoneGeneration,
     soa: Rrset,
     nodes: Vec<ZoneNode>,
+    nsec_indices: Vec<usize>,
     rrset_count: usize,
 }
 
 impl ZoneSnapshot {
-    pub(crate) const fn new(
+    pub(crate) fn new(
         origin: Name,
         class: RecordClass,
         generation: ZoneGeneration,
@@ -161,12 +162,18 @@ impl ZoneSnapshot {
         nodes: Vec<ZoneNode>,
         rrset_count: usize,
     ) -> Self {
+        let nsec_indices = nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, node)| node.rrset(RecordType::NSEC).map(|_| idx))
+            .collect();
         Self {
             origin,
             class,
             generation,
             soa,
             nodes,
+            nsec_indices,
             rrset_count,
         }
     }
@@ -243,34 +250,43 @@ impl ZoneSnapshot {
     }
 
     /// Finds the canonical `NSEC` RRset whose `(owner, next_domain_name)` interval strictly covers
-    /// `target` per RFC 4034 section 6.1, handling zone-end wrap-around and skipping nodes without
-    /// `NSEC` (such as empty non-terminals and below-cut glue).
+    /// `target` per RFC 4034 section 6.1 using `O(log M)` binary search over precomputed
+    /// `nsec_indices`, handling zone-end wrap-around and skipping nodes without `NSEC`.
     #[must_use]
     pub fn covering_nsec_with_sig(&self, target: &Name) -> Option<(Rrset, Option<Rrset>)> {
         let target_ref = target.as_name_ref();
-        if !target_ref.is_subdomain_of(self.origin.as_name_ref()) {
+        if !target_ref.is_subdomain_of(self.origin.as_name_ref()) || self.nsec_indices.is_empty() {
             return None;
         }
-        for node in &self.nodes {
-            let Some(nsec) = node.rrset(RecordType::NSEC) else {
-                continue;
-            };
-            let Some(RData::NSEC(nsec_data)) = nsec.rdata().first() else {
-                continue;
-            };
-            let owner_ref = node.owner.as_name_ref();
-            let next_ref = nsec_data.next_domain_name.as_name_ref();
-            let covers = if owner_ref < next_ref {
-                owner_ref < target_ref && target_ref < next_ref
-            } else {
-                // Zone-end wrap-around (including single-node zones where owner == next).
-                target_ref > owner_ref || target_ref < next_ref
-            };
-            if covers {
-                return Some((nsec.clone(), node.rrsig_for(RecordType::NSEC)));
-            }
+        let pos = self.nsec_indices.partition_point(|&node_idx| {
+            self.nodes
+                .get(node_idx)
+                .is_some_and(|node| node.owner.as_name_ref() < target_ref)
+        });
+        let candidate_pos = if pos == 0 {
+            self.nsec_indices.len().checked_sub(1)?
+        } else {
+            pos.checked_sub(1)?
+        };
+        let &node_idx = self.nsec_indices.get(candidate_pos)?;
+        let node = self.nodes.get(node_idx)?;
+        let nsec = node.rrset(RecordType::NSEC)?;
+        let RData::NSEC(nsec_data) = nsec.rdata().first()? else {
+            return None;
+        };
+        let owner_ref = node.owner.as_name_ref();
+        let next_ref = nsec_data.next_domain_name.as_name_ref();
+        let covers = if owner_ref < next_ref {
+            owner_ref < target_ref && target_ref < next_ref
+        } else {
+            // Zone-end wrap-around (including single-node zones where owner == next).
+            target_ref > owner_ref || target_ref < next_ref
+        };
+        if covers {
+            Some((nsec.clone(), node.rrsig_for(RecordType::NSEC)))
+        } else {
+            None
         }
-        None
     }
 
     /// Returns the longest existing ancestor node name (including empty non-terminals) for `qname`,
@@ -603,5 +619,79 @@ $TTL 300
             .covering_nsec_with_sig(&n("anything.single.my."))
             .unwrap();
         assert_eq!(s_cov.owner(), &n("single.my."));
+    }
+
+    #[test]
+    fn indexed_nsec_covering_ten_thousand_nodes_wrap_ent_and_unsigned() {
+        // Unsigned zone returns None cleanly.
+        let unsigned_src = "\
+$TTL 300
+@ IN SOA ns1.plain.my. hm.plain.my. 1 3600 900 1209600 300
+@ IN NS ns1.plain.my.
+a IN A 192.0.2.1
+";
+        let unsigned_doc = parse_zone(
+            unsigned_src,
+            &n("plain.my."),
+            RecordClass::IN,
+            ZoneLimits::DEFAULT,
+        )
+        .unwrap();
+        let unsigned_snap = compile_snapshot(
+            &unsigned_doc,
+            ZoneGeneration::new(0, Serial::new(1), 1_700_000_000),
+            ZoneLimits::DEFAULT,
+        )
+        .unwrap();
+        assert!(
+            unsigned_snap
+                .covering_nsec_with_sig(&n("b.plain.my."))
+                .is_none()
+        );
+
+        // 10,000-node signed zone sorted in canonical RFC 4034 §6.1 order:
+        // `big.my.` < `ent.big.my.` (ENT) < `sub.ent.big.my.` < `h0000.big.my.` .. `h9998.big.my.`
+        let origin = n("big.my.");
+        let mut src = String::from(
+            "$TTL 300\n\
+             @ IN SOA ns1.big.my. hm.big.my. 1 3600 900 1209600 300\n\
+             @ IN NS ns1.big.my.\n\
+             @ IN NSEC sub.ent.big.my. NS SOA NSEC\n\
+             sub.ent IN A 10.0.0.2\n\
+             sub.ent IN NSEC h0000.big.my. A NSEC\n",
+        );
+        for i in 0..9_999u32 {
+            let next = if i == 9_998 {
+                String::from("big.my.")
+            } else {
+                format!("h{:04}.big.my.", i + 1)
+            };
+            src.push_str(&format!(
+                "h{i:04} IN A 10.0.0.1\nh{i:04} IN NSEC {next} A NSEC\n"
+            ));
+        }
+        let doc = parse_zone(&src, &origin, RecordClass::IN, ZoneLimits::DEFAULT).unwrap();
+        let snap = compile_snapshot(
+            &doc,
+            ZoneGeneration::new(0, Serial::new(1), 1_700_000_000),
+            ZoneLimits::DEFAULT,
+        )
+        .unwrap();
+        assert!(snap.node_count() >= 10_000);
+
+        // Middle gap strictly between `h5000` and `h5001`.
+        let (mid, _) = snap.covering_nsec_with_sig(&n("h5000x.big.my.")).unwrap();
+        assert_eq!(mid.owner(), &n("h5000.big.my."));
+
+        // ENT `ent.big.my.` has no own NSEC, so predecessor `big.my.` -> `sub.ent.big.my.` covers it.
+        let (ent_cov, _) = snap.covering_nsec_with_sig(&n("ent.big.my.")).unwrap();
+        assert_eq!(ent_cov.owner(), &n("big.my."));
+
+        // Wrap-around past `h9998.big.my.` (`zzz.big.my.`).
+        let (wrap, _) = snap.covering_nsec_with_sig(&n("zzz.big.my.")).unwrap();
+        assert_eq!(wrap.owner(), &n("h9998.big.my."));
+
+        // Exact existing NSEC owner is not strictly covered.
+        assert!(snap.covering_nsec_with_sig(&n("h5000.big.my.")).is_none());
     }
 }

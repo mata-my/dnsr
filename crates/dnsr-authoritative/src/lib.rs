@@ -15,7 +15,7 @@ pub use config::{
     AuthoritativeConfig, DEFAULT_MAX_CNAME_DEPTH, DEFAULT_UDP_PAYLOAD_SIZE, MAX_UDP_PAYLOAD_SIZE,
     MIN_UDP_PAYLOAD_SIZE,
 };
-pub use engine::AuthoritativeEngine;
+pub use engine::{AuthoritativeEngine, QueryResponseMeta};
 #[cfg(feature = "server")]
 pub use server::{
     AuthoritativeServer, DEFAULT_MAX_IN_FLIGHT, DEFAULT_MAX_TCP_CONNECTIONS,

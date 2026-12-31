@@ -541,7 +541,7 @@ impl DnsCache {
         let Some(shard) = self.shard_for(&key) else {
             return false;
         };
-        if shard.max_positive_entries == 0 || records.is_empty() {
+        if self.config.max_positive_entries == 0 || records.is_empty() {
             return false;
         }
         let Some(min_rr_ttl) = records.iter().map(|rr| rr.ttl.as_seconds()).min() else {
@@ -554,7 +554,7 @@ impl DnsCache {
         }
 
         let approx_bytes = estimate_positive_bytes(&key, &records);
-        if shard.max_memory_bytes > 0 && approx_bytes > shard.max_memory_bytes {
+        if self.config.max_memory_bytes > 0 && approx_bytes > self.config.max_memory_bytes {
             return false;
         }
 
@@ -574,7 +574,8 @@ impl DnsCache {
 
         let replacing = guard.positive.peek(&key).is_some();
         if !replacing {
-            while guard.positive.len() >= shard.max_positive_entries {
+            let local_cap = shard.max_positive_entries.max(1);
+            while guard.positive.len() >= local_cap {
                 if guard.positive.pop_oldest() {
                     self.stats.record_positive_eviction();
                 } else {
@@ -589,6 +590,12 @@ impl DnsCache {
         }
         self.stats.record_positive_insert();
         guard.sync_occupancy(&shard.occupancy);
+        drop(guard);
+
+        self.enforce_global_positive_cap();
+        if self.config.max_memory_bytes > 0 {
+            self.enforce_global_memory_cap();
+        }
         true
     }
 
@@ -623,7 +630,7 @@ impl DnsCache {
         let Some(shard) = self.shard_for(&key) else {
             return false;
         };
-        if shard.max_negative_entries == 0 {
+        if self.config.max_negative_entries == 0 {
             return false;
         }
         let effective_ttl = match soa.as_ref() {
@@ -645,7 +652,7 @@ impl DnsCache {
         }
 
         let approx_bytes = estimate_negative_bytes(&key, soa.as_ref());
-        if shard.max_memory_bytes > 0 && approx_bytes > shard.max_memory_bytes {
+        if self.config.max_memory_bytes > 0 && approx_bytes > self.config.max_memory_bytes {
             return false;
         }
 
@@ -664,7 +671,8 @@ impl DnsCache {
 
         let replacing = guard.negative.peek(&key).is_some();
         if !replacing {
-            while guard.negative.len() >= shard.max_negative_entries {
+            let local_cap = shard.max_negative_entries.max(1);
+            while guard.negative.len() >= local_cap {
                 if guard.negative.pop_oldest() {
                     self.stats.record_negative_eviction();
                 } else {
@@ -679,6 +687,12 @@ impl DnsCache {
         }
         self.stats.record_negative_insert();
         guard.sync_occupancy(&shard.occupancy);
+        drop(guard);
+
+        self.enforce_global_negative_cap();
+        if self.config.max_memory_bytes > 0 {
+            self.enforce_global_memory_cap();
+        }
         true
     }
 
@@ -706,7 +720,7 @@ impl DnsCache {
         let Some(shard) = self.shard_for(&key) else {
             return false;
         };
-        if shard.max_failure_entries == 0 {
+        if self.config.max_failure_entries == 0 {
             return false;
         }
         let effective_ttl = ttl_secs.min(self.config.rfc9520_failure_cap_secs());
@@ -715,7 +729,7 @@ impl DnsCache {
         }
 
         let approx_bytes = estimate_failure_bytes(&key);
-        if shard.max_memory_bytes > 0 && approx_bytes > shard.max_memory_bytes {
+        if self.config.max_memory_bytes > 0 && approx_bytes > self.config.max_memory_bytes {
             return false;
         }
 
@@ -730,7 +744,8 @@ impl DnsCache {
         let mut guard = shard.lock();
         let replacing = guard.failure.peek(&key).is_some();
         if !replacing {
-            while guard.failure.len() >= shard.max_failure_entries {
+            let local_cap = shard.max_failure_entries.max(1);
+            while guard.failure.len() >= local_cap {
                 if guard.failure.pop_oldest() {
                     self.stats.record_failure_eviction();
                 } else {
@@ -745,6 +760,12 @@ impl DnsCache {
         }
         self.stats.record_failure_insert();
         guard.sync_occupancy(&shard.occupancy);
+        drop(guard);
+
+        self.enforce_global_failure_cap();
+        if self.config.max_memory_bytes > 0 {
+            self.enforce_global_memory_cap();
+        }
         true
     }
 
@@ -954,6 +975,133 @@ impl DnsCache {
             guard.negative.clear();
             guard.failure.clear();
             guard.sync_occupancy(&shard.occupancy);
+        }
+    }
+
+    fn total_pos_entries(&self) -> usize {
+        self.shards.iter().fold(0usize, |acc, s| {
+            acc.saturating_add(s.occupancy.pos_entries.load(Ordering::Relaxed))
+        })
+    }
+
+    fn total_neg_entries(&self) -> usize {
+        self.shards.iter().fold(0usize, |acc, s| {
+            acc.saturating_add(s.occupancy.neg_entries.load(Ordering::Relaxed))
+        })
+    }
+
+    fn total_fail_entries(&self) -> usize {
+        self.shards.iter().fold(0usize, |acc, s| {
+            acc.saturating_add(s.occupancy.fail_entries.load(Ordering::Relaxed))
+        })
+    }
+
+    fn total_memory_bytes(&self) -> usize {
+        self.shards.iter().fold(0usize, |acc, s| {
+            let occ = &s.occupancy;
+            acc.saturating_add(occ.pos_bytes.load(Ordering::Relaxed))
+                .saturating_add(occ.neg_bytes.load(Ordering::Relaxed))
+                .saturating_add(occ.fail_bytes.load(Ordering::Relaxed))
+        })
+    }
+
+    fn enforce_global_positive_cap(&self) {
+        while self.total_pos_entries() > self.config.max_positive_entries {
+            let mut evicted = false;
+            for shard in &self.shards {
+                if shard.occupancy.pos_entries.load(Ordering::Relaxed) == 0 {
+                    continue;
+                }
+                let mut guard = shard.lock();
+                if guard.positive.pop_oldest() {
+                    self.stats.record_positive_eviction();
+                    guard.sync_occupancy(&shard.occupancy);
+                    evicted = true;
+                    break;
+                }
+            }
+            if !evicted {
+                break;
+            }
+        }
+    }
+
+    fn enforce_global_negative_cap(&self) {
+        while self.total_neg_entries() > self.config.max_negative_entries {
+            let mut evicted = false;
+            for shard in &self.shards {
+                if shard.occupancy.neg_entries.load(Ordering::Relaxed) == 0 {
+                    continue;
+                }
+                let mut guard = shard.lock();
+                if guard.negative.pop_oldest() {
+                    self.stats.record_negative_eviction();
+                    guard.sync_occupancy(&shard.occupancy);
+                    evicted = true;
+                    break;
+                }
+            }
+            if !evicted {
+                break;
+            }
+        }
+    }
+
+    fn enforce_global_failure_cap(&self) {
+        while self.total_fail_entries() > self.config.max_failure_entries {
+            let mut evicted = false;
+            for shard in &self.shards {
+                if shard.occupancy.fail_entries.load(Ordering::Relaxed) == 0 {
+                    continue;
+                }
+                let mut guard = shard.lock();
+                if guard.failure.pop_oldest() {
+                    self.stats.record_failure_eviction();
+                    guard.sync_occupancy(&shard.occupancy);
+                    evicted = true;
+                    break;
+                }
+            }
+            if !evicted {
+                break;
+            }
+        }
+    }
+
+    fn enforce_global_memory_cap(&self) {
+        while self.total_memory_bytes() > self.config.max_memory_bytes {
+            let mut evicted = false;
+            for shard in &self.shards {
+                let occ = &shard.occupancy;
+                let has_any = occ.pos_entries.load(Ordering::Relaxed) > 0
+                    || occ.neg_entries.load(Ordering::Relaxed) > 0
+                    || occ.fail_entries.load(Ordering::Relaxed) > 0;
+                if !has_any {
+                    continue;
+                }
+                let mut guard = shard.lock();
+                if guard.positive.pop_oldest() {
+                    self.stats.record_positive_eviction();
+                    guard.sync_occupancy(&shard.occupancy);
+                    evicted = true;
+                    break;
+                }
+                if guard.negative.pop_oldest() {
+                    self.stats.record_negative_eviction();
+                    guard.sync_occupancy(&shard.occupancy);
+                    evicted = true;
+                    break;
+                }
+                if guard.failure.pop_oldest() {
+                    self.stats.record_failure_eviction();
+                    guard.sync_occupancy(&shard.occupancy);
+                    evicted = true;
+                    break;
+                }
+            }
+            if !evicted {
+                break;
+            }
         }
     }
 }
@@ -1454,5 +1602,51 @@ mod tests {
         }
         cache.clear();
         assert_eq!(cache.stats().positive.entries, 0);
+    }
+
+    #[test]
+    fn tiny_entry_and_memory_caps_never_disable_or_unlimit_shards() {
+        let clock = Arc::new(ManualClock::new(0));
+
+        // Trap 1: max_positive_entries (3) < shard_count (16) -> every shard accepts inserts and
+        // aggregate live entries never exceed 3.
+        let tiny_entries = DnsCache::new(
+            CacheConfig {
+                max_positive_entries: 3,
+                shard_count: 16,
+                ..CacheConfig::default()
+            },
+            clock.clone(),
+        );
+        for i in 0..32u8 {
+            let k = key("p", &format!("k{i}.example.my."), RecordType::A);
+            assert!(tiny_entries.insert_positive(
+                k,
+                vec![a_rr("x.example.my.", Ipv4Addr::new(10, 0, 0, i), 60)],
+                None,
+            ));
+            assert!(tiny_entries.stats().positive.entries <= 3);
+        }
+        assert_eq!(tiny_entries.stats().positive.entries, 3);
+
+        // Trap 2: max_memory_bytes (8) < shard_count (16) -> budget stays strictly enforced and
+        // never becomes unlimited (`0`).
+        let tiny_mem = DnsCache::new(
+            CacheConfig {
+                max_memory_bytes: 8,
+                shard_count: 16,
+                ..CacheConfig::default()
+            },
+            clock,
+        );
+        for i in 0..32u8 {
+            let k = key("m", &format!("k{i}.example.my."), RecordType::A);
+            assert!(!tiny_mem.insert_positive(
+                k,
+                vec![a_rr("x.example.my.", Ipv4Addr::new(10, 0, 0, i), 60)],
+                None,
+            ));
+        }
+        assert_eq!(tiny_mem.stats().positive.entries, 0);
     }
 }

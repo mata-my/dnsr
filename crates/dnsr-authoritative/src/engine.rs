@@ -12,6 +12,19 @@ use crate::config::{AuthoritativeConfig, MIN_UDP_PAYLOAD_SIZE};
 /// Fixed wire size of an empty EDNS(0) `OPT` pseudo-record (`0x00` + type + class + ttl + rdlen).
 const EDNS_OPT_WIRE_LEN: usize = 11;
 
+/// Metadata captured directly while encoding an authoritative DNS response, avoiding reparsing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueryResponseMeta {
+    /// Total bytes written into the caller's output buffer.
+    pub len: usize,
+    /// Final response code (including EDNS extended codes such as `BADVERS`).
+    pub rcode: ResponseCode,
+    /// Queried record type when a single question was decoded.
+    pub qtype: Option<RecordType>,
+    /// `true` when the header truncation flag (`TC`) was set.
+    pub truncated: bool,
+}
+
 /// Pure, socket-free authoritative DNS query engine backed by a [`ZoneCatalog`].
 #[derive(Debug, Clone)]
 pub struct AuthoritativeEngine {
@@ -48,6 +61,17 @@ impl AuthoritativeEngine {
         out_buf: &mut [u8],
         is_tcp: bool,
     ) -> Result<Option<usize>, EncodeError> {
+        self.handle_query_with_meta(query_wire, out_buf, is_tcp)
+            .map(|opt| opt.map(|meta| meta.len))
+    }
+
+    /// Handles a raw wire DNS query and returns encoded response metadata without reparsing.
+    pub fn handle_query_with_meta(
+        &self,
+        query_wire: &[u8],
+        out_buf: &mut [u8],
+        is_tcp: bool,
+    ) -> Result<Option<QueryResponseMeta>, EncodeError> {
         if query_wire.len() < HEADER_LEN {
             return Ok(None);
         }
@@ -56,11 +80,12 @@ impl AuthoritativeEngine {
             Err(_) => {
                 let id = read_u16_be(query_wire, 0).unwrap_or(0);
                 let qflags = HeaderFlags::from_u16(read_u16_be(query_wire, 2).unwrap_or(0));
-                let len = write_simple_error(out_buf, id, qflags, ResponseCode::FORMERR, None)?;
-                return Ok(Some(len));
+                let meta = write_simple_error(out_buf, id, qflags, ResponseCode::FORMERR, None)?;
+                return Ok(Some(meta));
             }
         };
-        self.handle_query_view(&view, out_buf, is_tcp).map(Some)
+        self.handle_query_view_with_meta(&view, out_buf, is_tcp)
+            .map(Some)
     }
 
     /// Handles an already-parsed [`MessageView`], writing the authoritative response into `out_buf`.
@@ -70,6 +95,17 @@ impl AuthoritativeEngine {
         out_buf: &mut [u8],
         is_tcp: bool,
     ) -> Result<usize, EncodeError> {
+        self.handle_query_view_with_meta(query, out_buf, is_tcp)
+            .map(|meta| meta.len)
+    }
+
+    /// Handles an already-parsed [`MessageView`] and returns encoded response metadata directly.
+    pub fn handle_query_view_with_meta(
+        &self,
+        query: &MessageView<'_>,
+        out_buf: &mut [u8],
+        is_tcp: bool,
+    ) -> Result<QueryResponseMeta, EncodeError> {
         let qheader = query.header();
         let qflags = qheader.flags;
         let server_udp_size = self.config.clamped_udp_payload_size();
@@ -81,7 +117,7 @@ impl AuthoritativeEngine {
                     udp_cap,
                     dnssec_ok,
                 } => (response_opt, udp_cap, dnssec_ok),
-                EdnsDecision::BadVers(len) => return Ok(len),
+                EdnsDecision::BadVers(meta) => return Ok(meta),
             };
 
         let effective_cap = if is_tcp {
@@ -501,13 +537,13 @@ fn substitute_dname(qname: &Name, dname_owner: &Name, dname_target: &Name) -> Op
 /// Drops runt packets shorter than 12 bytes (`Ok(None)`). Otherwise emits `REFUSED`
 /// (`QR=1, AA=0, RA=0`), echoing the query ID, question (when decodable), and EDNS(0)
 /// `OPT` / `BADVERS` when applicable.
-pub(crate) fn write_refused_query(
+pub(crate) fn write_refused_query_with_meta(
     query_wire: &[u8],
     out_buf: &mut [u8],
     is_tcp: bool,
     limits: ResourceLimits,
     server_udp_size: u16,
-) -> Result<Option<usize>, EncodeError> {
+) -> Result<Option<QueryResponseMeta>, EncodeError> {
     if query_wire.len() < HEADER_LEN {
         return Ok(None);
     }
@@ -516,8 +552,8 @@ pub(crate) fn write_refused_query(
         Err(_) => {
             let id = read_u16_be(query_wire, 0).unwrap_or(0);
             let qflags = HeaderFlags::from_u16(read_u16_be(query_wire, 2).unwrap_or(0));
-            let len = write_simple_error(out_buf, id, qflags, ResponseCode::REFUSED, None)?;
-            return Ok(Some(len));
+            let meta = write_simple_error(out_buf, id, qflags, ResponseCode::REFUSED, None)?;
+            return Ok(Some(meta));
         }
     };
     let qheader = view.header();
@@ -528,7 +564,7 @@ pub(crate) fn write_refused_query(
             udp_cap,
             ..
         } => (response_opt, udp_cap),
-        EdnsDecision::BadVers(len) => return Ok(Some(len)),
+        EdnsDecision::BadVers(meta) => return Ok(Some(meta)),
     };
     let effective_cap = if is_tcp {
         out_buf.len().min(usize::from(u16::MAX))
@@ -547,7 +583,7 @@ pub(crate) fn write_refused_query(
     } else {
         None
     };
-    let len = write_simple_error_with_opt(
+    let meta = write_simple_error_with_opt(
         effective_buf,
         qheader.id,
         qflags,
@@ -555,7 +591,7 @@ pub(crate) fn write_refused_query(
         question.as_ref(),
         response_opt.as_ref(),
     )?;
-    Ok(Some(len))
+    Ok(Some(meta))
 }
 
 enum EdnsDecision {
@@ -564,7 +600,7 @@ enum EdnsDecision {
         udp_cap: usize,
         dnssec_ok: bool,
     },
-    BadVers(usize),
+    BadVers(QueryResponseMeta),
 }
 
 fn negotiate_edns(
@@ -589,9 +625,10 @@ fn negotiate_edns(
                 } else {
                     None
                 };
-                let len =
+                let mut meta =
                     write_badvers(out_buf, qheader.id, qflags, question.as_ref(), &badvers_opt)?;
-                return Ok(EdnsDecision::BadVers(len));
+                meta.rcode = ResponseCode::BADVERS;
+                return Ok(EdnsDecision::BadVers(meta));
             }
             let negotiated = opt
                 .udp_payload_size()
@@ -619,7 +656,7 @@ fn write_simple_error(
     qflags: HeaderFlags,
     rcode: ResponseCode,
     question: Option<&Question>,
-) -> Result<usize, EncodeError> {
+) -> Result<QueryResponseMeta, EncodeError> {
     write_simple_error_with_opt(out_buf, id, qflags, rcode, question, None)
 }
 
@@ -630,7 +667,7 @@ fn write_simple_error_with_opt(
     rcode: ResponseCode,
     question: Option<&Question>,
     opt: Option<&OptRecord>,
-) -> Result<usize, EncodeError> {
+) -> Result<QueryResponseMeta, EncodeError> {
     let mut flags = HeaderFlags::response_from(qflags, rcode);
     flags.set_authoritative(false);
     flags.set_recursion_available(false);
@@ -643,7 +680,7 @@ fn write_badvers(
     qflags: HeaderFlags,
     question: Option<&Question>,
     opt: &OptRecord,
-) -> Result<usize, EncodeError> {
+) -> Result<QueryResponseMeta, EncodeError> {
     let mut flags = HeaderFlags::response_from(qflags, ResponseCode::NOERROR);
     flags.set_authoritative(false);
     flags.set_recursion_available(false);
@@ -660,7 +697,7 @@ fn write_response(
     authorities: &[Vec<ResourceRecord>],
     additionals: &[Vec<ResourceRecord>],
     opt: Option<&OptRecord>,
-) -> Result<usize, EncodeError> {
+) -> Result<QueryResponseMeta, EncodeError> {
     let body_cap = if opt.is_some() {
         if out_buf.len() < EDNS_OPT_WIRE_LEN {
             return Err(EncodeError::BufferTooSmall {
@@ -673,7 +710,7 @@ fn write_response(
         out_buf.len()
     };
 
-    let body_len = {
+    let (body_len, truncated) = {
         let available = out_buf.len();
         let body_slice = out_buf
             .get_mut(..body_cap)
@@ -708,10 +745,11 @@ fn write_response(
                 }
             }
         }
-        builder.finish()?
+        let len = builder.finish()?;
+        (len, truncated)
     };
 
-    if let Some(opt_rec) = opt {
+    let total_len = if let Some(opt_rec) = opt {
         let tail = out_buf
             .get_mut(body_len..)
             .ok_or(EncodeError::BufferTooSmall {
@@ -734,10 +772,17 @@ fn write_response(
         if let Some(slot) = out_buf.get_mut(11) {
             *slot = ar_lo;
         }
-        Ok(body_len.saturating_add(opt_len))
+        body_len.saturating_add(opt_len)
     } else {
-        Ok(body_len)
-    }
+        body_len
+    };
+
+    Ok(QueryResponseMeta {
+        len: total_len,
+        rcode: flags.rcode(),
+        qtype: question.map(|q| q.qtype),
+        truncated,
+    })
 }
 
 #[cfg(test)]

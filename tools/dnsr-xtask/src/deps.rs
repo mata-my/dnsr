@@ -20,6 +20,16 @@ struct CargoMetadata {
 struct MetadataPackage {
     id: String,
     name: String,
+    #[serde(default)]
+    dependencies: Vec<PackageDependency>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PackageDependency {
+    name: String,
+    kind: Option<String>,
+    #[serde(default)]
+    optional: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -279,6 +289,37 @@ fn validate_metadata(metadata: &CargoMetadata) -> Result<usize, String> {
             continue;
         };
 
+        let mut seen_checked: HashSet<(&str, bool)> = HashSet::new();
+        // 1. Check all declared normal/build dependencies (including inactive optional/feature-gated deps).
+        for dep in &pkg.dependencies {
+            if dep.kind.as_deref() == Some("dev") {
+                continue;
+            }
+            let dep_name = dep.name.as_str();
+            if dep_name == pkg.name || !seen_checked.insert((dep_name, dep.optional)) {
+                continue;
+            }
+            let label = if dep.optional { " (optional)" } else { "" };
+            if workspace_names.contains(dep_name) {
+                if !policy.allowed_internal.contains(&dep_name) {
+                    violations.push(format!(
+                        "forbidden declared internal dependency{label}: '{}' -> '{}' (allowed: {:?})",
+                        pkg.name, dep_name, policy.allowed_internal
+                    ));
+                }
+                continue;
+            }
+            for prefix in policy.forbidden_external_prefixes {
+                if dep_name.starts_with(prefix) {
+                    violations.push(format!(
+                        "forbidden declared external dependency{label}: '{}' -> '{}' (matched prefix '{}')",
+                        pkg.name, dep_name, prefix
+                    ));
+                }
+            }
+        }
+
+        // 2. Check all transitive resolved normal/build dependencies.
         for dep_id in collect_transitive_deps(&pkg.id, &node_map) {
             let Some(&dep_name) = id_to_name.get(dep_id) else {
                 continue;
@@ -348,14 +389,17 @@ mod tests {
                 MetadataPackage {
                     id: "proto".into(),
                     name: "dnsr-proto".into(),
+                    dependencies: vec![],
                 },
                 MetadataPackage {
                     id: "helper".into(),
                     name: "innocent-helper".into(),
+                    dependencies: vec![],
                 },
                 MetadataPackage {
                     id: "tokio".into(),
                     name: "tokio".into(),
+                    dependencies: vec![],
                 },
             ],
             workspace_members: vec!["proto".into()],
@@ -383,6 +427,37 @@ mod tests {
         assert!(result.is_err());
         if let Err(msg) = result {
             assert!(msg.contains("tokio"), "unexpected error: {msg}");
+        }
+    }
+
+    #[test]
+    fn catches_inactive_optional_forbidden_dependency() {
+        let metadata = CargoMetadata {
+            packages: vec![MetadataPackage {
+                id: "proto".into(),
+                name: "dnsr-proto".into(),
+                dependencies: vec![PackageDependency {
+                    name: "tokio".into(),
+                    kind: None,
+                    optional: true,
+                }],
+            }],
+            workspace_members: vec!["proto".into()],
+            resolve: MetadataResolve {
+                nodes: vec![ResolveNode {
+                    id: "proto".into(),
+                    deps: vec![],
+                }],
+            },
+        };
+
+        let result = validate_metadata(&metadata);
+        assert!(result.is_err());
+        if let Err(msg) = result {
+            assert!(
+                msg.contains("optional") && msg.contains("tokio"),
+                "unexpected error: {msg}"
+            );
         }
     }
 }

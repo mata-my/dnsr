@@ -4,7 +4,7 @@ use std::sync::{Arc, RwLock};
 
 use dnsr_authoritative::ViewRouter;
 use dnsr_observe::{NoopObserver, Observer, QueryObservation, TransportKind};
-use dnsr_proto::{EncodeError, Header, MessageView, RecordType, ResourceLimits, ResponseCode};
+use dnsr_proto::EncodeError;
 
 use crate::service::{QueryContext, QueryService, ServiceResponse};
 
@@ -74,45 +74,28 @@ impl QueryService for AuthoritativeService {
     ) -> Result<Option<ServiceResponse>, EncodeError> {
         let active_router = self.router();
         let is_tcp = ctx.transport == TransportKind::Tcp;
-        let Some(bytes_written) =
-            active_router.handle_query_for(ctx.client_ip, query_wire, out_buf, is_tcp)?
+        let Some(meta) =
+            active_router.handle_query_for_with_meta(ctx.client_ip, query_wire, out_buf, is_tcp)?
         else {
             return Ok(None);
         };
 
-        let (rcode, truncated, qtype) =
-            inspect_response(out_buf.get(..bytes_written).unwrap_or(&[]));
         self.observer.on_query(&QueryObservation {
             transport: ctx.transport,
-            qtype,
-            rcode,
-            truncated,
+            qtype: meta.qtype,
+            rcode: meta.rcode,
+            truncated: meta.truncated,
             latency_us: elapsed_us,
-            response_bytes: bytes_written,
+            response_bytes: meta.len,
         });
 
         Ok(Some(ServiceResponse {
-            bytes_written,
-            rcode,
-            truncated,
-            qtype,
+            bytes_written: meta.len,
+            rcode: meta.rcode,
+            truncated: meta.truncated,
+            qtype: meta.qtype,
         }))
     }
-}
-
-fn inspect_response(wire: &[u8]) -> (ResponseCode, bool, Option<RecordType>) {
-    if let Ok(view) = MessageView::parse(wire, ResourceLimits::DEFAULT) {
-        let header = view.header();
-        let ext_high = view.edns().map_or(0, |opt| opt.extended_rcode());
-        let rcode = header.extended_rcode(ext_high);
-        let truncated = header.flags.is_truncated();
-        let qtype = view.questions().next().map(|q| q.qtype());
-        return (rcode, truncated, qtype);
-    }
-    if let Ok(header) = Header::decode_bytes(wire, ResourceLimits::DEFAULT) {
-        return (header.flags.rcode(), header.flags.is_truncated(), None);
-    }
-    (ResponseCode::NOERROR, false, None)
 }
 
 #[cfg(test)]
@@ -123,8 +106,8 @@ mod tests {
     use dnsr_authoritative::{AuthoritativeConfig, AuthoritativeEngine};
     use dnsr_observe::{MetricsObserver, MetricsRegistry};
     use dnsr_proto::{
-        HeaderFlags, MessageBuilder, Name, OptRecord, Question, RDataRef, RecordClass, Serial,
-        WireWriter,
+        HeaderFlags, MessageBuilder, MessageView, Name, OptRecord, Question, RDataRef, RecordClass,
+        RecordType, ResourceLimits, ResponseCode, Serial, WireWriter,
     };
     use dnsr_zone::{ZoneCatalog, ZoneGeneration, ZoneLimits, compile_snapshot, parse_zone};
 

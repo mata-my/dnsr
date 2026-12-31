@@ -7,7 +7,7 @@ use std::str::FromStr;
 use dnsr_proto::{EncodeError, ResourceLimits};
 
 use crate::config::DEFAULT_UDP_PAYLOAD_SIZE;
-use crate::engine::{AuthoritativeEngine, write_refused_query};
+use crate::engine::{AuthoritativeEngine, QueryResponseMeta, write_refused_query_with_meta};
 
 /// Error returned when parsing or constructing an [`IpNet`] CIDR prefix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -271,10 +271,24 @@ impl ViewRouter {
         out_buf: &mut [u8],
         is_tcp: bool,
     ) -> Result<Option<usize>, EncodeError> {
+        self.handle_query_for_with_meta(client_ip, query_wire, out_buf, is_tcp)
+            .map(|opt| opt.map(|meta| meta.len))
+    }
+
+    /// Dispatches `query_wire` to the isolated view matching `client_ip` and returns encoded
+    /// response metadata directly without reparsing the output buffer.
+    pub fn handle_query_for_with_meta(
+        &self,
+        client_ip: IpAddr,
+        query_wire: &[u8],
+        out_buf: &mut [u8],
+        is_tcp: bool,
+    ) -> Result<Option<QueryResponseMeta>, EncodeError> {
         if let Some(view) = self.select(client_ip) {
-            view.engine().handle_query(query_wire, out_buf, is_tcp)
+            view.engine()
+                .handle_query_with_meta(query_wire, out_buf, is_tcp)
         } else {
-            write_refused_query(
+            write_refused_query_with_meta(
                 query_wire,
                 out_buf,
                 is_tcp,
