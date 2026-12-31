@@ -455,7 +455,7 @@ pub(crate) fn apply_secondary_snapshots(
     Ok((router, gens))
 }
 
-fn apply_one_secondary_snapshot(
+pub(crate) fn apply_one_secondary_snapshot(
     base_router: &ViewRouter,
     cfg: &ResolvedConfig,
     target_name: Option<&str>,

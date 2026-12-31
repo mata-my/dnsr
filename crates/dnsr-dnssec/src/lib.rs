@@ -10,6 +10,7 @@ pub mod provider;
 pub mod trust;
 pub mod tsig;
 pub mod validate;
+pub mod zonemd;
 
 pub use error::{DnssecError, TsigError};
 pub use lifecycle::{
@@ -32,4 +33,8 @@ pub use tsig::{TsigAlgorithm, TsigKey, VerifiedTsig, sign_message, verify_messag
 pub use validate::{
     MAX_SIG_VERIFICATIONS_PER_RRSET, ValidationStatus, build_rrsig_signed_data, validate_rrset,
     verify_rrsig,
+};
+pub use zonemd::{
+    ZONEMD_HASH_SHA384, ZONEMD_SCHEME_SIMPLE, ZONEMD_SHA384_LEN, build_zonemd_sha384_rdata,
+    compute_zonemd_sha384, parse_zonemd_rdata, verify_zonemd_sha384,
 };

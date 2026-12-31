@@ -39,6 +39,7 @@ use crate::secondary::{
     SecondaryContext, SecondaryRuntimeHandle, SecondarySnapshotMap, apply_secondary_snapshots,
     handle_inbound_notify, spawn_secondary_scheduler,
 };
+use crate::update::{UpdateContext, handle_inbound_update};
 
 const DEFAULT_DECISION_LOG_CAPACITY: usize = 256;
 
@@ -167,7 +168,10 @@ struct RuntimeHandler {
     runtime_id: u64,
     snapshot_epoch: Arc<AtomicU64>,
     snapshot: Arc<RwLock<Arc<ServingSnapshot>>>,
+    publish_lock: Arc<Mutex<()>>,
+    decision_log: Arc<DecisionLog>,
     metrics: Arc<MetricsRegistry>,
+    events: Arc<BoundedEventQueue>,
     observability_enabled: bool,
     axfr_policy: Option<Arc<AxfrServePolicy>>,
     cookies: Option<Arc<CookieEngine>>,
@@ -186,6 +190,21 @@ impl DnsServerHandler for RuntimeHandler {
                 resp_buf,
             )
         {
+            return Some(len);
+        }
+        if let Some(len) = handle_inbound_update(
+            &UpdateContext {
+                snapshot: &self.snapshot,
+                snapshot_epoch: &self.snapshot_epoch,
+                publish_lock: &self.publish_lock,
+                decision_log: &self.decision_log,
+                metrics: &self.metrics,
+                events: &self.events,
+            },
+            peer.ip(),
+            query,
+            resp_buf,
+        ) {
             return Some(len);
         }
         let started = self.observability_enabled.then(Instant::now);
@@ -251,6 +270,21 @@ impl DnsServerHandler for RuntimeHandler {
                 resp_buf,
             )
         {
+            return TcpQueryOutcome::Single(len);
+        }
+        if let Some(len) = handle_inbound_update(
+            &UpdateContext {
+                snapshot: &self.snapshot,
+                snapshot_epoch: &self.snapshot_epoch,
+                publish_lock: &self.publish_lock,
+                decision_log: &self.decision_log,
+                metrics: &self.metrics,
+                events: &self.events,
+            },
+            peer.ip(),
+            query,
+            resp_buf,
+        ) {
             return TcpQueryOutcome::Single(len);
         }
         let started = self.observability_enabled.then(Instant::now);
@@ -332,7 +366,10 @@ struct AsyncRuntimeHandler {
     runtime_id: u64,
     snapshot_epoch: Arc<AtomicU64>,
     snapshot: Arc<RwLock<Arc<ServingSnapshot>>>,
+    publish_lock: Arc<Mutex<()>>,
+    decision_log: Arc<DecisionLog>,
     metrics: Arc<MetricsRegistry>,
+    events: Arc<BoundedEventQueue>,
     observability_enabled: bool,
     axfr_policy: Option<Arc<AxfrServePolicy>>,
     cookies: Option<Arc<CookieEngine>>,
@@ -362,6 +399,21 @@ impl AsyncDnsServerHandler for AsyncRuntimeHandler {
                 resp_buf,
             )
         {
+            return SyncFastPath::Handled(Some(len));
+        }
+        if let Some(len) = handle_inbound_update(
+            &UpdateContext {
+                snapshot: &self.snapshot,
+                snapshot_epoch: &self.snapshot_epoch,
+                publish_lock: &self.publish_lock,
+                decision_log: &self.decision_log,
+                metrics: &self.metrics,
+                events: &self.events,
+            },
+            peer.ip(),
+            query,
+            resp_buf,
+        ) {
             return SyncFastPath::Handled(Some(len));
         }
         let started = self.observability_enabled.then(Instant::now);
@@ -555,6 +607,21 @@ impl AsyncDnsServerHandler for AsyncRuntimeHandler {
             {
                 return TcpQueryOutcome::Single(len);
             }
+            if let Some(len) = handle_inbound_update(
+                &UpdateContext {
+                    snapshot: &self.snapshot,
+                    snapshot_epoch: &self.snapshot_epoch,
+                    publish_lock: &self.publish_lock,
+                    decision_log: &self.decision_log,
+                    metrics: &self.metrics,
+                    events: &self.events,
+                },
+                peer.ip(),
+                query,
+                resp_buf,
+            ) {
+                return TcpQueryOutcome::Single(len);
+            }
             let snap = self.current_snapshot();
             let started = self.observability_enabled.then(Instant::now);
             if let Some(axfr) =
@@ -722,7 +789,7 @@ pub struct DnsRuntime {
     server: RunningDnsServer,
 }
 
-fn persist_lkg_snapshot(
+pub(crate) fn persist_lkg_snapshot(
     metrics: &MetricsRegistry,
     events: &BoundedEventQueue,
     snap: &ServingSnapshot,
@@ -920,7 +987,10 @@ impl DnsRuntime {
                 runtime_id,
                 snapshot_epoch: Arc::clone(&snapshot_epoch),
                 snapshot: Arc::clone(&snapshot),
+                publish_lock: Arc::clone(&publish_lock),
+                decision_log: Arc::clone(&decision_log),
                 metrics: Arc::clone(&metrics),
+                events: Arc::clone(&events),
                 observability_enabled,
                 axfr_policy,
                 cookies,
@@ -935,7 +1005,10 @@ impl DnsRuntime {
                 runtime_id,
                 snapshot_epoch: Arc::clone(&snapshot_epoch),
                 snapshot: Arc::clone(&snapshot),
+                publish_lock: Arc::clone(&publish_lock),
+                decision_log: Arc::clone(&decision_log),
                 metrics: Arc::clone(&metrics),
+                events: Arc::clone(&events),
                 observability_enabled,
                 axfr_policy,
                 cookies,

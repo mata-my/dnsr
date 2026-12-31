@@ -53,6 +53,8 @@ impl RecordType {
     pub const CDS: Self = Self(59);
     /// Child DNSKEY (RFC 7344).
     pub const CDNSKEY: Self = Self(60);
+    /// Message digest for DNS zones (RFC 8976).
+    pub const ZONEMD: Self = Self(63);
     /// Service binding (RFC 9460).
     pub const SVCB: Self = Self(64);
     /// HTTPS service binding (RFC 9460).
@@ -106,6 +108,7 @@ impl RecordType {
             Self::TLSA => Some("TLSA"),
             Self::CDS => Some("CDS"),
             Self::CDNSKEY => Some("CDNSKEY"),
+            Self::ZONEMD => Some("ZONEMD"),
             Self::SVCB => Some("SVCB"),
             Self::HTTPS => Some("HTTPS"),
             Self::TSIG => Some("TSIG"),

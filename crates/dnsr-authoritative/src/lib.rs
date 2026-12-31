@@ -9,6 +9,7 @@ pub mod engine;
 #[cfg(feature = "server")]
 pub mod server;
 pub mod transfer;
+pub mod update;
 pub mod views;
 
 pub use config::{
@@ -28,5 +29,8 @@ pub use transfer::{
     IxfrOutcome, IxfrProgress, IxfrReceiver, IxfrResponseKind, JournalEntry, SecondaryAction,
     SecondaryState, TransferError, TsigTransferParams, ZoneJournal, build_notify, build_notify_ack,
     encode_axfr_messages, encode_ixfr_messages, handle_tcp_axfr_query, parse_notify,
+};
+pub use update::{
+    UpdateAcl, UpdateOutcome, UpdateOwnerScope, apply_rfc2136_update, build_update_message,
 };
 pub use views::{DnsView, IpNet, IpNetError, ViewRouter};

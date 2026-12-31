@@ -79,6 +79,9 @@ impl LkgBundle {
         for sz in &mut sanitized.secondary_zones {
             sz.tsig_secret_b64 = None;
         }
+        for acl in &mut sanitized.update_acls {
+            acl.tsig_secret_b64 = None;
+        }
         let config_toml = sanitized.to_toml_string()?;
         Ok(Self {
             schema_version: LKG_BUNDLE_SCHEMA_VERSION,

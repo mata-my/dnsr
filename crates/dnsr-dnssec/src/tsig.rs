@@ -310,7 +310,14 @@ pub fn verify_message(
         .and_then(|v| v.checked_add(usize::from(unsigned_arcount)))
         .ok_or(TsigError::InvalidTsigRecord("record count overflow"))?;
     for _ in 0..skip_rrs {
-        let _ = ParsedRecord::decode(&mut cursor)?;
+        // RFC 2136 UPDATE packets may carry zero-length RDATA for CLASS=ANY/NONE prerequisites
+        // and deletions; skip the bounded wire record without rejecting empty RDATA payloads.
+        let _ = cursor.read_name()?;
+        let _ = cursor.read_u16_be()?;
+        let _ = cursor.read_u16_be()?;
+        let _ = cursor.read_u32_be()?;
+        let rdlen = usize::from(cursor.read_u16_be()?);
+        cursor.skip(rdlen)?;
     }
 
     let tsig_start = cursor.position();

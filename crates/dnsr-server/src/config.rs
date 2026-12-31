@@ -168,6 +168,89 @@ pub struct ServerFileConfig {
     /// Optional secondary zones replicated automatically via `AXFR` + `NOTIFY` + SOA timers.
     #[serde(default)]
     pub secondary_zones: Vec<SecondaryZoneConfig>,
+    /// Optional RFC 2136 dynamic update ACL rules authenticated via TSIG.
+    #[serde(default)]
+    pub update_acls: Vec<UpdateAclConfig>,
+}
+
+/// Declarative RFC 2136 dynamic update ACL rule (`[[update_acls]]`).
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateAclConfig {
+    /// Authoritative zone origin apex governed by this rule.
+    pub zone: String,
+    /// Optional target view name (defaults to the default view).
+    #[serde(default)]
+    pub view: Option<String>,
+    /// RFC 8945 TSIG key name required for matching updates.
+    pub key_name: String,
+    /// TSIG algorithm (`"hmac-sha256"`, `"hmac-sha384"`, or `"hmac-sha512"`).
+    pub tsig_algorithm: String,
+    /// Optional base64-encoded TSIG shared secret (redacted in `Debug`, stripped from LKG bundles).
+    #[serde(default)]
+    pub tsig_secret_b64: Option<String>,
+    /// Owner scope (`"zonesub"`, `"exact"`, or `"subdomain"`).
+    pub scope: String,
+    /// Target owner name required when `scope` is `"exact"` or `"subdomain"`.
+    #[serde(default)]
+    pub owner: Option<String>,
+    /// Permitted record type mnemonics; empty allows `ANY`.
+    #[serde(default)]
+    pub allowed_types: Vec<String>,
+}
+
+impl std::fmt::Debug for UpdateAclConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpdateAclConfig")
+            .field("zone", &self.zone)
+            .field("view", &self.view)
+            .field("key_name", &self.key_name)
+            .field("tsig_algorithm", &self.tsig_algorithm)
+            .field(
+                "tsig_secret_b64",
+                &self.tsig_secret_b64.as_ref().map(|_| "[redacted]"),
+            )
+            .field("scope", &self.scope)
+            .field("owner", &self.owner)
+            .field("allowed_types", &self.allowed_types)
+            .finish()
+    }
+}
+
+/// Validated RFC 2136 dynamic update ACL entry.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ResolvedUpdateAclConfig {
+    /// Parsed authoritative zone apex.
+    pub zone: Name,
+    /// Optional target view name.
+    pub view: Option<String>,
+    /// Parsed TSIG key name.
+    pub key_name: Name,
+    /// Normalized TSIG algorithm identifier.
+    pub tsig_algorithm: String,
+    /// Optional base64-encoded TSIG shared secret (redacted in `Debug`).
+    pub tsig_secret_b64: Option<String>,
+    /// Parsed owner scope constraint.
+    pub scope: dnsr_authoritative::UpdateOwnerScope,
+    /// Parsed allowed record types (empty = `ANY`).
+    pub allowed_types: Vec<RecordType>,
+}
+
+impl std::fmt::Debug for ResolvedUpdateAclConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedUpdateAclConfig")
+            .field("zone", &self.zone)
+            .field("view", &self.view)
+            .field("key_name", &self.key_name)
+            .field("tsig_algorithm", &self.tsig_algorithm)
+            .field(
+                "tsig_secret_b64",
+                &self.tsig_secret_b64.as_ref().map(|_| "[redacted]"),
+            )
+            .field("scope", &self.scope)
+            .field("allowed_types", &self.allowed_types)
+            .finish()
+    }
 }
 
 /// Declarative secondary zone replication entry (`[[secondary_zones]]`).
@@ -817,6 +900,8 @@ pub struct ResolvedConfig {
     pub identity: IdentityConfig,
     /// Validated secondary zone replication entries.
     pub secondary_zones: Vec<ResolvedSecondaryZoneConfig>,
+    /// Validated RFC 2136 dynamic update ACL rules.
+    pub update_acls: Vec<ResolvedUpdateAclConfig>,
 }
 
 impl ResolvedConfig {
@@ -941,6 +1026,33 @@ impl ResolvedConfig {
                     refresh_override_secs: z.refresh_override_secs,
                 })
                 .collect(),
+            update_acls: self
+                .update_acls
+                .iter()
+                .map(|a| {
+                    let (scope, owner) = match &a.scope {
+                        dnsr_authoritative::UpdateOwnerScope::ZoneSub => {
+                            (String::from("zonesub"), None)
+                        }
+                        dnsr_authoritative::UpdateOwnerScope::ExactOwner(n) => {
+                            (String::from("exact"), Some(n.to_string()))
+                        }
+                        dnsr_authoritative::UpdateOwnerScope::Subdomain(n) => {
+                            (String::from("subdomain"), Some(n.to_string()))
+                        }
+                    };
+                    UpdateAclConfig {
+                        zone: a.zone.to_string(),
+                        view: a.view.clone(),
+                        key_name: a.key_name.to_string(),
+                        tsig_algorithm: a.tsig_algorithm.clone(),
+                        tsig_secret_b64: a.tsig_secret_b64.clone(),
+                        scope,
+                        owner,
+                        allowed_types: a.allowed_types.iter().map(ToString::to_string).collect(),
+                    }
+                })
+                .collect(),
         };
         toml::to_string_pretty(&raw)
             .map_err(|err| ServerError::ConfigValidation(format!("failed to serialize LKG: {err}")))
@@ -1014,6 +1126,8 @@ pub struct ConfigDiff {
     pub identity_changed: bool,
     /// `true` when `secondary_zones` topology changed (restart-required).
     pub secondary_zones_changed: bool,
+    /// `true` when `update_acls` changed (hot-reloadable).
+    pub update_acls_changed: bool,
     /// Exact field names requiring a full restart before taking effect.
     pub restart_required_fields: Vec<&'static str>,
     /// View names added in the new configuration.
@@ -1044,6 +1158,7 @@ impl ConfigDiff {
             && !self.ecs_changed
             && !self.identity_changed
             && !self.secondary_zones_changed
+            && !self.update_acls_changed
             && self.restart_required_fields.is_empty()
             && self.views_added.is_empty()
             && self.views_removed.is_empty()
@@ -1670,6 +1785,124 @@ fn resolve_config(raw: ServerFileConfig, base_dir: &Path) -> Result<ResolvedConf
         });
     }
 
+    let mut update_acls = Vec::with_capacity(raw.update_acls.len());
+    for acl in raw.update_acls {
+        let zone = Name::from_presentation(&acl.zone).map_err(|err| {
+            ServerError::ConfigValidation(format!(
+                "update_acls has invalid zone `{}`: {err}",
+                acl.zone
+            ))
+        })?;
+        if let Some(ref vname) = acl.view
+            && !seen_views.contains(vname)
+        {
+            return Err(ServerError::ConfigValidation(format!(
+                "update_acls `{zone}` references unknown view `{vname}`"
+            )));
+        }
+        let key_name = Name::from_presentation(&acl.key_name).map_err(|err| {
+            ServerError::ConfigValidation(format!(
+                "update_acls `{zone}` has invalid key_name `{}`: {err}",
+                acl.key_name
+            ))
+        })?;
+        let alg_norm = acl
+            .tsig_algorithm
+            .trim()
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if !matches!(
+            alg_norm.as_str(),
+            "hmac-sha256" | "hmac-sha384" | "hmac-sha512"
+        ) {
+            return Err(ServerError::ConfigValidation(format!(
+                "update_acls `{zone}` has unsupported tsig_algorithm `{}`",
+                acl.tsig_algorithm
+            )));
+        }
+        if let Some(ref b64) = acl.tsig_secret_b64 {
+            let decoded = dnsr_zone::decode_base64(b64).map_err(|err| {
+                ServerError::ConfigValidation(format!(
+                    "update_acls `{zone}` has invalid tsig_secret_b64: {err}"
+                ))
+            })?;
+            if decoded.is_empty() {
+                return Err(ServerError::ConfigValidation(format!(
+                    "update_acls `{zone}` tsig_secret_b64 must not be empty"
+                )));
+            }
+        }
+        let scope = match acl.scope.trim().to_ascii_lowercase().as_str() {
+            "zonesub" => {
+                if acl.owner.is_some() {
+                    return Err(ServerError::ConfigValidation(format!(
+                        "update_acls `{zone}` scope `zonesub` must not specify `owner`"
+                    )));
+                }
+                dnsr_authoritative::UpdateOwnerScope::ZoneSub
+            }
+            "exact" => {
+                let raw_owner = acl.owner.as_deref().ok_or_else(|| {
+                    ServerError::ConfigValidation(format!(
+                        "update_acls `{zone}` scope `exact` requires `owner`"
+                    ))
+                })?;
+                let parsed = Name::from_presentation(raw_owner).map_err(|err| {
+                    ServerError::ConfigValidation(format!(
+                        "update_acls `{zone}` has invalid owner `{raw_owner}`: {err}"
+                    ))
+                })?;
+                if !parsed.as_name_ref().is_subdomain_of(zone.as_name_ref()) {
+                    return Err(ServerError::ConfigValidation(format!(
+                        "update_acls `{zone}` owner `{parsed}` is outside zone"
+                    )));
+                }
+                dnsr_authoritative::UpdateOwnerScope::ExactOwner(parsed)
+            }
+            "subdomain" => {
+                let raw_owner = acl.owner.as_deref().ok_or_else(|| {
+                    ServerError::ConfigValidation(format!(
+                        "update_acls `{zone}` scope `subdomain` requires `owner`"
+                    ))
+                })?;
+                let parsed = Name::from_presentation(raw_owner).map_err(|err| {
+                    ServerError::ConfigValidation(format!(
+                        "update_acls `{zone}` has invalid owner `{raw_owner}`: {err}"
+                    ))
+                })?;
+                if !parsed.as_name_ref().is_subdomain_of(zone.as_name_ref()) {
+                    return Err(ServerError::ConfigValidation(format!(
+                        "update_acls `{zone}` owner `{parsed}` is outside zone"
+                    )));
+                }
+                dnsr_authoritative::UpdateOwnerScope::Subdomain(parsed)
+            }
+            other => {
+                return Err(ServerError::ConfigValidation(format!(
+                    "update_acls `{zone}` has unsupported scope `{other}` (expected zonesub|exact|subdomain)"
+                )));
+            }
+        };
+        let mut allowed_types = Vec::with_capacity(acl.allowed_types.len());
+        for raw_t in &acl.allowed_types {
+            let rt = dnsr_zone::parse_record_type(raw_t).map_err(|msg| {
+                ServerError::ConfigValidation(format!(
+                    "update_acls `{zone}` has invalid allowed_types entry `{raw_t}`: {msg}"
+                ))
+            })?;
+            allowed_types.push(rt);
+        }
+        update_acls.push(ResolvedUpdateAclConfig {
+            zone,
+            view: acl.view,
+            key_name,
+            tsig_algorithm: alg_norm,
+            tsig_secret_b64: acl.tsig_secret_b64,
+            scope,
+            allowed_types,
+        });
+    }
+
     let lkg_state_path = raw
         .lkg_state_path
         .map(|p| if p.is_absolute() { p } else { base_dir.join(p) });
@@ -1687,6 +1920,7 @@ fn resolve_config(raw: ServerFileConfig, base_dir: &Path) -> Result<ResolvedConf
         security,
         identity: raw.identity,
         secondary_zones,
+        update_acls,
     })
 }
 
@@ -1741,6 +1975,7 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
         security: old_security,
         identity: old_identity,
         secondary_zones: old_secondary_zones,
+        update_acls: old_update_acls,
     } = old;
     let ResolvedConfig {
         schema_version: new_schema_version,
@@ -1755,6 +1990,7 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
         security: new_security,
         identity: new_identity,
         secondary_zones: new_secondary_zones,
+        update_acls: new_update_acls,
     } = new;
 
     let ListenersConfig {
@@ -1840,6 +2076,7 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
     if secondary_zones_changed {
         restart_required_fields.push("secondary_zones");
     }
+    let update_acls_changed = old_update_acls != new_update_acls;
 
     let max_in_flight_changed = old_max_in_flight != new_max_in_flight;
     if max_in_flight_changed {
@@ -1950,6 +2187,7 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
         ecs_changed,
         identity_changed,
         secondary_zones_changed,
+        update_acls_changed,
         restart_required_fields,
         views_added,
         views_removed,
