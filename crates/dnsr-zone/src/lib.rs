@@ -8,6 +8,7 @@ pub mod parser;
 pub mod rrset;
 pub mod source;
 pub mod text_codec;
+pub mod validate;
 pub mod writer;
 
 pub use document::ZoneDocument;
@@ -22,5 +23,8 @@ pub use text_codec::{
     encode_type_bitmap, format_rrsig_timestamp, parse_presentation_name_with_origin,
     parse_record_class, parse_record_type, parse_rrsig_timestamp, parse_ttl_duration,
     parse_u32_duration,
+};
+pub use validate::{
+    DiagnosticCode, DiagnosticSeverity, ZoneDiagnostic, ZoneValidation, validate_zone,
 };
 pub use writer::{format_record, format_zone};
