@@ -25,6 +25,9 @@ pub use dnsr_net as net;
 #[cfg(feature = "zone")]
 pub use dnsr_zone as zone;
 
+#[cfg(feature = "cache")]
+pub use dnsr_cache as cache;
+
 #[cfg(feature = "authoritative")]
 pub use dnsr_authoritative as authoritative;
 

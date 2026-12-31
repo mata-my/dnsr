@@ -16,6 +16,7 @@ default = ["proto", "std"]
 proto = ["dep:dnsr-proto"]
 net = ["dep:dnsr-net", "proto", "std"]
 zone = ["dep:dnsr-zone", "proto", "std"]
+cache = ["dep:dnsr-cache", "proto", "std"]
 authoritative = ["dep:dnsr-authoritative", "proto", "zone", "std"]
 dnssec = ["dep:dnsr-dnssec", "proto", "std"]
 observe = ["dep:dnsr-observe", "proto", "std"]
@@ -36,6 +37,7 @@ std = ["dnsr-proto?/std"]
 dnsr-proto = { workspace = true, optional = true }
 dnsr-net = { workspace = true, optional = true }
 dnsr-zone = { workspace = true, optional = true }
+dnsr-cache = { workspace = true, optional = true }
 dnsr-authoritative = { workspace = true, optional = true }
 dnsr-dnssec = { workspace = true, optional = true }
 dnsr-observe = { workspace = true, optional = true }

@@ -1,0 +1,1167 @@
+//! Strictly separated, bounded LRU positive, RFC 2308 negative, and RFC 9520 failure caches.
+
+use std::collections::{BTreeMap, HashMap};
+use std::mem::size_of;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use dnsr_proto::{
+    Name, RData, RecordClass, RecordType, ResourceLimits, ResourceRecord, Ttl, WireWriter,
+};
+
+use crate::clock::CacheClock;
+use crate::config::CacheConfig;
+use crate::stats::{CacheStats, CacheStatsSnapshot};
+
+/// Partitioned cache lookup key enforcing strict profile/view isolation.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CacheKey {
+    /// Logical profile or view namespace isolating unrelated callers.
+    pub partition: String,
+    /// Queried domain name (matched ASCII case-insensitively via [`Name`]).
+    pub qname: Name,
+    /// Queried DNS record type.
+    pub qtype: RecordType,
+    /// Queried DNS record class.
+    pub qclass: RecordClass,
+}
+
+impl CacheKey {
+    /// Constructs a new partitioned `CacheKey`.
+    #[must_use]
+    pub fn new(
+        partition: impl Into<String>,
+        qname: Name,
+        qtype: RecordType,
+        qclass: RecordClass,
+    ) -> Self {
+        Self {
+            partition: partition.into(),
+            qname,
+            qtype,
+            qclass,
+        }
+    }
+}
+
+/// Classification of an RFC 2308 negative cache entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NegativeKind {
+    /// Domain name does not exist (`NXDOMAIN`).
+    NxDomain,
+    /// Domain name exists without records for the requested type (`NODATA`).
+    NoData,
+}
+
+/// Classification of an RFC 9520 resolution failure cache entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FailureKind {
+    /// Upstream returned `SERVFAIL`.
+    ServFail,
+    /// Upstream query timed out.
+    Timeout,
+    /// No upstream could be reached.
+    UpstreamUnavailable,
+    /// DNSSEC validation rejected the response (`Bogus`).
+    Bogus,
+}
+
+/// Positive RRset returned by [`DnsCache::lookup`] with decremented remaining TTLs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PositiveHit {
+    /// Cached resource records with TTLs clamped to `remaining_ttl`.
+    pub records: Vec<ResourceRecord>,
+    /// Remaining lifetime (never exceeds original TTL; clamped on stale hits).
+    pub remaining_ttl: Ttl,
+    /// Effective TTL recorded at insertion time.
+    pub original_ttl: Ttl,
+    /// `true` when returned past expiration under RFC 8767 serve-stale.
+    pub is_stale: bool,
+    /// `true` when remaining lifetime is at or below 10% of `original_ttl` (or stale).
+    pub prefetch_recommended: bool,
+}
+
+/// Negative response returned by [`DnsCache::lookup`] (RFC 2308).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NegativeHit {
+    /// `NXDOMAIN` or `NODATA`.
+    pub kind: NegativeKind,
+    /// Optional authority `SOA` record with TTL decremented to `remaining_ttl`.
+    pub soa: Option<ResourceRecord>,
+    /// Remaining lifetime (never exceeds original TTL; clamped on stale hits).
+    pub remaining_ttl: Ttl,
+    /// `true` when returned past expiration under RFC 8767 serve-stale.
+    pub is_stale: bool,
+}
+
+/// Negative resolution failure entry returned by [`DnsCache::lookup`] (RFC 9520).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FailureHit {
+    /// Transient or validation failure classification.
+    pub kind: FailureKind,
+    /// Remaining failure-cache backoff duration.
+    pub remaining_ttl: Ttl,
+}
+
+/// Result of querying [`DnsCache::lookup`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CacheLookup {
+    /// Fresh or stale positive RRset match.
+    Positive(PositiveHit),
+    /// Fresh or stale RFC 2308 negative match.
+    Negative(NegativeHit),
+    /// Fresh RFC 9520 failure backoff entry.
+    Failure(FailureHit),
+    /// No usable cached entry.
+    Miss,
+}
+
+#[derive(Debug, Clone)]
+struct PositiveValue {
+    records: Vec<ResourceRecord>,
+    original_ttl: Ttl,
+    original_ttl_ms: u64,
+    expires_at_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+struct NegativeValue {
+    kind: NegativeKind,
+    soa: Option<ResourceRecord>,
+    expires_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FailureValue {
+    kind: FailureKind,
+    expires_at_ms: u64,
+}
+
+struct LruEntry<V> {
+    seq: u64,
+    approx_bytes: usize,
+    value: V,
+}
+
+struct LruStore<V> {
+    map: HashMap<CacheKey, LruEntry<V>>,
+    order: BTreeMap<u64, CacheKey>,
+    approx_bytes: usize,
+}
+
+impl<V> Default for LruStore<V> {
+    fn default() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: BTreeMap::new(),
+            approx_bytes: 0,
+        }
+    }
+}
+
+impl<V> LruStore<V> {
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    fn oldest_seq(&self) -> Option<u64> {
+        self.order.keys().next().copied()
+    }
+
+    fn insert(&mut self, key: CacheKey, value: V, approx_bytes: usize, seq: u64) {
+        if let Some(prev) = self.map.remove(&key) {
+            let _ = self.order.remove(&prev.seq);
+            self.approx_bytes = self.approx_bytes.saturating_sub(prev.approx_bytes);
+        }
+        let _ = self.order.insert(seq, key.clone());
+        let _ = self.map.insert(
+            key,
+            LruEntry {
+                seq,
+                approx_bytes,
+                value,
+            },
+        );
+        self.approx_bytes = self.approx_bytes.saturating_add(approx_bytes);
+    }
+
+    fn touch(&mut self, key: &CacheKey, next_seq: u64) -> Option<&V> {
+        let entry = self.map.get_mut(key)?;
+        let old_seq = entry.seq;
+        entry.seq = next_seq;
+        let _ = self.order.remove(&old_seq);
+        let _ = self.order.insert(next_seq, key.clone());
+        Some(&entry.value)
+    }
+
+    fn peek(&self, key: &CacheKey) -> Option<&V> {
+        self.map.get(key).map(|entry| &entry.value)
+    }
+
+    fn remove(&mut self, key: &CacheKey) -> bool {
+        if let Some(prev) = self.map.remove(key) {
+            let _ = self.order.remove(&prev.seq);
+            self.approx_bytes = self.approx_bytes.saturating_sub(prev.approx_bytes);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn pop_oldest(&mut self) -> bool {
+        let Some((_, key)) = self.order.pop_first() else {
+            return false;
+        };
+        if let Some(prev) = self.map.remove(&key) {
+            self.approx_bytes = self.approx_bytes.saturating_sub(prev.approx_bytes);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn retain<F>(&mut self, mut keep: F)
+    where
+        F: FnMut(&CacheKey) -> bool,
+    {
+        let removed: Vec<(CacheKey, u64, usize)> = self
+            .map
+            .iter()
+            .filter(|(k, _)| !keep(k))
+            .map(|(k, e)| (k.clone(), e.seq, e.approx_bytes))
+            .collect();
+        for (key, seq, bytes) in removed {
+            let _ = self.map.remove(&key);
+            let _ = self.order.remove(&seq);
+            self.approx_bytes = self.approx_bytes.saturating_sub(bytes);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+        self.approx_bytes = 0;
+    }
+}
+
+#[derive(Default)]
+struct CacheInner {
+    next_seq: u64,
+    positive: LruStore<PositiveValue>,
+    negative: LruStore<NegativeValue>,
+    failure: LruStore<FailureValue>,
+}
+
+impl CacheInner {
+    fn alloc_seq(&mut self) -> u64 {
+        if let Some(next) = self.next_seq.checked_add(1) {
+            self.next_seq = next;
+            return next;
+        }
+        self.recompact_sequences();
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.next_seq
+    }
+
+    fn recompact_sequences(&mut self) {
+        enum StoreKind {
+            Positive,
+            Negative,
+            Failure,
+        }
+        let mut all: Vec<(u64, StoreKind, CacheKey)> = Vec::with_capacity(
+            self.positive
+                .len()
+                .saturating_add(self.negative.len())
+                .saturating_add(self.failure.len()),
+        );
+        for (seq, key) in &self.positive.order {
+            all.push((*seq, StoreKind::Positive, key.clone()));
+        }
+        for (seq, key) in &self.negative.order {
+            all.push((*seq, StoreKind::Negative, key.clone()));
+        }
+        for (seq, key) in &self.failure.order {
+            all.push((*seq, StoreKind::Failure, key.clone()));
+        }
+        all.sort_unstable_by_key(|(seq, _, _)| *seq);
+
+        self.positive.order.clear();
+        self.negative.order.clear();
+        self.failure.order.clear();
+        let mut seq = 0u64;
+        for (_, kind, key) in all {
+            seq = seq.saturating_add(1);
+            match kind {
+                StoreKind::Positive => {
+                    if let Some(entry) = self.positive.map.get_mut(&key) {
+                        entry.seq = seq;
+                        let _ = self.positive.order.insert(seq, key);
+                    }
+                }
+                StoreKind::Negative => {
+                    if let Some(entry) = self.negative.map.get_mut(&key) {
+                        entry.seq = seq;
+                        let _ = self.negative.order.insert(seq, key);
+                    }
+                }
+                StoreKind::Failure => {
+                    if let Some(entry) = self.failure.map.get_mut(&key) {
+                        entry.seq = seq;
+                        let _ = self.failure.order.insert(seq, key);
+                    }
+                }
+            }
+        }
+        self.next_seq = seq;
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.positive
+            .approx_bytes
+            .saturating_add(self.negative.approx_bytes)
+            .saturating_add(self.failure.approx_bytes)
+    }
+
+    fn evict_for_memory(&mut self, max_memory_bytes: usize, stats: &CacheStats) {
+        while self.total_bytes() > max_memory_bytes {
+            let pos = self.positive.oldest_seq();
+            let neg = self.negative.oldest_seq();
+            let fail = self.failure.oldest_seq();
+            match (pos, neg, fail) {
+                (Some(p), n, f) if n.is_none_or(|nv| p <= nv) && f.is_none_or(|fv| p <= fv) => {
+                    if self.positive.pop_oldest() {
+                        stats.record_positive_eviction();
+                    }
+                }
+                (_, Some(n), f) if f.is_none_or(|fv| n <= fv) => {
+                    if self.negative.pop_oldest() {
+                        stats.record_negative_eviction();
+                    }
+                }
+                (_, _, Some(_)) => {
+                    if self.failure.pop_oldest() {
+                        stats.record_failure_eviction();
+                    }
+                }
+                (None, None, None) => break,
+                _ => break,
+            }
+        }
+    }
+
+    fn sync_occupancy(&self, stats: &CacheStats) {
+        stats.set_positive_occupancy(self.positive.len(), self.positive.approx_bytes);
+        stats.set_negative_occupancy(self.negative.len(), self.negative.approx_bytes);
+        stats.set_failure_occupancy(self.failure.len(), self.failure.approx_bytes);
+    }
+}
+
+/// Thread-safe DNS cache separating positive, RFC 2308 negative, and RFC 9520 failure stores.
+pub struct DnsCache {
+    config: CacheConfig,
+    clock: Arc<dyn CacheClock>,
+    stats: CacheStats,
+    inner: Mutex<CacheInner>,
+}
+
+impl DnsCache {
+    /// Creates a new `DnsCache` bounded by `config` and timed by `clock`.
+    #[must_use]
+    pub fn new(config: CacheConfig, clock: Arc<dyn CacheClock>) -> Self {
+        Self {
+            config,
+            clock,
+            stats: CacheStats::new(),
+            inner: Mutex::new(CacheInner::default()),
+        }
+    }
+
+    /// Returns the active [`CacheConfig`].
+    #[must_use]
+    pub const fn config(&self) -> CacheConfig {
+        self.config
+    }
+
+    /// Captures point-in-time telemetry counters across all three stores.
+    #[must_use]
+    pub fn stats(&self) -> CacheStatsSnapshot {
+        self.stats.snapshot()
+    }
+
+    /// Inserts a positive RRset into the positive cache store.
+    ///
+    /// Computes `effective_ttl = min(min_rr_ttl, ttl_override, config.max_positive_ttl_secs)`.
+    /// Skips insertion and returns `false` when `records` is empty, `effective_ttl == 0`,
+    /// `max_positive_entries == 0`, or the single entry exceeds `max_memory_bytes`.
+    pub fn insert_positive(
+        &self,
+        key: CacheKey,
+        records: Vec<ResourceRecord>,
+        ttl_override: Option<u32>,
+    ) -> bool {
+        if self.config.max_positive_entries == 0 || records.is_empty() {
+            return false;
+        }
+        let Some(min_rr_ttl) = records.iter().map(|rr| rr.ttl.as_seconds()).min() else {
+            return false;
+        };
+        let base_ttl = ttl_override.map_or(min_rr_ttl, |ov| min_rr_ttl.min(ov));
+        let effective_ttl = base_ttl.min(self.config.max_positive_ttl_secs);
+        if effective_ttl == 0 {
+            return false;
+        }
+
+        let approx_bytes = estimate_positive_bytes(&key, &records);
+        if self.config.max_memory_bytes > 0 && approx_bytes > self.config.max_memory_bytes {
+            return false;
+        }
+
+        let now_ms = self.clock.now_ms();
+        let original_ttl_ms = u64::from(effective_ttl).saturating_mul(1_000);
+        let value = PositiveValue {
+            records,
+            original_ttl: Ttl::from_wire(effective_ttl),
+            original_ttl_ms,
+            expires_at_ms: now_ms.saturating_add(original_ttl_ms),
+        };
+
+        let mut guard = self.lock_inner();
+        let _ = guard.negative.remove(&key);
+        let _ = guard.failure.remove(&key);
+
+        let replacing = guard.positive.peek(&key).is_some();
+        if !replacing {
+            while guard.positive.len() >= self.config.max_positive_entries {
+                if guard.positive.pop_oldest() {
+                    self.stats.record_positive_eviction();
+                } else {
+                    break;
+                }
+            }
+        }
+        let seq = guard.alloc_seq();
+        guard.positive.insert(key, value, approx_bytes, seq);
+        if self.config.max_memory_bytes > 0 {
+            guard.evict_for_memory(self.config.max_memory_bytes, &self.stats);
+        }
+        self.stats.record_positive_insert();
+        guard.sync_occupancy(&self.stats);
+        true
+    }
+
+    /// Inserts an RFC 2308 negative response (`NXDOMAIN` or `NODATA`).
+    ///
+    /// When `soa` is `Some`, caps TTL to `min(ttl_secs, soa.ttl, soa.minimum, max_negative_ttl_secs)`.
+    /// Skips insertion and returns `false` when the effective TTL is `0`, `max_negative_entries == 0`,
+    /// or the single entry exceeds `max_memory_bytes`.
+    pub fn insert_negative(
+        &self,
+        key: CacheKey,
+        kind: NegativeKind,
+        soa: Option<ResourceRecord>,
+        ttl_secs: u32,
+    ) -> bool {
+        if self.config.max_negative_entries == 0 {
+            return false;
+        }
+        let effective_ttl = match soa.as_ref() {
+            Some(soa_rr) => {
+                let soa_ttl = soa_rr.ttl.as_seconds();
+                let soa_min = match &soa_rr.rdata {
+                    RData::SOA(s) => s.minimum,
+                    _ => soa_ttl,
+                };
+                ttl_secs
+                    .min(soa_ttl)
+                    .min(soa_min)
+                    .min(self.config.max_negative_ttl_secs)
+            }
+            None => ttl_secs.min(self.config.max_negative_ttl_secs),
+        };
+        if effective_ttl == 0 {
+            return false;
+        }
+
+        let approx_bytes = estimate_negative_bytes(&key, soa.as_ref());
+        if self.config.max_memory_bytes > 0 && approx_bytes > self.config.max_memory_bytes {
+            return false;
+        }
+
+        let now_ms = self.clock.now_ms();
+        let ttl_ms = u64::from(effective_ttl).saturating_mul(1_000);
+        let value = NegativeValue {
+            kind,
+            soa,
+            expires_at_ms: now_ms.saturating_add(ttl_ms),
+        };
+
+        let mut guard = self.lock_inner();
+        let _ = guard.positive.remove(&key);
+        let _ = guard.failure.remove(&key);
+
+        let replacing = guard.negative.peek(&key).is_some();
+        if !replacing {
+            while guard.negative.len() >= self.config.max_negative_entries {
+                if guard.negative.pop_oldest() {
+                    self.stats.record_negative_eviction();
+                } else {
+                    break;
+                }
+            }
+        }
+        let seq = guard.alloc_seq();
+        guard.negative.insert(key, value, approx_bytes, seq);
+        if self.config.max_memory_bytes > 0 {
+            guard.evict_for_memory(self.config.max_memory_bytes, &self.stats);
+        }
+        self.stats.record_negative_insert();
+        guard.sync_occupancy(&self.stats);
+        true
+    }
+
+    /// Inserts an RFC 9520 bounded failure backoff entry.
+    ///
+    /// Caps TTL to `min(ttl_secs, config.max_failure_ttl_secs, 300)`.
+    /// Skips insertion and returns `false` when the effective TTL is `0`, `max_failure_entries == 0`,
+    /// or the single entry exceeds `max_memory_bytes`.
+    pub fn insert_failure(&self, key: CacheKey, kind: FailureKind, ttl_secs: u32) -> bool {
+        if self.config.max_failure_entries == 0 {
+            return false;
+        }
+        let effective_ttl = ttl_secs.min(self.config.rfc9520_failure_cap_secs());
+        if effective_ttl == 0 {
+            return false;
+        }
+
+        let approx_bytes = estimate_failure_bytes(&key);
+        if self.config.max_memory_bytes > 0 && approx_bytes > self.config.max_memory_bytes {
+            return false;
+        }
+
+        let now_ms = self.clock.now_ms();
+        let ttl_ms = u64::from(effective_ttl).saturating_mul(1_000);
+        let value = FailureValue {
+            kind,
+            expires_at_ms: now_ms.saturating_add(ttl_ms),
+        };
+
+        let mut guard = self.lock_inner();
+        let replacing = guard.failure.peek(&key).is_some();
+        if !replacing {
+            while guard.failure.len() >= self.config.max_failure_entries {
+                if guard.failure.pop_oldest() {
+                    self.stats.record_failure_eviction();
+                } else {
+                    break;
+                }
+            }
+        }
+        let seq = guard.alloc_seq();
+        guard.failure.insert(key, value, approx_bytes, seq);
+        if self.config.max_memory_bytes > 0 {
+            guard.evict_for_memory(self.config.max_memory_bytes, &self.stats);
+        }
+        self.stats.record_failure_insert();
+        guard.sync_occupancy(&self.stats);
+        true
+    }
+
+    /// Looks up `key`, checking positive, then negative, then failure stores in order.
+    ///
+    /// Returned TTLs are decremented to remaining lifetime and never extended. When
+    /// `allow_stale` is `true`, entries expired within `config.max_stale_secs` are returned
+    /// with `is_stale = true` and TTL clamped to `config.stale_ttl_secs`.
+    pub fn lookup(&self, key: &CacheKey, allow_stale: bool) -> CacheLookup {
+        let now_ms = self.clock.now_ms();
+        let max_stale_ms = u64::from(self.config.max_stale_secs).saturating_mul(1_000);
+        let mut guard = self.lock_inner();
+
+        // 1. Positive store.
+        let pos_status = guard
+            .positive
+            .peek(key)
+            .map(|val| classify_expiry(now_ms, val.expires_at_ms, max_stale_ms));
+        match pos_status {
+            Some(ExpiryStatus::Fresh(remaining_ms)) => {
+                let next_seq = guard.alloc_seq();
+                if let Some(val) = guard.positive.touch(key, next_seq) {
+                    let remaining_ttl = ms_to_ttl_floor(remaining_ms);
+                    let records = clone_records_with_ttl(&val.records, remaining_ttl);
+                    let prefetch_recommended = remaining_ms <= (val.original_ttl_ms / 10);
+                    let hit = PositiveHit {
+                        records,
+                        remaining_ttl,
+                        original_ttl: val.original_ttl,
+                        is_stale: false,
+                        prefetch_recommended,
+                    };
+                    self.stats.record_positive_hit();
+                    return CacheLookup::Positive(hit);
+                }
+            }
+            Some(ExpiryStatus::StaleEligible) => {
+                if allow_stale {
+                    let next_seq = guard.alloc_seq();
+                    if let Some(val) = guard.positive.touch(key, next_seq) {
+                        let stale_ttl = Ttl::from_wire(self.config.stale_ttl_secs);
+                        let records = clone_records_with_ttl(&val.records, stale_ttl);
+                        let hit = PositiveHit {
+                            records,
+                            remaining_ttl: stale_ttl,
+                            original_ttl: val.original_ttl,
+                            is_stale: true,
+                            prefetch_recommended: true,
+                        };
+                        self.stats.record_positive_stale_hit();
+                        return CacheLookup::Positive(hit);
+                    }
+                }
+                self.stats.record_positive_miss();
+            }
+            Some(ExpiryStatus::Expired) => {
+                if guard.positive.remove(key) {
+                    self.stats.record_positive_expiration();
+                    guard.sync_occupancy(&self.stats);
+                }
+                self.stats.record_positive_miss();
+            }
+            None => {
+                self.stats.record_positive_miss();
+            }
+        }
+
+        // 2. Negative store (RFC 2308).
+        let neg_status = guard
+            .negative
+            .peek(key)
+            .map(|val| classify_expiry(now_ms, val.expires_at_ms, max_stale_ms));
+        match neg_status {
+            Some(ExpiryStatus::Fresh(remaining_ms)) => {
+                let next_seq = guard.alloc_seq();
+                if let Some(val) = guard.negative.touch(key, next_seq) {
+                    let remaining_ttl = ms_to_ttl_floor(remaining_ms);
+                    let soa = val
+                        .soa
+                        .as_ref()
+                        .map(|rr| clone_rr_with_ttl(rr, remaining_ttl));
+                    let hit = NegativeHit {
+                        kind: val.kind,
+                        soa,
+                        remaining_ttl,
+                        is_stale: false,
+                    };
+                    self.stats.record_negative_hit();
+                    return CacheLookup::Negative(hit);
+                }
+            }
+            Some(ExpiryStatus::StaleEligible) => {
+                if allow_stale {
+                    let next_seq = guard.alloc_seq();
+                    if let Some(val) = guard.negative.touch(key, next_seq) {
+                        let stale_ttl = Ttl::from_wire(self.config.stale_ttl_secs);
+                        let soa = val.soa.as_ref().map(|rr| clone_rr_with_ttl(rr, stale_ttl));
+                        let hit = NegativeHit {
+                            kind: val.kind,
+                            soa,
+                            remaining_ttl: stale_ttl,
+                            is_stale: true,
+                        };
+                        self.stats.record_negative_stale_hit();
+                        return CacheLookup::Negative(hit);
+                    }
+                }
+                self.stats.record_negative_miss();
+            }
+            Some(ExpiryStatus::Expired) => {
+                if guard.negative.remove(key) {
+                    self.stats.record_negative_expiration();
+                    guard.sync_occupancy(&self.stats);
+                }
+                self.stats.record_negative_miss();
+            }
+            None => {
+                self.stats.record_negative_miss();
+            }
+        }
+
+        // 3. Failure store (RFC 9520 — never served stale).
+        let fail_status = guard
+            .failure
+            .peek(key)
+            .map(|val| classify_expiry(now_ms, val.expires_at_ms, 0));
+        match fail_status {
+            Some(ExpiryStatus::Fresh(remaining_ms)) => {
+                let next_seq = guard.alloc_seq();
+                if let Some(val) = guard.failure.touch(key, next_seq) {
+                    let hit = FailureHit {
+                        kind: val.kind,
+                        remaining_ttl: ms_to_ttl_floor(remaining_ms),
+                    };
+                    self.stats.record_failure_hit();
+                    return CacheLookup::Failure(hit);
+                }
+            }
+            Some(ExpiryStatus::StaleEligible | ExpiryStatus::Expired) => {
+                if guard.failure.remove(key) {
+                    self.stats.record_failure_expiration();
+                    guard.sync_occupancy(&self.stats);
+                }
+                self.stats.record_failure_miss();
+            }
+            None => {
+                self.stats.record_failure_miss();
+            }
+        }
+
+        CacheLookup::Miss
+    }
+
+    /// Removes all entries belonging to `partition` across all three stores.
+    pub fn invalidate_partition(&self, partition: &str) {
+        let mut guard = self.lock_inner();
+        guard.positive.retain(|k| k.partition != partition);
+        guard.negative.retain(|k| k.partition != partition);
+        guard.failure.retain(|k| k.partition != partition);
+        guard.sync_occupancy(&self.stats);
+    }
+
+    /// Removes all entries matching `(partition, name)` across all three stores.
+    pub fn invalidate_name(&self, partition: &str, name: &Name) {
+        let mut guard = self.lock_inner();
+        guard
+            .positive
+            .retain(|k| !(k.partition == partition && k.qname == *name));
+        guard
+            .negative
+            .retain(|k| !(k.partition == partition && k.qname == *name));
+        guard
+            .failure
+            .retain(|k| !(k.partition == partition && k.qname == *name));
+        guard.sync_occupancy(&self.stats);
+    }
+
+    /// Removes every entry from positive, negative, and failure stores.
+    pub fn clear(&self) {
+        let mut guard = self.lock_inner();
+        guard.positive.clear();
+        guard.negative.clear();
+        guard.failure.clear();
+        guard.sync_occupancy(&self.stats);
+    }
+
+    fn lock_inner(&self) -> MutexGuard<'_, CacheInner> {
+        self.inner.lock().unwrap_or_else(|err| err.into_inner())
+    }
+}
+
+enum ExpiryStatus {
+    Fresh(u64),
+    StaleEligible,
+    Expired,
+}
+
+fn classify_expiry(now_ms: u64, expires_at_ms: u64, max_stale_ms: u64) -> ExpiryStatus {
+    if now_ms < expires_at_ms {
+        return ExpiryStatus::Fresh(expires_at_ms.saturating_sub(now_ms));
+    }
+    let overdue_ms = now_ms.saturating_sub(expires_at_ms);
+    if max_stale_ms > 0 && overdue_ms <= max_stale_ms {
+        ExpiryStatus::StaleEligible
+    } else {
+        ExpiryStatus::Expired
+    }
+}
+
+fn ms_to_ttl_floor(remaining_ms: u64) -> Ttl {
+    let secs = u32::try_from(remaining_ms / 1_000).unwrap_or(u32::MAX);
+    Ttl::from_wire(secs)
+}
+
+fn clone_rr_with_ttl(rr: &ResourceRecord, ttl: Ttl) -> ResourceRecord {
+    ResourceRecord::new(rr.name.clone(), rr.rclass, ttl, rr.rdata.clone())
+}
+
+fn clone_records_with_ttl(records: &[ResourceRecord], ttl: Ttl) -> Vec<ResourceRecord> {
+    records
+        .iter()
+        .map(|rr| clone_rr_with_ttl(rr, ttl))
+        .collect()
+}
+
+fn estimate_key_bytes(key: &CacheKey) -> usize {
+    size_of::<CacheKey>()
+        .saturating_add(key.partition.len())
+        .saturating_add(key.qname.wire_len())
+}
+
+fn estimate_rr_bytes(rr: &ResourceRecord) -> usize {
+    let rdata_bytes = match &rr.rdata {
+        RData::A(_) => 4,
+        RData::AAAA(_) => 16,
+        RData::NS(n) | RData::CNAME(n) | RData::PTR(n) | RData::DNAME(n) => n.wire_len(),
+        RData::SOA(soa) => soa
+            .mname
+            .wire_len()
+            .saturating_add(soa.rname.wire_len())
+            .saturating_add(20),
+        RData::MX(mx) => mx.exchange.wire_len().saturating_add(2),
+        other => {
+            let mut scratch = [0u8; 2048];
+            let mut writer = WireWriter::new(&mut scratch, ResourceLimits::DEFAULT);
+            other.encode_uncompressed(&mut writer).unwrap_or(2048)
+        }
+    };
+    size_of::<ResourceRecord>()
+        .saturating_add(rr.name.wire_len())
+        .saturating_add(rdata_bytes)
+}
+
+fn estimate_positive_bytes(key: &CacheKey, records: &[ResourceRecord]) -> usize {
+    let mut total = size_of::<LruEntry<PositiveValue>>().saturating_add(estimate_key_bytes(key));
+    for rr in records {
+        total = total.saturating_add(estimate_rr_bytes(rr));
+    }
+    total
+}
+
+fn estimate_negative_bytes(key: &CacheKey, soa: Option<&ResourceRecord>) -> usize {
+    let soa_bytes = soa.map_or(0, estimate_rr_bytes);
+    size_of::<LruEntry<NegativeValue>>()
+        .saturating_add(estimate_key_bytes(key))
+        .saturating_add(soa_bytes)
+}
+
+fn estimate_failure_bytes(key: &CacheKey) -> usize {
+    size_of::<LruEntry<FailureValue>>().saturating_add(estimate_key_bytes(key))
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use dnsr_proto::{Serial, Soa};
+
+    use super::*;
+    use crate::clock::ManualClock;
+
+    fn a_rr(name: &str, ip: Ipv4Addr, ttl_secs: u32) -> ResourceRecord {
+        ResourceRecord::new(
+            Name::from_presentation(name).unwrap(),
+            RecordClass::IN,
+            Ttl::from_wire(ttl_secs),
+            RData::A(ip),
+        )
+    }
+
+    fn soa_rr(origin: &str, rr_ttl: u32, minimum: u32) -> ResourceRecord {
+        ResourceRecord::new(
+            Name::from_presentation(origin).unwrap(),
+            RecordClass::IN,
+            Ttl::from_wire(rr_ttl),
+            RData::SOA(Soa {
+                mname: Name::from_presentation("ns1.example.my.").unwrap(),
+                rname: Name::from_presentation("hm.example.my.").unwrap(),
+                serial: Serial::new(1),
+                refresh: 3_600,
+                retry: 600,
+                expire: 7_200,
+                minimum,
+            }),
+        )
+    }
+
+    fn key(partition: &str, qname: &str, qtype: RecordType) -> CacheKey {
+        CacheKey::new(
+            partition,
+            Name::from_presentation(qname).unwrap(),
+            qtype,
+            RecordClass::IN,
+        )
+    }
+
+    #[test]
+    fn positive_ttl_decrement_prefetch_and_expiration() {
+        let clock = Arc::new(ManualClock::new(1_000));
+        let cache = DnsCache::new(CacheConfig::default(), clock.clone());
+        let k = key("default", "www.example.my.", RecordType::A);
+
+        assert!(cache.insert_positive(
+            k.clone(),
+            vec![
+                a_rr("www.example.my.", Ipv4Addr::new(192, 0, 2, 1), 100),
+                a_rr("www.example.my.", Ipv4Addr::new(192, 0, 2, 2), 60),
+            ],
+            None,
+        ));
+
+        // Zero TTL and empty records are skipped.
+        assert!(!cache.insert_positive(
+            key("default", "zero.example.my.", RecordType::A),
+            vec![a_rr("zero.example.my.", Ipv4Addr::new(192, 0, 2, 3), 0)],
+            None,
+        ));
+        assert!(!cache.insert_positive(
+            key("default", "empty.example.my.", RecordType::A),
+            Vec::new(),
+            None,
+        ));
+
+        // Advance 20s -> remaining TTL is min(100, 60) - 20 = 40s (not prefetch yet).
+        clock.advance_secs(20);
+        let CacheLookup::Positive(hit) = cache.lookup(&k, false) else {
+            panic!("expected positive hit");
+        };
+        assert_eq!(hit.original_ttl.as_seconds(), 60);
+        assert_eq!(hit.remaining_ttl.as_seconds(), 40);
+        assert!(hit.records.iter().all(|r| r.ttl.as_seconds() == 40));
+        assert!(!hit.is_stale);
+        assert!(!hit.prefetch_recommended);
+
+        // Advance 35s more (55s elapsed -> 5s left <= 6s threshold -> prefetch recommended).
+        clock.advance_secs(35);
+        let CacheLookup::Positive(hit2) = cache.lookup(&k, false) else {
+            panic!("expected positive hit near expiry");
+        };
+        assert_eq!(hit2.remaining_ttl.as_seconds(), 5);
+        assert!(hit2.prefetch_recommended);
+
+        // Case-insensitive lookup hits the same entry.
+        let k_upper = key("default", "WWW.EXAMPLE.MY.", RecordType::A);
+        assert!(matches!(
+            cache.lookup(&k_upper, false),
+            CacheLookup::Positive(_)
+        ));
+
+        // Advance 5s -> exact expiration (60s elapsed -> miss + expiration counter incremented).
+        clock.advance_secs(5);
+        assert_eq!(cache.lookup(&k, false), CacheLookup::Miss);
+        let stats = cache.stats();
+        assert_eq!(stats.positive.hits, 3);
+        assert_eq!(stats.positive.misses, 1);
+        assert_eq!(stats.positive.expirations, 1);
+        assert_eq!(stats.positive.entries, 0);
+    }
+
+    #[test]
+    fn serve_stale_rfc8767_window_and_expiry() {
+        let clock = Arc::new(ManualClock::new(0));
+        let cfg = CacheConfig {
+            max_stale_secs: 120,
+            stale_ttl_secs: 15,
+            ..CacheConfig::default()
+        };
+        let cache = DnsCache::new(cfg, clock.clone());
+        let k = key("default", "stale.example.my.", RecordType::A);
+        assert!(cache.insert_positive(
+            k.clone(),
+            vec![a_rr(
+                "stale.example.my.",
+                Ipv4Addr::new(198, 51, 100, 9),
+                30
+            )],
+            None,
+        ));
+
+        // 40s elapsed: expired by 10s. allow_stale=false misses without deleting entry.
+        clock.advance_secs(40);
+        assert_eq!(cache.lookup(&k, false), CacheLookup::Miss);
+
+        // allow_stale=true serves stale with clamped 15s TTL.
+        let CacheLookup::Positive(hit) = cache.lookup(&k, true) else {
+            panic!("expected stale positive hit");
+        };
+        assert!(hit.is_stale);
+        assert!(hit.prefetch_recommended);
+        assert_eq!(hit.remaining_ttl.as_seconds(), 15);
+        assert_eq!(hit.records[0].ttl.as_seconds(), 15);
+
+        // Past max_stale_secs (30 + 120 = 150s): misses even with allow_stale=true and prunes.
+        clock.advance_secs(111);
+        assert_eq!(cache.lookup(&k, true), CacheLookup::Miss);
+        let stats = cache.stats();
+        assert_eq!(stats.positive.stale_hits, 1);
+        assert_eq!(stats.positive.expirations, 1);
+        assert_eq!(stats.positive.entries, 0);
+    }
+
+    #[test]
+    fn negative_cache_rfc2308_caps_ttl_and_isolates_from_positive() {
+        let clock = Arc::new(ManualClock::new(0));
+        let cache = DnsCache::new(CacheConfig::default(), clock.clone());
+        let neg_k = key("default", "missing.example.my.", RecordType::A);
+        let pos_k = key("default", "present.example.my.", RecordType::A);
+
+        assert!(cache.insert_positive(
+            pos_k.clone(),
+            vec![a_rr(
+                "present.example.my.",
+                Ipv4Addr::new(192, 0, 2, 10),
+                600
+            )],
+            None,
+        ));
+        // SOA RR TTL is 120s, SOA.minimum is 45s, caller passes 900s -> capped to 45s.
+        assert!(cache.insert_negative(
+            neg_k.clone(),
+            NegativeKind::NxDomain,
+            Some(soa_rr("example.my.", 120, 45)),
+            900,
+        ));
+
+        clock.advance_secs(20);
+        let CacheLookup::Negative(nhit) = cache.lookup(&neg_k, false) else {
+            panic!("expected negative hit");
+        };
+        assert_eq!(nhit.kind, NegativeKind::NxDomain);
+        assert_eq!(nhit.remaining_ttl.as_seconds(), 25);
+        assert_eq!(nhit.soa.unwrap().ttl.as_seconds(), 25);
+
+        // Positive entry stays unaffected.
+        assert!(matches!(
+            cache.lookup(&pos_k, false),
+            CacheLookup::Positive(_)
+        ));
+
+        // Advance past 45s negative TTL -> negative expires, positive still fresh.
+        clock.advance_secs(25);
+        assert_eq!(cache.lookup(&neg_k, false), CacheLookup::Miss);
+        assert!(matches!(
+            cache.lookup(&pos_k, false),
+            CacheLookup::Positive(_)
+        ));
+
+        let stats = cache.stats();
+        assert_eq!(stats.negative.hits, 1);
+        assert_eq!(stats.negative.expirations, 1);
+        assert_eq!(stats.positive.entries, 1);
+    }
+
+    #[test]
+    fn failure_cache_rfc9520_caps_ttl_at_30s_and_expires() {
+        let clock = Arc::new(ManualClock::new(0));
+        let cfg = CacheConfig {
+            max_failure_ttl_secs: 30,
+            max_stale_secs: 600,
+            ..CacheConfig::default()
+        };
+        let cache = DnsCache::new(cfg, clock.clone());
+        let k = key("default", "flaky.example.my.", RecordType::A);
+
+        // Caller asks for 10 minutes; config caps to 30s.
+        assert!(cache.insert_failure(k.clone(), FailureKind::ServFail, 600));
+        clock.advance_secs(12);
+        let CacheLookup::Failure(fhit) = cache.lookup(&k, true) else {
+            panic!("expected failure hit");
+        };
+        assert_eq!(fhit.kind, FailureKind::ServFail);
+        assert_eq!(fhit.remaining_ttl.as_seconds(), 18);
+
+        // Failure entries are never served stale.
+        clock.advance_secs(18);
+        assert_eq!(cache.lookup(&k, true), CacheLookup::Miss);
+
+        // Even with huge max_failure_ttl_secs, RFC 9520 hard ceiling clamps to 300s.
+        let high = CacheConfig {
+            max_failure_ttl_secs: 9_999,
+            ..CacheConfig::default()
+        };
+        assert_eq!(high.rfc9520_failure_cap_secs(), 300);
+    }
+
+    #[test]
+    fn partition_isolation_invalidation_and_lru_caps() {
+        let clock = Arc::new(ManualClock::new(0));
+        let cfg = CacheConfig {
+            max_positive_entries: 2,
+            ..CacheConfig::default()
+        };
+        let cache = DnsCache::new(cfg, clock);
+
+        let a_k1 = key("profile-a", "h1.example.my.", RecordType::A);
+        let b_k1 = key("profile-b", "h1.example.my.", RecordType::A);
+        let a_k2 = key("profile-a", "h2.example.my.", RecordType::A);
+
+        assert!(cache.insert_positive(
+            a_k1.clone(),
+            vec![a_rr("h1.example.my.", Ipv4Addr::new(10, 0, 0, 1), 60)],
+            None,
+        ));
+        // profile-b does not observe profile-a's entry.
+        assert_eq!(cache.lookup(&b_k1, false), CacheLookup::Miss);
+
+        assert!(cache.insert_positive(
+            b_k1.clone(),
+            vec![a_rr("h1.example.my.", Ipv4Addr::new(10, 0, 0, 2), 60)],
+            None,
+        ));
+        // Touch a_k1 so b_k1 becomes LRU.
+        assert!(matches!(
+            cache.lookup(&a_k1, false),
+            CacheLookup::Positive(_)
+        ));
+
+        // Inserting a_k2 evicts b_k1 (LRU).
+        assert!(cache.insert_positive(
+            a_k2.clone(),
+            vec![a_rr("h2.example.my.", Ipv4Addr::new(10, 0, 0, 3), 60)],
+            None,
+        ));
+        assert_eq!(cache.lookup(&b_k1, false), CacheLookup::Miss);
+        assert!(matches!(
+            cache.lookup(&a_k1, false),
+            CacheLookup::Positive(_)
+        ));
+        assert!(matches!(
+            cache.lookup(&a_k2, false),
+            CacheLookup::Positive(_)
+        ));
+        assert_eq!(cache.stats().positive.evictions, 1);
+
+        // invalidate_name removes only matching (partition, name).
+        cache.invalidate_name(
+            "profile-a",
+            &Name::from_presentation("H1.EXAMPLE.MY.").unwrap(),
+        );
+        assert_eq!(cache.lookup(&a_k1, false), CacheLookup::Miss);
+        assert!(matches!(
+            cache.lookup(&a_k2, false),
+            CacheLookup::Positive(_)
+        ));
+
+        // invalidate_partition wipes remaining profile-a entries.
+        cache.invalidate_partition("profile-a");
+        assert_eq!(cache.lookup(&a_k2, false), CacheLookup::Miss);
+        assert_eq!(cache.stats().positive.entries, 0);
+    }
+
+    #[test]
+    fn memory_budget_evicts_lru_across_stores() {
+        let clock = Arc::new(ManualClock::new(0));
+        let k1 = key("p", "m1.example.my.", RecordType::A);
+        let k2 = key("p", "m2.example.my.", RecordType::A);
+        let r1 = vec![a_rr("m1.example.my.", Ipv4Addr::new(192, 0, 2, 1), 60)];
+        let one_entry_bytes = estimate_positive_bytes(&k1, &r1);
+
+        // Budget holds exactly one entry.
+        let cfg = CacheConfig {
+            max_memory_bytes: one_entry_bytes,
+            ..CacheConfig::default()
+        };
+        let cache = DnsCache::new(cfg, clock);
+        assert!(cache.insert_positive(k1.clone(), r1, None));
+        assert!(cache.insert_positive(
+            k2.clone(),
+            vec![a_rr("m2.example.my.", Ipv4Addr::new(192, 0, 2, 2), 60)],
+            None,
+        ));
+        assert_eq!(cache.lookup(&k1, false), CacheLookup::Miss);
+        assert!(matches!(cache.lookup(&k2, false), CacheLookup::Positive(_)));
+        assert_eq!(cache.stats().positive.evictions, 1);
+    }
+}

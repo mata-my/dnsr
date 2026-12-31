@@ -294,3 +294,47 @@ fn facade_dnssec_tsig_signs_and_verifies() {
     let verified = verify_message(&signed[..slen], &key, 1_700_000_000, None).unwrap();
     assert_eq!(verified.mac, mac);
 }
+
+#[cfg(feature = "cache")]
+#[test]
+fn facade_cache_positive_and_negative_isolation() {
+    use std::sync::Arc;
+
+    use dnsr::cache::{CacheConfig, CacheKey, CacheLookup, DnsCache, ManualClock, NegativeKind};
+
+    let clock = Arc::new(ManualClock::new(0));
+    let cache = DnsCache::new(CacheConfig::default(), clock.clone());
+    let k = CacheKey::new(
+        "default",
+        Name::from_presentation("cached.example.my.").unwrap(),
+        RecordType::A,
+        RecordClass::IN,
+    );
+    assert!(cache.insert_positive(
+        k.clone(),
+        vec![ResourceRecord::new(
+            Name::from_presentation("cached.example.my.").unwrap(),
+            RecordClass::IN,
+            Ttl::from_wire(60),
+            RData::A(Ipv4Addr::new(192, 0, 2, 77)),
+        )],
+        None,
+    ));
+    clock.advance_secs(10);
+    assert!(matches!(
+        cache.lookup(&k, false),
+        CacheLookup::Positive(ref hit) if hit.remaining_ttl.as_seconds() == 50
+    ));
+
+    let nk = CacheKey::new(
+        "default",
+        Name::from_presentation("absent.example.my.").unwrap(),
+        RecordType::A,
+        RecordClass::IN,
+    );
+    assert!(cache.insert_negative(nk.clone(), NegativeKind::NxDomain, None, 20));
+    assert!(matches!(
+        cache.lookup(&nk, false),
+        CacheLookup::Negative(ref hit) if hit.kind == NegativeKind::NxDomain
+    ));
+}

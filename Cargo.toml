@@ -4,6 +4,7 @@ members = [
     "apps/dnsrd",
     "crates/dnsr",
     "crates/dnsr-authoritative",
+    "crates/dnsr-cache",
     "crates/dnsr-dnssec",
     "crates/dnsr-net",
     "crates/dnsr-observe",
@@ -36,6 +37,7 @@ dnsr-proto = { version = "0.1.0", path = "crates/dnsr-proto", default-features =
 dnsr-net = { version = "0.1.0", path = "crates/dnsr-net" }
 dnsr-zone = { version = "0.1.0", path = "crates/dnsr-zone" }
 dnsr-authoritative = { version = "0.1.0", path = "crates/dnsr-authoritative" }
+dnsr-cache = { version = "0.1.0", path = "crates/dnsr-cache" }
 dnsr-dnssec = { version = "0.1.0", path = "crates/dnsr-dnssec" }
 dnsr-observe = { version = "0.1.0", path = "crates/dnsr-observe" }
 dnsr-service = { version = "0.1.0", path = "crates/dnsr-service" }

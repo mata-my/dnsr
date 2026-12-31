@@ -1,0 +1,15 @@
+[package]
+name = "dnsr-cache"
+description = "Runtime-independent positive, RFC 2308 negative, and RFC 9520 failure DNS caches with deterministic clock support."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+dnsr-proto = { workspace = true, features = ["std"] }
+
+[lints]
+workspace = true
