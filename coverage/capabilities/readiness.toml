@@ -45,9 +45,9 @@ notes = "Pure RFC 1034 authoritative engine, isolated DNS views, async UDP/TCP s
 id = "secondary"
 name = "Secondary & Transfers"
 crate = "dnsr-authoritative"
-version = ""
-readiness = "R0"
-notes = "Planned for Phase 5 (v0.5): AXFR, IXFR, NOTIFY, TSIG, journal, recovery."
+version = "0.1.0"
+readiness = "R2"
+notes = "TSIG (RFC 8945), AXFR (RFC 5936), condensed IXFR (RFC 1995) with AXFR fallback, NOTIFY (RFC 1996), bounded ZoneJournal, deterministic SecondaryState, and loopback replication integration suites pass. R3 requires independent interop against BIND/Knot/NSD."
 
 [[component]]
 id = "resolver"

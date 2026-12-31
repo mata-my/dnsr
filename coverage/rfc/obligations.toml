@@ -241,11 +241,26 @@ rfc = 5936
 section = "2"
 role = "transfers"
 level = "required"
-status = "planned"
+status = "tested"
 summary = "Support standards-compliant AXFR full zone transfer framing, SOA bracketing, and atomic activation."
-implementation = []
-positive_tests = []
-negative_tests = []
+implementation = ["crates/dnsr-authoritative/src/transfer/axfr.rs", "crates/dnsr-authoritative/src/server.rs", "crates/dnsr-authoritative/src/engine.rs"]
+positive_tests = ["dnsr_authoritative::transfer::axfr::tests::single_and_multi_message_axfr_with_tsig_chaining", "dnsr_authoritative::server::tests::axfr_udp_notimp_unauthorized_refused_and_tsig_loopback_fetch", "transfer_integration::initial_tsig_axfr_sync_activates_secondary_snapshot"]
+negative_tests = ["dnsr_authoritative::transfer::axfr::tests::receiver_rejects_bad_soa_bracketing_premature_eof_and_limits", "dnsr_authoritative::server::tests::axfr_udp_notimp_unauthorized_refused_and_tsig_loopback_fetch", "transfer_integration::unauthorized_and_wrong_tsig_axfr_preserve_secondary_state", "transfer_integration::tampered_tsig_axfr_and_ixfr_messages_preserve_live_secondary"]
+interop_tests = []
+evidence = []
+
+[[obligation]]
+id = "DNSR-XFER-002"
+category = "transfers"
+rfc = 1995
+section = "2,3,4"
+role = "transfers"
+level = "required"
+status = "tested"
+summary = "Support condensed IXFR delta transfer with AXFR fallback, bounded zone journal, and RFC 1996 NOTIFY plus deterministic SOA refresh lifecycle."
+implementation = ["crates/dnsr-authoritative/src/transfer/journal.rs", "crates/dnsr-authoritative/src/transfer/ixfr.rs", "crates/dnsr-authoritative/src/transfer/notify.rs"]
+positive_tests = ["dnsr_authoritative::transfer::journal::tests::journal_chains_evicts_and_handles_rfc1982_wrap_around", "dnsr_authoritative::transfer::ixfr::tests::ixfr_up_to_date_condensed_deltas_tsig_and_axfr_fallback", "dnsr_authoritative::transfer::notify::tests::notify_query_and_ack_round_trip", "dnsr_authoritative::transfer::notify::tests::secondary_state_refresh_retry_expire_and_notify_transitions", "transfer_integration::incremental_tsig_chained_ixfr_updates_secondary_snapshot", "transfer_integration::notify_wire_round_trip_and_secondary_state_expiry", "transfer_integration::journal_eviction_triggers_axfr_fallback"]
+negative_tests = ["dnsr_authoritative::transfer::journal::tests::journal_chains_evicts_and_handles_rfc1982_wrap_around", "dnsr_authoritative::transfer::ixfr::tests::ixfr_rejects_trailing_record_after_closing_soa", "transfer_integration::tampered_tsig_axfr_and_ixfr_messages_preserve_live_secondary"]
 interop_tests = []
 evidence = []
 
@@ -301,11 +316,11 @@ rfc = 8945
 section = "5"
 role = "dnssec"
 level = "required"
-status = "planned"
+status = "tested"
 summary = "Authenticate and verify TSIG transaction signatures using constant-time MAC comparisons."
-implementation = []
-positive_tests = []
-negative_tests = []
+implementation = ["crates/dnsr-dnssec/src/tsig.rs", "crates/dnsr-dnssec/src/error.rs"]
+positive_tests = ["dnsr_dnssec::tsig::tests::sign_and_verify_round_trip_all_algorithms_and_chaining", "transfer_integration::initial_tsig_axfr_sync_activates_secondary_snapshot"]
+negative_tests = ["dnsr_dnssec::tsig::tests::badkey_badsig_badtime_and_truncation_checks", "dnsr_dnssec::tsig::tests::debug_redacts_secret_and_empty_secret_rejected", "transfer_integration::unauthorized_and_wrong_tsig_axfr_preserve_secondary_state", "transfer_integration::tampered_tsig_axfr_and_ixfr_messages_preserve_live_secondary"]
 interop_tests = []
 evidence = []
 
