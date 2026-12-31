@@ -314,18 +314,19 @@ mod tests {
 
         let waker = Waker::noop();
         let mut cx = Context::from_waker(waker);
-        let mut fut1 = Box::pin(proxy.forward(&[0x01, 0x02]));
-        assert!(fut1.as_mut().poll(&mut cx).is_pending());
-        assert_eq!(proxy.active_in_flight(), 1);
-        assert_eq!(pool.snapshots()[0].active_in_flight, 1);
+        {
+            let mut fut1 = std::pin::pin!(proxy.forward(&[0x01, 0x02]));
+            assert!(fut1.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(proxy.active_in_flight(), 1);
+            assert_eq!(pool.snapshots()[0].active_in_flight, 1);
 
-        let mut fut2 = Box::pin(proxy.forward(&[0x03, 0x04]));
-        assert!(matches!(
-            fut2.as_mut().poll(&mut cx),
-            Poll::Ready(Err(ProxyError::QueueFull))
-        ));
+            let mut fut2 = std::pin::pin!(proxy.forward(&[0x03, 0x04]));
+            assert!(matches!(
+                fut2.as_mut().poll(&mut cx),
+                Poll::Ready(Err(ProxyError::QueueFull))
+            ));
+        }
 
-        drop(fut1);
         assert_eq!(proxy.active_in_flight(), 0);
         assert_eq!(pool.snapshots()[0].active_in_flight, 0);
     }
@@ -362,10 +363,11 @@ mod tests {
         let mut cx = Context::from_waker(waker);
 
         // Poll enters HalfOpen probe flight, then drop before completion.
-        let mut probe_fut = Box::pin(proxy.forward(&[0xAA, 0xBB]));
-        assert!(probe_fut.as_mut().poll(&mut cx).is_pending());
-        assert_eq!(pool.snapshots()[0].state, BackendState::HalfOpen);
-        drop(probe_fut);
+        {
+            let mut probe_fut = std::pin::pin!(proxy.forward(&[0xAA, 0xBB]));
+            assert!(probe_fut.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(pool.snapshots()[0].state, BackendState::HalfOpen);
+        }
 
         // Cancellation reverts HalfOpen -> Unhealthy so subsequent probes are not wedged.
         assert_eq!(pool.snapshots()[0].state, BackendState::Unhealthy);
