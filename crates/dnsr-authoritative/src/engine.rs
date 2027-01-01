@@ -174,6 +174,9 @@ impl AuthoritativeEngine {
         if query_wire.len() < HEADER_LEN {
             return Ok(None);
         }
+        if let Some(meta) = self.try_handle_wire_template(query_wire, out_buf, is_tcp) {
+            return Ok(Some(meta));
+        }
         let view = match MessageView::parse(query_wire, self.config.decode_limits) {
             Ok(v) => v,
             Err(_) => {
@@ -185,6 +188,158 @@ impl AuthoritativeEngine {
         };
         self.handle_query_view_with_meta(&view, out_buf, is_tcp)
             .map(Some)
+    }
+
+    /// Zero-parse, zero-allocation hot path serving pre-encoded exact-match `IN` responses from
+    /// [`FrozenZoneCatalog`] with byte-for-byte wire equivalence to the full engine path.
+    ///
+    /// Returns `None` for any query requiring full parsing, EDNS options, `DO=1`, DNSSEC proofs,
+    /// `NS`/`MX`/`SRV`/`CNAME`/`DNAME`/wildcards, truncation, or negative answers.
+    fn try_handle_wire_template(
+        &self,
+        query_wire: &[u8],
+        out_buf: &mut [u8],
+        is_tcp: bool,
+    ) -> Option<QueryResponseMeta> {
+        let frozen = self.frozen.as_ref()?;
+        // Minimum: 12-byte header + 1-byte root label + 2-byte qtype + 2-byte qclass.
+        if query_wire.len() < 17 {
+            return None;
+        }
+        let f0 = *query_wire.get(2)?;
+        let f1 = *query_wire.get(3)?;
+        // Require QR=0 (0x80), OPCODE=0 (0x78), TC=0 (0x02). Allow AA (ignored) and RD (echoed).
+        if (f0 & 0xFA) != 0 {
+            return None;
+        }
+        // Require QDCOUNT=1, ANCOUNT=0, NSCOUNT=0, ARCOUNT<=1.
+        let qdcount = u16::from_be_bytes([*query_wire.get(4)?, *query_wire.get(5)?]);
+        let ancount = u16::from_be_bytes([*query_wire.get(6)?, *query_wire.get(7)?]);
+        let nscount = u16::from_be_bytes([*query_wire.get(8)?, *query_wire.get(9)?]);
+        let arcount = u16::from_be_bytes([*query_wire.get(10)?, *query_wire.get(11)?]);
+        if qdcount != 1 || ancount != 0 || nscount != 0 || arcount > 1 {
+            return None;
+        }
+
+        // Single-pass uncompressed QNAME scan and ASCII lowercase into stack buffer.
+        let mut lower_buf = [0u8; MAX_NAME_LEN];
+        let mut had_uppercase = false;
+        let mut offset = HEADER_LEN;
+        let mut out_pos = 0usize;
+        loop {
+            let label_len = *query_wire.get(offset)?;
+            // Reject compression pointers and reserved label tags (0x40, 0x80, 0xC0).
+            if label_len >= 64 {
+                return None;
+            }
+            let len_usize = usize::from(label_len);
+            let dst_len = out_pos.checked_add(1)?.checked_add(len_usize)?;
+            if dst_len > MAX_NAME_LEN {
+                return None;
+            }
+            *lower_buf.get_mut(out_pos)? = label_len;
+            offset = offset.checked_add(1)?;
+            out_pos = out_pos.checked_add(1)?;
+            if label_len == 0 {
+                break;
+            }
+            let src_end = offset.checked_add(len_usize)?;
+            let src_label = query_wire.get(offset..src_end)?;
+            let dst_label = lower_buf.get_mut(out_pos..dst_len)?;
+            for (dst_b, &src_b) in dst_label.iter_mut().zip(src_label.iter()) {
+                if src_b.is_ascii_uppercase() {
+                    had_uppercase = true;
+                    *dst_b = src_b.to_ascii_lowercase();
+                } else {
+                    *dst_b = src_b;
+                }
+            }
+            offset = src_end;
+            out_pos = dst_len;
+        }
+
+        let qname_len = out_pos;
+        let qtype_hi = *query_wire.get(offset)?;
+        let qtype_lo = *query_wire.get(offset.checked_add(1)?)?;
+        let qclass_hi = *query_wire.get(offset.checked_add(2)?)?;
+        let qclass_lo = *query_wire.get(offset.checked_add(3)?)?;
+        let qtype = u16::from_be_bytes([qtype_hi, qtype_lo]);
+        let qclass = u16::from_be_bytes([qclass_hi, qclass_lo]);
+        if qclass != 1 {
+            return None;
+        }
+        offset = offset.checked_add(4)?;
+
+        let server_udp_size = self.config.clamped_udp_payload_size();
+        let (has_edns, opt_extra, udp_cap) = if arcount == 1 {
+            let opt_end = offset.checked_add(EDNS_OPT_WIRE_LEN)?;
+            if opt_end != query_wire.len() {
+                return None;
+            }
+            let opt = query_wire.get(offset..opt_end)?;
+            // Require owner=0x00, rtype=41 (OPT), version=0, DO=0, rdlen=0.
+            if opt.first().copied()? != 0x00
+                || opt.get(1).copied()? != 0x00
+                || opt.get(2).copied()? != 0x29
+                || opt.get(6).copied()? != 0x00
+                || (opt.get(7).copied()? & 0x80) != 0x00
+                || opt.get(9).copied()? != 0x00
+                || opt.get(10).copied()? != 0x00
+            {
+                return None;
+            }
+            let client_udp_size = u16::from_be_bytes([opt.get(3).copied()?, opt.get(4).copied()?]);
+            let negotiated = client_udp_size.clamp(MIN_UDP_PAYLOAD_SIZE, server_udp_size);
+            (true, EDNS_OPT_WIRE_LEN, usize::from(negotiated))
+        } else {
+            if offset != query_wire.len() {
+                return None;
+            }
+            (false, 0usize, usize::from(MIN_UDP_PAYLOAD_SIZE))
+        };
+
+        let effective_cap = if is_tcp {
+            out_buf.len().min(usize::from(u16::MAX))
+        } else {
+            out_buf.len().min(udp_cap)
+        };
+
+        let lower_qname = lower_buf.get(..qname_len)?;
+        let tmpl = frozen.lookup_wire_template(lower_qname, qtype, qclass)?;
+        let tmpl_len = tmpl.bytes.len();
+        let total_len = tmpl_len.checked_add(opt_extra)?;
+        if total_len > effective_cap {
+            return None;
+        }
+
+        let dst = out_buf.get_mut(..tmpl_len)?;
+        dst.copy_from_slice(tmpl.bytes);
+        // Patch QID and echo RD (0x01) + CD (0x10).
+        *dst.first_mut()? = *query_wire.first()?;
+        *dst.get_mut(1)? = *query_wire.get(1)?;
+        *dst.get_mut(2)? = 0x84 | (f0 & 0x01);
+        *dst.get_mut(3)? = f1 & 0x10;
+
+        if had_uppercase {
+            let qname_end = HEADER_LEN.checked_add(qname_len)?;
+            dst.get_mut(HEADER_LEN..qname_end)?
+                .copy_from_slice(query_wire.get(HEADER_LEN..qname_end)?);
+        }
+
+        if has_edns {
+            *dst.get_mut(11)? = 1;
+            let [u_hi, u_lo] = server_udp_size.to_be_bytes();
+            out_buf.get_mut(tmpl_len..total_len)?.copy_from_slice(&[
+                0x00, 0x00, 0x29, u_hi, u_lo, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            ]);
+        }
+
+        Some(QueryResponseMeta {
+            len: total_len,
+            rcode: ResponseCode::NOERROR,
+            qtype: Some(RecordType::from_u16(qtype)),
+            truncated: false,
+        })
     }
 
     /// Handles an already-parsed [`MessageView`], writing the authoritative response into `out_buf`.
@@ -1961,5 +2116,317 @@ sub.dest IN A 192.0.2.31
             v_host.answers().next().unwrap().rdata(),
             RDataRef::TXT(raw) if raw.as_wire() == b"\x07edge-01"
         ));
+    }
+
+    #[test]
+    fn wire_template_fast_path_matches_full_engine_byte_for_byte() {
+        let origin = Name::from_presentation("example.org.").unwrap();
+        let src = "\
+$TTL 300
+@ IN SOA ns1.example.org. hostmaster.example.org. 1 3600 900 1209600 300
+@ IN NS ns1.example.org.
+@ IN MX 10 mail.example.org.
+ns1 IN A 192.0.2.1
+mail IN A 192.0.2.2
+www IN A 192.0.2.10
+www IN A 192.0.2.11
+www IN AAAA 2001:db8::10
+txt IN TXT \"hello-world\"
+alias IN CNAME www.example.org.
+*.wild IN A 192.0.2.99
+sub IN NS ns1.sub.example.org.
+ns1.sub IN A 192.0.2.53
+";
+        let doc = parse_zone(src, &origin, RecordClass::IN, ZoneLimits::DEFAULT).unwrap();
+        let snap = compile_snapshot(
+            &doc,
+            ZoneGeneration::new(1, Serial::new(1), 1_700_000_000),
+            ZoneLimits::DEFAULT,
+        )
+        .unwrap();
+        let catalog = ZoneCatalog::new();
+        catalog.insert_or_publish(snap).unwrap();
+
+        let full_engine = AuthoritativeEngine::new(catalog.clone(), AuthoritativeConfig::default());
+        let frozen_engine =
+            AuthoritativeEngine::new_frozen(catalog, AuthoritativeConfig::default());
+
+        let build_q =
+            |name: &str, qtype: RecordType, id: u16, rd: bool, cd: bool, opt: Option<OptRecord>| {
+                let mut buf = vec![0u8; 512];
+                let mut flags = HeaderFlags::query(rd);
+                flags.set_checking_disabled(cd);
+                let mut b = MessageBuilder::new(
+                    WireWriter::new(&mut buf, ResourceLimits::DEFAULT),
+                    id,
+                    flags,
+                    false,
+                )
+                .unwrap();
+                b.push_question(&Question::new(
+                    Name::from_presentation(name).unwrap(),
+                    qtype,
+                    RecordClass::IN,
+                ))
+                .unwrap();
+                if let Some(o) = opt {
+                    b.set_edns(&o).unwrap();
+                }
+                let len = b.finish().unwrap();
+                buf.truncate(len);
+                buf
+            };
+
+        let cases = vec![
+            // Template hits: A, AAAA, TXT, SOA, mixed-case 0x20, RD/CD combinations, empty EDNS.
+            build_q("www.example.org.", RecordType::A, 0x1234, true, false, None),
+            build_q("WwW.ExAmPlE.oRg.", RecordType::A, 0xABCD, false, true, None),
+            build_q(
+                "www.example.org.",
+                RecordType::AAAA,
+                0x2222,
+                true,
+                true,
+                None,
+            ),
+            build_q(
+                "TXT.example.org.",
+                RecordType::TXT,
+                0x3333,
+                false,
+                false,
+                None,
+            ),
+            build_q("example.org.", RecordType::SOA, 0x4444, true, false, None),
+            build_q(
+                "WwW.EXAMPLE.org.",
+                RecordType::A,
+                0x5555,
+                true,
+                false,
+                Some(OptRecord::new(1232)),
+            ),
+            // Fallbacks: DO=1, EDNS options, NS, MX, CNAME, wildcard, delegation, glue, NXDOMAIN, NODATA.
+            build_q(
+                "www.example.org.",
+                RecordType::A,
+                0x6666,
+                true,
+                false,
+                Some(OptRecord::new(1232).with_dnssec_ok(true)),
+            ),
+            build_q(
+                "www.example.org.",
+                RecordType::A,
+                0x7777,
+                true,
+                false,
+                Some({
+                    let mut opt = OptRecord::new(1232);
+                    opt.push_option(dnsr_proto::EdnsOption::Nsid(Box::from(&b""[..])));
+                    opt
+                }),
+            ),
+            build_q("example.org.", RecordType::NS, 0x8881, true, false, None),
+            build_q("example.org.", RecordType::MX, 0x8882, true, false, None),
+            build_q(
+                "alias.example.org.",
+                RecordType::A,
+                0x8883,
+                true,
+                false,
+                None,
+            ),
+            build_q(
+                "foo.wild.example.org.",
+                RecordType::A,
+                0x8884,
+                true,
+                false,
+                None,
+            ),
+            build_q(
+                "sub.example.org.",
+                RecordType::NS,
+                0x8885,
+                true,
+                false,
+                None,
+            ),
+            build_q(
+                "ns1.sub.example.org.",
+                RecordType::A,
+                0x8886,
+                true,
+                false,
+                None,
+            ),
+            build_q(
+                "missing.example.org.",
+                RecordType::A,
+                0x8887,
+                true,
+                false,
+                None,
+            ),
+            build_q(
+                "www.example.org.",
+                RecordType::TXT,
+                0x8888,
+                true,
+                false,
+                None,
+            ),
+        ];
+
+        let mut full_buf = [0u8; 4096];
+        let mut fast_buf = [0u8; 4096];
+        for (idx, q) in cases.iter().enumerate() {
+            for is_tcp in [false, true] {
+                let full_meta = full_engine
+                    .handle_query_with_meta(q, &mut full_buf, is_tcp)
+                    .unwrap()
+                    .unwrap();
+                let fast_meta = frozen_engine
+                    .handle_query_with_meta(q, &mut fast_buf, is_tcp)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    fast_meta, full_meta,
+                    "case {idx} (is_tcp={is_tcp}) meta mismatch"
+                );
+                assert_eq!(
+                    &fast_buf[..fast_meta.len],
+                    &full_buf[..full_meta.len],
+                    "case {idx} (is_tcp={is_tcp}) wire mismatch"
+                );
+            }
+        }
+        // Small UDP buffer forcing TC=1 truncation falls back identically.
+        let big_q = build_q("www.example.org.", RecordType::A, 0x9999, true, false, None);
+        let mut small_full = [0u8; 40];
+        let mut small_fast = [0u8; 40];
+        let sf = full_engine
+            .handle_query_with_meta(&big_q, &mut small_full, false)
+            .unwrap()
+            .unwrap();
+        let ss = frozen_engine
+            .handle_query_with_meta(&big_q, &mut small_fast, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ss, sf);
+        assert!(ss.truncated);
+        assert_eq!(&small_fast[..ss.len], &small_full[..sf.len]);
+    }
+
+    #[test]
+    fn wire_template_respects_deeper_child_zone_shadowing() {
+        let parent_origin = Name::from_presentation("example.org.").unwrap();
+        let parent_src = "\
+$TTL 300
+@ IN SOA ns1.example.org. hm.example.org. 1 3600 900 1209600 300
+@ IN NS ns1.example.org.
+ns1 IN A 192.0.2.1
+other IN A 192.0.2.2
+cname-shadow.sub IN A 192.0.2.10
+nx-shadow.sub IN A 192.0.2.11
+nodata-shadow.sub IN A 192.0.2.12
+sub IN A 192.0.2.13
+";
+        let child_origin = Name::from_presentation("sub.example.org.").unwrap();
+        let child_src = "\
+$TTL 300
+@ IN SOA ns1.sub.example.org. hm.sub.example.org. 1 3600 900 1209600 300
+@ IN NS ns1.sub.example.org.
+ns1 IN A 192.0.2.21
+live IN A 192.0.2.22
+cname-shadow IN CNAME other.example.org.
+nodata-shadow IN TXT \"only-txt\"
+";
+        let parent_doc = parse_zone(
+            parent_src,
+            &parent_origin,
+            RecordClass::IN,
+            ZoneLimits::DEFAULT,
+        )
+        .unwrap();
+        let child_doc = parse_zone(
+            child_src,
+            &child_origin,
+            RecordClass::IN,
+            ZoneLimits::DEFAULT,
+        )
+        .unwrap();
+        let catalog = ZoneCatalog::new();
+        catalog
+            .insert_or_publish(
+                compile_snapshot(
+                    &parent_doc,
+                    ZoneGeneration::new(1, Serial::new(1), 1_700_000_000),
+                    ZoneLimits::DEFAULT,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        catalog
+            .insert_or_publish(
+                compile_snapshot(
+                    &child_doc,
+                    ZoneGeneration::new(1, Serial::new(1), 1_700_000_000),
+                    ZoneLimits::DEFAULT,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+
+        let full_engine = AuthoritativeEngine::new(catalog.clone(), AuthoritativeConfig::default());
+        let frozen_engine =
+            AuthoritativeEngine::new_frozen(catalog, AuthoritativeConfig::default());
+
+        let mut full_buf = [0u8; 4096];
+        let mut fast_buf = [0u8; 4096];
+        for (idx, qname) in [
+            "other.example.org.",
+            "live.sub.example.org.",
+            "cname-shadow.sub.example.org.",
+            "nx-shadow.sub.example.org.",
+            "nodata-shadow.sub.example.org.",
+            "sub.example.org.",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut qbuf = vec![0u8; 512];
+            let mut b = MessageBuilder::new(
+                WireWriter::new(&mut qbuf, ResourceLimits::DEFAULT),
+                0x2000 + (idx as u16),
+                HeaderFlags::query(true),
+                false,
+            )
+            .unwrap();
+            b.push_question(&Question::new(
+                Name::from_presentation(qname).unwrap(),
+                RecordType::A,
+                RecordClass::IN,
+            ))
+            .unwrap();
+            let qlen = b.finish().unwrap();
+            qbuf.truncate(qlen);
+
+            let fm = full_engine
+                .handle_query_with_meta(&qbuf, &mut full_buf, false)
+                .unwrap()
+                .unwrap();
+            let sm = frozen_engine
+                .handle_query_with_meta(&qbuf, &mut fast_buf, false)
+                .unwrap()
+                .unwrap();
+            assert_eq!(sm, fm, "shadowing meta mismatch for {qname}");
+            assert_eq!(
+                &fast_buf[..sm.len],
+                &full_buf[..fm.len],
+                "shadowing wire mismatch for {qname}"
+            );
+        }
     }
 }

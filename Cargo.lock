@@ -415,6 +415,7 @@ name = "dnsr-zone"
 version = "0.1.0"
 dependencies = [
  "dnsr-proto",
+ "rustc-hash",
  "thiserror 2.0.27",
 ]
 
@@ -1074,6 +1075,12 @@ dependencies = [
  "quote",
  "syn 3.0.14",
 ]
+
+[[package]]
+name = "rustc-hash"
+version = "2.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2af34bff64b5830c0d8e220b4e63492bc310b6abc7a97cd7dd4e28899b98ffbf"
 
 [[package]]
 name = "rusticata-macros"

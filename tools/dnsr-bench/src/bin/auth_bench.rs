@@ -78,7 +78,7 @@ fn build_engine() -> Result<AuthoritativeEngine, String> {
     catalog
         .insert_or_publish(snap)
         .map_err(|err| format!("catalog insert failed: {err}"))?;
-    Ok(AuthoritativeEngine::new(
+    Ok(AuthoritativeEngine::new_frozen(
         catalog,
         AuthoritativeConfig::default(),
     ))

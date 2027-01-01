@@ -3,12 +3,353 @@
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
-use dnsr_proto::{MAX_NAME_LEN, Name, NameRef, RecordClass};
+use dnsr_proto::{
+    HEADER_LEN, HeaderFlags, MAX_NAME_LEN, MessageBuilder, Name, NameRef, Question, RData,
+    RecordClass, RecordType, ResourceLimits, ResourceRecord, ResponseCode, WireWriter,
+};
+use rustc_hash::FxHashMap;
 
 use crate::error::ZoneError;
 use crate::generation::ZoneGeneration;
+use crate::rrset::Rrset;
 use crate::snapshot::ZoneSnapshot;
 use crate::store::AtomicZone;
+
+/// Byte length of the packed wire-template lookup key header (`qtype` + `qclass`).
+const TEMPLATE_KEY_HEADER_LEN: usize = 4;
+/// Maximum pre-encoded template length encoded in a `u16`.
+const MAX_WIRE_TEMPLATE_BYTES: usize = u16::MAX as usize;
+
+/// Zero-copy view of a pre-encoded exact-match authoritative DNS response template.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WireTemplateRef<'a> {
+    /// Complete wire response (`QR=1`, `AA=1`, `RD=0`, `RA=0`, `ARCOUNT=0`) with a
+    /// lowercased uncompressed question and `0xC00C`-compressed answer owner names.
+    pub bytes: &'a [u8],
+    /// Number of answer records encoded in `bytes`.
+    pub answer_count: u16,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WireTemplateEntry {
+    offset: u32,
+    len: u16,
+    answer_count: u16,
+}
+
+/// Flat-arena pre-encoded response table built once when freezing a [`ZoneCatalog`].
+#[derive(Debug, Clone, Default)]
+struct WireTemplateTable {
+    arena: Box<[u8]>,
+    /// Keyed by `[qtype_hi, qtype_lo, qclass_hi, qclass_lo, ...lower_wire_qname]` so lookups
+    /// probe a stack buffer with zero heap allocations.
+    entries: FxHashMap<Box<[u8]>, WireTemplateEntry>,
+}
+
+impl WireTemplateTable {
+    fn lookup(
+        &self,
+        lower_wire_qname: &[u8],
+        qtype: u16,
+        qclass: u16,
+    ) -> Option<WireTemplateRef<'_>> {
+        if self.entries.is_empty() || lower_wire_qname.len() > MAX_NAME_LEN {
+            return None;
+        }
+        let mut key_buf = [0u8; TEMPLATE_KEY_HEADER_LEN + MAX_NAME_LEN];
+        let [t_hi, t_lo] = qtype.to_be_bytes();
+        let [c_hi, c_lo] = qclass.to_be_bytes();
+        let header = key_buf.get_mut(..TEMPLATE_KEY_HEADER_LEN)?;
+        header.copy_from_slice(&[t_hi, t_lo, c_hi, c_lo]);
+        let key_len = TEMPLATE_KEY_HEADER_LEN.checked_add(lower_wire_qname.len())?;
+        let name_dst = key_buf.get_mut(TEMPLATE_KEY_HEADER_LEN..key_len)?;
+        name_dst.copy_from_slice(lower_wire_qname);
+        let key_slice = key_buf.get(..key_len)?;
+        let entry = self.entries.get(key_slice)?;
+        let start = usize::try_from(entry.offset).ok()?;
+        let end = start.checked_add(usize::from(entry.len))?;
+        let bytes = self.arena.get(start..end)?;
+        Some(WireTemplateRef {
+            bytes,
+            answer_count: entry.answer_count,
+        })
+    }
+
+    fn build(by_origin: &HashMap<Box<[u8]>, FrozenBucket>) -> Self {
+        let mut zones: Vec<&ZoneSnapshot> = Vec::new();
+        for bucket in by_origin.values() {
+            for (class, snap) in bucket {
+                if *class == RecordClass::IN {
+                    zones.push(snap.as_ref());
+                }
+            }
+        }
+        // Populate parent (shorter) zones first so deeper child zones overwrite shadowed names.
+        zones.sort_by_key(|snap| snap.origin().label_count());
+
+        let mut arena: Vec<u8> = Vec::new();
+        let mut entries: FxHashMap<Box<[u8]>, WireTemplateEntry> = FxHashMap::default();
+        let mut lower_buf = [0u8; MAX_NAME_LEN];
+        let mut key_buf = [0u8; TEMPLATE_KEY_HEADER_LEN + MAX_NAME_LEN];
+        let mut encode_buf = [0u8; 4096];
+
+        for snap in zones {
+            let zone_label_count = snap.origin().label_count();
+            let mut delegation_cuts: Vec<NameRef<'_>> = Vec::new();
+            let mut dname_cuts: Vec<NameRef<'_>> = Vec::new();
+            for node in snap.nodes() {
+                if node.is_delegation {
+                    delegation_cuts.push(node.owner.as_name_ref());
+                    continue;
+                }
+                if node.is_empty_non_terminal {
+                    continue;
+                }
+                let owner_wire = node.owner.as_wire();
+                // Skip wildcard owners so RFC 4592 synthesis runs on the full engine path.
+                if owner_wire.starts_with(b"\x01*") {
+                    continue;
+                }
+                // Skip glue records strictly beneath a delegation cut or DNAME owner.
+                let owner_ref = node.owner.as_name_ref();
+                if delegation_cuts
+                    .iter()
+                    .chain(dname_cuts.iter())
+                    .any(|&cut| owner_ref != cut && owner_ref.is_subdomain_of(cut))
+                {
+                    continue;
+                }
+                if node.rrsets.iter().any(|rr| rr.rtype() == RecordType::DNAME) {
+                    dname_cuts.push(owner_ref);
+                    continue;
+                }
+                // Skip owners holding CNAME so RFC 1034 chains run in full.
+                if node.rrsets.iter().any(|rr| rr.rtype() == RecordType::CNAME) {
+                    continue;
+                }
+
+                let qname_len = lowercase_wire_ref_into(owner_ref, &mut lower_buf);
+                let Some(lower_qname) = lower_buf.get(..qname_len) else {
+                    continue;
+                };
+                // Skip parent records shadowed by any deeper child IN zone origin (even when the
+                // child omits the name or serves a CNAME/DNAME/wildcard/non-template RRset).
+                if is_shadowed_by_deeper_zone(
+                    lower_qname,
+                    owner_ref.label_count(),
+                    zone_label_count,
+                    by_origin,
+                ) {
+                    continue;
+                }
+                let Ok(lower_name) = Name::from_wire_uncompressed(lower_qname) else {
+                    continue;
+                };
+
+                for rrset in &node.rrsets {
+                    if rrset.rclass() != RecordClass::IN
+                        || !is_template_eligible_type(rrset.rtype())
+                    {
+                        continue;
+                    }
+                    let Ok(answer_count) = u16::try_from(rrset.rdata().len()) else {
+                        continue;
+                    };
+                    if answer_count == 0 {
+                        continue;
+                    }
+                    let Some(encoded_len) =
+                        encode_wire_template(&lower_name, lower_qname, rrset, &mut encode_buf)
+                    else {
+                        continue;
+                    };
+                    let Some(encoded_slice) = encode_buf.get(..encoded_len) else {
+                        continue;
+                    };
+                    if !(HEADER_LEN..=MAX_WIRE_TEMPLATE_BYTES).contains(&encoded_len) {
+                        continue;
+                    }
+                    let Ok(offset) = u32::try_from(arena.len()) else {
+                        break;
+                    };
+                    let Ok(len_u16) = u16::try_from(encoded_len) else {
+                        continue;
+                    };
+                    let [t_hi, t_lo] = rrset.rtype().to_u16().to_be_bytes();
+                    let [c_hi, c_lo] = RecordClass::IN.to_u16().to_be_bytes();
+                    let Some(key_len) = TEMPLATE_KEY_HEADER_LEN.checked_add(qname_len) else {
+                        continue;
+                    };
+                    let Some(hdr_dst) = key_buf.get_mut(..TEMPLATE_KEY_HEADER_LEN) else {
+                        continue;
+                    };
+                    hdr_dst.copy_from_slice(&[t_hi, t_lo, c_hi, c_lo]);
+                    let Some(name_dst) = key_buf.get_mut(TEMPLATE_KEY_HEADER_LEN..key_len) else {
+                        continue;
+                    };
+                    name_dst.copy_from_slice(lower_qname);
+                    let Some(key_slice) = key_buf.get(..key_len) else {
+                        continue;
+                    };
+
+                    arena.extend_from_slice(encoded_slice);
+                    let _ = entries.insert(
+                        Box::from(key_slice),
+                        WireTemplateEntry {
+                            offset,
+                            len: len_u16,
+                            answer_count,
+                        },
+                    );
+                }
+            }
+        }
+
+        Self {
+            arena: arena.into_boxed_slice(),
+            entries,
+        }
+    }
+}
+
+fn is_shadowed_by_deeper_zone(
+    lower_owner: &[u8],
+    owner_label_count: usize,
+    zone_label_count: usize,
+    by_origin: &HashMap<Box<[u8]>, FrozenBucket>,
+) -> bool {
+    if owner_label_count <= zone_label_count {
+        return false;
+    }
+    let mut offset = 0usize;
+    let mut remaining_labels = owner_label_count;
+    while remaining_labels > zone_label_count {
+        let Some(candidate) = lower_owner.get(offset..) else {
+            return false;
+        };
+        if let Some(bucket) = by_origin.get(candidate)
+            && bucket.iter().any(|(c, _)| *c == RecordClass::IN)
+        {
+            return true;
+        }
+        let Some(&label_len) = lower_owner.get(offset) else {
+            return false;
+        };
+        if label_len == 0 {
+            return false;
+        }
+        let Some(next) = offset
+            .checked_add(1)
+            .and_then(|v| v.checked_add(usize::from(label_len)))
+        else {
+            return false;
+        };
+        offset = next;
+        remaining_labels = remaining_labels.saturating_sub(1);
+    }
+    false
+}
+
+const fn is_template_eligible_type(rtype: RecordType) -> bool {
+    matches!(
+        rtype,
+        RecordType::A
+            | RecordType::AAAA
+            | RecordType::TXT
+            | RecordType::PTR
+            | RecordType::CAA
+            | RecordType::SOA
+            | RecordType::HTTPS
+            | RecordType::SVCB
+    )
+}
+
+fn encode_wire_template(
+    lower_owner: &Name,
+    lower_qname: &[u8],
+    rrset: &Rrset,
+    out_buf: &mut [u8],
+) -> Option<usize> {
+    let rtype = rrset.rtype();
+    // Fast direct wire encoder for fixed-layout A / AAAA RRsets (avoids MessageBuilder overhead).
+    if matches!(rtype, RecordType::A | RecordType::AAAA) {
+        let rdata_len = if rtype == RecordType::A {
+            4usize
+        } else {
+            16usize
+        };
+        let rr_len = 12usize.checked_add(rdata_len)?;
+        let ans_count = rrset.rdata().len();
+        let ans_bytes = rr_len.checked_mul(ans_count)?;
+        let total_len = HEADER_LEN
+            .checked_add(lower_qname.len())?
+            .checked_add(4)?
+            .checked_add(ans_bytes)?;
+        if total_len > out_buf.len() {
+            return None;
+        }
+        let ans_u16 = u16::try_from(ans_count).ok()?;
+        let [an_hi, an_lo] = ans_u16.to_be_bytes();
+        let [t_hi, t_lo] = rtype.to_u16().to_be_bytes();
+        let [ttl0, ttl1, ttl2, ttl3] = rrset.ttl().as_seconds().to_be_bytes();
+        let [rd_hi, rd_lo] = u16::try_from(rdata_len).ok()?.to_be_bytes();
+
+        // Header: ID=0, QR=1|AA=1 (0x84), flags2=0x00, QDCOUNT=1, ANCOUNT=n, NSCOUNT=0, ARCOUNT=0.
+        out_buf
+            .get_mut(..HEADER_LEN)?
+            .copy_from_slice(&[0, 0, 0x84, 0x00, 0, 1, an_hi, an_lo, 0, 0, 0, 0]);
+        let mut pos = HEADER_LEN;
+        let q_end = pos.checked_add(lower_qname.len())?;
+        out_buf.get_mut(pos..q_end)?.copy_from_slice(lower_qname);
+        pos = q_end;
+        let qc_end = pos.checked_add(4)?;
+        out_buf
+            .get_mut(pos..qc_end)?
+            .copy_from_slice(&[t_hi, t_lo, 0, 1]);
+        pos = qc_end;
+
+        for data in rrset.rdata() {
+            let rr_end = pos.checked_add(rr_len)?;
+            let slot = out_buf.get_mut(pos..rr_end)?;
+            slot.get_mut(..12)?.copy_from_slice(&[
+                0xC0, 0x0C, t_hi, t_lo, 0, 1, ttl0, ttl1, ttl2, ttl3, rd_hi, rd_lo,
+            ]);
+            match data {
+                RData::A(ip) => slot.get_mut(12..16)?.copy_from_slice(&ip.octets()),
+                RData::AAAA(ip) => slot.get_mut(12..28)?.copy_from_slice(&ip.octets()),
+                _ => return None,
+            }
+            pos = rr_end;
+        }
+        return Some(pos);
+    }
+
+    // Encode all other eligible RRsets with MessageBuilder for guaranteed wire equivalence.
+    let mut rflags = HeaderFlags::response_from(HeaderFlags::query(false), ResponseCode::NOERROR);
+    rflags.set_authoritative(true);
+    rflags.set_recursion_available(false);
+    let mut builder = MessageBuilder::new(
+        WireWriter::new(out_buf, ResourceLimits::DEFAULT),
+        0,
+        rflags,
+        true,
+    )
+    .ok()?;
+    let question = Question::new(lower_owner.clone(), rtype, RecordClass::IN);
+    builder.push_question(&question).ok()?;
+    for data in rrset.rdata() {
+        let rr = ResourceRecord::new(
+            lower_owner.clone(),
+            RecordClass::IN,
+            rrset.ttl(),
+            data.clone(),
+        );
+        if !builder.try_push_answer(&rr).ok()? {
+            return None;
+        }
+    }
+    builder.finish().ok()
+}
 
 #[derive(Debug, Default)]
 struct CatalogInner {
@@ -241,8 +582,10 @@ impl ZoneCatalog {
                 .collect();
             let _ = by_origin.insert(key.clone(), frozen_bucket);
         }
+        let wire_templates = WireTemplateTable::build(&by_origin);
         FrozenZoneCatalog {
             by_origin,
+            wire_templates,
             count: inner.count,
         }
     }
@@ -257,10 +600,22 @@ type FrozenBucket = Vec<(RecordClass, Arc<ZoneSnapshot>)>;
 #[derive(Debug, Clone, Default)]
 pub struct FrozenZoneCatalog {
     by_origin: HashMap<Box<[u8]>, FrozenBucket>,
+    wire_templates: WireTemplateTable,
     count: usize,
 }
 
 impl FrozenZoneCatalog {
+    /// Looks up a pre-encoded exact-match response template for `(lower_wire_qname, qtype, qclass)`
+    /// using one hash probe and zero heap allocations.
+    #[must_use]
+    pub fn lookup_wire_template(
+        &self,
+        lower_wire_qname: &[u8],
+        qtype: u16,
+        qclass: u16,
+    ) -> Option<WireTemplateRef<'_>> {
+        self.wire_templates.lookup(lower_wire_qname, qtype, qclass)
+    }
     /// Returns the snapshot matching `(origin, class)` exactly.
     #[must_use]
     pub fn get_exact_for_class(&self, origin: &Name, class: RecordClass) -> Option<&ZoneSnapshot> {

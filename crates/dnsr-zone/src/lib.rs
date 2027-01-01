@@ -18,7 +18,7 @@ pub mod validate;
 pub mod writer;
 
 pub use builder::compile_snapshot;
-pub use catalog::{FrozenZoneCatalog, ZoneCatalog};
+pub use catalog::{FrozenZoneCatalog, WireTemplateRef, ZoneCatalog};
 pub use catalog_zone::{
     CATALOG_ZONE_VERSION, CatalogDiff, CatalogMember, diff_catalog_members, generate_catalog_zone,
     parse_catalog_members,
