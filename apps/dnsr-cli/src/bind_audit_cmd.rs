@@ -1523,8 +1523,8 @@ pub fn audit_named_conf_bundle(
                 .map_or("unreadable entry file", |u| u.detail.as_str())
         ));
     }
-    let source_label = fs::canonicalize(named_conf)
-        .map_or_else(|_| entry_raw, |p| format_relative_path(&root_canon, &p));
+    let source_label =
+        fs::canonicalize(named_conf).map_or(entry_raw, |p| format_relative_path(&root_canon, &p));
     Ok(analyze_statements(
         &source_label,
         &stmts,
