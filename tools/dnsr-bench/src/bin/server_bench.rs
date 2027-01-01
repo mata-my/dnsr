@@ -9,7 +9,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use dnsr_authoritative::build_update_message;
+use dnsr_authoritative::{
+    AuthoritativeConfig, AuthoritativeEngine, DnsView, IpNet, ViewRouter, ViewSelectContext,
+    build_update_message,
+};
 use dnsr_cache::{CacheConfig, CacheKey, CacheLookup, CacheValidationMeta, DnsCache, ManualClock};
 use dnsr_dnssec::{TsigAlgorithm, TsigKey};
 use dnsr_net::{Client, ClientConfig, QueryMode};
@@ -18,8 +21,10 @@ use dnsr_proto::{
     ExtendedDnsErrorCode, HeaderFlags, MessageBuilder, MessageView, Name, RData, RecordClass,
     RecordType, ResourceLimits, ResourceRecord, ResponseCode, Serial, Soa, Ttl, WireWriter,
 };
-use dnsr_server::{DnsRuntime, parse_config_str};
-use dnsr_zone::{ZoneDocument, ZoneGeneration, ZoneLimits, compile_snapshot};
+use dnsr_server::{
+    CompareMode, DnsRuntime, SimulationRequest, compile_deployment, parse_config_str,
+};
+use dnsr_zone::{ZoneCatalog, ZoneDocument, ZoneGeneration, ZoneLimits, compile_snapshot};
 use serde::Serialize;
 use tokio::net::UdpSocket;
 
@@ -64,6 +69,51 @@ struct ServerBenchReport {
     policy_1m_scale: Option<PolicyScaleReport>,
     protected_forwarding_1m_rules_udp: Option<ProtectiveForward1MReport>,
     dynamic_updates_under_live_traffic: Option<DynamicUpdatesUnderLoadReport>,
+    multi_view_scale: Option<MultiViewScaleReport>,
+}
+
+#[derive(Debug, Serialize)]
+struct MultiViewScaleReport {
+    views_1_vs_100: ViewCountScaleReport,
+    cidrs_100_vs_10000: CidrScaleReport,
+    shared_zones_100x100: SharedZonesScaleReport,
+    concurrent_simulation_under_live_load: ConcurrentSimulationReport,
+}
+
+#[derive(Debug, Serialize)]
+struct ViewCountScaleReport {
+    one_view_select_ns: f64,
+    hundred_views_select_ns: f64,
+    one_view_auth_ns: f64,
+    hundred_views_auth_ns: f64,
+}
+
+#[derive(Debug, Serialize)]
+struct CidrScaleReport {
+    cidrs_100_match_ns: f64,
+    cidrs_10000_match_ns: f64,
+}
+
+#[derive(Debug, Serialize)]
+struct SharedZonesScaleReport {
+    zones: usize,
+    views: usize,
+    logical_bindings: usize,
+    compile_ms: f64,
+    delta_rss_kib: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+struct ConcurrentSimulationReport {
+    udp_queries_sent: usize,
+    udp_queries_ok: usize,
+    udp_qps: f64,
+    udp_loss_pct: f64,
+    simulations_run: usize,
+    simulate_median_us: f64,
+    simulate_p95_us: f64,
+    compare_effective_median_us: f64,
+    compare_effective_p95_us: f64,
 }
 
 #[derive(Debug, Serialize)]
@@ -990,6 +1040,415 @@ scope = \"zonesub\"
     })
 }
 
+async fn bench_multi_view_scale(dir: &TempDirGuard) -> Result<MultiViewScaleReport, String> {
+    let origin = Name::from_presentation("mv.bench.").map_err(|e| format!("mv origin: {e}"))?;
+    let soa = Soa {
+        mname: Name::from_presentation("ns1.mv.bench.").map_err(|e| format!("mv ns: {e}"))?,
+        rname: Name::from_presentation("hm.mv.bench.").map_err(|e| format!("mv rname: {e}"))?,
+        serial: Serial::new(1),
+        refresh: 3600,
+        retry: 600,
+        expire: 86_400,
+        minimum: 300,
+    };
+    let mut doc = ZoneDocument::new(origin.clone(), RecordClass::IN, ZoneLimits::DEFAULT);
+    doc.push_record(ResourceRecord::new(
+        origin.clone(),
+        RecordClass::IN,
+        Ttl::from_wire(300),
+        RData::SOA(soa),
+    ))
+    .map_err(|e| format!("push soa: {e}"))?;
+    doc.push_record(ResourceRecord::new(
+        origin.clone(),
+        RecordClass::IN,
+        Ttl::from_wire(300),
+        RData::NS(Name::from_presentation("ns1.mv.bench.").map_err(|e| format!("mv ns: {e}"))?),
+    ))
+    .map_err(|e| format!("push ns: {e}"))?;
+    let www = Name::from_presentation("www.mv.bench.").map_err(|e| format!("mv www: {e}"))?;
+    doc.push_record(ResourceRecord::new(
+        www.clone(),
+        RecordClass::IN,
+        Ttl::from_wire(300),
+        RData::A(Ipv4Addr::new(10, 42, 0, 1)),
+    ))
+    .map_err(|e| format!("push a: {e}"))?;
+    let snap = Arc::new(
+        compile_snapshot(
+            &doc,
+            ZoneGeneration::new(1, Serial::new(1), 0),
+            ZoneLimits::DEFAULT,
+        )
+        .map_err(|e| format!("compile mv snap: {e}"))?,
+    );
+    let make_engine = || {
+        let cat = ZoneCatalog::new();
+        cat.insert_or_publish(Arc::clone(&snap))
+            .map_err(|e| format!("insert snap: {e}"))?;
+        Ok::<_, String>(AuthoritativeEngine::new_frozen(
+            cat,
+            AuthoritativeConfig::default(),
+        ))
+    };
+
+    // 1. views_1_vs_100: select_context + handle_query_for_with_meta
+    let one_view_router = ViewRouter::new(
+        vec![DnsView::new(
+            "v0",
+            vec![
+                "10.0.0.0/8"
+                    .parse::<IpNet>()
+                    .map_err(|e| format!("cidr: {e}"))?,
+            ],
+            make_engine()?,
+        )],
+        None,
+    )
+    .freeze();
+    let mut hundred_views = Vec::with_capacity(100);
+    for i in 0u8..100 {
+        let net: IpNet = format!("10.{i}.0.0/24")
+            .parse()
+            .map_err(|e| format!("cidr: {e}"))?;
+        hundred_views.push(DnsView::new(format!("v{i}"), vec![net], make_engine()?));
+    }
+    let hundred_views_router = ViewRouter::new(hundred_views, None).freeze();
+
+    let client_1 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5));
+    let client_100 = IpAddr::V4(Ipv4Addr::new(10, 99, 0, 5));
+    let vctx_1 = ViewSelectContext {
+        client_ip: client_1,
+        destination_ip: None,
+        tsig_key: None,
+        rd: false,
+    };
+    let vctx_100 = ViewSelectContext {
+        client_ip: client_100,
+        destination_ip: None,
+        tsig_key: None,
+        rd: false,
+    };
+    let select_iters = 50_000usize;
+    let t0 = Instant::now();
+    for _ in 0..select_iters {
+        black_box(one_view_router.select_context(&vctx_1));
+    }
+    let one_view_select_ns = t0.elapsed().as_nanos() as f64 / select_iters as f64;
+
+    let t1 = Instant::now();
+    for _ in 0..select_iters {
+        black_box(hundred_views_router.select_context(&vctx_100));
+    }
+    let hundred_views_select_ns = t1.elapsed().as_nanos() as f64 / select_iters as f64;
+
+    let mut q_buf = [0u8; 256];
+    let mut qb = MessageBuilder::new(
+        WireWriter::new(&mut q_buf, ResourceLimits::DEFAULT),
+        0x3344,
+        HeaderFlags::query(false),
+        false,
+    )
+    .map_err(|e| format!("mb: {e}"))?;
+    qb.push_question(&dnsr_proto::Question::new(
+        www.clone(),
+        RecordType::A,
+        RecordClass::IN,
+    ))
+    .map_err(|e| format!("push_q: {e}"))?;
+    let q_len = qb.finish().map_err(|e| format!("finish q: {e}"))?;
+    let q_wire = q_buf
+        .get(..q_len)
+        .ok_or_else(|| String::from("q slice"))?
+        .to_vec();
+    let mut out = [0u8; 512];
+
+    let auth_iters = 50_000usize;
+    let ta0 = Instant::now();
+    for _ in 0..auth_iters {
+        let _ = black_box(
+            one_view_router.handle_query_for_with_meta(client_1, &q_wire, &mut out, false),
+        );
+    }
+    let one_view_auth_ns = ta0.elapsed().as_nanos() as f64 / auth_iters as f64;
+
+    let ta1 = Instant::now();
+    for _ in 0..auth_iters {
+        let _ = black_box(
+            hundred_views_router.handle_query_for_with_meta(client_100, &q_wire, &mut out, false),
+        );
+    }
+    let hundred_views_auth_ns = ta1.elapsed().as_nanos() as f64 / auth_iters as f64;
+
+    // 2. cidrs_100_vs_10000: spread CIDRs across 10 views.
+    let build_cidr_router = |total_cidrs: usize| -> Result<(ViewRouter, IpAddr), String> {
+        let view_count = 10usize;
+        let per_view = total_cidrs / view_count;
+        let mut views = Vec::with_capacity(view_count);
+        let mut last_ip = Ipv4Addr::new(10, 0, 0, 1);
+        let mut idx = 0usize;
+        for v in 0..view_count {
+            let mut nets = Vec::with_capacity(per_view);
+            for _ in 0..per_view {
+                let b1 = ((idx >> 16) & 0xFF) as u8;
+                let b2 = ((idx >> 8) & 0xFF) as u8;
+                let b3 = (idx & 0xFF) as u8;
+                let ip = Ipv4Addr::new(10, b1, b2, b3);
+                last_ip = ip;
+                nets.push(
+                    format!("{ip}/32")
+                        .parse::<IpNet>()
+                        .map_err(|e| format!("cidr: {e}"))?,
+                );
+                idx = idx.saturating_add(1);
+            }
+            views.push(DnsView::new(format!("cv{v}"), nets, make_engine()?));
+        }
+        Ok((ViewRouter::new(views, None).freeze(), IpAddr::V4(last_ip)))
+    };
+
+    let (router_100, ip_100) = build_cidr_router(100)?;
+    let (router_10k, ip_10k) = build_cidr_router(10_000)?;
+    let cidr_iters = 20_000usize;
+    let ctx_c100 = ViewSelectContext {
+        client_ip: ip_100,
+        destination_ip: None,
+        tsig_key: None,
+        rd: false,
+    };
+    let ctx_c10k = ViewSelectContext {
+        client_ip: ip_10k,
+        destination_ip: None,
+        tsig_key: None,
+        rd: false,
+    };
+    let tc0 = Instant::now();
+    for _ in 0..cidr_iters {
+        black_box(router_100.select_context(&ctx_c100));
+    }
+    let cidrs_100_match_ns = tc0.elapsed().as_nanos() as f64 / cidr_iters as f64;
+    let tc1 = Instant::now();
+    for _ in 0..cidr_iters {
+        black_box(router_10k.select_context(&ctx_c10k));
+    }
+    let cidrs_10000_match_ns = tc1.elapsed().as_nanos() as f64 / cidr_iters as f64;
+
+    // 3. shared_zones_100x100: 100 shared zones referenced by 100 views (10,000 bindings).
+    let zones = 100usize;
+    let views = 100usize;
+    let sz_dir = dir.path.join("shared-100x100");
+    std::fs::create_dir_all(&sz_dir).map_err(|e| format!("mkdir shared: {e}"))?;
+    let mut toml = String::from(
+        "schema_version = 1\n[listeners]\nudp = [\"127.0.0.1:0\"]\ntcp = [\"127.0.0.1:0\"]\n",
+    );
+    for z in 0..zones {
+        let zname = format!("z{z}.shared.bench.");
+        let fname = format!("z{z}.zone");
+        let ztext = format!(
+            "$TTL 300\n\
+             @ IN SOA ns1.{zname} hm.{zname} 1 3600 600 86400 300\n\
+             @ IN NS ns1.{zname}\n\
+             ns1 IN A 127.0.0.1\n\
+             www IN A 10.100.{}.1\n",
+            z % 250
+        );
+        std::fs::write(sz_dir.join(&fname), ztext).map_err(|e| format!("write {fname}: {e}"))?;
+        let _ = writeln!(
+            toml,
+            "[[zone_sets.shared]]\norigin = \"{zname}\"\nfile = \"{fname}\""
+        );
+    }
+    for v in 0..views {
+        let _ = writeln!(
+            toml,
+            "[[views]]\nname = \"v{v}\"\nmatch_clients = [\"10.200.{v}.0/24\"]\nzone_sets = [\"shared\"]"
+        );
+    }
+    let rss_before = read_self_vmrss_kib();
+    let t_compile = Instant::now();
+    let sz_cfg = parse_config_str(&toml, &sz_dir).map_err(|e| format!("sz cfg: {e}"))?;
+    let sz_dep = compile_deployment(sz_cfg, 0).map_err(|e| format!("sz compile: {e}"))?;
+    let compile_ms = t_compile.elapsed().as_secs_f64() * 1_000.0;
+    let rss_after = read_self_vmrss_kib();
+    let delta_rss_kib = match (rss_before, rss_after) {
+        (Some(a), Some(b)) => Some(b.saturating_sub(a)),
+        _ => None,
+    };
+    black_box(&sz_dep);
+
+    // 4. concurrent_simulation_under_live_load: live UDP traffic + 200 simulate + compare calls.
+    let sim_dir = dir.path.join("sim-under-load");
+    std::fs::create_dir_all(&sim_dir).map_err(|e| format!("mkdir sim: {e}"))?;
+    for (fname, ip) in [
+        ("common.zone", "192.0.2.50"),
+        ("p-a.zone", "10.1.1.1"),
+        ("p-b.zone", "10.2.2.2"),
+        ("p-pub.zone", "203.0.113.10"),
+    ] {
+        let origin = if fname == "common.zone" {
+            "common.sim.bench."
+        } else {
+            "portal.sim.bench."
+        };
+        let ztext = format!(
+            "$TTL 300\n\
+             @ IN SOA ns1.{origin} hm.{origin} 1 3600 600 86400 300\n\
+             @ IN NS ns1.{origin}\n\
+             ns1 IN A 127.0.0.1\n\
+             www IN A {ip}\n"
+        );
+        std::fs::write(sim_dir.join(fname), ztext).map_err(|e| format!("write {fname}: {e}"))?;
+    }
+    let sim_toml = "\
+schema_version = 1
+[listeners]
+udp = [\"127.0.0.1:0\"]
+tcp = [\"127.0.0.1:0\"]
+[[zone_sets.common]]
+origin = \"common.sim.bench.\"
+file = \"common.zone\"
+[[views]]
+name = \"a\"
+match_clients = [\"10.1.0.0/16\"]
+zone_sets = [\"common\"]
+[[views.zones]]
+origin = \"portal.sim.bench.\"
+file = \"p-a.zone\"
+[[views]]
+name = \"b\"
+match_clients = [\"127.0.0.1/32\"]
+zone_sets = [\"common\"]
+[[views.zones]]
+origin = \"portal.sim.bench.\"
+file = \"p-b.zone\"
+[[views]]
+name = \"pub\"
+default = true
+zone_sets = [\"common\"]
+[[views.zones]]
+origin = \"portal.sim.bench.\"
+file = \"p-pub.zone\"
+";
+    let sim_cfg = parse_config_str(sim_toml, &sim_dir).map_err(|e| format!("sim cfg: {e}"))?;
+    let rt = DnsRuntime::start(sim_cfg)
+        .await
+        .map_err(|e| format!("start sim rt: {e}"))?;
+    let udp_addr = rt
+        .local_udp_addrs()
+        .first()
+        .copied()
+        .ok_or_else(|| String::from("missing sim UDP addr"))?;
+
+    let mut sq_buf = [0u8; 256];
+    let mut sqb = MessageBuilder::new(
+        WireWriter::new(&mut sq_buf, ResourceLimits::DEFAULT),
+        0x5566,
+        HeaderFlags::query(false),
+        false,
+    )
+    .map_err(|e| format!("sq mb: {e}"))?;
+    sqb.push_question(&dnsr_proto::Question::new(
+        Name::from_presentation("www.portal.sim.bench.").map_err(|e| format!("sq name: {e}"))?,
+        RecordType::A,
+        RecordClass::IN,
+    ))
+    .map_err(|e| format!("sq push: {e}"))?;
+    let sq_len = sqb.finish().map_err(|e| format!("sq finish: {e}"))?;
+    let sq_wire = sq_buf
+        .get(..sq_len)
+        .ok_or_else(|| String::from("sq slice"))?
+        .to_vec();
+
+    let udp_queries_sent = 1_600usize;
+    let load_task = tokio::spawn(async move {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.ok()?;
+        let _ = sock.connect(udp_addr).await;
+        let mut rbuf = [0u8; 512];
+        let mut ok = 0usize;
+        let start = Instant::now();
+        for _ in 0..udp_queries_sent {
+            if sock.send(&sq_wire).await.is_ok()
+                && let Ok(Ok(n)) =
+                    tokio::time::timeout(Duration::from_millis(500), sock.recv(&mut rbuf)).await
+                && let Ok(view) =
+                    MessageView::parse(rbuf.get(..n).unwrap_or(&[]), ResourceLimits::DEFAULT)
+                && view.header().flags.rcode() == ResponseCode::NOERROR
+            {
+                ok = ok.saturating_add(1);
+            }
+        }
+        Some((ok, start.elapsed()))
+    });
+
+    let simulations_run = 200usize;
+    let sim_req = SimulationRequest {
+        client_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        destination_ip: None,
+        qname: Name::from_presentation("www.portal.sim.bench.")
+            .map_err(|e| format!("sim req qname: {e}"))?,
+        qtype: RecordType::A,
+        transport: String::from("udp"),
+        rd: false,
+        tsig_key: None,
+    };
+    let mut sim_us = Vec::with_capacity(simulations_run);
+    let mut cmp_us = Vec::with_capacity(simulations_run);
+    for _ in 0..simulations_run {
+        let ts = Instant::now();
+        let res = rt.simulate_query(&sim_req);
+        black_box(&res);
+        sim_us.push(ts.elapsed().as_secs_f64() * 1_000_000.0);
+
+        let tc = Instant::now();
+        let rows = rt.compare_all_views_with_mode(&sim_req, CompareMode::Effective);
+        black_box(&rows);
+        cmp_us.push(tc.elapsed().as_secs_f64() * 1_000_000.0);
+    }
+    let (udp_queries_ok, udp_elapsed) = load_task
+        .await
+        .map_err(|e| format!("load join: {e}"))?
+        .unwrap_or((0, Duration::from_secs(1)));
+    rt.shutdown().await;
+
+    sim_us.sort_by(f64::total_cmp);
+    cmp_us.sort_by(f64::total_cmp);
+    let udp_qps = udp_queries_ok as f64 / udp_elapsed.as_secs_f64().max(f64::EPSILON);
+    let udp_loss_pct = ((udp_queries_sent.saturating_sub(udp_queries_ok)) as f64
+        / udp_queries_sent as f64)
+        * 100.0;
+
+    Ok(MultiViewScaleReport {
+        views_1_vs_100: ViewCountScaleReport {
+            one_view_select_ns,
+            hundred_views_select_ns,
+            one_view_auth_ns,
+            hundred_views_auth_ns,
+        },
+        cidrs_100_vs_10000: CidrScaleReport {
+            cidrs_100_match_ns,
+            cidrs_10000_match_ns,
+        },
+        shared_zones_100x100: SharedZonesScaleReport {
+            zones,
+            views,
+            logical_bindings: zones.saturating_mul(views),
+            compile_ms,
+            delta_rss_kib,
+        },
+        concurrent_simulation_under_live_load: ConcurrentSimulationReport {
+            udp_queries_sent,
+            udp_queries_ok,
+            udp_qps,
+            udp_loss_pct,
+            simulations_run,
+            simulate_median_us: percentile(&sim_us, 1, 2),
+            simulate_p95_us: percentile(&sim_us, 95, 100),
+            compare_effective_median_us: percentile(&cmp_us, 1, 2),
+            compare_effective_p95_us: percentile(&cmp_us, 95, 100),
+        },
+    })
+}
+
 async fn run_bench(smoke: bool, policy_rules: usize) -> Result<ServerBenchReport, String> {
     let dir = TempDirGuard::create()?;
     let zone_records = if smoke { 64usize } else { 1_000usize };
@@ -1094,6 +1553,11 @@ file = \"bench.zone\"
     } else {
         Some(bench_dynamic_updates_under_load(&dir).await?)
     };
+    let multi_view_scale = if smoke {
+        None
+    } else {
+        Some(bench_multi_view_scale(&dir).await?)
+    };
 
     Ok(ServerBenchReport {
         smoke,
@@ -1112,6 +1576,7 @@ file = \"bench.zone\"
         policy_1m_scale,
         protected_forwarding_1m_rules_udp,
         dynamic_updates_under_live_traffic,
+        multi_view_scale,
     })
 }
 
@@ -1207,5 +1672,6 @@ mod tests {
         assert!(report.policy_1m_scale.is_none());
         assert!(report.protected_forwarding_1m_rules_udp.is_none());
         assert!(report.dynamic_updates_under_live_traffic.is_none());
+        assert!(report.multi_view_scale.is_none());
     }
 }

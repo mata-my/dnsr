@@ -19,6 +19,7 @@ Usage:
   dnsr resolve <NAME> --server <ADDR> [OPTIONS]
   dnsr policy <check|explain> ...
   dnsr simulate --config <FILE> --client <IP> --qname <NAME> [OPTIONS]
+  dnsr bind-audit --named-conf <FILE> [--json] [--emit-toml <FILE>]
   dnsr zone <check|inspect|format|diff> ...
 
 Options:
@@ -33,6 +34,17 @@ Options:
   --timeout <DUR>           Per-attempt timeout, e.g. 500ms or 5s (default: 5s)
   --json                    Emit versioned JSON output (schema_version: 1)
   -h, --help                Show this help text";
+
+/// Usage text printed for `dnsr bind-audit --help`.
+pub const BIND_AUDIT_USAGE_TEXT: &str = "\
+Usage:
+  dnsr bind-audit --named-conf <FILE> [--json] [--emit-toml <FILE>]
+
+Options:
+  --named-conf <FILE>  Path to BIND named.conf file to audit read-only (required)
+  --emit-toml <FILE>   Write comment-annotated starter dnsrd.toml skeleton to <FILE>
+  --json               Emit versioned JSON output (sonic-rs, secrets redacted)
+  -h, --help           Show this help text";
 
 /// Usage text printed for `dnsr simulate --help`.
 pub const SIMULATE_USAGE_TEXT: &str = "\
@@ -101,6 +113,8 @@ Options:
 pub enum CliCommand {
     /// Print help text.
     Help,
+    /// Print `bind-audit` subcommand help text.
+    BindAuditHelp,
     /// Print `policy` subcommand help text.
     PolicyHelp,
     /// Print `resolve` subcommand help text.
@@ -120,10 +134,23 @@ pub enum CliCommand {
     Policy(PolicyCommand),
     /// Execute a cached/failover DNS resolution via `EmbeddedResolver`.
     Resolve(ResolveArgs),
+    /// Execute a read-only BIND `named.conf` views audit and starter TOML export.
+    BindAudit(BindAuditArgs),
     /// Execute a deterministic offline query simulation or cross-view comparison.
     Simulate(SimulateArgs),
     /// Execute a zone master file subcommand.
     Zone(ZoneCommand),
+}
+
+/// Validated arguments for `dnsr bind-audit`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BindAuditArgs {
+    /// Path to the BIND `named.conf` file to read.
+    pub named_conf: PathBuf,
+    /// Emit JSON output when `true`.
+    pub json: bool,
+    /// Optional output path for the generated starter `dnsrd.toml`.
+    pub emit_toml: Option<PathBuf>,
 }
 
 /// Validated arguments for `dnsr simulate`.
@@ -286,7 +313,7 @@ where
     let mut iter = args.into_iter();
     let Some(first) = iter.next() else {
         return Err(String::from(
-            "missing command (expected `query`, `resolve`, `policy`, `simulate`, `zone`, or `version`)",
+            "missing command (expected `query`, `resolve`, `policy`, `simulate`, `bind-audit`, `zone`, or `version`)",
         ));
     };
 
@@ -296,12 +323,48 @@ where
         "query" => parse_query_args(iter),
         "policy" => parse_policy_args(iter),
         "resolve" => parse_resolve_args(iter),
+        "bind-audit" => parse_bind_audit_args(iter),
         "simulate" => parse_simulate_args(iter),
         "zone" => parse_zone_args(iter),
         other => Err(format!(
-            "unknown command `{other}` (expected `query`, `resolve`, `policy`, `simulate`, `zone`, or `version`)"
+            "unknown command `{other}` (expected `query`, `resolve`, `policy`, `simulate`, `bind-audit`, `zone`, or `version`)"
         )),
     }
+}
+
+fn parse_bind_audit_args<I>(mut iter: I) -> Result<CliCommand, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut named_conf: Option<PathBuf> = None;
+    let mut emit_toml: Option<PathBuf> = None;
+    let mut json = false;
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(CliCommand::BindAuditHelp),
+            "--named-conf" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| String::from("--named-conf requires a file path"))?;
+                named_conf = Some(PathBuf::from(val));
+            }
+            "--emit-toml" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| String::from("--emit-toml requires an output path"))?;
+                emit_toml = Some(PathBuf::from(val));
+            }
+            "--json" => json = true,
+            other => return Err(format!("unknown option `{other}` for `bind-audit`")),
+        }
+    }
+    let named_conf =
+        named_conf.ok_or_else(|| String::from("`bind-audit` requires --named-conf <FILE>"))?;
+    Ok(CliCommand::BindAudit(BindAuditArgs {
+        named_conf,
+        json,
+        emit_toml,
+    }))
 }
 
 fn parse_simulate_args<I>(mut iter: I) -> Result<CliCommand, String>

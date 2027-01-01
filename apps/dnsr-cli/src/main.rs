@@ -1,6 +1,7 @@
 //! `dnsr` command-line query and version utility.
 
 mod args;
+mod bind_audit_cmd;
 mod format;
 mod policy_cmd;
 mod resolve_cmd;
@@ -11,9 +12,10 @@ mod zone_cmd;
 use std::process::ExitCode;
 
 use args::{
-    CliCommand, POLICY_USAGE_TEXT, RESOLVE_USAGE_TEXT, SIMULATE_USAGE_TEXT, USAGE_TEXT,
-    ZONE_USAGE_TEXT, parse_args,
+    BIND_AUDIT_USAGE_TEXT, CliCommand, POLICY_USAGE_TEXT, RESOLVE_USAGE_TEXT, SIMULATE_USAGE_TEXT,
+    USAGE_TEXT, ZONE_USAGE_TEXT, parse_args,
 };
+use bind_audit_cmd::execute_bind_audit;
 use format::{format_version_human, format_version_json};
 use policy_cmd::execute_policy;
 use resolve_cmd::execute_resolve;
@@ -34,6 +36,10 @@ async fn main() -> ExitCode {
     match command {
         CliCommand::Help => {
             println!("{USAGE_TEXT}");
+            ExitCode::from(EXIT_OK)
+        }
+        CliCommand::BindAuditHelp => {
+            println!("{BIND_AUDIT_USAGE_TEXT}");
             ExitCode::from(EXIT_OK)
         }
         CliCommand::PolicyHelp => {
@@ -90,6 +96,16 @@ async fn main() -> ExitCode {
             }
         },
         CliCommand::Resolve(resolve_args) => match execute_resolve(&resolve_args).await {
+            Ok(outcome) => {
+                println!("{}", outcome.output);
+                ExitCode::from(outcome.exit_code)
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::from(EXIT_DNS_OR_TRANSPORT_ERROR)
+            }
+        },
+        CliCommand::BindAudit(audit_args) => match execute_bind_audit(&audit_args) {
             Ok(outcome) => {
                 println!("{}", outcome.output);
                 ExitCode::from(outcome.exit_code)
