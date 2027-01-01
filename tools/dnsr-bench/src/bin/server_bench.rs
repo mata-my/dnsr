@@ -58,8 +58,10 @@ impl Drop for TempDirGuard {
 #[derive(Debug, Serialize)]
 struct ServerBenchReport {
     smoke: bool,
+    reps: usize,
     reproduction_command: &'static str,
     authoritative_udp_loopback: LatencyReport,
+    authoritative_udp_ephemeral_client: LatencyReport,
     authoritative_tcp_loopback: LatencyReport,
     authoritative_udp_multicore: Vec<MulticoreUdpReport>,
     protective_forwarding_loopback: ProtectiveForwardReport,
@@ -152,6 +154,10 @@ struct MulticoreUdpReport {
     clients: usize,
     queries: usize,
     qps: f64,
+    min_qps: f64,
+    max_qps: f64,
+    cpu_secs: Option<f64>,
+    qps_per_cpu_core: Option<f64>,
     loss_pct: f64,
     p50_us: f64,
     p95_us: f64,
@@ -165,6 +171,10 @@ struct LatencyReport {
     p95_us: f64,
     p99_us: f64,
     qps: f64,
+    min_qps: f64,
+    max_qps: f64,
+    cpu_secs: Option<f64>,
+    qps_per_cpu_core: Option<f64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -179,6 +189,10 @@ struct CacheThreadReport {
     threads: usize,
     ops_total: usize,
     ops_per_sec: f64,
+    min_ops_per_sec: f64,
+    max_ops_per_sec: f64,
+    cpu_secs: Option<f64>,
+    ops_per_cpu_core: Option<f64>,
     scaling_vs_1t: f64,
 }
 
@@ -188,7 +202,62 @@ struct PolicyScaleReport {
     compile_ms: f64,
     median_ns_per_query: f64,
     qps: f64,
+    min_qps: f64,
+    max_qps: f64,
     delta_rss_kib: Option<u64>,
+}
+
+/// Reads cumulative process CPU time (user + system seconds) from `/proc/self/stat` on Linux.
+fn read_self_cpu_secs() -> Option<f64> {
+    #[cfg(target_os = "linux")]
+    {
+        // Linux USER_HZ is 100 ticks/s across standard x86_64/aarch64 kernels.
+        const CLK_TCK: f64 = 100.0;
+        let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+        let close = stat.rfind(')')?;
+        let fields: Vec<&str> = stat
+            .get(close.saturating_add(1)..)?
+            .split_whitespace()
+            .collect();
+        // Fields after `)`: 0=state, ..., 11=utime, 12=stime.
+        let utime: u64 = fields.get(11)?.parse().ok()?;
+        let stime: u64 = fields.get(12)?.parse().ok()?;
+        Some(utime.saturating_add(stime) as f64 / CLK_TCK)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+fn cpu_delta_and_rate(
+    ops: usize,
+    before: Option<f64>,
+    after: Option<f64>,
+) -> (Option<f64>, Option<f64>) {
+    match (before, after) {
+        (Some(b), Some(a)) if a >= b => {
+            let delta = a - b;
+            let rate = if delta > 0.0 {
+                Some(ops as f64 / delta)
+            } else {
+                None
+            };
+            (Some(delta), rate)
+        }
+        _ => (None, None),
+    }
+}
+
+fn aggregate_latency_reps(mut reps: Vec<LatencyReport>) -> LatencyReport {
+    reps.sort_by(|a, b| a.qps.total_cmp(&b.qps));
+    let min_qps = reps.first().map_or(0.0, |r| r.qps);
+    let max_qps = reps.last().map_or(0.0, |r| r.qps);
+    let mid = reps.len() / 2;
+    let mut chosen = reps.swap_remove(mid);
+    chosen.min_qps = min_qps;
+    chosen.max_qps = max_qps;
+    chosen
 }
 
 fn read_self_vmrss_kib() -> Option<u64> {
@@ -222,7 +291,12 @@ fn percentile(sorted: &[f64], num: usize, den: usize) -> f64 {
     sorted.get(idx).copied().unwrap_or(0.0)
 }
 
-fn summarize_latencies(mut samples_us: Vec<f64>, total_elapsed: Duration) -> LatencyReport {
+fn summarize_latencies(
+    mut samples_us: Vec<f64>,
+    total_elapsed: Duration,
+    cpu_before: Option<f64>,
+    cpu_after: Option<f64>,
+) -> LatencyReport {
     samples_us.sort_by(f64::total_cmp);
     let queries = samples_us.len();
     let elapsed_secs = total_elapsed.as_secs_f64();
@@ -231,12 +305,17 @@ fn summarize_latencies(mut samples_us: Vec<f64>, total_elapsed: Duration) -> Lat
     } else {
         0.0
     };
+    let (cpu_secs, qps_per_cpu_core) = cpu_delta_and_rate(queries, cpu_before, cpu_after);
     LatencyReport {
         queries,
         median_us: percentile(&samples_us, 50, 100),
         p95_us: percentile(&samples_us, 95, 100),
         p99_us: percentile(&samples_us, 99, 100),
         qps,
+        min_qps: qps,
+        max_qps: qps,
+        cpu_secs,
+        qps_per_cpu_core,
     }
 }
 
@@ -322,12 +401,101 @@ async fn spawn_mock_upstream() -> Result<SocketAddr, String> {
     Ok(addr)
 }
 
+async fn bench_connected_udp_loopback(
+    addr: SocketAddr,
+    qname: &Name,
+    warmup: usize,
+    iters: usize,
+    reps: usize,
+) -> Result<LatencyReport, String> {
+    let sock = UdpSocket::bind("127.0.0.1:0")
+        .await
+        .map_err(|err| format!("connected loopback bind: {err}"))?;
+    sock.connect(addr)
+        .await
+        .map_err(|err| format!("connected loopback connect: {err}"))?;
+
+    let mut qbuf = vec![0u8; 512];
+    let mut qb = MessageBuilder::new(
+        WireWriter::new(&mut qbuf, ResourceLimits::DEFAULT),
+        0,
+        HeaderFlags::query(true),
+        false,
+    )
+    .map_err(|err| format!("connected loopback header: {err}"))?;
+    qb.push_question(&dnsr_proto::Question::new(
+        qname.clone(),
+        RecordType::A,
+        RecordClass::IN,
+    ))
+    .map_err(|err| format!("connected loopback question: {err}"))?;
+    let qlen = qb
+        .finish()
+        .map_err(|err| format!("connected loopback finish: {err}"))?;
+    qbuf.truncate(qlen);
+    let mut rbuf = [0u8; 2048];
+    let mut seq = 0u16;
+
+    for _ in 0..warmup {
+        seq = seq.wrapping_add(1);
+        let [hi, lo] = seq.to_be_bytes();
+        if let Some(hdr) = qbuf.get_mut(..2) {
+            hdr.copy_from_slice(&[hi, lo]);
+        }
+        let _ = sock
+            .send(&qbuf)
+            .await
+            .map_err(|err| format!("connected loopback warmup send: {err}"))?;
+        let n = tokio::time::timeout(Duration::from_secs(2), sock.recv(&mut rbuf))
+            .await
+            .map_err(|_| String::from("connected loopback warmup timeout"))?
+            .map_err(|err| format!("connected loopback warmup recv: {err}"))?;
+        if n < 12 || rbuf.first() != Some(&hi) || rbuf.get(1) != Some(&lo) {
+            return Err(String::from("connected loopback warmup mismatch"));
+        }
+    }
+
+    let mut rep_reports = Vec::with_capacity(reps);
+    for _ in 0..reps {
+        let mut samples_us = Vec::with_capacity(iters);
+        let cpu_before = read_self_cpu_secs();
+        let total_start = Instant::now();
+        for _ in 0..iters {
+            seq = seq.wrapping_add(1);
+            let [hi, lo] = seq.to_be_bytes();
+            if let Some(hdr) = qbuf.get_mut(..2) {
+                hdr.copy_from_slice(&[hi, lo]);
+            }
+            let start = Instant::now();
+            let _ = sock
+                .send(&qbuf)
+                .await
+                .map_err(|err| format!("connected loopback send: {err}"))?;
+            let n = tokio::time::timeout(Duration::from_secs(2), sock.recv(&mut rbuf))
+                .await
+                .map_err(|_| String::from("connected loopback timeout"))?
+                .map_err(|err| format!("connected loopback recv: {err}"))?;
+            if n < 12 || rbuf.first() != Some(&hi) || rbuf.get(1) != Some(&lo) {
+                return Err(String::from("connected loopback reply mismatch"));
+            }
+            samples_us.push(black_box(start.elapsed().as_nanos() as f64 / 1_000.0));
+        }
+        let elapsed = total_start.elapsed();
+        let cpu_after = read_self_cpu_secs();
+        rep_reports.push(summarize_latencies(
+            samples_us, elapsed, cpu_before, cpu_after,
+        ));
+    }
+    Ok(aggregate_latency_reps(rep_reports))
+}
+
 async fn bench_loopback_queries(
     addr: SocketAddr,
     mode: QueryMode,
     qname: &Name,
     warmup: usize,
     iters: usize,
+    reps: usize,
 ) -> Result<LatencyReport, String> {
     let mut ccfg = ClientConfig::new(addr);
     ccfg.mode = mode;
@@ -342,25 +510,35 @@ async fn bench_loopback_queries(
             .map_err(|err| format!("warmup query failed: {err}"))?;
     }
 
-    let mut samples_us = Vec::with_capacity(iters);
-    let total_start = Instant::now();
-    for _ in 0..iters {
-        let start = Instant::now();
-        let _ = black_box(
-            client
-                .query(qname, RecordType::A, RecordClass::IN)
-                .await
-                .map_err(|err| format!("measured query failed: {err}"))?,
-        );
-        samples_us.push(start.elapsed().as_nanos() as f64 / 1_000.0);
+    let mut rep_reports = Vec::with_capacity(reps);
+    for _ in 0..reps {
+        let mut samples_us = Vec::with_capacity(iters);
+        let cpu_before = read_self_cpu_secs();
+        let total_start = Instant::now();
+        for _ in 0..iters {
+            let start = Instant::now();
+            let _ = black_box(
+                client
+                    .query(qname, RecordType::A, RecordClass::IN)
+                    .await
+                    .map_err(|err| format!("measured query failed: {err}"))?,
+            );
+            samples_us.push(start.elapsed().as_nanos() as f64 / 1_000.0);
+        }
+        let elapsed = total_start.elapsed();
+        let cpu_after = read_self_cpu_secs();
+        rep_reports.push(summarize_latencies(
+            samples_us, elapsed, cpu_before, cpu_after,
+        ));
     }
-    Ok(summarize_latencies(samples_us, total_start.elapsed()))
+    Ok(aggregate_latency_reps(rep_reports))
 }
 
 async fn bench_authoritative_udp_multicore(
     dir: &TempDirGuard,
     qname: &Name,
     smoke: bool,
+    reps: usize,
 ) -> Result<Vec<MulticoreUdpReport>, String> {
     let worker_counts: &[usize] = if smoke { &[1, 2] } else { &[1, 4, 8] };
     let clients = if smoke { 4usize } else { 16usize };
@@ -508,39 +686,57 @@ async fn bench_authoritative_udp_multicore(
         };
 
         let _ = run_batch(warmup, false).await;
-        let (ok_total, mut lats, elapsed) = run_batch(queries, true).await;
+        let mut rep_runs = Vec::with_capacity(reps);
+        for _ in 0..reps {
+            let cpu_before = read_self_cpu_secs();
+            let (ok_total, mut lats, elapsed) = run_batch(queries, true).await;
+            let cpu_after = read_self_cpu_secs();
+            lats.sort_by(f64::total_cmp);
+            let secs = elapsed.as_secs_f64();
+            let qps = if secs > 0.0 {
+                (ok_total as f64) / secs
+            } else {
+                0.0
+            };
+            let (cpu_secs, qps_per_cpu_core) = cpu_delta_and_rate(ok_total, cpu_before, cpu_after);
+            let loss_pct = if queries > 0 {
+                (queries.saturating_sub(ok_total) as f64) * 100.0 / (queries as f64)
+            } else {
+                0.0
+            };
+            rep_runs.push(MulticoreUdpReport {
+                udp_workers,
+                clients,
+                queries,
+                qps,
+                min_qps: qps,
+                max_qps: qps,
+                cpu_secs,
+                qps_per_cpu_core,
+                loss_pct,
+                p50_us: percentile(&lats, 50, 100),
+                p95_us: percentile(&lats, 95, 100),
+                p99_us: percentile(&lats, 99, 100),
+            });
+        }
         let _ = stop_tx.send(());
         server_thread
             .join()
             .map_err(|_| format!("mc server thread panicked ({udp_workers} workers)"))?;
 
-        lats.sort_by(f64::total_cmp);
-        let secs = elapsed.as_secs_f64();
-        let qps = if secs > 0.0 {
-            (ok_total as f64) / secs
-        } else {
-            0.0
-        };
-        let loss_pct = if queries > 0 {
-            (queries.saturating_sub(ok_total) as f64) * 100.0 / (queries as f64)
-        } else {
-            0.0
-        };
-        reports.push(MulticoreUdpReport {
-            udp_workers,
-            clients,
-            queries,
-            qps,
-            loss_pct,
-            p50_us: percentile(&lats, 50, 100),
-            p95_us: percentile(&lats, 95, 100),
-            p99_us: percentile(&lats, 99, 100),
-        });
+        rep_runs.sort_by(|a, b| a.qps.total_cmp(&b.qps));
+        let min_qps = rep_runs.first().map_or(0.0, |r| r.qps);
+        let max_qps = rep_runs.last().map_or(0.0, |r| r.qps);
+        let mid = rep_runs.len() / 2;
+        let mut chosen = rep_runs.swap_remove(mid);
+        chosen.min_qps = min_qps;
+        chosen.max_qps = max_qps;
+        reports.push(chosen);
     }
     Ok(reports)
 }
 
-fn bench_cache_multicore(smoke: bool) -> Result<Vec<CacheThreadReport>, String> {
+fn bench_cache_multicore(smoke: bool, reps: usize) -> Result<Vec<CacheThreadReport>, String> {
     let clock = Arc::new(ManualClock::new(0));
     let cache = Arc::new(DnsCache::new(CacheConfig::default(), clock));
     let key_count = 256usize;
@@ -581,37 +777,49 @@ fn bench_cache_multicore(smoke: bool) -> Result<Vec<CacheThreadReport>, String> 
     let mut base_ops_per_sec = 0.0f64;
     let mut reports = Vec::with_capacity(thread_counts.len());
     for &threads in thread_counts {
-        let start = Instant::now();
-        let mut handles = Vec::with_capacity(threads);
-        for tid in 0..threads {
-            let c = Arc::clone(&cache);
-            let ks = Arc::clone(&keys);
-            handles.push(std::thread::spawn(move || {
-                let mut hits = 0usize;
-                for i in 0..ops_per_thread {
-                    let idx = (i.wrapping_add(tid.wrapping_mul(17))) % ks.len();
-                    if let Some(k) = ks.get(idx)
-                        && matches!(black_box(c.lookup(k, false)), CacheLookup::Positive(_))
-                    {
-                        hits = hits.saturating_add(1);
+        let mut rep_runs = Vec::with_capacity(reps);
+        for _ in 0..reps {
+            let cpu_before = read_self_cpu_secs();
+            let start = Instant::now();
+            let mut handles = Vec::with_capacity(threads);
+            for tid in 0..threads {
+                let c = Arc::clone(&cache);
+                let ks = Arc::clone(&keys);
+                handles.push(std::thread::spawn(move || {
+                    let mut hits = 0usize;
+                    for i in 0..ops_per_thread {
+                        let idx = (i.wrapping_add(tid.wrapping_mul(17))) % ks.len();
+                        if let Some(k) = ks.get(idx)
+                            && matches!(black_box(c.lookup(k, false)), CacheLookup::Positive(_))
+                        {
+                            hits = hits.saturating_add(1);
+                        }
                     }
-                }
-                hits
-            }));
+                    hits
+                }));
+            }
+            let mut ops_total = 0usize;
+            for handle in handles {
+                let hits = handle
+                    .join()
+                    .map_err(|_| String::from("cache benchmark worker thread panicked"))?;
+                ops_total = ops_total.saturating_add(hits);
+            }
+            let secs = start.elapsed().as_secs_f64();
+            let cpu_after = read_self_cpu_secs();
+            let ops_per_sec = if secs > 0.0 {
+                (ops_total as f64) / secs
+            } else {
+                0.0
+            };
+            let (cpu_secs, ops_per_cpu_core) = cpu_delta_and_rate(ops_total, cpu_before, cpu_after);
+            rep_runs.push((ops_total, ops_per_sec, cpu_secs, ops_per_cpu_core));
         }
-        let mut ops_total = 0usize;
-        for handle in handles {
-            let hits = handle
-                .join()
-                .map_err(|_| String::from("cache benchmark worker thread panicked"))?;
-            ops_total = ops_total.saturating_add(hits);
-        }
-        let secs = start.elapsed().as_secs_f64();
-        let ops_per_sec = if secs > 0.0 {
-            (ops_total as f64) / secs
-        } else {
-            0.0
-        };
+        rep_runs.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let min_ops_per_sec = rep_runs.first().map_or(0.0, |r| r.1);
+        let max_ops_per_sec = rep_runs.last().map_or(0.0, |r| r.1);
+        let mid = rep_runs.len() / 2;
+        let (ops_total, ops_per_sec, cpu_secs, ops_per_cpu_core) = rep_runs.swap_remove(mid);
         if threads == 1 {
             base_ops_per_sec = ops_per_sec;
         }
@@ -624,6 +832,10 @@ fn bench_cache_multicore(smoke: bool) -> Result<Vec<CacheThreadReport>, String> 
             threads,
             ops_total,
             ops_per_sec,
+            min_ops_per_sec,
+            max_ops_per_sec,
+            cpu_secs,
+            ops_per_cpu_core,
             scaling_vs_1t,
         });
     }
@@ -736,7 +948,11 @@ fn bench_zone_scale(record_count: usize) -> Result<ZoneScaleReport, String> {
     })
 }
 
-fn bench_policy_large_scale(rule_count: usize, smoke: bool) -> Result<PolicyScaleReport, String> {
+fn bench_policy_large_scale(
+    rule_count: usize,
+    smoke: bool,
+    reps: usize,
+) -> Result<PolicyScaleReport, String> {
     let rss_before = read_self_vmrss_kib();
     let mut rules = Vec::with_capacity(rule_count);
     for i in 0..rule_count {
@@ -784,7 +1000,7 @@ fn bench_policy_large_scale(rule_count: usize, smoke: bool) -> Result<PolicyScal
         qtype: RecordType::A,
     };
     let iterations = if smoke { 1_000usize } else { 50_000usize };
-    let samples = if smoke { 3usize } else { 5usize };
+    let samples = if smoke { reps } else { reps.max(5) };
     let mut timings = Vec::with_capacity(samples);
     for _ in 0..samples {
         let start = Instant::now();
@@ -795,8 +1011,20 @@ fn bench_policy_large_scale(rule_count: usize, smoke: bool) -> Result<PolicyScal
     }
     timings.sort_by(f64::total_cmp);
     let median_ns_per_query = timings.get(samples / 2).copied().unwrap_or(0.0);
+    let fastest_ns = timings.first().copied().unwrap_or(0.0);
+    let slowest_ns = timings.last().copied().unwrap_or(0.0);
     let qps = if median_ns_per_query > 0.0 {
         1_000_000_000.0 / median_ns_per_query
+    } else {
+        0.0
+    };
+    let min_qps = if slowest_ns > 0.0 {
+        1_000_000_000.0 / slowest_ns
+    } else {
+        0.0
+    };
+    let max_qps = if fastest_ns > 0.0 {
+        1_000_000_000.0 / fastest_ns
     } else {
         0.0
     };
@@ -805,6 +1033,8 @@ fn bench_policy_large_scale(rule_count: usize, smoke: bool) -> Result<PolicyScal
         compile_ms,
         median_ns_per_query,
         qps,
+        min_qps,
+        max_qps,
         delta_rss_kib,
     })
 }
@@ -820,6 +1050,7 @@ fn synth_rpz_compact(rule_count: usize) -> String {
 async fn bench_protected_forwarding_1m_udp(
     dir: &TempDirGuard,
     upstream_addr: SocketAddr,
+    reps: usize,
 ) -> Result<ProtectiveForward1MReport, String> {
     let rule_count = 1_000_000usize;
     let rpz_path = dir.write("bench-1m.rpz", &synth_rpz_compact(rule_count))?;
@@ -852,9 +1083,9 @@ async fn bench_protected_forwarding_1m_udp(
     let queries = 1_000usize;
     let warmup = 100usize;
     let blocked_rpz_hit =
-        bench_loopback_queries(addr, QueryMode::UdpOnly, &blk_qname, warmup, queries).await?;
+        bench_loopback_queries(addr, QueryMode::UdpOnly, &blk_qname, warmup, queries, reps).await?;
     let warm_cached_forward_hit =
-        bench_loopback_queries(addr, QueryMode::UdpOnly, &ext_qname, warmup, queries).await?;
+        bench_loopback_queries(addr, QueryMode::UdpOnly, &ext_qname, warmup, queries, reps).await?;
     rt.shutdown().await;
     Ok(ProtectiveForward1MReport {
         rpz_rules: rule_count,
@@ -1449,7 +1680,11 @@ file = \"p-pub.zone\"
     })
 }
 
-async fn run_bench(smoke: bool, policy_rules: usize) -> Result<ServerBenchReport, String> {
+async fn run_bench(
+    smoke: bool,
+    policy_rules: usize,
+    reps: usize,
+) -> Result<ServerBenchReport, String> {
     let dir = TempDirGuard::create()?;
     let zone_records = if smoke { 64usize } else { 1_000usize };
     let rpz_rules = if smoke { 256usize } else { 10_000usize };
@@ -1490,13 +1725,29 @@ file = \"bench.zone\"
         Name::from_presentation("h10.bench.local.").map_err(|err| format!("auth qname: {err}"))?;
 
     let authoritative_udp_loopback =
-        bench_loopback_queries(auth_udp, QueryMode::UdpOnly, &auth_qname, warmup, iters).await?;
-    let authoritative_tcp_loopback =
-        bench_loopback_queries(auth_tcp, QueryMode::TcpOnly, &auth_qname, warmup, iters).await?;
+        bench_connected_udp_loopback(auth_udp, &auth_qname, warmup, iters, reps).await?;
+    let authoritative_udp_ephemeral_client = bench_loopback_queries(
+        auth_udp,
+        QueryMode::UdpOnly,
+        &auth_qname,
+        warmup,
+        iters,
+        reps,
+    )
+    .await?;
+    let authoritative_tcp_loopback = bench_loopback_queries(
+        auth_tcp,
+        QueryMode::TcpOnly,
+        &auth_qname,
+        warmup,
+        iters,
+        reps,
+    )
+    .await?;
     auth_rt.shutdown().await;
 
     let authoritative_udp_multicore =
-        bench_authoritative_udp_multicore(&dir, &auth_qname, smoke).await?;
+        bench_authoritative_udp_multicore(&dir, &auth_qname, smoke, reps).await?;
 
     let upstream_addr = spawn_mock_upstream().await?;
     let fwd_cfg_text = format!(
@@ -1526,27 +1777,29 @@ file = \"bench.zone\"
         .map_err(|err| format!("ext qname: {err}"))?;
 
     let blocked_rpz_hit =
-        bench_loopback_queries(fwd_udp, QueryMode::UdpOnly, &blk_qname, warmup, iters).await?;
+        bench_loopback_queries(fwd_udp, QueryMode::UdpOnly, &blk_qname, warmup, iters, reps)
+            .await?;
     let warm_cached_forward_hit =
-        bench_loopback_queries(fwd_udp, QueryMode::UdpOnly, &ext_qname, warmup, iters).await?;
+        bench_loopback_queries(fwd_udp, QueryMode::UdpOnly, &ext_qname, warmup, iters, reps)
+            .await?;
     fwd_rt.shutdown().await;
 
-    let cache_multicore_scaling = bench_cache_multicore(smoke)?;
+    let cache_multicore_scaling = bench_cache_multicore(smoke, reps)?;
     let zone_large_scale = if smoke {
         Vec::new()
     } else {
         vec![bench_zone_scale(100_000)?, bench_zone_scale(1_000_000)?]
     };
-    let policy_large_scale = bench_policy_large_scale(policy_rules, smoke)?;
+    let policy_large_scale = bench_policy_large_scale(policy_rules, smoke, reps)?;
     let policy_1m_scale = if smoke {
         None
     } else {
-        Some(bench_policy_large_scale(1_000_000, false)?)
+        Some(bench_policy_large_scale(1_000_000, false, reps)?)
     };
     let protected_forwarding_1m_rules_udp = if smoke {
         None
     } else {
-        Some(bench_protected_forwarding_1m_udp(&dir, upstream_addr).await?)
+        Some(bench_protected_forwarding_1m_udp(&dir, upstream_addr, reps).await?)
     };
     let dynamic_updates_under_live_traffic = if smoke {
         None
@@ -1561,8 +1814,10 @@ file = \"bench.zone\"
 
     Ok(ServerBenchReport {
         smoke,
+        reps,
         reproduction_command: "cargo run --release -p dnsr-bench --bin server_bench",
         authoritative_udp_loopback,
+        authoritative_udp_ephemeral_client,
         authoritative_tcp_loopback,
         authoritative_udp_multicore,
         protective_forwarding_loopback: ProtectiveForwardReport {
@@ -1580,9 +1835,10 @@ file = \"bench.zone\"
     })
 }
 
-fn parse_cli() -> Result<(bool, usize), String> {
+fn parse_cli() -> Result<(bool, usize, usize), String> {
     let mut smoke = false;
     let mut policy_rules: Option<usize> = None;
+    let mut reps: usize = 3;
     let mut iter = std::env::args().skip(1);
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -1599,23 +1855,35 @@ fn parse_cli() -> Result<(bool, usize), String> {
                 }
                 policy_rules = Some(parsed);
             }
+            "--reps" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| String::from("missing value for `--reps`"))?;
+                let parsed: usize = raw
+                    .parse()
+                    .map_err(|_| format!("invalid `--reps` value `{raw}`"))?;
+                if parsed == 0 {
+                    return Err(String::from("`--reps` must be at least 1"));
+                }
+                reps = parsed;
+            }
             other => return Err(format!("unknown argument `{other}`")),
         }
     }
     let default_rules = if smoke { 1_000 } else { 100_000 };
-    Ok((smoke, policy_rules.unwrap_or(default_rules)))
+    Ok((smoke, policy_rules.unwrap_or(default_rules), reps))
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let (smoke, policy_rules) = match parse_cli() {
+    let (smoke, policy_rules, reps) = match parse_cli() {
         Ok(cfg) => cfg,
         Err(err) => {
             eprintln!("error: {err}");
             return ExitCode::FAILURE;
         }
     };
-    match run_bench(smoke, policy_rules).await {
+    match run_bench(smoke, policy_rules, reps).await {
         Ok(report) => match sonic_rs::to_string_pretty(&report) {
             Ok(json) => {
                 println!("{json}");
@@ -1640,9 +1908,14 @@ mod tests {
 
     #[tokio::test]
     async fn smoke_bench_runs_cleanly() {
-        let report = run_bench(true, 256).await.unwrap();
+        let report = run_bench(true, 256, 2).await.unwrap();
         assert!(report.smoke);
+        assert_eq!(report.reps, 2);
         assert!(report.authoritative_udp_loopback.queries > 0);
+        assert!(
+            report.authoritative_udp_loopback.max_qps >= report.authoritative_udp_loopback.min_qps
+        );
+        assert!(report.authoritative_udp_ephemeral_client.queries > 0);
         assert!(report.authoritative_tcp_loopback.queries > 0);
         assert_eq!(report.authoritative_udp_multicore.len(), 2);
         assert_eq!(

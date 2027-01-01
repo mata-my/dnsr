@@ -942,12 +942,26 @@ fn run_udp_worker_thread(
 
     use nix::errno::Errno;
     use nix::sys::socket::{
-        ControlMessage, ControlMessageOwned, MsgFlags, MultiHeaders, SockaddrStorage, recvmmsg,
-        sendmmsg,
+        ControlMessage, ControlMessageOwned, MsgFlags, MultiHeaders, SockaddrStorage, cmsg_space,
+        recvmmsg, sendmmsg,
     };
     use nix::sys::time::TimeSpec;
 
-    const PKTINFO_CMSG_CAPACITY: usize = 64;
+    const PKTINFO_RECV_CMSG_CAPACITY: usize = 64;
+
+    fn same_pktinfo(a: &ControlMessageOwned, b: &ControlMessageOwned) -> bool {
+        match (a, b) {
+            (ControlMessageOwned::Ipv4PacketInfo(pa), ControlMessageOwned::Ipv4PacketInfo(pb)) => {
+                pa.ipi_ifindex == pb.ipi_ifindex
+                    && pa.ipi_spec_dst.s_addr == pb.ipi_spec_dst.s_addr
+                    && pa.ipi_addr.s_addr == pb.ipi_addr.s_addr
+            }
+            (ControlMessageOwned::Ipv6PacketInfo(pa), ControlMessageOwned::Ipv6PacketInfo(pb)) => {
+                pa.ipi6_ifindex == pb.ipi6_ifindex && pa.ipi6_addr.s6_addr == pb.ipi6_addr.s6_addr
+            }
+            _ => false,
+        }
+    }
 
     let fd = socket.as_raw_fd();
     let local_ip = socket
@@ -963,19 +977,40 @@ fn run_udp_worker_thread(
     let mut resp_bufs: Vec<Vec<u8>> = (0..UDP_BATCH_SIZE)
         .map(|_| vec![0u8; udp_buf_bytes])
         .collect();
-    let recv_cmsg_buf = is_wildcard.then(|| Vec::with_capacity(PKTINFO_CMSG_CAPACITY));
+    let recv_cmsg_buf = is_wildcard.then(|| Vec::with_capacity(PKTINFO_RECV_CMSG_CAPACITY));
     let mut recv_headers =
         MultiHeaders::<SockaddrStorage>::preallocate(UDP_BATCH_SIZE, recv_cmsg_buf);
     let mut send_headers = MultiHeaders::<SockaddrStorage>::preallocate(UDP_BATCH_SIZE, None);
+    // Separate per-family MultiHeaders with exact CMSG_SPACE so sendmmsg never leaks stale
+    // cmsgs or leaves trailing zero bytes past cmsg_len (which Linux rejects with EINVAL).
+    let pktinfo_v4_cap = cmsg_space::<nix::libc::in_pktinfo>();
+    let pktinfo_v6_cap = cmsg_space::<nix::libc::in6_pktinfo>();
+    let mut send_pktinfo_v4_headers = is_wildcard.then(|| {
+        MultiHeaders::<SockaddrStorage>::preallocate(
+            UDP_BATCH_SIZE,
+            Some(Vec::with_capacity(pktinfo_v4_cap)),
+        )
+    });
+    let mut send_pktinfo_v6_headers = (is_wildcard && local_ip.is_ipv6()).then(|| {
+        MultiHeaders::<SockaddrStorage>::preallocate(
+            UDP_BATCH_SIZE,
+            Some(Vec::with_capacity(pktinfo_v6_cap)),
+        )
+    });
     let mut received: Vec<(usize, SockaddrStorage, IpAddr, Option<ControlMessageOwned>)> =
         Vec::with_capacity(UDP_BATCH_SIZE);
     let mut pending: Vec<(usize, usize, SockaddrStorage)> = Vec::with_capacity(UDP_BATCH_SIZE);
+    let mut pending_pktinfo: Vec<(usize, usize, SockaddrStorage, usize)> =
+        Vec::with_capacity(UDP_BATCH_SIZE);
+    let mut pktinfo_flushed = [false; UDP_BATCH_SIZE];
+    let mut group_indices: Vec<usize> = Vec::with_capacity(UDP_BATCH_SIZE);
     let mut send_addrs: Vec<Option<SockaddrStorage>> = Vec::with_capacity(UDP_BATCH_SIZE);
     let mut slip_buf = [0u8; 512];
 
     while !shutdown_flag.load(Ordering::Acquire) {
         received.clear();
         pending.clear();
+        pending_pktinfo.clear();
         {
             let mut recv_iovs: Vec<[IoSliceMut<'_>; 1]> = recv_bufs
                 .iter_mut()
@@ -1110,56 +1145,151 @@ fn run_udp_worker_thread(
             };
 
             if let Some(len) = final_len {
-                if let Some(info) = reply_pktinfo {
-                    if let Some(pkt) = resp_buf.get(..len) {
-                        send_udp_with_pktinfo(&socket, pkt, peer, info);
-                    }
+                if reply_pktinfo.is_some() {
+                    pending_pktinfo.push((out_slot, len, raw_addr, recv_idx));
                 } else {
                     pending.push((out_slot, len, raw_addr));
-                    out_slot = out_slot.saturating_add(1);
+                }
+                out_slot = out_slot.saturating_add(1);
+            }
+        }
+
+        if !pending.is_empty() {
+            let mut sent_offset = 0usize;
+            while sent_offset < pending.len() {
+                let Some(slice) = pending.get(sent_offset..) else {
+                    break;
+                };
+                send_addrs.clear();
+                send_addrs.extend(slice.iter().map(|&(_, _, addr)| Some(addr)));
+                let send_iovs: Vec<[IoSlice<'_>; 1]> = slice
+                    .iter()
+                    .filter_map(|&(slot, len, _)| {
+                        resp_bufs
+                            .get(slot)
+                            .and_then(|b| b.get(..len))
+                            .map(|pkt| [IoSlice::new(pkt)])
+                    })
+                    .collect();
+                if send_iovs.is_empty() {
+                    break;
+                }
+                match sendmmsg(
+                    fd,
+                    &mut send_headers,
+                    &send_iovs,
+                    &send_addrs,
+                    empty_cmsgs,
+                    MsgFlags::empty(),
+                ) {
+                    Ok(res) => {
+                        let sent = res.count();
+                        if sent == 0 {
+                            break;
+                        }
+                        sent_offset = sent_offset.saturating_add(sent);
+                    }
+                    Err(Errno::EINTR) => continue,
+                    Err(_) => break,
                 }
             }
         }
 
-        if pending.is_empty() {
-            continue;
-        }
-        let mut sent_offset = 0usize;
-        while sent_offset < pending.len() {
-            let Some(slice) = pending.get(sent_offset..) else {
-                break;
-            };
-            send_addrs.clear();
-            send_addrs.extend(slice.iter().map(|&(_, _, addr)| Some(addr)));
-            let send_iovs: Vec<[IoSlice<'_>; 1]> = slice
-                .iter()
-                .filter_map(|&(slot, len, _)| {
-                    resp_bufs
-                        .get(slot)
-                        .and_then(|b| b.get(..len))
-                        .map(|pkt| [IoSlice::new(pkt)])
-                })
-                .collect();
-            if send_iovs.is_empty() {
-                break;
+        if !pending_pktinfo.is_empty() {
+            let total = pending_pktinfo.len();
+            if let Some(flags) = pktinfo_flushed.get_mut(..total) {
+                flags.fill(false);
             }
-            match sendmmsg(
-                fd,
-                &mut send_headers,
-                &send_iovs,
-                &send_addrs,
-                empty_cmsgs,
-                MsgFlags::empty(),
-            ) {
-                Ok(res) => {
-                    let sent = res.count();
-                    if sent == 0 {
+            for start_idx in 0..total {
+                if pktinfo_flushed.get(start_idx).copied().unwrap_or(true) {
+                    continue;
+                }
+                let Some(&(_, _, _, leader_recv_idx)) = pending_pktinfo.get(start_idx) else {
+                    continue;
+                };
+                let Some((_, _, _, Some(leader_cmsg))) = received.get(leader_recv_idx) else {
+                    continue;
+                };
+                group_indices.clear();
+                for (idx, &(_, _, _, recv_idx)) in
+                    pending_pktinfo.iter().enumerate().skip(start_idx)
+                {
+                    if pktinfo_flushed.get(idx).copied().unwrap_or(true) {
+                        continue;
+                    }
+                    if let Some((_, _, _, Some(candidate))) = received.get(recv_idx)
+                        && same_pktinfo(leader_cmsg, candidate)
+                    {
+                        if let Some(flag) = pktinfo_flushed.get_mut(idx) {
+                            *flag = true;
+                        }
+                        group_indices.push(idx);
+                    }
+                }
+                let mut sent_offset = 0usize;
+                while sent_offset < group_indices.len() {
+                    let Some(idx_slice) = group_indices.get(sent_offset..) else {
+                        break;
+                    };
+                    send_addrs.clear();
+                    let mut send_iovs: Vec<[IoSlice<'_>; 1]> = Vec::with_capacity(idx_slice.len());
+                    for &pidx in idx_slice {
+                        if let Some(&(slot, len, addr, _)) = pending_pktinfo.get(pidx)
+                            && let Some(pkt) = resp_bufs.get(slot).and_then(|b| b.get(..len))
+                        {
+                            send_addrs.push(Some(addr));
+                            send_iovs.push([IoSlice::new(pkt)]);
+                        }
+                    }
+                    if send_iovs.is_empty() {
                         break;
                     }
-                    sent_offset = sent_offset.saturating_add(sent);
+                    let send_res = match leader_cmsg {
+                        ControlMessageOwned::Ipv4PacketInfo(info) => {
+                            if let Some(headers) = send_pktinfo_v4_headers.as_mut() {
+                                let cmsgs = [ControlMessage::Ipv4PacketInfo(info)];
+                                sendmmsg(
+                                    fd,
+                                    headers,
+                                    &send_iovs,
+                                    &send_addrs,
+                                    cmsgs,
+                                    MsgFlags::empty(),
+                                )
+                                .map(|r| r.count())
+                            } else {
+                                break;
+                            }
+                        }
+                        ControlMessageOwned::Ipv6PacketInfo(info6) => {
+                            if let Some(headers) = send_pktinfo_v6_headers.as_mut() {
+                                let cmsgs = [ControlMessage::Ipv6PacketInfo(info6)];
+                                sendmmsg(
+                                    fd,
+                                    headers,
+                                    &send_iovs,
+                                    &send_addrs,
+                                    cmsgs,
+                                    MsgFlags::empty(),
+                                )
+                                .map(|r| r.count())
+                            } else {
+                                break;
+                            }
+                        }
+                        _ => break,
+                    };
+                    match send_res {
+                        Ok(sent) => {
+                            if sent == 0 {
+                                break;
+                            }
+                            sent_offset = sent_offset.saturating_add(sent);
+                        }
+                        Err(Errno::EINTR) => continue,
+                        Err(_) => break,
+                    }
                 }
-                Err(Errno::EINTR) => continue,
-                Err(_) => break,
             }
         }
     }
@@ -2066,6 +2196,74 @@ mod tests {
             received.insert(id);
         }
         assert_eq!(received.len(), burst);
+
+        running.shutdown().await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn wildcard_pktinfo_sendmmsg_pins_source_ip_across_mixed_destinations() {
+        let can_bind_127_0_0_2 = std::net::UdpSocket::bind("127.0.0.2:0").is_ok();
+        let cfg = ServerListenerConfig {
+            udp_addrs: vec!["0.0.0.0:0".parse().unwrap()],
+            udp_workers: 1,
+            ..ServerListenerConfig::default()
+        };
+        let running = BoundDnsServer::bind_async(cfg, Arc::new(AsyncEchoHandler))
+            .await
+            .unwrap()
+            .spawn();
+        let port = running.local_udp_addrs()[0].port();
+        let target_1: SocketAddr = SocketAddr::from(([127, 0, 0, 1], port));
+        let target_2: SocketAddr = SocketAddr::from(([127, 0, 0, 2], port));
+
+        // Connected UDP sockets drop replies whose source IP does not match the destination IP.
+        let cli_1 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        cli_1.connect(target_1).await.unwrap();
+        let cli_2 = if can_bind_127_0_0_2 {
+            let s = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            s.connect(target_2).await.unwrap();
+            Some(s)
+        } else {
+            None
+        };
+
+        let per_dest = 48usize;
+        for i in 0..per_dest {
+            let p1 = [b'a', i as u8];
+            cli_1.send(&p1).await.unwrap();
+            if let Some(ref c2) = cli_2 {
+                let p2 = [b'b', i as u8];
+                c2.send(&p2).await.unwrap();
+            }
+        }
+
+        let mut got_1 = std::collections::BTreeSet::new();
+        let mut buf = [0u8; 32];
+        for _ in 0..per_dest {
+            let n = tokio::time::timeout(Duration::from_secs(2), cli_1.recv(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(n, 2);
+            assert_eq!(buf[0], b'a');
+            got_1.insert(buf[1]);
+        }
+        assert_eq!(got_1.len(), per_dest);
+
+        if let Some(ref c2) = cli_2 {
+            let mut got_2 = std::collections::BTreeSet::new();
+            for _ in 0..per_dest {
+                let n = tokio::time::timeout(Duration::from_secs(2), c2.recv(&mut buf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(n, 2);
+                assert_eq!(buf[0], b'b');
+                got_2.insert(buf[1]);
+            }
+            assert_eq!(got_2.len(), per_dest);
+        }
 
         running.shutdown().await;
     }
