@@ -28,7 +28,12 @@ pub const LATENCY_BUCKET_BOUNDS_US: [u64; 9] =
     [50, 100, 250, 500, 1_000, 5_000, 25_000, 100_000, 500_000];
 
 /// Upper bounds (in microseconds) for the bounded per-view latency histogram buckets.
-pub const VIEW_LATENCY_BUCKET_BOUNDS_US: [u64; 9] = LATENCY_BUCKET_BOUNDS_US;
+pub const VIEW_LATENCY_BUCKET_BOUNDS_US: [u64; 11] = [
+    50, 100, 250, 500, 1_000, 2_000, 5_000, 10_000, 25_000, 100_000, 500_000,
+];
+
+/// Total number of per-view histogram buckets (including the `+Inf` overflow bucket).
+pub const VIEW_LATENCY_BUCKET_COUNT: usize = 12;
 
 /// Total number of histogram buckets (including the `+Inf` overflow bucket).
 pub const LATENCY_BUCKET_COUNT: usize = 10;
@@ -166,10 +171,10 @@ pub struct ViewMetricsSnapshot {
     pub queries_total: u64,
     /// Sum of observed query latencies in microseconds.
     pub latency_sum_us: u64,
-    /// Count of observed latency samples (matches `latency_buckets_cumulative[9]`).
+    /// Count of observed latency samples (matches `latency_buckets_cumulative[11]`).
     pub latency_count: u64,
-    /// Cumulative latency histogram counts (`9` bounded buckets + `+Inf`).
-    pub latency_buckets_cumulative: [u64; LATENCY_BUCKET_COUNT],
+    /// Cumulative latency histogram counts (`11` bounded buckets + `+Inf`).
+    pub latency_buckets_cumulative: [u64; VIEW_LATENCY_BUCKET_COUNT],
     /// Fresh cache hits served in this view.
     pub cache_hits: u64,
     /// Cache misses forwarded upstream in this view.
@@ -191,7 +196,7 @@ pub struct ViewMetricsSnapshot {
 #[derive(Debug)]
 pub struct ViewMetricSlot {
     queries_total: AtomicU64,
-    latency_buckets: [AtomicU64; LATENCY_BUCKET_COUNT],
+    latency_buckets: [AtomicU64; VIEW_LATENCY_BUCKET_COUNT],
     latency_sum_us: AtomicU64,
     cache_hits: AtomicU64,
     cache_misses: AtomicU64,
@@ -236,7 +241,7 @@ impl ViewMetricSlot {
         policy: Option<PolicyOutcome>,
     ) {
         inc(&self.queries_total);
-        let bucket_idx = latency_bucket_index(latency_us);
+        let bucket_idx = view_latency_bucket_index(latency_us);
         if let Some(bucket) = self.latency_buckets.get(bucket_idx) {
             inc(bucket);
         }
@@ -265,7 +270,7 @@ impl ViewMetricSlot {
     /// `count < +Inf` under concurrent writes.
     #[must_use]
     pub fn snapshot(&self) -> ViewMetricsSnapshot {
-        let mut cumulative = [0u64; LATENCY_BUCKET_COUNT];
+        let mut cumulative = [0u64; VIEW_LATENCY_BUCKET_COUNT];
         let mut running: u64 = 0;
         for (dst, src) in cumulative.iter_mut().zip(self.latency_buckets.iter()) {
             running = running.saturating_add(load(src));
@@ -722,6 +727,15 @@ fn latency_bucket_index(latency_us: u64) -> usize {
     LATENCY_BUCKET_BOUNDS_US.len()
 }
 
+fn view_latency_bucket_index(latency_us: u64) -> usize {
+    for (idx, &bound) in VIEW_LATENCY_BUCKET_BOUNDS_US.iter().enumerate() {
+        if latency_us <= bound {
+            return idx;
+        }
+    }
+    VIEW_LATENCY_BUCKET_BOUNDS_US.len()
+}
+
 fn inc(counter: &AtomicU64) {
     counter.fetch_add(1, Ordering::Relaxed);
 }
@@ -932,17 +946,17 @@ mod tests {
     #[test]
     fn view_latency_histogram_places_buckets_monotonically_and_preserves_on_reload() {
         let v1 = ViewMetricsRegistry::new(["alpha"]);
-        for us in [10u64, 50, 250, 180_000, 750_000] {
+        for us in [10u64, 50, 250, 1_500, 7_500, 180_000, 750_000] {
             v1.record(0, us, None, None);
         }
         let s1 = v1.snapshot();
-        // Bounds: [50, 100, 250, 500, 1_000, 5_000, 25_000, 100_000, 500_000, +Inf]
+        // Bounds: [50, 100, 250, 500, 1_000, 2_000, 5_000, 10_000, 25_000, 100_000, 500_000, +Inf]
         assert_eq!(
             s1[0].latency_buckets_cumulative,
-            [2, 2, 3, 3, 3, 3, 3, 3, 4, 5]
+            [2, 2, 3, 3, 3, 4, 4, 5, 5, 5, 6, 7]
         );
-        assert_eq!(s1[0].latency_count, 5);
-        assert_eq!(s1[0].latency_buckets_cumulative[9], s1[0].latency_count);
+        assert_eq!(s1[0].latency_count, 7);
+        assert_eq!(s1[0].latency_buckets_cumulative[11], s1[0].latency_count);
         for w in s1[0].latency_buckets_cumulative.windows(2) {
             assert!(w[0] <= w[1]);
         }
@@ -954,9 +968,9 @@ mod tests {
         assert_eq!(s2[1].view, "alpha");
         assert_eq!(
             s2[1].latency_buckets_cumulative,
-            [2, 3, 4, 4, 4, 4, 4, 4, 5, 6]
+            [2, 3, 4, 4, 4, 5, 5, 6, 6, 6, 7, 8]
         );
-        assert_eq!(s2[1].latency_count, 6);
-        assert_eq!(s2[1].latency_buckets_cumulative[9], s2[1].latency_count);
+        assert_eq!(s2[1].latency_count, 8);
+        assert_eq!(s2[1].latency_buckets_cumulative[11], s2[1].latency_count);
     }
 }

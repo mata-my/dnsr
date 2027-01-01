@@ -8,16 +8,18 @@ use std::fmt::Write as _;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dnsr_dnssec::{TsigAlgorithm, TsigKey, sign_message};
 use dnsr_proto::{
-    HeaderFlags, MessageBuilder, MessageView, Name, Question, RDataRef, RecordClass, RecordType,
-    ResourceLimits, ResponseCode, WireWriter,
+    HeaderFlags, MessageBuilder, MessageView, Name, Question, RData, RDataRef, RecordClass,
+    RecordType, ResourceLimits, ResourceRecord, ResponseCode, Ttl, WireWriter,
 };
 use dnsr_server::{DnsRuntime, parse_config_str};
-use tokio::net::UdpSocket;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpStream, UdpSocket};
+use tokio::sync::Notify;
 
 struct TempDirGuard(PathBuf);
 
@@ -109,11 +111,22 @@ async fn udp_query_a(
     qname: &str,
     tsig: Option<&TsigKey>,
 ) -> Result<(ResponseCode, Option<Ipv4Addr>), String> {
+    udp_query_a_rd(sock, server, id, qname, false, tsig).await
+}
+
+async fn udp_query_a_rd(
+    sock: &UdpSocket,
+    server: SocketAddr,
+    id: u16,
+    qname: &str,
+    rd: bool,
+    tsig: Option<&TsigKey>,
+) -> Result<(ResponseCode, Option<Ipv4Addr>), String> {
     let mut buf = [0u8; 512];
     let mut mb = MessageBuilder::new(
         WireWriter::new(&mut buf, ResourceLimits::DEFAULT),
         id,
-        HeaderFlags::query(false),
+        HeaderFlags::query(rd),
         false,
     )
     .unwrap();
@@ -159,6 +172,155 @@ async fn udp_query_a(
         _ => None,
     });
     Ok((view.header().flags.rcode(), ip))
+}
+
+async fn tcp_query_a(
+    server: SocketAddr,
+    id: u16,
+    qname: &str,
+) -> Result<(ResponseCode, Option<Ipv4Addr>), String> {
+    let mut buf = [0u8; 512];
+    let mut mb = MessageBuilder::new(
+        WireWriter::new(&mut buf, ResourceLimits::DEFAULT),
+        id,
+        HeaderFlags::query(false),
+        false,
+    )
+    .unwrap();
+    mb.push_question(&Question::new(
+        Name::from_presentation(qname).unwrap(),
+        RecordType::A,
+        RecordClass::IN,
+    ))
+    .unwrap();
+    let qlen = mb.finish().unwrap();
+    let mut stream = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(server))
+        .await
+        .map_err(|_| String::from("tcp connect timeout"))?
+        .map_err(|e| format!("tcp connect: {e}"))?;
+    let len_be = (qlen as u16).to_be_bytes();
+    stream
+        .write_all(&len_be)
+        .await
+        .map_err(|e| format!("tcp write len: {e}"))?;
+    stream
+        .write_all(&buf[..qlen])
+        .await
+        .map_err(|e| format!("tcp write body: {e}"))?;
+    let mut rlen_buf = [0u8; 2];
+    tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut rlen_buf))
+        .await
+        .map_err(|_| String::from("tcp read len timeout"))?
+        .map_err(|e| format!("tcp read len: {e}"))?;
+    let rlen = usize::from(u16::from_be_bytes(rlen_buf));
+    let mut rbuf = vec![0u8; rlen];
+    tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut rbuf))
+        .await
+        .map_err(|_| String::from("tcp read body timeout"))?
+        .map_err(|e| format!("tcp read body: {e}"))?;
+    let view = MessageView::parse(&rbuf, ResourceLimits::DEFAULT)
+        .map_err(|e| format!("tcp parse: {e}"))?;
+    let ip = view.answers().find_map(|rr| match rr.rdata() {
+        RDataRef::A(addr) => Some(addr),
+        _ => None,
+    });
+    Ok((view.header().flags.rcode(), ip))
+}
+
+struct DelayedMockUpstream {
+    addr: SocketAddr,
+    delay_ms: Arc<AtomicU64>,
+    received: Arc<AtomicUsize>,
+    notify: Arc<Notify>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl DelayedMockUpstream {
+    async fn spawn(ip: Ipv4Addr, initial_delay_ms: u64) -> Self {
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr = sock.local_addr().unwrap();
+        let delay_ms = Arc::new(AtomicU64::new(initial_delay_ms));
+        let received = Arc::new(AtomicUsize::new(0));
+        let notify = Arc::new(Notify::new());
+        let delay_task = Arc::clone(&delay_ms);
+        let recv_task = Arc::clone(&received);
+        let notify_task = Arc::clone(&notify);
+        let sock_task = Arc::clone(&sock);
+        let task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            loop {
+                let Ok((n, peer)) = sock_task.recv_from(&mut buf).await else {
+                    break;
+                };
+                let packet = buf[..n].to_vec();
+                let delay = delay_task.load(Ordering::Acquire);
+                recv_task.fetch_add(1, Ordering::AcqRel);
+                notify_task.notify_waiters();
+                let reply_sock = Arc::clone(&sock_task);
+                tokio::spawn(async move {
+                    if delay > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                    }
+                    let Ok(view) = MessageView::parse(&packet, ResourceLimits::DEFAULT) else {
+                        return;
+                    };
+                    let Some(q) = view.questions().next() else {
+                        return;
+                    };
+                    let qname = q.qname().to_owned_name();
+                    let mut flags =
+                        HeaderFlags::response_from(view.header().flags, ResponseCode::NOERROR);
+                    flags.set_recursion_available(true);
+                    let mut out = [0u8; 2048];
+                    let mut mb = MessageBuilder::new(
+                        WireWriter::new(&mut out, ResourceLimits::DEFAULT),
+                        view.header().id,
+                        flags,
+                        false,
+                    )
+                    .unwrap();
+                    mb.push_question(&q.to_owned_question()).unwrap();
+                    let rr = ResourceRecord::new(
+                        qname,
+                        RecordClass::IN,
+                        Ttl::from_wire(60),
+                        RData::A(ip),
+                    );
+                    mb.try_push_answer(&rr).unwrap();
+                    let len = mb.finish().unwrap();
+                    let _ = reply_sock.send_to(&out[..len], peer).await;
+                });
+            }
+        });
+        Self {
+            addr,
+            delay_ms,
+            received,
+            notify,
+            task,
+        }
+    }
+
+    fn set_delay_ms(&self, ms: u64) {
+        self.delay_ms.store(ms, Ordering::Release);
+    }
+
+    async fn wait_received(&self, target: usize, timeout: Duration) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        while self.received.load(Ordering::Acquire) < target {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for mock upstream to receive {target} queries (got {})",
+                self.received.load(Ordering::Acquire)
+            );
+            let _ = tokio::time::timeout(remaining, self.notify.notified()).await;
+        }
+    }
+
+    fn abort(self) {
+        self.task.abort();
+    }
 }
 
 #[tokio::test]
@@ -329,5 +491,242 @@ async fn hundred_active_views_serve_distinct_answers_with_bounded_latency() {
         assert!(prom.contains(&cnt_line), "missing {cnt_line}");
     }
 
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn revision_verified_reload_rollback() {
+    let dir = TempDirGuard::new("rev-verify");
+    let zone_path = dir.0.join("soak.zone");
+    let initial_ip = Ipv4Addr::new(192, 0, 2, 1);
+    std::fs::write(&zone_path, zone_text("soak.example.", 1, 1)).unwrap();
+
+    let toml = r#"
+schema_version = 1
+
+[listeners]
+udp = ["127.0.0.1:0"]
+tcp = ["127.0.0.1:0"]
+
+[observability]
+enabled = true
+
+[[views]]
+name = "default"
+default = true
+
+[[views.zones]]
+origin = "soak.example."
+file = "soak.zone"
+"#;
+    let cfg = parse_config_str(toml, &dir.0).unwrap();
+    let runtime = DnsRuntime::start(cfg.clone()).await.unwrap();
+    let udp_addr = runtime.local_udp_addrs()[0];
+    let tcp_addr = runtime.local_tcp_addrs()[0];
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+    let initial_snap = runtime.active_snapshot();
+    let mut last_pub_rev = initial_snap.publication_revision;
+    let initial_content_rev = initial_snap.content_revision;
+    drop(initial_snap);
+
+    assert_eq!(
+        udp_query_a(&sock, udp_addr, 1, "www.soak.example.", None)
+            .await
+            .unwrap(),
+        (ResponseCode::NOERROR, Some(initial_ip))
+    );
+    assert_eq!(
+        tcp_query_a(tcp_addr, 2, "www.soak.example.").await.unwrap(),
+        (ResponseCode::NOERROR, Some(initial_ip))
+    );
+
+    let mut observed_revs = vec![last_pub_rev];
+    let mut seq = 10u16;
+    const PAIRS: u32 = 10;
+    for i in 0..PAIRS {
+        let octet = (10 + i) as u8;
+        let expected_reload_ip = Ipv4Addr::new(192, 0, 2, octet);
+        let serial = i * 2 + 2;
+        std::fs::write(&zone_path, zone_text("soak.example.", serial, octet)).unwrap();
+
+        let reloaded = runtime.reload_from_config_cas(&cfg, None).unwrap();
+        assert!(
+            reloaded.publication_revision > last_pub_rev,
+            "reload {i} did not advance publication_revision"
+        );
+        last_pub_rev = reloaded.publication_revision;
+        observed_revs.push(last_pub_rev);
+        drop(reloaded);
+
+        seq = seq.wrapping_add(1);
+        assert_eq!(
+            udp_query_a(&sock, udp_addr, seq, "www.soak.example.", None)
+                .await
+                .unwrap(),
+            (ResponseCode::NOERROR, Some(expected_reload_ip)),
+            "UDP mismatch after reload {i}"
+        );
+        seq = seq.wrapping_add(1);
+        assert_eq!(
+            tcp_query_a(tcp_addr, seq, "www.soak.example.")
+                .await
+                .unwrap(),
+            (ResponseCode::NOERROR, Some(expected_reload_ip)),
+            "TCP mismatch after reload {i}"
+        );
+
+        let rolled_back = runtime.rollback().unwrap();
+        assert!(
+            rolled_back.publication_revision > last_pub_rev,
+            "rollback {i} did not advance publication_revision"
+        );
+        assert_eq!(
+            rolled_back.content_revision, initial_content_rev,
+            "rollback {i} did not restore content_revision"
+        );
+        last_pub_rev = rolled_back.publication_revision;
+        observed_revs.push(last_pub_rev);
+        drop(rolled_back);
+
+        seq = seq.wrapping_add(1);
+        assert_eq!(
+            udp_query_a(&sock, udp_addr, seq, "www.soak.example.", None)
+                .await
+                .unwrap(),
+            (ResponseCode::NOERROR, Some(initial_ip)),
+            "UDP mismatch after rollback {i}"
+        );
+        seq = seq.wrapping_add(1);
+        assert_eq!(
+            tcp_query_a(tcp_addr, seq, "www.soak.example.")
+                .await
+                .unwrap(),
+            (ResponseCode::NOERROR, Some(initial_ip)),
+            "TCP mismatch after rollback {i}"
+        );
+    }
+
+    assert_eq!(observed_revs.len(), (PAIRS as usize) * 2 + 1);
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn reload_during_slow_upstream() {
+    let dir = TempDirGuard::new("slow-upstream");
+    let zone_path = dir.0.join("soak.zone");
+    std::fs::write(&zone_path, zone_text("soak.example.", 1, 1)).unwrap();
+
+    let upstream_ip = Ipv4Addr::new(198, 51, 100, 42);
+    let upstream = DelayedMockUpstream::spawn(upstream_ip, 150).await;
+
+    let toml = format!(
+        r#"
+schema_version = 1
+
+[listeners]
+udp = ["127.0.0.1:0"]
+udp_workers = 1
+
+[observability]
+enabled = true
+
+[forwarding]
+upstreams = ["{upstream_addr}"]
+timeout_ms = 2000
+
+[[views]]
+name = "default"
+default = true
+
+[views.resolution]
+recursion = true
+
+[[views.zones]]
+origin = "soak.example."
+file = "soak.zone"
+"#,
+        upstream_addr = upstream.addr
+    );
+    let cfg = parse_config_str(&toml, &dir.0).unwrap();
+    let runtime = DnsRuntime::start(cfg.clone()).await.unwrap();
+    let udp_addr = runtime.local_udp_addrs()[0];
+
+    let weak_initial = Arc::downgrade(&runtime.active_snapshot());
+
+    const IN_FLIGHT: usize = 6;
+    let mut set = tokio::task::JoinSet::new();
+    for i in 0..IN_FLIGHT {
+        set.spawn(async move {
+            let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let qname = format!("slow-{i}.upstream.example.");
+            udp_query_a_rd(&sock, udp_addr, (i + 1) as u16, &qname, true, None).await
+        });
+    }
+
+    upstream
+        .wait_received(IN_FLIGHT, Duration::from_secs(3))
+        .await;
+
+    // 3 reload + rollback pairs evict the initial snapshot from active, previous_snapshot,
+    // and previous_deployment slots while the 150 ms upstream queries remain in flight.
+    for i in 0..3u32 {
+        let serial = i * 2 + 2;
+        let octet = (2 + i) as u8;
+        std::fs::write(&zone_path, zone_text("soak.example.", serial, octet)).unwrap();
+        runtime.reload_from_config(&cfg).unwrap();
+        let _ = runtime.rollback().unwrap();
+    }
+
+    let mut failed = 0usize;
+    let mut succeeded = 0usize;
+    while let Some(res) = set.join_next().await {
+        match res.unwrap() {
+            Ok((ResponseCode::NOERROR, Some(ip))) if ip == upstream_ip => {
+                succeeded += 1;
+            }
+            _ => {
+                failed += 1;
+            }
+        }
+    }
+    assert_eq!(failed, 0, "in-flight slow upstream queries must not fail");
+    assert_eq!(succeeded, IN_FLIGHT);
+
+    // Refresh both the UDP listener thread and the single runtime worker thread's snapshot cache.
+    upstream.set_delay_ms(0);
+    let settle_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    assert_eq!(
+        udp_query_a_rd(
+            &settle_sock,
+            udp_addr,
+            900,
+            "settle.upstream.example.",
+            true,
+            None
+        )
+        .await
+        .unwrap(),
+        (ResponseCode::NOERROR, Some(upstream_ip))
+    );
+    assert_eq!(
+        udp_query_a(&settle_sock, udp_addr, 901, "www.soak.example.", None)
+            .await
+            .unwrap(),
+        (ResponseCode::NOERROR, Some(Ipv4Addr::new(192, 0, 2, 1)))
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    while weak_initial.strong_count() > 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        weak_initial.strong_count(),
+        0,
+        "initial ServingSnapshot retained after reload and in-flight completion"
+    );
+    assert!(weak_initial.upgrade().is_none());
+
+    upstream.abort();
     runtime.shutdown().await;
 }

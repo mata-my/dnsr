@@ -30,6 +30,14 @@ struct PackageDependency {
     kind: Option<String>,
     #[serde(default)]
     optional: bool,
+    #[serde(default = "default_true")]
+    uses_default_features: bool,
+    #[serde(default)]
+    features: Vec<String>,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Deserialize)]
@@ -299,6 +307,22 @@ fn validate_metadata(metadata: &CargoMetadata) -> Result<usize, String> {
             continue;
         };
 
+        // 0b. Ensure standalone `dnsrd` never enables `dnsr-server/bind-migration`.
+        if pkg.name == "dnsrd" {
+            for dep in &pkg.dependencies {
+                if dep.kind.as_deref() != Some("dev")
+                    && dep.name == "dnsr-server"
+                    && (dep.uses_default_features
+                        || dep.features.iter().any(|f| f == "bind-migration"))
+                {
+                    violations.push(format!(
+                        "daemon 'dnsrd' must not enable 'dnsr-server/bind-migration' (uses_default_features={}, features={:?})",
+                        dep.uses_default_features, dep.features
+                    ));
+                }
+            }
+        }
+
         // 0. Enforce workspace-wide banned external crates across all dependency kinds (including dev).
         for dep in &pkg.dependencies {
             if GLOBAL_FORBIDDEN_EXTERNAL_DEPS.contains(&dep.name.as_str()) {
@@ -475,6 +499,8 @@ mod tests {
                     name: "tokio".into(),
                     kind: None,
                     optional: true,
+                    uses_default_features: true,
+                    features: vec![],
                 }],
             }],
             workspace_members: vec!["proto".into()],
@@ -493,6 +519,43 @@ mod tests {
                 msg.contains("optional") && msg.contains("tokio"),
                 "unexpected error: {msg}"
             );
+        }
+    }
+
+    #[test]
+    fn rejects_dnsrd_enabling_bind_migration_feature() {
+        for (uses_default_features, features) in
+            [(true, vec![]), (false, vec!["bind-migration".into()])]
+        {
+            let metadata = CargoMetadata {
+                packages: vec![MetadataPackage {
+                    id: "dnsrd".into(),
+                    name: "dnsrd".into(),
+                    dependencies: vec![PackageDependency {
+                        name: "dnsr-server".into(),
+                        kind: None,
+                        optional: false,
+                        uses_default_features,
+                        features,
+                    }],
+                }],
+                workspace_members: vec!["dnsrd".into()],
+                resolve: MetadataResolve {
+                    nodes: vec![ResolveNode {
+                        id: "dnsrd".into(),
+                        deps: vec![],
+                    }],
+                },
+            };
+
+            let result = validate_metadata(&metadata);
+            assert!(result.is_err());
+            if let Err(msg) = result {
+                assert!(
+                    msg.contains("dnsrd") && msg.contains("bind-migration"),
+                    "unexpected error: {msg}"
+                );
+            }
         }
     }
 }

@@ -413,6 +413,12 @@ mod tests {
             "dnsr_view_latency_microseconds_bucket{{view=\"{escaped}\",le=\"250\"}} 4\n"
         )));
         assert!(text.contains(&format!(
+            "dnsr_view_latency_microseconds_bucket{{view=\"{escaped}\",le=\"2000\"}} 4\n"
+        )));
+        assert!(text.contains(&format!(
+            "dnsr_view_latency_microseconds_bucket{{view=\"{escaped}\",le=\"10000\"}} 4\n"
+        )));
+        assert!(text.contains(&format!(
             "dnsr_view_latency_microseconds_bucket{{view=\"{escaped}\",le=\"+Inf\"}} 4\n"
         )));
         assert!(text.contains(&format!(
