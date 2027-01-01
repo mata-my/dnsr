@@ -361,6 +361,7 @@ dependencies = [
  "dnsr-dnssec",
  "dnsr-net",
  "dnsr-proto",
+ "getrandom 0.4.4",
  "ring",
  "thiserror 2.0.27",
  "tokio",

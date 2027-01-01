@@ -13,6 +13,7 @@ dnsr-proto = { workspace = true, features = ["std"] }
 dnsr-net = { workspace = true }
 dnsr-cache = { workspace = true }
 dnsr-dnssec = { workspace = true }
+getrandom = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

@@ -12,13 +12,13 @@ use dnsr_cache::{
     FailureKind, NegativeKind,
 };
 use dnsr_dnssec::{
-    DenialKind, NegativeTrustAnchorStore, RingCryptoProvider, SignedNsecRrset, TrustAnchorStore,
-    ValidationStatus, authenticate_dnskey_set, validate_nsec_denial, validate_rrset,
-    verify_nsec_denial_semantics, verify_rrsig,
+    AuthenticatedDnskeySet, DenialKind, MAX_SIG_VERIFICATIONS_PER_RRSET, NegativeTrustAnchorStore,
+    RingCryptoProvider, SignedNsecRrset, TrustAnchor, TrustAnchorStore, ValidationStatus,
+    authenticate_dnskey_set, validate_nsec_denial, validate_rrset_with_keys,
 };
-use dnsr_net::{DnsTransport, ExchangeRequest, TransportProtocol};
+use dnsr_net::{DnsTransport, ExchangeRequest, TransportError, TransportProtocol};
 use dnsr_proto::{
-    Dnskey, Ds, HeaderFlags, MessageBuilder, MessageView, Name, Nsec, OptRecord, Question, RData,
+    Dnskey, Ds, HeaderFlags, MessageBuilder, MessageView, Name, OptRecord, Question, RData,
     RecordClass, RecordType, ResourceLimits, ResourceRecord, ResponseCode, Rrsig, Serial,
     WireWriter,
 };
@@ -30,6 +30,9 @@ use crate::trace::{RecursorHop, RecursorTrace};
 
 const RECURSOR_CACHE_PARTITION: &str = "recursor";
 const DEFAULT_DNS_PORT: u16 = 53;
+const MAX_REFERRAL_NS_NAMES: usize = 16;
+const MAX_REFERRAL_GLUE_IPS: usize = 16;
+const MAX_DNSKEY_RECORDS: usize = 32;
 
 /// Terminal DNS response status returned by [`IterativeRecursor::resolve`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -62,9 +65,10 @@ pub struct RecursorOutcome {
 struct QueryCtx {
     budget: ResolutionBudget,
     cname_chain: Vec<Name>,
+    cname_validation: Option<ValidationStatus>,
+    active_glueless_ns: Vec<Name>,
     now_epoch_secs: u32,
     trace: RecursorTrace,
-    next_id: u16,
 }
 
 impl QueryCtx {
@@ -72,9 +76,10 @@ impl QueryCtx {
         Self {
             budget,
             cname_chain: Vec::new(),
+            cname_validation: None,
+            active_glueless_ns: Vec::new(),
             now_epoch_secs,
             trace: RecursorTrace::default(),
-            next_id: 0x1000,
         }
     }
 
@@ -85,10 +90,28 @@ impl QueryCtx {
         self.budget.remaining_time(hop_timeout)
     }
 
-    fn alloc_id(&mut self) -> u16 {
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1);
-        id
+    fn alloc_id(&mut self) -> Result<u16, RecursorError> {
+        let mut bytes = [0u8; 2];
+        getrandom::fill(&mut bytes).map_err(|_| RecursorError::NoNameservers)?;
+        Ok(u16::from_ne_bytes(bytes))
+    }
+
+    fn combine_validation(&mut self, next: ValidationStatus) {
+        self.cname_validation = Some(match (self.cname_validation, next) {
+            (Some(ValidationStatus::Bogus(r)), _) | (_, ValidationStatus::Bogus(r)) => {
+                ValidationStatus::Bogus(r)
+            }
+            (None, status) => status,
+            (Some(ValidationStatus::Secure), ValidationStatus::Secure) => ValidationStatus::Secure,
+            (Some(ValidationStatus::Insecure), _) | (_, ValidationStatus::Insecure) => {
+                ValidationStatus::Insecure
+            }
+            (Some(ValidationStatus::Indeterminate(r)), _)
+            | (_, ValidationStatus::Indeterminate(r)) => ValidationStatus::Indeterminate(r),
+            (Some(ValidationStatus::Unvalidated), _) | (_, ValidationStatus::Unvalidated) => {
+                ValidationStatus::Unvalidated
+            }
+        });
     }
 }
 
@@ -263,6 +286,7 @@ impl<T: DnsTransport> IterativeRecursor<T> {
             let mut minimised_cut = root;
             let mut ns_addrs = self.config.root_hints.addresses();
             let mut minimising = self.config.qname_minimisation;
+            let mut parent_ds: Option<(Name, Vec<Ds>)> = None;
 
             loop {
                 if ns_addrs.is_empty() {
@@ -308,13 +332,33 @@ impl<T: DnsTransport> IterativeRecursor<T> {
                         .consume_delegation_hop()
                         .map_err(|_| RecursorError::DelegationDepthExceeded)?;
 
-                    let mut next_addrs = extract_glue(&new_cut, &ns_names, &additionals);
+                    let mut next_addrs = extract_glue(
+                        &new_cut,
+                        &ns_names,
+                        &additionals,
+                        self.config.allow_private_egress,
+                    );
                     if next_addrs.is_empty() {
                         next_addrs = self.resolve_glueless_ns(&ns_names, ctx).await?;
                     }
+                    // Track authenticated parent-side DS records for child DNSKEY validation.
+                    let next_parent_ds = if self.config.validate_dnssec {
+                        self.extract_authenticated_delegation_ds(
+                            &zone_cut,
+                            &new_cut,
+                            &ns_addrs,
+                            &authorities,
+                            parent_ds.as_ref(),
+                            ctx,
+                        )
+                        .await?
+                    } else {
+                        None
+                    };
                     zone_cut = new_cut.clone();
                     minimised_cut = new_cut;
                     ns_addrs = next_addrs;
+                    parent_ds = next_parent_ds;
                     continue;
                 }
 
@@ -349,6 +393,16 @@ impl<T: DnsTransport> IterativeRecursor<T> {
                     continue;
                 }
 
+                // Strict bailiwick and query-relevance filtering (REC-02).
+                let (filtered_answers, filtered_authorities) = filter_bailiwick_and_relevant(
+                    &zone_cut,
+                    &qname,
+                    qtype,
+                    rcode,
+                    answers,
+                    authorities,
+                );
+
                 // Final authoritative answer processing.
                 return self
                     .process_final_answer(
@@ -359,8 +413,9 @@ impl<T: DnsTransport> IterativeRecursor<T> {
                         &ns_addrs,
                         server,
                         rcode,
-                        answers,
-                        authorities,
+                        filtered_answers,
+                        filtered_authorities,
+                        parent_ds.as_ref(),
                         ctx,
                     )
                     .await;
@@ -380,6 +435,7 @@ impl<T: DnsTransport> IterativeRecursor<T> {
         rcode: ResponseCode,
         answers: Vec<ResourceRecord>,
         authorities: Vec<ResourceRecord>,
+        parent_ds: Option<&(Name, Vec<Ds>)>,
         ctx: &mut QueryCtx,
     ) -> Result<RecursorOutcome, RecursorError> {
         // Chase CNAME when the answer section holds a CNAME instead of the requested type.
@@ -396,6 +452,46 @@ impl<T: DnsTransport> IterativeRecursor<T> {
                 minimised: false,
                 outcome: "cname",
             });
+            // REC-05: validate every CNAME hop under DNSSEC before chasing its target.
+            if self.config.validate_dnssec {
+                let _ = self.prune_expired_ntas(u64::from(ctx.now_epoch_secs));
+                let (anchors, active_gen) = self.snapshot_trust_anchors();
+                let effective_anchors = merge_parent_ds(&anchors, parent_ds);
+                let hop_status = if self.is_nta_active(qname, u64::from(ctx.now_epoch_secs)) {
+                    ValidationStatus::Insecure
+                } else {
+                    let (st, _) = self
+                        .validate_answer_rrset(
+                            qname,
+                            RecordType::CNAME,
+                            zone_cut,
+                            ns_addrs,
+                            &answers,
+                            &effective_anchors,
+                            ctx,
+                        )
+                        .await?;
+                    st
+                };
+                if let ValidationStatus::Bogus(reason) = hop_status {
+                    let meta = CacheValidationMeta {
+                        status: to_cached_validation(hop_status),
+                        trust_anchor_gen: active_gen,
+                        sig_expires_at: None,
+                        credibility: dnsr_cache::RecordCredibility::AuthoritativeAnswer,
+                        source_kind: dnsr_cache::RecordSourceKind::Recursive,
+                    };
+                    let _ = self.cache.insert_failure_validated(
+                        key,
+                        FailureKind::Bogus,
+                        self.config.cache_config.max_failure_ttl_secs,
+                        meta,
+                    );
+                    ctx.trace.validation_status = hop_status;
+                    return Err(RecursorError::BogusDnssec(reason));
+                }
+                ctx.combine_validation(hop_status);
+            }
             if ctx.cname_chain.iter().any(|n| n == qname)
                 || ctx.cname_chain.iter().any(|n| n == &target)
             {
@@ -425,18 +521,25 @@ impl<T: DnsTransport> IterativeRecursor<T> {
             outcome: outcome_label,
         });
 
-        let (validation, sig_expires_at, ta_gen) = if !self.config.validate_dnssec {
+        let (mut validation, sig_expires_at, ta_gen) = if !self.config.validate_dnssec {
             (ValidationStatus::Unvalidated, None, 0)
         } else {
             let _ = self.prune_expired_ntas(u64::from(ctx.now_epoch_secs));
             let (anchors, active_gen) = self.snapshot_trust_anchors();
+            let effective_anchors = merge_parent_ds(&anchors, parent_ds);
             if self.is_nta_active(qname, u64::from(ctx.now_epoch_secs)) {
                 (ValidationStatus::Insecure, None, active_gen)
             } else {
                 let (status_val, exp) = match status {
                     RecursorStatus::Answer => {
                         self.validate_answer_rrset(
-                            qname, qtype, zone_cut, ns_addrs, &answers, &anchors, ctx,
+                            qname,
+                            qtype,
+                            zone_cut,
+                            ns_addrs,
+                            &answers,
+                            &effective_anchors,
+                            ctx,
                         )
                         .await?
                     }
@@ -448,7 +551,7 @@ impl<T: DnsTransport> IterativeRecursor<T> {
                             zone_cut,
                             ns_addrs,
                             &authorities,
-                            &anchors,
+                            &effective_anchors,
                             ctx,
                         )
                         .await?
@@ -460,6 +563,12 @@ impl<T: DnsTransport> IterativeRecursor<T> {
                 (status_val, exp, active_gen)
             }
         };
+        if ctx.cname_validation.is_some() {
+            ctx.combine_validation(validation);
+            if let Some(combined) = ctx.cname_validation {
+                validation = combined;
+            }
+        }
 
         let meta = CacheValidationMeta {
             status: to_cached_validation(validation),
@@ -544,6 +653,94 @@ impl<T: DnsTransport> IterativeRecursor<T> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    async fn extract_authenticated_delegation_ds(
+        &self,
+        parent_cut: &Name,
+        child_cut: &Name,
+        parent_ns_addrs: &[IpAddr],
+        authorities: &[ResourceRecord],
+        parent_ds: Option<&(Name, Vec<Ds>)>,
+        ctx: &mut QueryCtx,
+    ) -> Result<Option<(Name, Vec<Ds>)>, RecursorError> {
+        let ds_rdatas: Vec<RData> = authorities
+            .iter()
+            .filter(|rr| rr.name == *child_cut && rr.rtype() == RecordType::DS)
+            .map(|rr| rr.rdata.clone())
+            .collect();
+        if ds_rdatas.is_empty() {
+            return Ok(None);
+        }
+        let ds_rrsigs: Vec<Rrsig> = authorities
+            .iter()
+            .filter_map(|rr| {
+                if rr.name == *child_cut
+                    && let RData::RRSIG(ref sig) = rr.rdata
+                    && sig.type_covered == RecordType::DS
+                {
+                    Some(sig.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let (anchors, _) = self.snapshot_trust_anchors();
+        let effective_anchors = merge_parent_ds(&anchors, parent_ds);
+        if !effective_anchors.has_anchor_covering(parent_cut) {
+            // Cannot promote unauthenticated DS from an unsigned parent.
+            return Ok(None);
+        }
+        if ds_rrsigs.is_empty() {
+            return Ok(None);
+        }
+        let Some(first_sig) = ds_rrsigs.first() else {
+            return Ok(None);
+        };
+        if first_sig.signer_name != *parent_cut
+            || !child_cut
+                .as_name_ref()
+                .is_subdomain_of(first_sig.signer_name.as_name_ref())
+        {
+            return Err(RecursorError::BogusDnssec(
+                "DS RRSIG signer does not match parent zone cut",
+            ));
+        }
+        let Ok(auth_keys) = self
+            .fetch_authenticated_dnskeys(parent_ns_addrs, parent_cut, &effective_anchors, ctx)
+            .await?
+        else {
+            return Err(RecursorError::BogusDnssec(
+                "parent DNSKEY authentication failed for DS verification",
+            ));
+        };
+        let verify_cost = estimate_rrsig_cost(ds_rrsigs.len(), auth_keys.keys().len());
+        ctx.budget.consume_crypto_verifications(verify_cost)?;
+        let provider = RingCryptoProvider;
+        match validate_rrset_with_keys(
+            child_cut,
+            RecordClass::IN,
+            RecordType::DS,
+            &ds_rdatas,
+            &ds_rrsigs,
+            &auth_keys,
+            ctx.now_epoch_secs,
+            &provider,
+        ) {
+            Ok(_) => {
+                let ds_list: Vec<Ds> = ds_rdatas
+                    .into_iter()
+                    .filter_map(|rd| match rd {
+                        RData::DS(ds) => Some(ds),
+                        _ => None,
+                    })
+                    .collect();
+                Ok(Some((child_cut.clone(), ds_list)))
+            }
+            Err(ValidationStatus::Bogus(reason)) => Err(RecursorError::BogusDnssec(reason)),
+            Err(_) => Ok(None),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn validate_answer_rrset(
         &self,
         qname: &Name,
@@ -554,6 +751,7 @@ impl<T: DnsTransport> IterativeRecursor<T> {
         anchors: &TrustAnchorStore,
         ctx: &mut QueryCtx,
     ) -> Result<(ValidationStatus, Option<u32>), RecursorError> {
+        let anchored = anchors.has_anchor_covering(qname);
         let rdatas: Vec<RData> = answers
             .iter()
             .filter(|rr| rr.name == *qname && rr.rtype() == qtype)
@@ -574,51 +772,56 @@ impl<T: DnsTransport> IterativeRecursor<T> {
             .collect();
 
         if rrsigs.is_empty() {
-            return Ok((
-                validate_rrset(
-                    qname,
-                    RecordClass::IN,
-                    qtype,
-                    &rdatas,
-                    &[],
-                    &[],
-                    anchors,
-                    ctx.now_epoch_secs,
-                ),
-                None,
-            ));
+            return if anchored {
+                Ok((
+                    ValidationStatus::Bogus("missing RRSIG under covering trust anchor"),
+                    None,
+                ))
+            } else {
+                Ok((ValidationStatus::Insecure, None))
+            };
+        }
+        if !anchored {
+            return Ok((ValidationStatus::Insecure, None));
         }
 
+        // REC-04: verify signer_name matches active zone_cut and covers owner BEFORE fetching DNSKEY.
         let signer_zone = rrsigs
             .first()
             .map_or_else(|| zone_cut.clone(), |sig| sig.signer_name.clone());
-        let (dnskeys, _) = self.fetch_dnskeys(ns_addrs, &signer_zone, ctx).await?;
-        let verify_cost = u32::try_from(rrsigs.len().max(1)).unwrap_or(u32::MAX);
+        if signer_zone != *zone_cut
+            || !qname
+                .as_name_ref()
+                .is_subdomain_of(signer_zone.as_name_ref())
+        {
+            return Ok((
+                ValidationStatus::Bogus("RRSIG signer does not match active zone cut"),
+                None,
+            ));
+        }
+        let auth_keys = match self
+            .fetch_authenticated_dnskeys(ns_addrs, &signer_zone, anchors, ctx)
+            .await?
+        {
+            Ok(keys) => keys,
+            Err(status_err) => return Ok((status_err, None)),
+        };
+        let verify_cost = estimate_rrsig_cost(rrsigs.len(), auth_keys.keys().len());
         ctx.budget.consume_crypto_verifications(verify_cost)?;
-        let status = validate_rrset(
+        let provider = RingCryptoProvider;
+        match validate_rrset_with_keys(
             qname,
             RecordClass::IN,
             qtype,
             &rdatas,
             &rrsigs,
-            &dnskeys,
-            anchors,
+            &auth_keys,
             ctx.now_epoch_secs,
-        );
-        let sig_exp = if status == ValidationStatus::Secure {
-            min_verified_sig_expiration(
-                qname,
-                RecordClass::IN,
-                qtype,
-                &rdatas,
-                &rrsigs,
-                &dnskeys,
-                ctx.now_epoch_secs,
-            )
-        } else {
-            None
-        };
-        Ok((status, sig_exp))
+            &provider,
+        ) {
+            Ok(validated) => Ok((ValidationStatus::Secure, Some(validated.expiration()))),
+            Err(status_err) => Ok((status_err, None)),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -671,32 +874,40 @@ impl<T: DnsTransport> IterativeRecursor<T> {
         let signer_zone = soa_rrsigs
             .first()
             .map_or_else(|| zone_cut.clone(), |sig| sig.signer_name.clone());
-        let (dnskeys, dnskey_rrsigs) = self.fetch_dnskeys(ns_addrs, &signer_zone, ctx).await?;
-        let soa_verify_cost = u32::try_from(soa_rrsigs.len().max(1)).unwrap_or(u32::MAX);
-        ctx.budget.consume_crypto_verifications(soa_verify_cost)?;
-
-        let soa_status = validate_rrset(
-            soa_owner,
-            RecordClass::IN,
-            RecordType::SOA,
-            &soa_rdatas,
-            &soa_rrsigs,
-            &dnskeys,
-            anchors,
-            ctx.now_epoch_secs,
-        );
-        if soa_status != ValidationStatus::Secure {
-            return Ok((soa_status, None));
+        if signer_zone != *zone_cut
+            || !soa_owner
+                .as_name_ref()
+                .is_subdomain_of(signer_zone.as_name_ref())
+        {
+            return Ok((
+                ValidationStatus::Bogus("RRSIG(SOA) signer does not match active zone cut"),
+                None,
+            ));
         }
-        let mut min_exp = min_verified_sig_expiration(
+        let auth_keys = match self
+            .fetch_authenticated_dnskeys(ns_addrs, &signer_zone, anchors, ctx)
+            .await?
+        {
+            Ok(keys) => keys,
+            Err(status_err) => return Ok((status_err, None)),
+        };
+        let soa_verify_cost = estimate_rrsig_cost(soa_rrsigs.len(), auth_keys.keys().len());
+        ctx.budget.consume_crypto_verifications(soa_verify_cost)?;
+        let provider = RingCryptoProvider;
+        let validated_soa = match validate_rrset_with_keys(
             soa_owner,
             RecordClass::IN,
             RecordType::SOA,
             &soa_rdatas,
             &soa_rrsigs,
-            &dnskeys,
+            &auth_keys,
             ctx.now_epoch_secs,
-        );
+            &provider,
+        ) {
+            Ok(v) => v,
+            Err(status_err) => return Ok((status_err, None)),
+        };
+        let min_exp = validated_soa.expiration();
 
         let mut nsec_owners: Vec<Name> = Vec::new();
         for rr in authorities {
@@ -733,8 +944,10 @@ impl<T: DnsTransport> IterativeRecursor<T> {
                     }
                 })
                 .collect();
-            nsec_verify_cost = nsec_verify_cost
-                .saturating_add(u32::try_from(nsec_rrsigs.len().max(1)).unwrap_or(u32::MAX));
+            nsec_verify_cost = nsec_verify_cost.saturating_add(estimate_rrsig_cost(
+                nsec_rrsigs.len(),
+                auth_keys.keys().len(),
+            ));
             raw_nsec_rrsets.push((nsec_owner.clone(), nsec_rdatas, nsec_rrsigs));
         }
         ctx.budget.consume_crypto_verifications(nsec_verify_cost)?;
@@ -743,95 +956,65 @@ impl<T: DnsTransport> IterativeRecursor<T> {
             RecursorStatus::NxDomain => DenialKind::NxDomain,
             _ => DenialKind::NoData,
         };
-
-        let trust_ds: Vec<Ds> = anchors
-            .for_zone(&signer_zone)
-            .into_iter()
-            .map(|a| a.ds.clone())
+        let signed_items: Vec<SignedNsecRrset<'_>> = raw_nsec_rrsets
+            .iter()
+            .map(|(owner, rdatas, rrsigs)| SignedNsecRrset {
+                owner,
+                rdatas,
+                rrsigs,
+            })
             .collect();
-        if !dnskey_rrsigs.is_empty() && !trust_ds.is_empty() {
-            let provider = RingCryptoProvider;
-            let auth_keys = match authenticate_dnskey_set(
-                &signer_zone,
-                &dnskeys,
-                &dnskey_rrsigs,
-                &trust_ds,
-                ctx.now_epoch_secs,
-                &provider,
-            ) {
-                Ok(keys) => keys,
-                Err(status_err) => return Ok((status_err, None)),
-            };
-            let signed_items: Vec<SignedNsecRrset<'_>> = raw_nsec_rrsets
-                .iter()
-                .map(|(owner, rdatas, rrsigs)| SignedNsecRrset {
-                    owner,
-                    rdatas,
-                    rrsigs,
-                })
-                .collect();
-            return match validate_nsec_denial(
-                qname,
-                qtype,
-                expected_kind,
-                &signed_items,
-                &auth_keys,
-                ctx.now_epoch_secs,
-                &provider,
-            ) {
-                Ok(proof) => {
-                    let exp = proof.min_expiration();
-                    let combined = Some(min_exp.map_or(exp, |cur| cur.min(exp)));
-                    Ok((ValidationStatus::Secure, combined))
-                }
-                Err(status_err) => Ok((status_err, None)),
-            };
-        }
-
-        let mut validated_nsecs: Vec<(Name, Nsec)> = Vec::new();
-        for (nsec_owner, nsec_rdatas, nsec_rrsigs) in &raw_nsec_rrsets {
-            let nsec_status = validate_rrset(
-                nsec_owner,
-                RecordClass::IN,
-                RecordType::NSEC,
-                nsec_rdatas,
-                nsec_rrsigs,
-                &dnskeys,
-                anchors,
-                ctx.now_epoch_secs,
-            );
-            if nsec_status != ValidationStatus::Secure {
-                return Ok((nsec_status, None));
-            }
-            if let Some(exp) = min_verified_sig_expiration(
-                nsec_owner,
-                RecordClass::IN,
-                RecordType::NSEC,
-                nsec_rdatas,
-                nsec_rrsigs,
-                &dnskeys,
-                ctx.now_epoch_secs,
-            ) {
-                min_exp = Some(min_exp.map_or(exp, |cur| cur.min(exp)));
-            }
-            for rd in nsec_rdatas {
-                if let RData::NSEC(nsec) = rd {
-                    validated_nsecs.push((nsec_owner.clone(), nsec.clone()));
-                }
-            }
-        }
-
-        if let Err(err_status) = verify_nsec_denial_semantics(
-            &signer_zone,
+        match validate_nsec_denial(
             qname,
             qtype,
             expected_kind,
-            &validated_nsecs,
+            &signed_items,
+            &auth_keys,
+            ctx.now_epoch_secs,
+            &provider,
         ) {
-            return Ok((err_status, None));
+            Ok(proof) => {
+                let exp = proof.min_expiration();
+                Ok((ValidationStatus::Secure, Some(min_exp.min(exp))))
+            }
+            Err(status_err) => Ok((status_err, None)),
         }
+    }
 
-        Ok((ValidationStatus::Secure, min_exp))
+    async fn fetch_authenticated_dnskeys(
+        &self,
+        ns_addrs: &[IpAddr],
+        zone: &Name,
+        anchors: &TrustAnchorStore,
+        ctx: &mut QueryCtx,
+    ) -> Result<Result<AuthenticatedDnskeySet, ValidationStatus>, RecursorError> {
+        let trust_ds: Vec<Ds> = anchors
+            .for_zone(zone)
+            .into_iter()
+            .map(|a| a.ds.clone())
+            .collect();
+        if trust_ds.is_empty() {
+            return Ok(Err(ValidationStatus::Bogus(
+                "no trust anchor DS for anchored zone",
+            )));
+        }
+        let (dnskeys, dnskey_rrsigs) = self.fetch_dnskeys(ns_addrs, zone, ctx).await?;
+        if dnskey_rrsigs.is_empty() {
+            return Ok(Err(ValidationStatus::Bogus(
+                "missing RRSIG(DNSKEY) under covering trust anchor",
+            )));
+        }
+        let verify_cost = estimate_rrsig_cost(dnskey_rrsigs.len(), dnskeys.len());
+        ctx.budget.consume_crypto_verifications(verify_cost)?;
+        let provider = RingCryptoProvider;
+        Ok(authenticate_dnskey_set(
+            zone,
+            &dnskeys,
+            &dnskey_rrsigs,
+            &trust_ds,
+            ctx.now_epoch_secs,
+            &provider,
+        ))
     }
 
     async fn fetch_dnskeys(
@@ -850,8 +1033,13 @@ impl<T: DnsTransport> IterativeRecursor<T> {
             let owned = rr.to_owned_record();
             if owned.name == *zone {
                 match owned.rdata {
-                    RData::DNSKEY(dk) => keys.push(dk),
-                    RData::RRSIG(sig) if sig.type_covered == RecordType::DNSKEY => rrsigs.push(sig),
+                    RData::DNSKEY(dk) if keys.len() < MAX_DNSKEY_RECORDS => keys.push(dk),
+                    RData::RRSIG(sig)
+                        if sig.type_covered == RecordType::DNSKEY
+                            && rrsigs.len() < MAX_SIG_VERIFICATIONS_PER_RRSET =>
+                    {
+                        rrsigs.push(sig);
+                    }
                     _ => {}
                 }
             }
@@ -864,12 +1052,18 @@ impl<T: DnsTransport> IterativeRecursor<T> {
         ns_names: &[Name],
         ctx: &mut QueryCtx,
     ) -> Result<Vec<IpAddr>, RecursorError> {
-        for ns_name in ns_names {
+        for ns_name in ns_names.iter().take(MAX_REFERRAL_NS_NAMES) {
+            // TsuNAME defense: break cyclic glueless delegation chains immediately.
+            if ctx.active_glueless_ns.iter().any(|n| n == ns_name) {
+                continue;
+            }
             ctx.budget.consume_ns_dependency()?;
-            match self
+            ctx.active_glueless_ns.push(ns_name.clone());
+            let resolved = self
                 .resolve_inner(ns_name.clone(), RecordType::A, ctx)
-                .await
-            {
+                .await;
+            ctx.active_glueless_ns.pop();
+            match resolved {
                 Ok(outcome) => {
                     let addrs: Vec<IpAddr> = outcome
                         .records
@@ -879,6 +1073,10 @@ impl<T: DnsTransport> IterativeRecursor<T> {
                             RData::AAAA(ip) => Some(IpAddr::V6(ip)),
                             _ => None,
                         })
+                        .filter(|ip| {
+                            self.config.allow_private_egress || !is_disallowed_egress_ip(*ip)
+                        })
+                        .take(MAX_REFERRAL_GLUE_IPS)
                         .collect();
                     if !addrs.is_empty() {
                         return Ok(addrs);
@@ -902,8 +1100,12 @@ impl<T: DnsTransport> IterativeRecursor<T> {
         qtype: RecordType,
         ctx: &mut QueryCtx,
     ) -> Result<(SocketAddr, Vec<u8>), RecursorError> {
-        let mut last_err: Option<dnsr_net::TransportError> = None;
+        let mut last_err: Option<TransportError> = None;
+        let mut last_err_resp: Option<(SocketAddr, Vec<u8>)> = None;
         for &ip in ns_addrs {
+            if !self.config.allow_private_egress && is_disallowed_egress_ip(ip) {
+                continue;
+            }
             let hop_timeout = ctx.remaining_time(self.config.timeout)?;
             ctx.budget
                 .consume_query()
@@ -911,9 +1113,14 @@ impl<T: DnsTransport> IterativeRecursor<T> {
             ctx.trace.queries_sent = ctx.trace.queries_sent.saturating_add(1);
 
             let server = SocketAddr::new(ip, DEFAULT_DNS_PORT);
+            let wire_qname = if self.config.enable_0x20 {
+                randomize_qname_case(qname)?
+            } else {
+                qname.clone()
+            };
             let wire = build_non_recursive_query(
-                ctx.alloc_id(),
-                qname,
+                ctx.alloc_id()?,
+                &wire_qname,
                 qtype,
                 self.config.validate_dnssec,
             )?;
@@ -921,9 +1128,28 @@ impl<T: DnsTransport> IterativeRecursor<T> {
                 ExchangeRequest::new(wire.clone(), server, hop_timeout, TransportProtocol::Udp);
             match self.transport.exchange(&req).await {
                 Ok(resp) => {
-                    let is_truncated = MessageView::parse(&resp.wire, ResourceLimits::DEFAULT)
-                        .is_ok_and(|view| view.header().flags.is_truncated());
-                    if is_truncated {
+                    if let Err(err) = resp.validate_for_request(&req, &ResourceLimits::DEFAULT) {
+                        last_err = Some(err);
+                        continue;
+                    }
+                    if self.config.enable_0x20
+                        && !questions_match_case_sensitive(&req.query_wire, &resp.wire)
+                    {
+                        last_err = Some(TransportError::InvalidResponse("0x20 case mismatch"));
+                        continue;
+                    }
+                    let (is_truncated, rcode) =
+                        match MessageView::parse(&resp.wire, ResourceLimits::DEFAULT) {
+                            Ok(view) => (
+                                view.header().flags.is_truncated(),
+                                view.header().flags.rcode(),
+                            ),
+                            Err(err) => {
+                                last_err = Some(TransportError::Protocol(err));
+                                continue;
+                            }
+                        };
+                    let final_wire = if is_truncated {
                         let tcp_timeout = ctx.remaining_time(self.config.timeout)?;
                         ctx.budget
                             .consume_query()
@@ -932,17 +1158,51 @@ impl<T: DnsTransport> IterativeRecursor<T> {
                         let tcp_req =
                             ExchangeRequest::new(wire, server, tcp_timeout, TransportProtocol::Tcp);
                         match self.transport.exchange(&tcp_req).await {
-                            Ok(tcp_resp) => return Ok((server, tcp_resp.wire)),
+                            Ok(tcp_resp) => {
+                                if let Err(err) = tcp_resp
+                                    .validate_for_request(&tcp_req, &ResourceLimits::DEFAULT)
+                                {
+                                    last_err = Some(err);
+                                    continue;
+                                }
+                                if self.config.enable_0x20
+                                    && !questions_match_case_sensitive(
+                                        &tcp_req.query_wire,
+                                        &tcp_resp.wire,
+                                    )
+                                {
+                                    last_err =
+                                        Some(TransportError::InvalidResponse("0x20 case mismatch"));
+                                    continue;
+                                }
+                                tcp_resp.wire
+                            }
                             Err(err) => {
                                 last_err = Some(err);
                                 continue;
                             }
                         }
+                    } else {
+                        resp.wire
+                    };
+                    let final_rcode = if is_truncated {
+                        MessageView::parse(&final_wire, ResourceLimits::DEFAULT)
+                            .map_or(rcode, |v| v.header().flags.rcode())
+                    } else {
+                        rcode
+                    };
+                    // REC-09: try remaining healthy sibling nameservers on SERVFAIL / REFUSED.
+                    if matches!(final_rcode, ResponseCode::SERVFAIL | ResponseCode::REFUSED) {
+                        last_err_resp = Some((server, final_wire));
+                        continue;
                     }
-                    return Ok((server, resp.wire));
+                    return Ok((server, final_wire));
                 }
                 Err(err) => last_err = Some(err),
             }
+        }
+        if let Some(pair) = last_err_resp {
+            return Ok(pair);
         }
         match last_err {
             Some(err) => Err(RecursorError::Transport(err)),
@@ -1065,28 +1325,186 @@ fn resolve_cached_validation(
     }
 }
 
-fn min_verified_sig_expiration(
-    owner: &Name,
-    class: RecordClass,
-    rtype: RecordType,
-    rdatas: &[RData],
-    rrsigs: &[Rrsig],
-    dnskeys: &[Dnskey],
-    now_epoch_secs: u32,
-) -> Option<u32> {
-    let mut min_exp: Option<u32> = None;
-    for sig in rrsigs.iter().filter(|s| s.type_covered == rtype) {
-        let verified = dnskeys.iter().any(|dk| {
-            verify_rrsig(sig, dk, owner, class, rdatas, now_epoch_secs) == ValidationStatus::Secure
+fn estimate_rrsig_cost(rrsig_count: usize, dnskey_count: usize) -> u32 {
+    let raw = rrsig_count
+        .max(1)
+        .saturating_mul(dnskey_count.max(1))
+        .min(dnsr_dnssec::MAX_SIG_VERIFICATIONS_PER_RRSET);
+    u32::try_from(raw).unwrap_or(u32::MAX)
+}
+
+fn merge_parent_ds(
+    base: &TrustAnchorStore,
+    parent_ds: Option<&(Name, Vec<Ds>)>,
+) -> TrustAnchorStore {
+    let Some((zone, ds_list)) = parent_ds else {
+        return base.clone();
+    };
+    let mut merged = base.clone();
+    for ds in ds_list {
+        merged.add(TrustAnchor {
+            zone: zone.clone(),
+            ds: ds.clone(),
         });
-        if verified {
-            min_exp = Some(match min_exp {
-                Some(cur) => cur.min(sig.signature_expiration),
-                None => sig.signature_expiration,
-            });
+    }
+    merged
+}
+
+/// Returns `true` when `ip` falls inside a loopback, private, link-local, metadata, CGNAT,
+/// unspecified, multicast, NAT64, 6to4, Teredo, or reserved egress block (SSRF defense).
+#[must_use]
+fn is_disallowed_egress_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [o0, o1, o2, _] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || (o0 == 100 && (64..=127).contains(&o1)) // CGNAT 100.64.0.0/10
+                || (o0 == 192 && o1 == 0 && o2 == 0) // 192.0.0.0/24
+                || (o0 == 198 && (18..=19).contains(&o1)) // 198.18.0.0/15
+                || o0 >= 240 // 240.0.0.0/4 & 255.255.255.255/32
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_disallowed_egress_ip(IpAddr::V4(mapped));
+            }
+            let [s0, s1, s2, s3, s4, s5, _, _] = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+                || (s0 == 0 && s1 == 0 && s2 == 0 && s3 == 0 && s4 == 0 && s5 == 0) // ::/96 compatible
+                || (s0 == 0x0064 && s1 == 0xff9b && s2 == 0 && s3 == 0 && s4 == 0 && s5 == 0) // NAT64 64:ff9b::/96
+                || (s0 == 0x0064 && s1 == 0xff9b && s2 == 0x0001) // local NAT64 64:ff9b:1::/48
+                || s0 == 0x2002 // 6to4 2002::/16
+                || (s0 == 0x2001 && s1 == 0x0000) // Teredo 2001::/32
         }
     }
-    min_exp
+}
+
+fn randomize_qname_case(name: &Name) -> Result<Name, RecursorError> {
+    let mut wire = Vec::with_capacity(name.wire_len());
+    let mut rand_buf = [0u8; 32];
+    let mut rand_idx = rand_buf.len();
+    let mut next_bit = || -> Result<bool, RecursorError> {
+        if rand_idx >= rand_buf.len() {
+            getrandom::fill(&mut rand_buf).map_err(|_| RecursorError::NoNameservers)?;
+            rand_idx = 0;
+        }
+        let b = rand_buf.get(rand_idx).copied().unwrap_or(0);
+        rand_idx = rand_idx.saturating_add(1);
+        Ok((b & 1) != 0)
+    };
+    for label in name.as_name_ref().labels() {
+        let raw = label.as_bytes();
+        wire.push(u8::try_from(raw.len()).map_err(|_| RecursorError::NoNameservers)?);
+        for &ch in raw {
+            if ch.is_ascii_alphabetic() {
+                if next_bit()? {
+                    wire.push(ch.to_ascii_uppercase());
+                } else {
+                    wire.push(ch.to_ascii_lowercase());
+                }
+            } else {
+                wire.push(ch);
+            }
+        }
+    }
+    wire.push(0);
+    Name::from_wire_uncompressed(&wire).map_err(|_| RecursorError::NoNameservers)
+}
+
+fn questions_match_case_sensitive(req_wire: &[u8], resp_wire: &[u8]) -> bool {
+    let (Ok(qv), Ok(rv)) = (
+        MessageView::parse(req_wire, ResourceLimits::DEFAULT),
+        MessageView::parse(resp_wire, ResourceLimits::DEFAULT),
+    ) else {
+        return false;
+    };
+    let (Some(qq), Some(rq)) = (qv.questions().next(), rv.questions().next()) else {
+        return false;
+    };
+    let mut qb = [0u8; dnsr_proto::MAX_NAME_LEN];
+    let mut rb = [0u8; dnsr_proto::MAX_NAME_LEN];
+    let (Ok(ql), Ok(rl)) = (
+        qq.qname().write_uncompressed(&mut qb),
+        rq.qname().write_uncompressed(&mut rb),
+    ) else {
+        return false;
+    };
+    qb.get(..ql) == rb.get(..rl)
+}
+
+/// Filters `answers` and `authorities` to records strictly inside `zone_cut` and relevant to
+/// `(qname, qtype)` so out-of-bailiwick poison records are never cached or returned.
+fn filter_bailiwick_and_relevant(
+    zone_cut: &Name,
+    qname: &Name,
+    qtype: RecordType,
+    rcode: ResponseCode,
+    answers: Vec<ResourceRecord>,
+    authorities: Vec<ResourceRecord>,
+) -> (Vec<ResourceRecord>, Vec<ResourceRecord>) {
+    let in_bailiwick = |rr: &ResourceRecord| {
+        rr.name
+            .as_name_ref()
+            .is_subdomain_of(zone_cut.as_name_ref())
+    };
+    let mut relevant_owners: Vec<Name> = vec![qname.clone()];
+    if rcode == ResponseCode::NOERROR && qtype != RecordType::CNAME {
+        // Walk any in-bailiwick CNAME chain present in the same answer section.
+        while let Some(next_target) = answers.iter().find_map(|rr| {
+            if in_bailiwick(rr)
+                && relevant_owners.contains(&rr.name)
+                && let RData::CNAME(ref target) = rr.rdata
+                && !relevant_owners.contains(target)
+            {
+                Some(target.clone())
+            } else {
+                None
+            }
+        }) {
+            relevant_owners.push(next_target);
+        }
+    }
+    let filtered_answers = answers
+        .into_iter()
+        .filter(|rr| {
+            if !in_bailiwick(rr) || !relevant_owners.contains(&rr.name) {
+                return false;
+            }
+            match rr.rdata {
+                RData::RRSIG(ref sig) => {
+                    sig.type_covered == qtype || sig.type_covered == RecordType::CNAME
+                }
+                _ => rr.rtype() == qtype || rr.rtype() == RecordType::CNAME,
+            }
+        })
+        .collect();
+    let filtered_authorities = authorities
+        .into_iter()
+        .filter(|rr| {
+            if !in_bailiwick(rr) {
+                return false;
+            }
+            match rr.rdata {
+                RData::RRSIG(ref sig) => matches!(
+                    sig.type_covered,
+                    RecordType::SOA | RecordType::NSEC | RecordType::NSEC3 | RecordType::NS
+                ),
+                _ => matches!(
+                    rr.rtype(),
+                    RecordType::SOA | RecordType::NSEC | RecordType::NSEC3 | RecordType::NS
+                ),
+            }
+        })
+        .collect();
+    (filtered_answers, filtered_authorities)
 }
 
 fn build_non_recursive_query(
@@ -1156,7 +1574,10 @@ fn extract_referral(
             if cut.is_none() {
                 cut = Some(rr.name.clone());
             }
-            if cut.as_ref() == Some(&rr.name) {
+            if cut.as_ref() == Some(&rr.name)
+                && !ns_names.contains(ns)
+                && ns_names.len() < MAX_REFERRAL_NS_NAMES
+            {
                 ns_names.push(ns.clone());
             }
         }
@@ -1164,9 +1585,17 @@ fn extract_referral(
     cut.map(|c| (c, ns_names))
 }
 
-fn extract_glue(zone_cut: &Name, ns_names: &[Name], additionals: &[ResourceRecord]) -> Vec<IpAddr> {
+fn extract_glue(
+    zone_cut: &Name,
+    ns_names: &[Name],
+    additionals: &[ResourceRecord],
+    allow_private_egress: bool,
+) -> Vec<IpAddr> {
     let mut addrs = Vec::new();
     for rr in additionals {
+        if addrs.len() >= MAX_REFERRAL_GLUE_IPS {
+            break;
+        }
         if !rr
             .name
             .as_name_ref()
@@ -1177,10 +1606,16 @@ fn extract_glue(zone_cut: &Name, ns_names: &[Name], additionals: &[ResourceRecor
         if !ns_names.contains(&rr.name) {
             continue;
         }
-        match rr.rdata {
-            RData::A(ip) => addrs.push(IpAddr::V4(ip)),
-            RData::AAAA(ip) => addrs.push(IpAddr::V6(ip)),
-            _ => {}
+        let ip = match rr.rdata {
+            RData::A(ip) => IpAddr::V4(ip),
+            RData::AAAA(ip) => IpAddr::V6(ip),
+            _ => continue,
+        };
+        if !allow_private_egress && is_disallowed_egress_ip(ip) {
+            continue;
+        }
+        if !addrs.contains(&ip) {
+            addrs.push(ip);
         }
     }
     addrs
@@ -1332,8 +1767,8 @@ mod tests {
         glueless: bool,
         intermediate_nx: bool,
         cname_loop: bool,
-        signed_dnskey: Option<(Dnskey, Vec<RData>, Rrsig)>,
-        negative_signed: Option<(Dnskey, ResponseCode, Vec<ResourceRecord>)>,
+        signed_dnskey: Option<(Dnskey, Rrsig, Vec<RData>, Rrsig)>,
+        negative_signed: Option<(Dnskey, Rrsig, ResponseCode, Vec<ResourceRecord>)>,
         tamper_sig: bool,
     }
 
@@ -1434,36 +1869,56 @@ mod tests {
                         &[],
                         &[],
                     )
-                } else if let Some((ref dk, neg_rcode, ref neg_auth)) = self.negative_signed {
+                } else if let Some((ref dk, ref dk_sig, neg_rcode, ref neg_auth)) =
+                    self.negative_signed
+                {
                     if qtype == RecordType::DNSKEY {
                         build_msg(
                             &req.query_wire,
                             true,
                             ResponseCode::NOERROR,
-                            &[ResourceRecord::new(
-                                name("example.my."),
-                                RecordClass::IN,
-                                Ttl::from_wire(300),
-                                RData::DNSKEY(dk.clone()),
-                            )],
+                            &[
+                                ResourceRecord::new(
+                                    name("example.my."),
+                                    RecordClass::IN,
+                                    Ttl::from_wire(300),
+                                    RData::DNSKEY(dk.clone()),
+                                ),
+                                ResourceRecord::new(
+                                    name("example.my."),
+                                    RecordClass::IN,
+                                    Ttl::from_wire(300),
+                                    RData::RRSIG(dk_sig.clone()),
+                                ),
+                            ],
                             &[],
                             &[],
                         )
                     } else {
                         build_msg(&req.query_wire, true, neg_rcode, &[], neg_auth, &[])
                     }
-                } else if let Some((ref dk, ref ans_rdatas, ref rrsig)) = self.signed_dnskey {
+                } else if let Some((ref dk, ref dk_sig, ref ans_rdatas, ref rrsig)) =
+                    self.signed_dnskey
+                {
                     if qtype == RecordType::DNSKEY {
                         build_msg(
                             &req.query_wire,
                             true,
                             ResponseCode::NOERROR,
-                            &[ResourceRecord::new(
-                                name("example.my."),
-                                RecordClass::IN,
-                                Ttl::from_wire(300),
-                                RData::DNSKEY(dk.clone()),
-                            )],
+                            &[
+                                ResourceRecord::new(
+                                    name("example.my."),
+                                    RecordClass::IN,
+                                    Ttl::from_wire(300),
+                                    RData::DNSKEY(dk.clone()),
+                                ),
+                                ResourceRecord::new(
+                                    name("example.my."),
+                                    RecordClass::IN,
+                                    Ttl::from_wire(300),
+                                    RData::RRSIG(dk_sig.clone()),
+                                ),
+                            ],
                             &[],
                             &[],
                         )
@@ -1711,7 +2166,7 @@ mod tests {
         let digest = compute_ds_digest(&zone, &dk, DigestType::SHA256).unwrap();
         let mut anchors = TrustAnchorStore::new();
         anchors.add(TrustAnchor::new(
-            zone,
+            zone.clone(),
             Ds {
                 key_tag: compute_key_tag(&dk),
                 algorithm: dk.algorithm,
@@ -1720,9 +2175,22 @@ mod tests {
             },
         ));
 
+        let dk_sig = sign_with_key(
+            &rng,
+            &kp,
+            &dk,
+            &zone,
+            &zone,
+            RecordType::DNSKEY,
+            std::slice::from_ref(&RData::DNSKEY(dk.clone())),
+            now - 300,
+            now + 3600,
+        );
+
         // 1. Secure when validly signed under trust anchor.
         let mut secure_sim = base_sim();
-        secure_sim.signed_dnskey = Some((dk.clone(), rdatas.clone(), rrsig.clone()));
+        secure_sim.signed_dnskey =
+            Some((dk.clone(), dk_sig.clone(), rdatas.clone(), rrsig.clone()));
         let mut cfg = RecursorConfig::new(hints(secure_sim.root_ip));
         cfg.validate_dnssec = true;
         cfg.trust_anchors = anchors.clone();
@@ -1734,7 +2202,7 @@ mod tests {
         // 2. Bogus when signature tampered (NEVER downgraded to Insecure, including from cache!).
         let mut bogus_sim = base_sim();
         let bogus_seen = Arc::clone(&bogus_sim.seen);
-        bogus_sim.signed_dnskey = Some((dk, rdatas, rrsig));
+        bogus_sim.signed_dnskey = Some((dk, dk_sig, rdatas, rrsig));
         bogus_sim.tamper_sig = true;
         let mut bogus_cfg = RecursorConfig::new(hints(bogus_sim.root_ip));
         bogus_cfg.validate_dnssec = true;
@@ -1840,12 +2308,23 @@ mod tests {
         let zone = name("example.my.");
         let owner = name("app.example.my.");
         let rdatas = vec![RData::A(Ipv4Addr::new(198, 51, 100, 42))];
-        let (dk, _kp, rrsig, anchors) =
+        let (dk, kp, rrsig, anchors) =
             make_signed_fixture(now, &zone, &owner, RecordType::A, &rdatas, now + 300);
+        let dk_sig = sign_with_key(
+            &SystemRandom::new(),
+            &kp,
+            &dk,
+            &zone,
+            &zone,
+            RecordType::DNSKEY,
+            std::slice::from_ref(&RData::DNSKEY(dk.clone())),
+            now - 300,
+            now + 3600,
+        );
 
         let mut sim = base_sim();
         let seen = Arc::clone(&sim.seen);
-        sim.signed_dnskey = Some((dk, rdatas, rrsig));
+        sim.signed_dnskey = Some((dk, dk_sig, rdatas, rrsig));
         let mut cfg = RecursorConfig::new(hints(sim.root_ip));
         cfg.validate_dnssec = true;
         cfg.trust_anchors = anchors;
@@ -1892,13 +2371,24 @@ mod tests {
         let zone = name("example.my.");
         let owner = name("app.example.my.");
         let rdatas = vec![RData::A(Ipv4Addr::new(198, 51, 100, 42))];
-        let (dk, _kp, rrsig, anchors) =
+        let (dk, kp, rrsig, anchors) =
             make_signed_fixture(now, &zone, &owner, RecordType::A, &rdatas, now + 120);
+        let dk_sig = sign_with_key(
+            &SystemRandom::new(),
+            &kp,
+            &dk,
+            &zone,
+            &zone,
+            RecordType::DNSKEY,
+            std::slice::from_ref(&RData::DNSKEY(dk.clone())),
+            now - 300,
+            now + 3600,
+        );
 
         // 1. Advancing now_epoch_secs past sig_expires_at forces revalidation (even before cache TTL expires).
         let mut sim = base_sim();
         let seen = Arc::clone(&sim.seen);
-        sim.signed_dnskey = Some((dk.clone(), rdatas.clone(), rrsig.clone()));
+        sim.signed_dnskey = Some((dk.clone(), dk_sig.clone(), rdatas.clone(), rrsig.clone()));
         let mut cfg = RecursorConfig::new(hints(sim.root_ip));
         cfg.validate_dnssec = true;
         cfg.trust_anchors = anchors.clone();
@@ -1923,7 +2413,7 @@ mod tests {
         // 2. Trust anchor replacement invalidates cached Secure entry immediately.
         let mut rot_sim = base_sim();
         let rot_seen = Arc::clone(&rot_sim.seen);
-        rot_sim.signed_dnskey = Some((dk, rdatas.clone(), rrsig));
+        rot_sim.signed_dnskey = Some((dk, dk_sig, rdatas.clone(), rrsig));
         let mut rot_cfg = RecursorConfig::new(hints(rot_sim.root_ip));
         rot_cfg.validate_dnssec = true;
         rot_cfg.trust_anchors = anchors;
@@ -2022,7 +2512,7 @@ mod tests {
                 nsec_rdata,
             ),
             ResourceRecord::new(
-                zone,
+                zone.clone(),
                 RecordClass::IN,
                 Ttl::from_wire(60),
                 RData::RRSIG(nsec_sig),
@@ -2068,9 +2558,20 @@ mod tests {
                     ),
                 ]
             };
+            let dk_sig = sign_with_key(
+                &SystemRandom::new(),
+                &kp,
+                &dk,
+                &zone,
+                &zone,
+                RecordType::DNSKEY,
+                std::slice::from_ref(&RData::DNSKEY(dk.clone())),
+                now - 300,
+                now + 3600,
+            );
             let mut neg_sim = base_sim();
             let neg_seen = Arc::clone(&neg_sim.seen);
-            neg_sim.negative_signed = Some((dk.clone(), rcode, auth_for_case));
+            neg_sim.negative_signed = Some((dk.clone(), dk_sig, rcode, auth_for_case));
             let mut neg_cfg = RecursorConfig::new(hints(neg_sim.root_ip));
             neg_cfg.validate_dnssec = true;
             neg_cfg.trust_anchors = anchors.clone();
@@ -2198,12 +2699,23 @@ mod tests {
         let zone = name("example.my.");
         let owner = name("app.example.my.");
         let rdatas = vec![RData::A(Ipv4Addr::new(198, 51, 100, 42))];
-        let (dk, _kp, rrsig, anchors) =
+        let (dk, kp, rrsig, anchors) =
             make_signed_fixture(now, &zone, &owner, RecordType::A, &rdatas, now + 600);
+        let dk_sig = sign_with_key(
+            &SystemRandom::new(),
+            &kp,
+            &dk,
+            &zone,
+            &zone,
+            RecordType::DNSKEY,
+            std::slice::from_ref(&RData::DNSKEY(dk.clone())),
+            now - 300,
+            now + 3600,
+        );
 
         let mut sim = base_sim();
         let seen = Arc::clone(&sim.seen);
-        sim.signed_dnskey = Some((dk, rdatas, rrsig));
+        sim.signed_dnskey = Some((dk, dk_sig, rdatas, rrsig));
         let mut cfg = RecursorConfig::new(hints(sim.root_ip));
         cfg.validate_dnssec = true;
         cfg.trust_anchors = anchors;
@@ -2263,7 +2775,7 @@ mod tests {
         let auth = vec![
             soa,
             ResourceRecord::new(
-                zone,
+                zone.clone(),
                 RecordClass::IN,
                 Ttl::from_wire(60),
                 RData::RRSIG(soa_sig),
@@ -2282,8 +2794,19 @@ mod tests {
             ),
         ];
 
+        let dk_sig = sign_with_key(
+            &rng,
+            &kp,
+            &dk,
+            &zone,
+            &zone,
+            RecordType::DNSKEY,
+            std::slice::from_ref(&RData::DNSKEY(dk.clone())),
+            now - 300,
+            now + 3600,
+        );
         let mut sim = base_sim();
-        sim.negative_signed = Some((dk, ResponseCode::NXDOMAIN, auth));
+        sim.negative_signed = Some((dk, dk_sig, ResponseCode::NXDOMAIN, auth));
         let mut cfg = RecursorConfig::new(hints(sim.root_ip));
         cfg.validate_dnssec = true;
         cfg.trust_anchors = anchors;

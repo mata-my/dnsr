@@ -85,6 +85,12 @@ pub struct RecursorConfig {
     pub qname_minimisation: bool,
     /// Enables RFC 4035 DNSSEC validation against `trust_anchors`.
     pub validate_dnssec: bool,
+    /// Enables optional `0x20` ASCII case randomization on outbound query names, requiring exact
+    /// case-sensitive echo in responses.
+    pub enable_0x20: bool,
+    /// Allows outbound queries to loopback, private, link-local, metadata, and reserved IPs.
+    /// Defaults to `false` (fail-closed SSRF protection).
+    pub allow_private_egress: bool,
     /// Configured DNSSEC trust anchors.
     pub trust_anchors: TrustAnchorStore,
     /// Per-hop exchange deadline.
@@ -106,6 +112,8 @@ impl RecursorConfig {
             max_delegation_depth: DEFAULT_MAX_DELEGATION_DEPTH,
             qname_minimisation: true,
             validate_dnssec: false,
+            enable_0x20: false,
+            allow_private_egress: false,
             trust_anchors: TrustAnchorStore::new(),
             timeout: DEFAULT_RECURSOR_TIMEOUT,
             overall_timeout: DEFAULT_OVERALL_TIMEOUT,

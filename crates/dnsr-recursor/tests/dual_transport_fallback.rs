@@ -127,6 +127,7 @@ async fn recursor_dual_transport_udp_truncation_falls_back_to_tcp() {
     cfg.overall_timeout = Duration::from_secs(3);
     cfg.timeout = Duration::from_secs(2);
     cfg.qname_minimisation = false;
+    cfg.allow_private_egress = true;
 
     let transport = LoopbackPortTransport {
         inner: DualTransport::with_limits(TransportLimits::DEFAULT),
