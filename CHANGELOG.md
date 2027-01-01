@@ -18,5 +18,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - DNS-over-TLS and DNS-over-HTTPS listeners with two-phase atomic certificate reload.
 - Sharded randomized-hash cache with pre-encoded wire templates, mixed-TTL expiry, and serve-stale support.
 - Dedicated OS-thread multi-worker UDP listeners with Linux batched datagram I/O and enlarged socket buffers.
-- Protective policy engine with response-phase RPZ filtering, truncate, mirror, and DNS64.
-- Equal-CPU benchmark harness with continuous in-load PSS sampling, live million-rule, concurrent-update, and multi-view scaling benchmarks, plus authenticated HTTP admin endpoint.
+- Protective policy engine with response-phase RPZ filtering, default CNAME cloaking defense, expanded IPv4 and IPv6 DNS rebinding protection, truncate, mirror, and DNS64.
+- Equal-CPU benchmark harness with continuous in-load PSS sampling, live million-rule, concurrent-update, and multi-view scaling benchmarks, plus role-bound token-authenticated admin HTTPS endpoint with secret-free recovery bundles.
