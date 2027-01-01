@@ -289,6 +289,21 @@ fn encode_notify_refused(
     builder.finish()
 }
 
+/// Lifecycle state governing secondary zone expiration withdrawal and recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecondaryExpirationState {
+    /// Secondary zone is live and within its SOA expire window.
+    Active,
+    /// SOA expire deadline has elapsed; withdrawal has not yet been attempted.
+    ExpirationDetected,
+    /// Withdrawal publication is pending or retrying after an earlier error.
+    WithdrawalPending,
+    /// Expired zone has been withdrawn from live serving and returns `SERVFAIL`.
+    Withdrawn,
+    /// Fresh zone snapshot fetched while withdrawn; persistence and publication are pending.
+    RecoveryPending,
+}
+
 struct TrackedSecondary {
     cfg: ResolvedSecondaryZoneConfig,
     state: SecondaryState,
@@ -298,8 +313,49 @@ struct TrackedSecondary {
     last_attempt_secs: Option<u64>,
     last_snapshot: Option<Arc<ZoneSnapshot>>,
     soa_retry: u32,
-    expired: bool,
+    expiration_state: SecondaryExpirationState,
+    withdrawal_failures: u64,
     next_gen_id: u64,
+}
+
+fn step_expiration_withdrawal<F>(
+    entry: &mut TrackedSecondary,
+    events: &BoundedEventQueue,
+    now: u64,
+    withdraw_fn: F,
+) -> bool
+where
+    F: FnOnce() -> Result<(), ServerError>,
+{
+    if entry.expiration_state == SecondaryExpirationState::Active {
+        entry.expiration_state = SecondaryExpirationState::ExpirationDetected;
+    }
+    if entry.expiration_state == SecondaryExpirationState::ExpirationDetected {
+        entry.expiration_state = SecondaryExpirationState::WithdrawalPending;
+    }
+    if entry.expiration_state != SecondaryExpirationState::WithdrawalPending {
+        return false;
+    }
+    match withdraw_fn() {
+        Ok(()) => {
+            entry.expiration_state = SecondaryExpirationState::Withdrawn;
+            entry.last_snapshot = None;
+            true
+        }
+        Err(err) => {
+            entry.withdrawal_failures = entry.withdrawal_failures.saturating_add(1);
+            let _ = events.push(OperationalEvent {
+                timestamp_epoch_secs: now,
+                level: EventLevel::Error,
+                category: "secondary",
+                message: format!(
+                    "failed to withdraw expired secondary zone `{}` (attempt {}): {err}",
+                    entry.cfg.origin, entry.withdrawal_failures
+                ),
+            });
+            false
+        }
+    }
 }
 
 /// Spawns the background secondary replication loop and resumes any persisted zones from disk
@@ -331,7 +387,8 @@ pub fn spawn_secondary_scheduler(
             last_attempt_secs: None,
             last_snapshot: None,
             soa_retry: 1,
-            expired: false,
+            expiration_state: SecondaryExpirationState::Active,
+            withdrawal_failures: 0,
             next_gen_id: 1,
         };
         let path = zone_file_path(&entry.cfg);
@@ -358,10 +415,11 @@ pub fn spawn_secondary_scheduler(
             entry.next_gen_id = snap.generation().id.saturating_add(1);
 
             if matches!(entry.state.next_action(now), SecondaryAction::Expired) {
-                entry.expired = true;
-                entry.last_snapshot = None;
                 entry.last_attempt_secs = None;
-                let _ = withdraw_secondary_snapshot(&ctx, &entry.cfg, now);
+                let cfg = entry.cfg.clone();
+                let _ = step_expiration_withdrawal(&mut entry, &ctx.events, now, || {
+                    withdraw_secondary_snapshot(&ctx, &cfg, now)
+                });
             } else if let Err(err) =
                 publish_secondary_snapshot(&ctx, &entry.cfg, Arc::clone(&snap), now)
             {
@@ -395,13 +453,25 @@ pub fn spawn_secondary_scheduler(
                     return;
                 }
                 let action = entry.state.next_action(now);
-                if matches!(action, SecondaryAction::Expired) && !entry.expired {
-                    entry.expired = true;
-                    entry.last_snapshot = None;
-                    let _ = withdraw_secondary_snapshot(&ctx, &entry.cfg, now);
+                if (matches!(action, SecondaryAction::Expired)
+                    || entry.expiration_state == SecondaryExpirationState::WithdrawalPending)
+                    && !matches!(
+                        entry.expiration_state,
+                        SecondaryExpirationState::Withdrawn
+                            | SecondaryExpirationState::RecoveryPending
+                    )
+                {
+                    let cfg = entry.cfg.clone();
+                    let _ = step_expiration_withdrawal(entry, &ctx.events, now, || {
+                        withdraw_secondary_snapshot(&ctx, &cfg, now)
+                    });
                 }
 
-                let due = if entry.expired {
+                let due = if matches!(
+                    entry.expiration_state,
+                    SecondaryExpirationState::Withdrawn
+                        | SecondaryExpirationState::WithdrawalPending
+                ) {
                     let retry_secs = entry
                         .cfg
                         .refresh_override_secs
@@ -693,7 +763,7 @@ async fn refresh_one_zone(ctx: &SecondaryContext, entry: &mut TrackedSecondary, 
         .await
         {
             Ok(Some(primary_soa)) => {
-                if !entry.expired
+                if entry.expiration_state == SecondaryExpirationState::Active
                     && entry.last_snapshot.is_some()
                     && let Some(local_serial) = entry.state.current_serial()
                 {
@@ -718,19 +788,20 @@ async fn refresh_one_zone(ctx: &SecondaryContext, entry: &mut TrackedSecondary, 
                             return;
                         }
                         Some(Ordering::Less) | None => {
+                            let msg = format!(
+                                "ignoring older/ambiguous primary SOA serial {} (local {}) for `{}`",
+                                primary_soa.serial.to_u32(),
+                                local_serial.to_u32(),
+                                entry.cfg.origin
+                            );
                             let _ = ctx.events.push(OperationalEvent {
                                 timestamp_epoch_secs: now,
                                 level: EventLevel::Warn,
                                 category: "secondary",
-                                message: format!(
-                                    "ignoring older/ambiguous primary SOA serial {} (local {}) for `{}`",
-                                    primary_soa.serial.to_u32(),
-                                    local_serial.to_u32(),
-                                    entry.cfg.origin
-                                ),
+                                message: msg.clone(),
                             });
-                            entry.last_attempt_secs = Some(now);
-                            return;
+                            last_err = Some(msg);
+                            continue;
                         }
                         Some(Ordering::Greater) => {}
                     }
@@ -747,7 +818,7 @@ async fn refresh_one_zone(ctx: &SecondaryContext, entry: &mut TrackedSecondary, 
         }
 
         // Step 2: Try RFC 1995 IXFR first when a live non-expired snapshot exists.
-        if !entry.expired
+        if entry.expiration_state == SecondaryExpirationState::Active
             && let Some(base_snap) = entry.last_snapshot.clone()
         {
             match ixfr_fetch(
@@ -773,9 +844,11 @@ async fn refresh_one_zone(ctx: &SecondaryContext, entry: &mut TrackedSecondary, 
                     return;
                 }
                 Ok(IxfrFetchResult::Updated(snap)) => {
-                    if let Some(soa) = extract_soa_from_snapshot(&snap)
-                        && persist_and_publish_secondary(ctx, entry, snap, soa, now, &mut last_err)
-                    {
+                    let Some(soa) = extract_soa_from_snapshot(&snap) else {
+                        last_err = Some(String::from("IXFR snapshot missing apex SOA"));
+                        continue;
+                    };
+                    if persist_and_publish_secondary(ctx, entry, snap, soa, now, &mut last_err) {
                         return;
                     }
                     continue;
@@ -835,10 +908,35 @@ fn persist_and_publish_secondary(
     now: u64,
     last_err: &mut Option<String>,
 ) -> bool {
-    if let Err(err) = publish_secondary_snapshot(ctx, &entry.cfg, Arc::clone(&snap), now) {
-        *last_err = Some(err.to_string());
+    if entry.expiration_state == SecondaryExpirationState::Active
+        && entry.last_snapshot.is_some()
+        && let Some(local_serial) = entry.state.current_serial()
+        && soa.serial.rfc1982_cmp(local_serial) != Some(Ordering::Greater)
+    {
+        let msg = format!(
+            "rejected regressed/ambiguous transferred SOA serial {} (local {}) for `{}`",
+            soa.serial.to_u32(),
+            local_serial.to_u32(),
+            entry.cfg.origin
+        );
+        let _ = ctx.events.push(OperationalEvent {
+            timestamp_epoch_secs: now,
+            level: EventLevel::Warn,
+            category: "secondary",
+            message: msg.clone(),
+        });
+        *last_err = Some(msg);
         return false;
     }
+
+    let was_withdrawn = matches!(
+        entry.expiration_state,
+        SecondaryExpirationState::Withdrawn | SecondaryExpirationState::RecoveryPending
+    );
+    if was_withdrawn {
+        entry.expiration_state = SecondaryExpirationState::RecoveryPending;
+    }
+
     let path = zone_file_path(&entry.cfg);
     if let Err(err) = write_snapshot_zone_atomic(&path, &snap) {
         let _ = ctx.events.push(OperationalEvent {
@@ -850,7 +948,13 @@ fn persist_and_publish_secondary(
                 entry.cfg.origin
             ),
         });
-    } else if let Err(err) = write_zone_meta_atomic(&entry.cfg, &soa, now) {
+        if was_withdrawn {
+            entry.expiration_state = SecondaryExpirationState::Withdrawn;
+        }
+        *last_err = Some(err.to_string());
+        return false;
+    }
+    if let Err(err) = write_zone_meta_atomic(&entry.cfg, &soa, now) {
         let _ = ctx.events.push(OperationalEvent {
             timestamp_epoch_secs: now,
             level: EventLevel::Error,
@@ -860,13 +964,26 @@ fn persist_and_publish_secondary(
                 entry.cfg.origin
             ),
         });
+        if was_withdrawn {
+            entry.expiration_state = SecondaryExpirationState::Withdrawn;
+        }
+        *last_err = Some(err.to_string());
+        return false;
+    }
+    if let Err(err) = publish_secondary_snapshot(ctx, &entry.cfg, Arc::clone(&snap), now) {
+        if was_withdrawn {
+            entry.expiration_state = SecondaryExpirationState::Withdrawn;
+        }
+        *last_err = Some(err.to_string());
+        return false;
     }
     entry.next_gen_id = entry.next_gen_id.saturating_add(1);
     entry.state.record_success(&soa, now);
     entry.soa_retry = soa.retry.max(1);
     entry.last_refresh_secs = Some(now);
     entry.last_attempt_secs = Some(now);
-    entry.expired = false;
+    entry.expiration_state = SecondaryExpirationState::Active;
+    entry.withdrawal_failures = 0;
     entry.last_snapshot = Some(snap);
     ctx.metrics.record_zone_reload(true);
     true
@@ -1289,4 +1406,76 @@ fn write_zone_meta_atomic(
         ServerError::ConfigValidation(format!("failed to serialize secondary meta: {err}"))
     })?;
     write_text_atomic_durable(&zone_meta_path(cfg), &body).map_err(ServerError::Io)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expiration_withdrawal_retries_on_failure_and_completes_on_success() {
+        let origin = Name::from_presentation("exp.example.").unwrap();
+        let text = "\
+$TTL 300\n\
+@ IN SOA ns1.exp.example. hm.exp.example. 10 60 15 3600 60\n\
+@ IN NS ns1.exp.example.\n\
+ns1 IN A 127.0.0.1\n";
+        let doc = parse_zone(text, &origin, RecordClass::IN, ZoneLimits::DEFAULT).unwrap();
+        let snap = compile_snapshot(
+            &doc,
+            ZoneGeneration::new(1, dnsr_proto::Serial::new(10), 100),
+            ZoneLimits::DEFAULT,
+        )
+        .unwrap();
+
+        let mut entry = TrackedSecondary {
+            cfg: ResolvedSecondaryZoneConfig {
+                origin,
+                view: None,
+                primaries: Vec::new(),
+                tsig_key_name: None,
+                tsig_algorithm: None,
+                tsig_secret_b64: None,
+                storage_dir: PathBuf::from("unused"),
+                refresh_override_secs: None,
+            },
+            state: SecondaryState::new_uninitialized(),
+            tsig_key: None,
+            tsig_missing_secret: false,
+            last_refresh_secs: Some(100),
+            last_attempt_secs: Some(100),
+            last_snapshot: Some(snap),
+            soa_retry: 15,
+            expiration_state: SecondaryExpirationState::Active,
+            withdrawal_failures: 0,
+            next_gen_id: 2,
+        };
+        let events = BoundedEventQueue::new(16);
+
+        let first = step_expiration_withdrawal(&mut entry, &events, 200, || {
+            Err(ServerError::ConfigValidation(String::from(
+                "transient publication error",
+            )))
+        });
+        assert!(!first);
+        assert_eq!(
+            entry.expiration_state,
+            SecondaryExpirationState::WithdrawalPending
+        );
+        assert_eq!(entry.withdrawal_failures, 1);
+        assert!(entry.last_snapshot.is_some());
+        let recorded = events.snapshot();
+        assert!(
+            recorded
+                .iter()
+                .any(|ev| ev.level == EventLevel::Error && ev.message.contains("attempt 1"))
+        );
+
+        let second = step_expiration_withdrawal(&mut entry, &events, 201, || Ok(()));
+        assert!(second);
+        assert_eq!(entry.expiration_state, SecondaryExpirationState::Withdrawn);
+        assert!(entry.last_snapshot.is_none());
+        assert_eq!(entry.withdrawal_failures, 1);
+    }
 }
