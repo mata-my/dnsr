@@ -135,7 +135,6 @@ pub struct ServerListenerConfig {
     pub max_tcp_connections: usize,
     /// Maximum concurrent active TCP connections permitted from a single client IP.
     pub max_connections_per_ip: usize,
-    /// Maximum DNS queries served on one persistent TCP connection before closing cleanly.
     /// Maximum DNS queries served on a single persistent TCP connection (`0` = unlimited).
     pub max_queries_per_connection: usize,
     /// Maximum idle duration waiting for the next TCP frame prefix.
