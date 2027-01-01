@@ -334,7 +334,11 @@ where
         out_buf: &mut [u8],
     ) -> SyncFastPathMeta {
         let is_tcp = ctx.transport == TransportKind::Tcp;
-        let view_started = self.view_metrics.is_some().then(Instant::now);
+        let view_started = self
+            .view_metrics
+            .as_ref()
+            .is_some_and(|vm| vm.histograms_enabled())
+            .then(Instant::now);
         if query_wire.len() < HEADER_LEN {
             return SyncFastPathMeta::Handled(None);
         }

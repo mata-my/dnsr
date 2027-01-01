@@ -842,3 +842,98 @@ file = "resilience.example.zone"
 
     runtime.shutdown().await;
 }
+
+#[tokio::test]
+async fn observability_modes_isolate_admin_counters_and_histograms() {
+    let dir = TempDirGuard::new("obs-modes");
+    let zone_path = dir.0.join("resilience.example.zone");
+    std::fs::write(&zone_path, zone_text(1, 15)).unwrap();
+
+    for (mode, view_metrics, view_histograms, expect_view_q, expect_hist) in [
+        ("A_admin_only", false, false, false, false),
+        ("B_counters_only", true, false, true, false),
+        ("C_counters_and_histograms", true, true, true, true),
+    ] {
+        let toml = format!(
+            r#"
+schema_version = 1
+
+[listeners]
+udp = ["127.0.0.1:0"]
+admin_http = "127.0.0.1:0"
+
+[observability]
+enabled = true
+view_metrics = {view_metrics}
+view_histograms = {view_histograms}
+
+[[views]]
+name = "default"
+default = true
+
+[[views.zones]]
+origin = "resilience.example."
+file = "resilience.example.zone"
+"#
+        );
+        let cfg = parse_config_str(&toml, &dir.0).unwrap();
+        let runtime = DnsRuntime::start(cfg).await.unwrap();
+        let udp_addr = runtime.local_udp_addrs()[0];
+        let http_addr = runtime.admin_http_addr().unwrap();
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        let mut qbuf = [0u8; 512];
+        let mut mb = MessageBuilder::new(
+            WireWriter::new(&mut qbuf, ResourceLimits::DEFAULT),
+            7,
+            HeaderFlags::query(false),
+            false,
+        )
+        .unwrap();
+        mb.push_question(&Question::new(
+            Name::from_presentation("www.resilience.example.").unwrap(),
+            RecordType::A,
+            RecordClass::IN,
+        ))
+        .unwrap();
+        let qlen = mb.finish().unwrap();
+        let mut rbuf = [0u8; 512];
+        let mut received = None;
+        for _ in 0..5 {
+            sock.send_to(&qbuf[..qlen], udp_addr).await.unwrap();
+            if let Ok(res) =
+                tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut rbuf)).await
+            {
+                received = Some(res.unwrap().0);
+                break;
+            }
+        }
+        let n = received.expect("udp recv timed out");
+        let view = MessageView::parse(&rbuf[..n], ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(view.header().flags.rcode(), ResponseCode::NOERROR, "{mode}");
+
+        let (status, body) = http_get(http_addr, "/metrics").await;
+        assert_eq!(status, "HTTP/1.1 200 OK", "{mode}");
+        assert!(body.contains("dnsr_queries_total 1"), "{mode}:\n{body}");
+        assert_eq!(
+            prom_value(&body, "dnsr_query_latency_microseconds_count"),
+            Some(u64::from(expect_hist)),
+            "{mode}:\n{body}"
+        );
+        assert_eq!(
+            body.contains("dnsr_view_queries_total{view=\"default\"} 1"),
+            expect_view_q,
+            "{mode}:\n{body}"
+        );
+        assert_eq!(
+            body.contains("dnsr_view_latency_microseconds_bucket"),
+            expect_hist,
+            "{mode}:\n{body}"
+        );
+        if expect_hist {
+            assert!(body.contains("le=\"2000\""), "{mode}:\n{body}");
+            assert!(body.contains("le=\"10000\""), "{mode}:\n{body}");
+        }
+        runtime.shutdown().await;
+    }
+}

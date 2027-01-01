@@ -232,32 +232,38 @@ pub fn render_prometheus(snapshot: &MetricsSnapshot) -> String {
             let _ = writeln!(out, "\"}} {}", vm.queries_total);
         }
 
-        let _ = writeln!(
-            out,
-            "# HELP dnsr_view_latency_microseconds Per-view query latency histogram in microseconds."
-        );
-        let _ = writeln!(out, "# TYPE dnsr_view_latency_microseconds histogram");
-        for vm in &snapshot.view_metrics {
-            for (idx, &bound) in VIEW_LATENCY_BUCKET_BOUNDS_US.iter().enumerate() {
-                let val = vm.latency_buckets_cumulative.get(idx).copied().unwrap_or(0);
+        if snapshot.view_metrics.iter().any(|vm| vm.histograms_enabled) {
+            let _ = writeln!(
+                out,
+                "# HELP dnsr_view_latency_microseconds Per-view query latency histogram in microseconds."
+            );
+            let _ = writeln!(out, "# TYPE dnsr_view_latency_microseconds histogram");
+            for vm in snapshot
+                .view_metrics
+                .iter()
+                .filter(|vm| vm.histograms_enabled)
+            {
+                for (idx, &bound) in VIEW_LATENCY_BUCKET_BOUNDS_US.iter().enumerate() {
+                    let val = vm.latency_buckets_cumulative.get(idx).copied().unwrap_or(0);
+                    let _ = write!(out, "dnsr_view_latency_microseconds_bucket{{view=\"");
+                    write_escaped_label(&mut out, &vm.view);
+                    let _ = writeln!(out, "\",le=\"{bound}\"}} {val}");
+                }
+                let inf = vm
+                    .latency_buckets_cumulative
+                    .get(VIEW_LATENCY_BUCKET_BOUNDS_US.len())
+                    .copied()
+                    .unwrap_or(0);
                 let _ = write!(out, "dnsr_view_latency_microseconds_bucket{{view=\"");
                 write_escaped_label(&mut out, &vm.view);
-                let _ = writeln!(out, "\",le=\"{bound}\"}} {val}");
+                let _ = writeln!(out, "\",le=\"+Inf\"}} {inf}");
+                let _ = write!(out, "dnsr_view_latency_microseconds_sum{{view=\"");
+                write_escaped_label(&mut out, &vm.view);
+                let _ = writeln!(out, "\"}} {}", vm.latency_sum_us);
+                let _ = write!(out, "dnsr_view_latency_microseconds_count{{view=\"");
+                write_escaped_label(&mut out, &vm.view);
+                let _ = writeln!(out, "\"}} {inf}");
             }
-            let inf = vm
-                .latency_buckets_cumulative
-                .get(VIEW_LATENCY_BUCKET_BOUNDS_US.len())
-                .copied()
-                .unwrap_or(0);
-            let _ = write!(out, "dnsr_view_latency_microseconds_bucket{{view=\"");
-            write_escaped_label(&mut out, &vm.view);
-            let _ = writeln!(out, "\",le=\"+Inf\"}} {inf}");
-            let _ = write!(out, "dnsr_view_latency_microseconds_sum{{view=\"");
-            write_escaped_label(&mut out, &vm.view);
-            let _ = writeln!(out, "\"}} {}", vm.latency_sum_us);
-            let _ = write!(out, "dnsr_view_latency_microseconds_count{{view=\"");
-            write_escaped_label(&mut out, &vm.view);
-            let _ = writeln!(out, "\"}} {inf}");
         }
 
         let _ = writeln!(
@@ -448,5 +454,37 @@ mod tests {
         assert!(text.contains(&format!(
             "dnsr_view_policy_outcomes_total{{view=\"{escaped}\",action=\"log\"}} 1\n"
         )));
+    }
+
+    #[test]
+    fn counters_only_view_metrics_omits_latency_histogram_series() {
+        use crate::metrics::{PolicyOutcome, ViewCacheOutcome, ViewMetricsRegistry};
+        use std::sync::Arc;
+        let vm = Arc::new(ViewMetricsRegistry::new(["alpha"]).with_histograms_enabled(false));
+        vm.record(
+            0,
+            1_500,
+            Some(ViewCacheOutcome::Hit),
+            Some(PolicyOutcome::Allow),
+        );
+        let snap = vm.snapshot();
+        assert_eq!(snap.len(), 1);
+        if let Some(first) = snap.first() {
+            assert_eq!(first.queries_total, 1);
+            assert_eq!(first.latency_count, 0);
+            assert_eq!(first.latency_sum_us, 0);
+            assert!(!first.histograms_enabled);
+        }
+        let reg = MetricsRegistry::new();
+        reg.set_view_metrics(Some(vm));
+        let text = render_prometheus(&reg.snapshot());
+        assert!(text.contains("dnsr_view_queries_total{view=\"alpha\"} 1\n"));
+        assert!(
+            text.contains("dnsr_view_cache_outcomes_total{view=\"alpha\",outcome=\"hit\"} 1\n")
+        );
+        assert!(
+            text.contains("dnsr_view_policy_outcomes_total{view=\"alpha\",action=\"allow\"} 1\n")
+        );
+        assert!(!text.contains("dnsr_view_latency_microseconds"));
     }
 }

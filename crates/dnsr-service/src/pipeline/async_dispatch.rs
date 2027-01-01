@@ -62,7 +62,12 @@ where
         elapsed_us: u64,
     ) -> Result<Option<ServiceResponse>, EncodeError> {
         let is_tcp = ctx.transport == TransportKind::Tcp;
-        let view_started = (self.view_metrics.is_some() && elapsed_us == 0).then(Instant::now);
+        let view_started = (self
+            .view_metrics
+            .as_ref()
+            .is_some_and(|vm| vm.histograms_enabled())
+            && elapsed_us == 0)
+            .then(Instant::now);
         let vq = match ValidatedQuery::parse(query_wire) {
             Ok(Some(v)) => v,
             Ok(None) | Err(QueryValidationError::DropResponsePacket) => return Ok(None),

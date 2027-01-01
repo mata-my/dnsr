@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Controlled separate-process alternating A/B performance reproducibility harness.
+# Controlled separate-process alternating A/B/C performance reproducibility harness.
+# Builds BOTH base_rev and head_rev from clean detached git worktrees (default fail-closed
+# if the working tree is dirty when --head-rev is HEAD).
 # Runs two experiments using pinned dnsrd and dnsperf processes:
 #   1. revision_ab_udp & revision_ab_tcp: alternating [base_rev, head_rev] on identical
-#      authoritative 20-view [zone_sets] config.
-#   2. histogram_overhead_ab_udp: alternating [hist_off, hist_on] on head_rev comparing
-#      observability.enabled = false vs true (with /metrics and 12-bucket per-view histograms).
+#      authoritative 20-view [zone_sets] config (Admin HTTP + counters + histograms ON).
+#   2. observability_isolation_abc_udp: rotating [A_admin_only, B_counters_only,
+#      C_counters_and_histograms] on head_rev with Admin HTTP ON in all three modes.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -30,6 +32,7 @@ ACTIVE_VIEW_IDX=15
 MC_VIEWS=8
 SHARED_ZONES=10
 RECORDS_PER_SHARED_ZONE=50
+ALLOW_DIRTY=0
 OUT_JSON="coverage/evidence/r4-perf-reproducibility.json"
 
 usage() {
@@ -42,11 +45,12 @@ Options:
   --udp-duration <SEC>   dnsperf UDP timed duration per rep (default: 15)
   --tcp-duration <SEC>   dnsperf TCP timed duration per rep (default: 10)
   --warmup-duration <S>  dnsperf warmup duration per server (default: 2)
-  --reps <N>             Alternating AB/BA repetitions per experiment (default: 3)
+  --reps <N>             Alternating/rotating repetitions per experiment (default: 3)
   --workers <N>          Server worker count (default: 4)
   --server-cpuset <SET>  CPU set for dnsrd (default: 0-3)
   --client-cpuset <SET>  CPU set for dnsperf (default: 4-15)
   --port-base <PORT>     First loopback port to bind (default: 15551)
+  --allow-dirty          Allow running with dirty working tree (recorded in JSON)
   --out, --output <PATH> Output JSON path (default: coverage/evidence/r4-perf-reproducibility.json)
   -h, --help             Show this help text
 EOF
@@ -64,18 +68,31 @@ while [[ $# -gt 0 ]]; do
         --server-cpuset) SERVER_CPUSET="$2"; shift 2 ;;
         --client-cpuset) CLIENT_CPUSET="$2"; shift 2 ;;
         --port-base) PORT_BASE="$2"; shift 2 ;;
+        --allow-dirty) ALLOW_DIRTY=1; shift ;;
         --out|--output|-o) OUT_JSON="$2"; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) echo "ERROR: unknown argument: $1" >&2; usage >&2; exit 2 ;;
     esac
 done
 
-for tool in git cargo taskset dig dnsperf python3; do
+for tool in git cargo rustc sha256sum taskset dig dnsperf python3; do
     if ! command -v "${tool}" >/dev/null 2>&1; then
         echo "ERROR: required tool '${tool}' not found on PATH" >&2
         exit 1
     fi
 done
+
+DIRTY_STATUS="$(git -C "${ROOT_DIR}" status --porcelain)"
+if [[ -n "${DIRTY_STATUS}" ]]; then
+    WORKING_TREE_CLEAN="false"
+    if [[ "${HEAD_REV}" == "HEAD" && "${ALLOW_DIRTY}" -eq 0 ]]; then
+        echo "ERROR: working tree is dirty; commit changes first or pass --allow-dirty" >&2
+        printf '%s\n' "${DIRTY_STATUS}" >&2
+        exit 1
+    fi
+else
+    WORKING_TREE_CLEAN="true"
+fi
 
 if [[ -n "${TMPDIR:-}" && -d "${TMPDIR}" && -w "${TMPDIR}" ]]; then
     BASE_TMP="${TMPDIR}"
@@ -88,8 +105,8 @@ fi
 TMP_WORK="${BASE_TMP}/dnsr-ab-work-$$"
 BASE_WT="/mnt/tmp/dnsr-ab-base-$$"
 BASE_TARGET="/mnt/tmp/dnsr-target-ab-base-$$"
-HEAD_WT=""
-HEAD_TARGET=""
+HEAD_WT="/mnt/tmp/dnsr-ab-head-$$"
+HEAD_TARGET="/mnt/tmp/dnsr-target-ab-head-$$"
 HEAD_DEFAULT_TARGET="${CARGO_TARGET_DIR:-/mnt/tmp/dnsr-target}"
 
 mkdir -p "${TMP_WORK}/raw" "${TMP_WORK}/cfg/zones"
@@ -279,24 +296,28 @@ PY
 }
 
 BASE_COMMIT="$(git -C "${ROOT_DIR}" rev-parse --short "${BASE_REV}")"
+BASE_COMMIT_FULL="$(git -C "${ROOT_DIR}" rev-parse "${BASE_REV}")"
 HEAD_COMMIT="$(git -C "${ROOT_DIR}" rev-parse --short "${HEAD_REV}")"
-CURRENT_COMMIT="$(git -C "${ROOT_DIR}" rev-parse --short HEAD)"
+HEAD_COMMIT_FULL="$(git -C "${ROOT_DIR}" rev-parse "${HEAD_REV}")"
+BUILD_COMMAND="cargo build --release --locked -p dnsrd --bin dnsrd"
+RUSTC_VERSION="$(rustc --version)"
+CARGO_VERSION="$(cargo --version)"
 
-echo "Building base revision ${BASE_REV} (${BASE_COMMIT}) in ${BASE_WT}..."
+echo "Building base revision ${BASE_REV} (${BASE_COMMIT}) from detached worktree ${BASE_WT}..."
 git -C "${ROOT_DIR}" worktree add --detach "${BASE_WT}" "${BASE_REV}" >/dev/null
 CARGO_TARGET_DIR="${BASE_TARGET}" TMPDIR="${BASE_TMP}" \
     cargo build --release --locked --manifest-path "${BASE_WT}/Cargo.toml" -p dnsrd --bin dnsrd
 BASE_BIN="${BASE_TARGET}/release/dnsrd"
 
-if [[ "${HEAD_COMMIT}" == "${CURRENT_COMMIT}" ]]; then
-    echo "Building head revision ${HEAD_REV} (${HEAD_COMMIT}) in ${HEAD_DEFAULT_TARGET}..."
+if [[ "${HEAD_REV}" == "HEAD" && "${WORKING_TREE_CLEAN}" == "false" && "${ALLOW_DIRTY}" -eq 1 ]]; then
+    echo "WARNING: --allow-dirty enabled; building head from dirty working tree ${ROOT_DIR}..." >&2
+    HEAD_WT=""
+    HEAD_TARGET=""
     CARGO_TARGET_DIR="${HEAD_DEFAULT_TARGET}" TMPDIR="${BASE_TMP}" \
         cargo build --release --locked --manifest-path "${ROOT_DIR}/Cargo.toml" -p dnsrd --bin dnsrd
     HEAD_BIN="${HEAD_DEFAULT_TARGET}/release/dnsrd"
 else
-    HEAD_WT="/mnt/tmp/dnsr-ab-head-$$"
-    HEAD_TARGET="/mnt/tmp/dnsr-target-ab-head-$$"
-    echo "Building head revision ${HEAD_REV} (${HEAD_COMMIT}) in ${HEAD_WT}..."
+    echo "Building head revision ${HEAD_REV} (${HEAD_COMMIT}) from detached worktree ${HEAD_WT}..."
     git -C "${ROOT_DIR}" worktree add --detach "${HEAD_WT}" "${HEAD_REV}" >/dev/null
     CARGO_TARGET_DIR="${HEAD_TARGET}" TMPDIR="${BASE_TMP}" \
         cargo build --release --locked --manifest-path "${HEAD_WT}/Cargo.toml" -p dnsrd --bin dnsrd
@@ -312,27 +333,38 @@ if [[ ! -x "${HEAD_BIN}" ]]; then
     exit 1
 fi
 
+BASE_BIN_SHA256="$(sha256sum "${BASE_BIN}" | awk '{print $1}')"
+HEAD_BIN_SHA256="$(sha256sum "${HEAD_BIN}" | awk '{print $1}')"
 VER_BASE="$("${BASE_BIN}" --version 2>&1 | head -n 1 || echo "dnsrd (${BASE_COMMIT})")"
 VER_HEAD="$("${HEAD_BIN}" --version 2>&1 | head -n 1 || echo "dnsrd (${HEAD_COMMIT})")"
 VER_DNSPERF="$(dpkg-query -W -f='dnsperf ${Version}\n' dnsperf 2>/dev/null | head -n 1 || echo "dnsperf")"
 
 PORT_REV_BASE=$((PORT_BASE + 0))
 PORT_REV_HEAD=$((PORT_BASE + 1))
-PORT_HIST_OFF=$((PORT_BASE + 2))
-PORT_HIST_ON=$((PORT_BASE + 3))
-PORT_HIST_ADMIN=$((PORT_BASE + 4))
+PORT_REV_BASE_ADMIN=$((PORT_BASE + 2))
+PORT_REV_HEAD_ADMIN=$((PORT_BASE + 3))
+PORT_OBS_A=$((PORT_BASE + 4))
+PORT_OBS_B=$((PORT_BASE + 5))
+PORT_OBS_C=$((PORT_BASE + 6))
+PORT_OBS_A_ADMIN=$((PORT_BASE + 7))
+PORT_OBS_B_ADMIN=$((PORT_BASE + 8))
+PORT_OBS_C_ADMIN=$((PORT_BASE + 9))
 EXPECTED_IP="192.0.2.225"
 QUERY_FILE="${TMP_WORK}/queries.txt"
 
 python3 - "${TMP_WORK}/cfg" "${QUERY_FILE}" \
-    "${PORT_REV_BASE}" "${PORT_REV_HEAD}" "${PORT_HIST_OFF}" "${PORT_HIST_ON}" "${PORT_HIST_ADMIN}" \
+    "${PORT_REV_BASE}" "${PORT_REV_HEAD}" "${PORT_REV_BASE_ADMIN}" "${PORT_REV_HEAD_ADMIN}" \
+    "${PORT_OBS_A}" "${PORT_OBS_B}" "${PORT_OBS_C}" \
+    "${PORT_OBS_A_ADMIN}" "${PORT_OBS_B_ADMIN}" "${PORT_OBS_C_ADMIN}" \
     "${WORKERS}" "${TOTAL_VIEWS}" "${ACTIVE_VIEW_IDX}" "${MC_VIEWS}" \
     "${SHARED_ZONES}" "${RECORDS_PER_SHARED_ZONE}" "${EXPECTED_IP}" <<'PY'
 import os, sys
 
 (
     cfg_dir, query_path,
-    port_rev_base, port_rev_head, port_hist_off, port_hist_on, port_hist_admin,
+    port_rev_base, port_rev_head, port_rev_base_admin, port_rev_head_admin,
+    port_obs_a, port_obs_b, port_obs_c,
+    port_obs_a_admin, port_obs_b_admin, port_obs_c_admin,
     workers, total_views, active_idx, mc_views,
     shared_zones, recs_per_shared, expected_ip,
 ) = sys.argv[1:]
@@ -390,18 +422,22 @@ queries.extend(["www.portal.corp.example. A\n"] * 20)
 with open(query_path, "w") as qf:
     qf.writelines(queries)
 
-def write_cfg(filename, port, obs_enabled, admin_port=None):
+def write_cfg(filename, port, admin_port, view_metrics=None, view_histograms=None):
     lines = [
         "schema_version = 1\n\n",
         "[listeners]\n",
         f'udp = ["127.0.0.1:{port}"]\n',
         f'tcp = ["127.0.0.1:{port}"]\n',
         f"udp_workers = {workers}\n",
+        f'admin_http = "127.0.0.1:{admin_port}"\n\n',
+        "[observability]\n",
+        "enabled = true\n",
     ]
-    if admin_port is not None:
-        lines.append(f'admin_http = "127.0.0.1:{admin_port}"\n')
-    lines.append("\n[observability]\n")
-    lines.append(f"enabled = {'true' if obs_enabled else 'false'}\n\n")
+    if view_metrics is not None:
+        lines.append(f"view_metrics = {'true' if view_metrics else 'false'}\n")
+    if view_histograms is not None:
+        lines.append(f"view_histograms = {'true' if view_histograms else 'false'}\n")
+    lines.append("\n")
     for z in range(shared_zones):
         lines.append(
             f'[[zone_sets.shared]]\norigin = "common-{z}.example."\nfile = "zones/common-{z}.zone"\n\n'
@@ -418,10 +454,12 @@ def write_cfg(filename, port, obs_enabled, admin_port=None):
     with open(os.path.join(cfg_dir, filename), "w") as f:
         f.writelines(lines)
 
-write_cfg("rev_base.toml", port_rev_base, True)
-write_cfg("rev_head.toml", port_rev_head, True)
-write_cfg("hist_off.toml", port_hist_off, False)
-write_cfg("hist_on.toml", port_hist_on, True, admin_port=port_hist_admin)
+# Omit new keys on rev_base/rev_head so older base revisions (e.g. 79d0dac) accept identical config.
+write_cfg("rev_base.toml", port_rev_base, port_rev_base_admin)
+write_cfg("rev_head.toml", port_rev_head, port_rev_head_admin)
+write_cfg("obs_a.toml", port_obs_a, port_obs_a_admin, view_metrics=False, view_histograms=False)
+write_cfg("obs_b.toml", port_obs_b, port_obs_b_admin, view_metrics=True, view_histograms=False)
+write_cfg("obs_c.toml", port_obs_c, port_obs_c_admin, view_metrics=True, view_histograms=True)
 PY
 
 wait_preflight() {
@@ -448,24 +486,33 @@ wait_preflight() {
     exit 1
 }
 
-check_metrics_buckets() {
-    local port="$1"
-    python3 - "${port}" <<'PY'
+check_metrics_mode() {
+    local name="$1"
+    local port="$2"
+    local expect_view_counters="$3"
+    local expect_view_histograms="$4"
+    python3 - "${name}" "${port}" "${expect_view_counters}" "${expect_view_histograms}" <<'PY'
 import sys, time, urllib.request
-url = f"http://127.0.0.1:{sys.argv[1]}/metrics"
+name, port, exp_c, exp_h = sys.argv[1], sys.argv[2], sys.argv[3] == "true", sys.argv[4] == "true"
+url = f"http://127.0.0.1:{port}/metrics"
 last_err = None
 for _ in range(20):
     try:
         body = urllib.request.urlopen(url, timeout=3).read().decode("utf-8", errors="replace")
-        for marker in ('le="2000"', 'le="10000"', 'dnsr_view_latency_microseconds_bucket'):
-            if marker not in body:
-                raise SystemExit(f"ERROR: missing {marker} in {url}")
-        print(f"Metrics pre-flight OK: {url} (12-bucket per-view histograms active)")
+        has_c = "dnsr_view_queries_total" in body
+        has_h = "dnsr_view_latency_microseconds_bucket" in body
+        if has_c != exp_c:
+            raise SystemExit(f"ERROR: {name} view counters expected={exp_c} got={has_c} ({url})")
+        if has_h != exp_h:
+            raise SystemExit(f"ERROR: {name} view histograms expected={exp_h} got={has_h} ({url})")
+        if exp_h and ('le="2000"' not in body or 'le="10000"' not in body):
+            raise SystemExit(f"ERROR: {name} missing 2ms/10ms histogram buckets ({url})")
+        print(f"Metrics pre-flight OK: {name} ({url}, counters={has_c}, histograms={has_h})")
         sys.exit(0)
     except Exception as exc:
         last_err = exc
         time.sleep(0.1)
-raise SystemExit(f"ERROR: metrics endpoint {url} failed: {last_err}")
+raise SystemExit(f"ERROR: metrics endpoint {url} failed for {name}: {last_err}")
 PY
 }
 
@@ -508,11 +555,12 @@ run_one_probe() {
     taskset -c "${CLIENT_CPUSET}" dnsperf "${args[@]}" > "${out_file}" 2>&1
 }
 
-run_ab_experiment() {
+run_rotating_experiment() {
     local exp="$1"
     local proto="$2"
-    local name_a="$3"
-    local name_b="$4"
+    shift 2
+    local names=("$@")
+    local count="${#names[@]}"
     local dur
     if [[ "${proto}" == "tcp" ]]; then
         dur="${TCP_DURATION}"
@@ -520,21 +568,15 @@ run_ab_experiment() {
         dur="${UDP_DURATION}"
     fi
     echo ""
-    echo "=== Experiment: ${exp} (${proto}, ${name_a} vs ${name_b}, ${dur}s x ${REPS} alternating reps) ==="
-    local s r first second
-    for s in "${name_a}" "${name_b}"; do
+    echo "=== Experiment: ${exp} (${proto}, ${names[*]}, ${dur}s x ${REPS} rotating reps) ==="
+    local s r idx
+    for s in "${names[@]}"; do
         echo "  Warming up ${s}..."
         run_one_probe "${exp}" "${s}" "${SERVER_PORTS[$s]}" "${proto}" "warmup"
     done
     for r in $(seq 1 "${REPS}"); do
-        if (( r % 2 == 1 )); then
-            first="${name_a}"
-            second="${name_b}"
-        else
-            first="${name_b}"
-            second="${name_a}"
-        fi
-        for s in "${first}" "${second}"; do
+        for idx in $(seq 0 $((count - 1))); do
+            s="${names[$(((idx + r - 1) % count))]}"
             echo "  Rep ${r}/${REPS}: ${s} (${proto}, 127.0.0.1:${SERVER_PORTS[$s]})"
             local cpu_before cpu_after loaded_pss pss_file sampler_pid med_pss peak_pss
             local target_pid="${SERVER_PIDS[$s]}"
@@ -591,34 +633,40 @@ PY
                 > "${TMP_WORK}/raw/${exp}__${s}__rep-${r}.sys.txt"
         done
     done
-    for s in "${name_a}" "${name_b}"; do
+    for s in "${names[@]}"; do
         printf '%s\n' "$(tree_vmhwm_kib "${SERVER_PIDS[$s]}")" > "${TMP_WORK}/raw/${exp}__${s}__rss_kib.txt"
     done
 }
 
-# Experiment 1: base_rev vs head_rev (UDP and TCP)
+# Experiment 1: base_rev vs head_rev (UDP and TCP, Admin HTTP + counters + histograms ON in both)
 start_dnsrd "rev_base" "${BASE_BIN}" "${TMP_WORK}/cfg/rev_base.toml" "${PORT_REV_BASE}"
 start_dnsrd "rev_head" "${HEAD_BIN}" "${TMP_WORK}/cfg/rev_head.toml" "${PORT_REV_HEAD}"
 wait_preflight "rev_base" "${PORT_REV_BASE}" udp
 wait_preflight "rev_base" "${PORT_REV_BASE}" tcp
 wait_preflight "rev_head" "${PORT_REV_HEAD}" udp
 wait_preflight "rev_head" "${PORT_REV_HEAD}" tcp
+check_metrics_mode "rev_head" "${PORT_REV_HEAD_ADMIN}" true true
 
-run_ab_experiment "revision_ab_udp" "udp" "rev_base" "rev_head"
-run_ab_experiment "revision_ab_tcp" "tcp" "rev_base" "rev_head"
+run_rotating_experiment "revision_ab_udp" "udp" "rev_base" "rev_head"
+run_rotating_experiment "revision_ab_tcp" "tcp" "rev_base" "rev_head"
 stop_server "rev_base"
 stop_server "rev_head"
 
-# Experiment 2: head_rev observability off vs on (UDP)
-start_dnsrd "hist_off" "${HEAD_BIN}" "${TMP_WORK}/cfg/hist_off.toml" "${PORT_HIST_OFF}"
-start_dnsrd "hist_on" "${HEAD_BIN}" "${TMP_WORK}/cfg/hist_on.toml" "${PORT_HIST_ON}"
-wait_preflight "hist_off" "${PORT_HIST_OFF}" udp
-wait_preflight "hist_on" "${PORT_HIST_ON}" udp
-check_metrics_buckets "${PORT_HIST_ADMIN}"
+# Experiment 2: 3-way observability isolation on head_rev (Admin HTTP ON in all three)
+start_dnsrd "obs_a" "${HEAD_BIN}" "${TMP_WORK}/cfg/obs_a.toml" "${PORT_OBS_A}"
+start_dnsrd "obs_b" "${HEAD_BIN}" "${TMP_WORK}/cfg/obs_b.toml" "${PORT_OBS_B}"
+start_dnsrd "obs_c" "${HEAD_BIN}" "${TMP_WORK}/cfg/obs_c.toml" "${PORT_OBS_C}"
+wait_preflight "obs_a" "${PORT_OBS_A}" udp
+wait_preflight "obs_b" "${PORT_OBS_B}" udp
+wait_preflight "obs_c" "${PORT_OBS_C}" udp
+check_metrics_mode "A_admin_only" "${PORT_OBS_A_ADMIN}" false false
+check_metrics_mode "B_counters_only" "${PORT_OBS_B_ADMIN}" true false
+check_metrics_mode "C_counters_and_histograms" "${PORT_OBS_C_ADMIN}" true true
 
-run_ab_experiment "histogram_overhead_ab_udp" "udp" "hist_off" "hist_on"
-stop_server "hist_off"
-stop_server "hist_on"
+run_rotating_experiment "observability_isolation_abc_udp" "udp" "obs_a" "obs_b" "obs_c"
+stop_server "obs_a"
+stop_server "obs_b"
+stop_server "obs_c"
 
 CPU_MODEL="$(lscpu 2>/dev/null | awk -F: '/Model name:/ {gsub(/^[ \t]+/, "", $2); print $2; exit}' || echo "unknown")"
 VCPUS="$(nproc 2>/dev/null || echo 0)"
@@ -633,7 +681,10 @@ else
 fi
 
 python3 - "${TMP_WORK}/raw" "${OUT_JSON}" \
-    "${BASE_REV}" "${BASE_COMMIT}" "${HEAD_REV}" "${HEAD_COMMIT}" \
+    "${BASE_REV}" "${BASE_COMMIT}" "${BASE_COMMIT_FULL}" \
+    "${HEAD_REV}" "${HEAD_COMMIT}" "${HEAD_COMMIT_FULL}" \
+    "${WORKING_TREE_CLEAN}" "${BASE_BIN_SHA256}" "${HEAD_BIN_SHA256}" \
+    "${RUSTC_VERSION}" "${CARGO_VERSION}" "${BUILD_COMMAND}" \
     "${TIMESTAMP_UTC}" "${SERVER_CPUSET}" "${CLIENT_CPUSET}" \
     "${WORKERS}" "${REPS}" "${UDP_DURATION}" "${TCP_DURATION}" "${WARMUP_DURATION}" \
     "${UDP_CLIENTS}" "${UDP_THREADS}" "${TCP_CLIENTS}" "${TCP_THREADS}" \
@@ -644,7 +695,10 @@ import json, os, re, statistics, sys
 
 (
     raw_dir, out_json,
-    base_rev, base_commit, head_rev, head_commit,
+    base_rev, base_commit, base_commit_full,
+    head_rev, head_commit, head_commit_full,
+    working_tree_clean, base_bin_sha256, head_bin_sha256,
+    rustc_version, cargo_version, build_command,
     timestamp_utc, server_cpuset, client_cpuset,
     workers, reps, udp_dur, tcp_dur, warmup_dur,
     udp_clients, udp_threads, tcp_clients, tcp_threads,
@@ -735,8 +789,7 @@ def summarize(exp, name):
     peak_rss = None
     try:
         with open(rss_path) as f:
-            tok = f.read().strip()
-            peak_rss = parse_opt_int(tok)
+            peak_rss = parse_opt_int(f.read().strip())
     except OSError:
         pass
     qps_vals = [x["qps"] for x in rows]
@@ -770,16 +823,25 @@ rev_udp_base = summarize("revision_ab_udp", "rev_base")
 rev_udp_head = summarize("revision_ab_udp", "rev_head")
 rev_tcp_base = summarize("revision_ab_tcp", "rev_base")
 rev_tcp_head = summarize("revision_ab_tcp", "rev_head")
-hist_off = summarize("histogram_overhead_ab_udp", "hist_off")
-hist_on = summarize("histogram_overhead_ab_udp", "hist_on")
+obs_a = summarize("observability_isolation_abc_udp", "obs_a")
+obs_b = summarize("observability_isolation_abc_udp", "obs_b")
+obs_c = summarize("observability_isolation_abc_udp", "obs_c")
 
 report = {
     "schema_version": 1,
     "kind": "perf_reproducibility_ab",
     "base_rev": base_rev,
     "base_commit": base_commit,
+    "base_commit_full": base_commit_full,
     "head_rev": head_rev,
     "head_commit": head_commit,
+    "head_commit_full": head_commit_full,
+    "working_tree_clean": working_tree_clean == "true",
+    "base_binary_sha256": base_bin_sha256,
+    "head_binary_sha256": head_bin_sha256,
+    "rustc_version": rustc_version,
+    "cargo_version": cargo_version,
+    "build_command": build_command,
     "timestamp_utc": timestamp_utc,
     "reproduction_command": (
         f"benchmarks/ab_perf_qual.sh --base-rev {base_rev} --head-rev {head_rev} "
@@ -828,12 +890,16 @@ report = {
         "delta_qps_per_core_pct": pct_delta(rev_tcp_head["qps_per_cpu_core"], rev_tcp_base["qps_per_cpu_core"]),
         "delta_avg_latency_us_pct": pct_delta(rev_tcp_head["avg_latency_us"], rev_tcp_base["avg_latency_us"]),
     },
-    "histogram_overhead_ab_udp": {
-        "off": hist_off,
-        "on": hist_on,
-        "delta_qps_pct": pct_delta(hist_on["median_qps"], hist_off["median_qps"]),
-        "delta_qps_per_core_pct": pct_delta(hist_on["qps_per_cpu_core"], hist_off["qps_per_cpu_core"]),
-        "delta_avg_latency_us_pct": pct_delta(hist_on["avg_latency_us"], hist_off["avg_latency_us"]),
+    "observability_isolation_abc_udp": {
+        "A_admin_only": obs_a,
+        "B_counters_only": obs_b,
+        "C_counters_and_histograms": obs_c,
+        "counter_delta_qps_pct": pct_delta(obs_b["median_qps"], obs_a["median_qps"]),
+        "counter_delta_qps_per_core_pct": pct_delta(obs_b["qps_per_cpu_core"], obs_a["qps_per_cpu_core"]),
+        "histogram_delta_qps_pct": pct_delta(obs_c["median_qps"], obs_b["median_qps"]),
+        "histogram_delta_qps_per_core_pct": pct_delta(obs_c["qps_per_cpu_core"], obs_b["qps_per_cpu_core"]),
+        "total_delta_qps_pct": pct_delta(obs_c["median_qps"], obs_a["median_qps"]),
+        "total_delta_qps_per_core_pct": pct_delta(obs_c["qps_per_cpu_core"], obs_a["qps_per_cpu_core"]),
     },
 }
 

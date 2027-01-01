@@ -981,6 +981,13 @@ pub struct ObservabilityConfig {
     /// Enables lock-free metrics collection when `true`.
     #[serde(default)]
     pub enabled: bool,
+    /// Enables per-view counters when `enabled = true` (default `true`).
+    #[serde(default = "default_true")]
+    pub view_metrics: bool,
+    /// Enables per-view latency histograms and timing calls when `enabled = true` and
+    /// `view_metrics = true` (default `true`).
+    #[serde(default = "default_true")]
+    pub view_histograms: bool,
     /// Maximum buffered operational events before dropping excess entries.
     #[serde(default = "default_event_queue_capacity")]
     pub event_queue_capacity: usize,
@@ -1022,6 +1029,8 @@ impl std::fmt::Debug for ObservabilityConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ObservabilityConfig")
             .field("enabled", &self.enabled)
+            .field("view_metrics", &self.view_metrics)
+            .field("view_histograms", &self.view_histograms)
             .field("event_queue_capacity", &self.event_queue_capacity)
             .field("diagnostics_enabled", &self.diagnostics_enabled)
             .field("decision_log_mode", &self.decision_log_mode)
@@ -1079,6 +1088,8 @@ impl Default for ObservabilityConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            view_metrics: true,
+            view_histograms: true,
             event_queue_capacity: default_event_queue_capacity(),
             diagnostics_enabled: false,
             decision_log_mode: None,

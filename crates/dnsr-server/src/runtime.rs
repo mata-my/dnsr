@@ -139,18 +139,21 @@ impl ReadinessState {
 
 pub(crate) fn build_view_metrics(
     router: &ViewRouter,
-    observability_enabled: bool,
+    observability: &crate::config::ObservabilityConfig,
     previous: Option<&ViewMetricsRegistry>,
 ) -> Option<Arc<ViewMetricsRegistry>> {
-    observability_enabled.then(|| {
-        Arc::new(ViewMetricsRegistry::with_preserved_slots(
-            router
-                .views()
-                .iter()
-                .chain(router.default_view())
-                .map(dnsr_authoritative::DnsView::name),
-            previous,
-        ))
+    (observability.enabled && observability.view_metrics).then(|| {
+        Arc::new(
+            ViewMetricsRegistry::with_preserved_slots(
+                router
+                    .views()
+                    .iter()
+                    .chain(router.default_view())
+                    .map(dnsr_authoritative::DnsView::name),
+                previous,
+            )
+            .with_histograms_enabled(observability.view_histograms),
+        )
     })
 }
 
@@ -477,8 +480,9 @@ impl DnsRuntime {
             Arc::new(candidate.env.with_router(Arc::clone(&initial_router)))
         };
         let observability_enabled = cfg.observability.enabled;
+        let view_histograms_enabled = cfg.observability.view_histograms;
         let initial_view_metrics =
-            build_view_metrics(&initial_env.router, observability_enabled, None);
+            build_view_metrics(&initial_env.router, &cfg.observability, None);
         let (pipeline, initial_caches) = build_pipeline(
             &cfg,
             Arc::clone(&initial_env),
@@ -569,6 +573,7 @@ impl DnsRuntime {
                 decision_log: Arc::clone(&decision_log),
                 metrics: Arc::clone(&metrics),
                 observability_enabled,
+                view_histograms_enabled,
                 axfr_policy,
                 cookies,
                 secondary_zones: Arc::clone(&secondary_zones),
@@ -648,6 +653,7 @@ impl DnsRuntime {
                 decision_log: Arc::clone(&decision_log),
                 metrics: Arc::clone(&metrics),
                 observability_enabled,
+                view_histograms_enabled,
                 axfr_policy,
                 cookies,
                 secondary_zones: Arc::clone(&secondary_zones),
@@ -977,7 +983,7 @@ impl DnsRuntime {
         };
         let next_view_metrics = build_view_metrics(
             &effective_router,
-            cfg.observability.enabled,
+            &cfg.observability,
             current.view_metrics.as_deref(),
         );
         let (pipeline, next_caches) = match build_pipeline(
@@ -1252,7 +1258,7 @@ impl DnsRuntime {
                 };
                 let vm = build_view_metrics(
                     &effective_router,
-                    prev.config.observability.enabled,
+                    &prev.config.observability,
                     current.view_metrics.as_deref(),
                 );
                 let (pipeline, next_caches) = build_pipeline(
@@ -1279,7 +1285,7 @@ impl DnsRuntime {
                     if current.secondary_snapshots.is_empty() {
                         let vm = build_view_metrics(
                             &prev.router,
-                            prev.config.observability.enabled,
+                            &prev.config.observability,
                             current.view_metrics.as_deref(),
                         );
                         let p = prev
@@ -1305,7 +1311,7 @@ impl DnsRuntime {
                         let e = Arc::new(prev.env.with_router(Arc::clone(&r)));
                         let vm = build_view_metrics(
                             &r,
-                            prev.config.observability.enabled,
+                            &prev.config.observability,
                             current.view_metrics.as_deref(),
                         );
                         let (p, c) = if prev.pipeline.is_some() {
@@ -1339,7 +1345,7 @@ impl DnsRuntime {
                 if current.secondary_snapshots.is_empty() {
                     let vm = build_view_metrics(
                         &prev.router,
-                        prev.config.observability.enabled,
+                        &prev.config.observability,
                         current.view_metrics.as_deref(),
                     );
                     let p = prev
@@ -1365,7 +1371,7 @@ impl DnsRuntime {
                     let e = Arc::new(prev.env.with_router(Arc::clone(&r)));
                     let vm = build_view_metrics(
                         &r,
-                        prev.config.observability.enabled,
+                        &prev.config.observability,
                         current.view_metrics.as_deref(),
                     );
                     let (p, c) = if prev.pipeline.is_some() {
@@ -1500,7 +1506,7 @@ impl DnsRuntime {
         };
         let restored_view_metrics = build_view_metrics(
             &effective_router,
-            prev_dep.config.observability.enabled,
+            &prev_dep.config.observability,
             current.view_metrics.as_deref(),
         );
         let (pipeline, next_caches) = build_pipeline(

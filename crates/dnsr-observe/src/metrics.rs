@@ -167,6 +167,8 @@ pub enum PolicyOutcome {
 pub struct ViewMetricsSnapshot {
     /// Configured view name.
     pub view: String,
+    /// `true` when latency histograms are enabled for this view registry.
+    pub histograms_enabled: bool,
     /// Total queries routed to this view.
     pub queries_total: u64,
     /// Sum of observed query latencies in microseconds.
@@ -255,6 +257,17 @@ impl ViewMetricSlot {
         cache: Option<ViewCacheOutcome>,
         policy: Option<PolicyOutcome>,
     ) {
+        self.record_query_with_histograms(latency_us, cache, policy, true);
+    }
+
+    /// Records one completed query, optionally skipping latency histogram updates.
+    pub fn record_query_with_histograms(
+        &self,
+        latency_us: u64,
+        cache: Option<ViewCacheOutcome>,
+        policy: Option<PolicyOutcome>,
+        record_histogram: bool,
+    ) {
         let Some(shard) = self
             .shards
             .get(current_shard_index())
@@ -263,13 +276,15 @@ impl ViewMetricSlot {
             return;
         };
         inc(&shard.queries_total);
-        let bucket_idx = view_latency_bucket_index(latency_us);
-        if let Some(bucket) = shard.latency_buckets.get(bucket_idx) {
-            inc(bucket);
+        if record_histogram {
+            let bucket_idx = view_latency_bucket_index(latency_us);
+            if let Some(bucket) = shard.latency_buckets.get(bucket_idx) {
+                inc(bucket);
+            }
+            shard
+                .latency_sum_us
+                .fetch_add(latency_us, Ordering::Relaxed);
         }
-        shard
-            .latency_sum_us
-            .fetch_add(latency_us, Ordering::Relaxed);
         if let Some(c) = cache {
             match c {
                 ViewCacheOutcome::Hit => inc(&shard.cache_hits),
@@ -329,6 +344,7 @@ impl ViewMetricSlot {
         let bucket_total = cumulative.last().copied().unwrap_or(0);
         ViewMetricsSnapshot {
             view: self.name.to_string(),
+            histograms_enabled: true,
             queries_total,
             latency_sum_us,
             latency_count: bucket_total,
@@ -351,6 +367,7 @@ impl ViewMetricSlot {
 #[derive(Debug, Clone)]
 pub struct ViewMetricsRegistry {
     slots: Arc<[Arc<ViewMetricSlot>]>,
+    histograms_enabled: bool,
 }
 
 impl ViewMetricsRegistry {
@@ -367,6 +384,7 @@ impl ViewMetricsRegistry {
             .collect();
         Self {
             slots: Arc::from(slots),
+            histograms_enabled: true,
         }
     }
 
@@ -396,7 +414,21 @@ impl ViewMetricsRegistry {
             .collect();
         Self {
             slots: Arc::from(slots),
+            histograms_enabled: previous.is_none_or(Self::histograms_enabled),
         }
+    }
+
+    /// Controls whether per-view latency histograms are recorded and rendered.
+    #[must_use]
+    pub const fn with_histograms_enabled(mut self, enabled: bool) -> Self {
+        self.histograms_enabled = enabled;
+        self
+    }
+
+    /// Returns `true` when per-view latency histograms are enabled on this registry.
+    #[must_use]
+    pub const fn histograms_enabled(&self) -> bool {
+        self.histograms_enabled
     }
 
     /// Returns the slot slice in fixed view-index order.
@@ -432,14 +464,21 @@ impl ViewMetricsRegistry {
         policy: Option<PolicyOutcome>,
     ) {
         if let Some(slot) = self.slots.get(view_idx) {
-            slot.record_query(latency_us, cache, policy);
+            slot.record_query_with_histograms(latency_us, cache, policy, self.histograms_enabled);
         }
     }
 
     /// Captures immutable point-in-time snapshots for every registered view slot.
     #[must_use]
     pub fn snapshot(&self) -> Vec<ViewMetricsSnapshot> {
-        self.slots.iter().map(|slot| slot.snapshot()).collect()
+        self.slots
+            .iter()
+            .map(|slot| {
+                let mut snap = slot.snapshot();
+                snap.histograms_enabled = self.histograms_enabled;
+                snap
+            })
+            .collect()
     }
 }
 
@@ -582,6 +621,12 @@ impl MetricsRegistry {
 
     /// Records a single completed DNS query observation with zero heap allocations.
     pub fn record_query(&self, obs: &QueryObservation) {
+        self.record_query_with_latency(obs, true);
+    }
+
+    /// Records a single completed DNS query observation, optionally skipping global latency
+    /// histogram bucket, sum, and count updates when latency timing was disabled.
+    pub fn record_query_with_latency(&self, obs: &QueryObservation, record_latency: bool) {
         let Some(shard) = self
             .shards
             .get(current_shard_index())
@@ -639,14 +684,16 @@ impl MetricsRegistry {
             _ => inc(&shard.qtype_other),
         }
 
-        let bucket_idx = latency_bucket_index(obs.latency_us);
-        if let Some(bucket) = shard.latency_buckets.get(bucket_idx) {
-            inc(bucket);
+        if record_latency {
+            let bucket_idx = latency_bucket_index(obs.latency_us);
+            if let Some(bucket) = shard.latency_buckets.get(bucket_idx) {
+                inc(bucket);
+            }
+            shard
+                .latency_sum_us
+                .fetch_add(obs.latency_us, Ordering::Relaxed);
+            inc(&shard.latency_count);
         }
-        shard
-            .latency_sum_us
-            .fetch_add(obs.latency_us, Ordering::Relaxed);
-        inc(&shard.latency_count);
     }
 
     /// Increments the dropped-query counter.

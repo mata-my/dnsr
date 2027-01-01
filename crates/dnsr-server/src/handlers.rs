@@ -76,6 +76,7 @@ pub(crate) struct RuntimeHandler {
     pub(crate) decision_log: Arc<DecisionLog>,
     pub(crate) metrics: Arc<MetricsRegistry>,
     pub(crate) observability_enabled: bool,
+    pub(crate) view_histograms_enabled: bool,
     pub(crate) axfr_policy: Option<Arc<AxfrServePolicy>>,
     pub(crate) cookies: Option<Arc<CookieEngine>>,
     pub(crate) secondary_zones: Arc<[ResolvedSecondaryZoneConfig]>,
@@ -195,7 +196,8 @@ impl RuntimeHandler {
         ) {
             return Some(len);
         }
-        let started = self.observability_enabled.then(Instant::now);
+        let started =
+            (self.observability_enabled && self.view_histograms_enabled).then(Instant::now);
         let result = with_current_snapshot(
             self.runtime_id,
             self.publisher.snapshot_epoch(),
@@ -277,17 +279,21 @@ impl RuntimeHandler {
                     }
                     None => meta.len,
                 };
-                if let Some(started) = started {
-                    let latency_us =
-                        u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-                    self.metrics.record_query(&QueryObservation {
-                        transport: TransportKind::Udp,
-                        qtype: meta.qtype,
-                        rcode: meta.rcode,
-                        truncated: meta.truncated,
-                        latency_us,
-                        response_bytes: len,
+                if self.observability_enabled {
+                    let latency_us = started.map_or(0, |s| {
+                        u64::try_from(s.elapsed().as_micros()).unwrap_or(u64::MAX)
                     });
+                    self.metrics.record_query_with_latency(
+                        &QueryObservation {
+                            transport: TransportKind::Udp,
+                            qtype: meta.qtype,
+                            rcode: meta.rcode,
+                            truncated: meta.truncated,
+                            latency_us,
+                            response_bytes: len,
+                        },
+                        started.is_some(),
+                    );
                     if let (Some(vm), Some(idx)) = (view_metrics, view_idx) {
                         vm.record(idx, latency_us, None, None);
                     }
@@ -331,7 +337,8 @@ impl RuntimeHandler {
         ) {
             return TcpQueryOutcome::Single(len);
         }
-        let started = self.observability_enabled.then(Instant::now);
+        let started =
+            (self.observability_enabled && self.view_histograms_enabled).then(Instant::now);
         enum TcpDispatch {
             Axfr(ResponseCode, dnsr_net::TcpFrameStream),
             Query(
@@ -415,32 +422,40 @@ impl RuntimeHandler {
         );
         match dispatched {
             TcpDispatch::Axfr(rcode, frames) => {
-                if let Some(started) = started {
-                    let latency_us =
-                        u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-                    self.metrics.record_query(&QueryObservation {
-                        transport: TransportKind::Tcp,
-                        qtype: Some(RecordType::AXFR),
-                        rcode,
-                        truncated: false,
-                        latency_us,
-                        response_bytes: 0,
+                if self.observability_enabled {
+                    let latency_us = started.map_or(0, |s| {
+                        u64::try_from(s.elapsed().as_micros()).unwrap_or(u64::MAX)
                     });
+                    self.metrics.record_query_with_latency(
+                        &QueryObservation {
+                            transport: TransportKind::Tcp,
+                            qtype: Some(RecordType::AXFR),
+                            rcode,
+                            truncated: false,
+                            latency_us,
+                            response_bytes: 0,
+                        },
+                        started.is_some(),
+                    );
                 }
                 TcpQueryOutcome::Stream(frames)
             }
             TcpDispatch::Query(Ok(Some(meta)), view_idx, view_metrics) => {
-                if let Some(started) = started {
-                    let latency_us =
-                        u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-                    self.metrics.record_query(&QueryObservation {
-                        transport: TransportKind::Tcp,
-                        qtype: meta.qtype,
-                        rcode: meta.rcode,
-                        truncated: meta.truncated,
-                        latency_us,
-                        response_bytes: meta.len,
+                if self.observability_enabled {
+                    let latency_us = started.map_or(0, |s| {
+                        u64::try_from(s.elapsed().as_micros()).unwrap_or(u64::MAX)
                     });
+                    self.metrics.record_query_with_latency(
+                        &QueryObservation {
+                            transport: TransportKind::Tcp,
+                            qtype: meta.qtype,
+                            rcode: meta.rcode,
+                            truncated: meta.truncated,
+                            latency_us,
+                            response_bytes: meta.len,
+                        },
+                        started.is_some(),
+                    );
                     if let (Some(vm), Some(idx)) = (view_metrics, view_idx) {
                         vm.record(idx, latency_us, None, None);
                     }
@@ -462,6 +477,7 @@ pub(crate) struct AsyncRuntimeHandler {
     pub(crate) decision_log: Arc<DecisionLog>,
     pub(crate) metrics: Arc<MetricsRegistry>,
     pub(crate) observability_enabled: bool,
+    pub(crate) view_histograms_enabled: bool,
     pub(crate) axfr_policy: Option<Arc<AxfrServePolicy>>,
     pub(crate) cookies: Option<Arc<CookieEngine>>,
     pub(crate) secondary_zones: Arc<[ResolvedSecondaryZoneConfig]>,
@@ -570,7 +586,8 @@ impl AsyncRuntimeHandler {
         {
             return SyncFastPath::NeedsAsync;
         }
-        let started = self.observability_enabled.then(Instant::now);
+        let started =
+            (self.observability_enabled && self.view_histograms_enabled).then(Instant::now);
         let outcome = with_current_snapshot(
             self.runtime_id,
             self.publisher.snapshot_epoch(),
@@ -670,17 +687,21 @@ impl AsyncRuntimeHandler {
                     }
                     None => resp.bytes_written,
                 };
-                if let Some(started) = started {
-                    let latency_us =
-                        u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-                    self.metrics.record_query(&QueryObservation {
-                        transport: TransportKind::Udp,
-                        qtype: resp.qtype,
-                        rcode: resp.rcode,
-                        truncated: resp.truncated,
-                        latency_us,
-                        response_bytes: len,
+                if self.observability_enabled {
+                    let latency_us = started.map_or(0, |s| {
+                        u64::try_from(s.elapsed().as_micros()).unwrap_or(u64::MAX)
                     });
+                    self.metrics.record_query_with_latency(
+                        &QueryObservation {
+                            transport: TransportKind::Udp,
+                            qtype: resp.qtype,
+                            rcode: resp.rcode,
+                            truncated: resp.truncated,
+                            latency_us,
+                            response_bytes: len,
+                        },
+                        started.is_some(),
+                    );
                 }
                 SyncFastPath::Handled(Some(len))
             }
@@ -730,21 +751,26 @@ impl AsyncRuntimeHandler {
                 return None;
             }
             let snap = self.current_snapshot();
-            let started = self.observability_enabled.then(Instant::now);
+            let started =
+                (self.observability_enabled && self.view_histograms_enabled).then(Instant::now);
             if let Some(len) =
                 maybe_build_expired_secondary_servfail(&snap, peer.ip(), query, resp_buf)
             {
-                if let Some(started) = started {
-                    let latency_us =
-                        u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-                    self.metrics.record_query(&QueryObservation {
-                        transport: TransportKind::Udp,
-                        qtype: None,
-                        rcode: ResponseCode::SERVFAIL,
-                        truncated: false,
-                        latency_us,
-                        response_bytes: len,
+                if self.observability_enabled {
+                    let latency_us = started.map_or(0, |s| {
+                        u64::try_from(s.elapsed().as_micros()).unwrap_or(u64::MAX)
                     });
+                    self.metrics.record_query_with_latency(
+                        &QueryObservation {
+                            transport: TransportKind::Udp,
+                            qtype: None,
+                            rcode: ResponseCode::SERVFAIL,
+                            truncated: false,
+                            latency_us,
+                            response_bytes: len,
+                        },
+                        started.is_some(),
+                    );
                 }
                 return Some(len);
             }
@@ -778,17 +804,21 @@ impl AsyncRuntimeHandler {
                             let cap = resp_buf.len();
                             len = apply_cookie_echo(engine, peer.ip(), query, resp_buf, len, cap);
                         }
-                        if let Some(started) = started {
-                            let latency_us =
-                                u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-                            self.metrics.record_query(&QueryObservation {
-                                transport: TransportKind::Udp,
-                                qtype: resp.qtype,
-                                rcode: resp.rcode,
-                                truncated: resp.truncated,
-                                latency_us,
-                                response_bytes: len,
+                        if self.observability_enabled {
+                            let latency_us = started.map_or(0, |s| {
+                                u64::try_from(s.elapsed().as_micros()).unwrap_or(u64::MAX)
                             });
+                            self.metrics.record_query_with_latency(
+                                &QueryObservation {
+                                    transport: TransportKind::Udp,
+                                    qtype: resp.qtype,
+                                    rcode: resp.rcode,
+                                    truncated: resp.truncated,
+                                    latency_us,
+                                    response_bytes: len,
+                                },
+                                started.is_some(),
+                            );
                         }
                         Some(len)
                     }
@@ -813,17 +843,21 @@ impl AsyncRuntimeHandler {
                             let cap = resp_buf.len();
                             len = apply_cookie_echo(engine, peer.ip(), query, resp_buf, len, cap);
                         }
-                        if let Some(started) = started {
-                            let latency_us =
-                                u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-                            self.metrics.record_query(&QueryObservation {
-                                transport: TransportKind::Udp,
-                                qtype: meta.qtype,
-                                rcode: meta.rcode,
-                                truncated: meta.truncated,
-                                latency_us,
-                                response_bytes: len,
+                        if self.observability_enabled {
+                            let latency_us = started.map_or(0, |s| {
+                                u64::try_from(s.elapsed().as_micros()).unwrap_or(u64::MAX)
                             });
+                            self.metrics.record_query_with_latency(
+                                &QueryObservation {
+                                    transport: TransportKind::Udp,
+                                    qtype: meta.qtype,
+                                    rcode: meta.rcode,
+                                    truncated: meta.truncated,
+                                    latency_us,
+                                    response_bytes: len,
+                                },
+                                started.is_some(),
+                            );
                         }
                         Some(len)
                     }
@@ -893,38 +927,47 @@ impl AsyncRuntimeHandler {
                 };
             }
             let snap = self.current_snapshot();
-            let started = self.observability_enabled.then(Instant::now);
+            let started =
+                (self.observability_enabled && self.view_histograms_enabled).then(Instant::now);
             if let Some(len) =
                 maybe_build_expired_secondary_servfail(&snap, peer.ip(), query, resp_buf)
             {
-                if let Some(started) = started {
-                    let latency_us =
-                        u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-                    self.metrics.record_query(&QueryObservation {
-                        transport: TransportKind::Tcp,
-                        qtype: None,
-                        rcode: ResponseCode::SERVFAIL,
-                        truncated: false,
-                        latency_us,
-                        response_bytes: len,
+                if self.observability_enabled {
+                    let latency_us = started.map_or(0, |s| {
+                        u64::try_from(s.elapsed().as_micros()).unwrap_or(u64::MAX)
                     });
+                    self.metrics.record_query_with_latency(
+                        &QueryObservation {
+                            transport: TransportKind::Tcp,
+                            qtype: None,
+                            rcode: ResponseCode::SERVFAIL,
+                            truncated: false,
+                            latency_us,
+                            response_bytes: len,
+                        },
+                        started.is_some(),
+                    );
                 }
                 return TcpQueryOutcome::Single(len);
             }
             if let Some(axfr) =
                 handle_tcp_axfr_query(&snap.router, self.axfr_policy.as_deref(), peer.ip(), query)
             {
-                if let Some(started) = started {
-                    let latency_us =
-                        u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-                    self.metrics.record_query(&QueryObservation {
-                        transport: TransportKind::Tcp,
-                        qtype: Some(RecordType::AXFR),
-                        rcode: axfr.rcode(),
-                        truncated: false,
-                        latency_us,
-                        response_bytes: 0,
+                if self.observability_enabled {
+                    let latency_us = started.map_or(0, |s| {
+                        u64::try_from(s.elapsed().as_micros()).unwrap_or(u64::MAX)
                     });
+                    self.metrics.record_query_with_latency(
+                        &QueryObservation {
+                            transport: TransportKind::Tcp,
+                            qtype: Some(RecordType::AXFR),
+                            rcode: axfr.rcode(),
+                            truncated: false,
+                            latency_us,
+                            response_bytes: 0,
+                        },
+                        started.is_some(),
+                    );
                 }
                 return TcpQueryOutcome::Stream(axfr.into_frames());
             }
@@ -950,17 +993,21 @@ impl AsyncRuntimeHandler {
                     .await
                 {
                     Ok(Some(resp)) => {
-                        if let Some(started) = started {
-                            let latency_us =
-                                u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-                            self.metrics.record_query(&QueryObservation {
-                                transport: TransportKind::Tcp,
-                                qtype: resp.qtype,
-                                rcode: resp.rcode,
-                                truncated: resp.truncated,
-                                latency_us,
-                                response_bytes: resp.bytes_written,
+                        if self.observability_enabled {
+                            let latency_us = started.map_or(0, |s| {
+                                u64::try_from(s.elapsed().as_micros()).unwrap_or(u64::MAX)
                             });
+                            self.metrics.record_query_with_latency(
+                                &QueryObservation {
+                                    transport: TransportKind::Tcp,
+                                    qtype: resp.qtype,
+                                    rcode: resp.rcode,
+                                    truncated: resp.truncated,
+                                    latency_us,
+                                    response_bytes: resp.bytes_written,
+                                },
+                                started.is_some(),
+                            );
                         }
                         TcpQueryOutcome::Single(resp.bytes_written)
                     }
@@ -976,17 +1023,21 @@ impl AsyncRuntimeHandler {
                     .handle_query_for_with_meta(peer.ip(), query, resp_buf, true)
                 {
                     Ok(Some(meta)) => {
-                        if let Some(started) = started {
-                            let latency_us =
-                                u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-                            self.metrics.record_query(&QueryObservation {
-                                transport: TransportKind::Tcp,
-                                qtype: meta.qtype,
-                                rcode: meta.rcode,
-                                truncated: meta.truncated,
-                                latency_us,
-                                response_bytes: meta.len,
+                        if self.observability_enabled {
+                            let latency_us = started.map_or(0, |s| {
+                                u64::try_from(s.elapsed().as_micros()).unwrap_or(u64::MAX)
                             });
+                            self.metrics.record_query_with_latency(
+                                &QueryObservation {
+                                    transport: TransportKind::Tcp,
+                                    qtype: meta.qtype,
+                                    rcode: meta.rcode,
+                                    truncated: meta.truncated,
+                                    latency_us,
+                                    response_bytes: meta.len,
+                                },
+                                started.is_some(),
+                            );
                         }
                         TcpQueryOutcome::Single(meta.len)
                     }
