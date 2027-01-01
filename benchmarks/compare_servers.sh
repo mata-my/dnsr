@@ -773,12 +773,58 @@ run_workload() {
         for idx in $(seq 0 $((count - 1))); do
             s="${servers[$(((idx + r - 1) % count))]}"
             echo "  Rep ${r}/${REPS}: ${s} (${proto}, 127.0.0.1:${SERVER_PORTS[$s]})"
-            local cpu_before cpu_after loaded_pss
-            cpu_before="$(tree_cpu_secs "${SERVER_PIDS[$s]}")"
+            local cpu_before cpu_after loaded_pss pss_samples_file sampler_pid median_in_load_pss peak_in_load_pss
+            pss_samples_file="${TMP_WORK}/raw/${workload}__${s}__rep-${r}.pss.samples"
+            : > "${pss_samples_file}"
+            local target_pid="${SERVER_PIDS[$s]}"
+            (
+                while true; do
+                    local sample
+                    sample="$(tree_pss_kib "${target_pid}" 2>/dev/null || true)"
+                    if [[ -n "${sample}" ]]; then
+                        printf '%s\n' "${sample}" >> "${pss_samples_file}"
+                    fi
+                    sleep 0.5
+                done
+            ) &
+            sampler_pid=$!
+            stop_sampler() {
+                if [[ -n "${sampler_pid:-}" ]] && kill -0 "${sampler_pid}" 2>/dev/null; then
+                    kill "${sampler_pid}" 2>/dev/null || true
+                    wait "${sampler_pid}" 2>/dev/null || true
+                fi
+                sampler_pid=""
+            }
+            trap 'stop_sampler' RETURN
+            cpu_before="$(tree_cpu_secs "${target_pid}")"
             run_one_probe "${workload}" "${s}" "${SERVER_PORTS[$s]}" "${proto}" "rep-${r}"
-            cpu_after="$(tree_cpu_secs "${SERVER_PIDS[$s]}")"
-            loaded_pss="$(tree_pss_kib "${SERVER_PIDS[$s]}")"
-            printf '%s %s %s\n' "${cpu_before}" "${cpu_after}" "${loaded_pss:-null}" \
+            cpu_after="$(tree_cpu_secs "${target_pid}")"
+            stop_sampler
+            trap - RETURN
+            loaded_pss="$(tree_pss_kib "${target_pid}")"
+            read -r median_in_load_pss peak_in_load_pss < <(
+                python3 - "${pss_samples_file}" "${loaded_pss:-}" <<'PY'
+import statistics, sys
+vals = []
+try:
+    with open(sys.argv[1], "r") as f:
+        for line in f:
+            line = line.strip()
+            if line.isdigit():
+                vals.append(int(line))
+except OSError:
+    pass
+if not vals and sys.argv[2].isdigit():
+    vals.append(int(sys.argv[2]))
+if vals:
+    print(f"{int(round(statistics.median(vals)))} {max(vals)}")
+else:
+    print("null null")
+PY
+            )
+            printf '%s %s %s %s %s\n' \
+                "${cpu_before}" "${cpu_after}" "${loaded_pss:-null}" \
+                "${median_in_load_pss}" "${peak_in_load_pss}" \
                 > "${TMP_WORK}/raw/${workload}__${s}__rep-${r}.sys.txt"
         done
     done
@@ -980,6 +1026,8 @@ def collect_workload(workload, server_ports, idle_prefix):
         idle_pss_kib = read_opt_int(os.path.join(raw_dir, f"{idle_prefix}__{name}.txt"))
         runs = []
         loaded_pss_vals = []
+        in_load_med_vals = []
+        in_load_peak_vals = []
         for r in range(1, reps + 1):
             p = os.path.join(raw_dir, f"{workload}__{name}__rep-{r}.txt")
             with open(p, "r") as f:
@@ -989,6 +1037,8 @@ def collect_workload(workload, server_ports, idle_prefix):
             sys_path = os.path.join(raw_dir, f"{workload}__{name}__rep-{r}.sys.txt")
             cpu_secs = None
             loaded_pss = None
+            median_in_load_pss = None
+            peak_in_load_pss = None
             qps_per_cpu_core = None
             if os.path.exists(sys_path):
                 with open(sys_path, "r") as f:
@@ -996,19 +1046,30 @@ def collect_workload(workload, server_ports, idle_prefix):
                 if len(parts) >= 3:
                     cpu_secs = max(0.0, float(parts[1]) - float(parts[0]))
                     loaded_pss = None if parts[2] == "null" else int(parts[2])
+                    if len(parts) >= 5:
+                        median_in_load_pss = None if parts[3] == "null" else int(parts[3])
+                        peak_in_load_pss = None if parts[4] == "null" else int(parts[4])
                     elapsed_s = parsed.get("elapsed_s", 0.0)
                     if cpu_secs > 0.0 and elapsed_s > 0.0:
                         qps_per_cpu_core = parsed["qps"] / (cpu_secs / elapsed_s)
             parsed["cpu_secs"] = cpu_secs
             parsed["loaded_pss_kib"] = loaded_pss
+            parsed["post_load_pss_kib"] = loaded_pss
+            parsed["median_in_load_pss_kib"] = median_in_load_pss
+            parsed["peak_in_load_pss_kib"] = peak_in_load_pss
             parsed["qps_per_cpu_core"] = qps_per_cpu_core
             if loaded_pss is not None:
                 loaded_pss_vals.append(loaded_pss)
+            if median_in_load_pss is not None:
+                in_load_med_vals.append(median_in_load_pss)
+            if peak_in_load_pss is not None:
+                in_load_peak_vals.append(peak_in_load_pss)
             runs.append(parsed)
         qps_vals = [x["qps"] for x in runs]
         cpu_vals = [x["cpu_secs"] for x in runs if x["cpu_secs"] is not None]
         eff_vals = [x["qps_per_cpu_core"] for x in runs if x["qps_per_cpu_core"] is not None]
         med_avg_lat = statistics.median(x["avg_latency_us"] for x in runs)
+        post_load_pss = int(round(statistics.median(loaded_pss_vals))) if loaded_pss_vals else None
         rows.append({
             "server": name,
             "version": versions.get(name),
@@ -1025,7 +1086,10 @@ def collect_workload(workload, server_ports, idle_prefix):
             "median_loss_pct": statistics.median(x["loss_pct"] for x in runs),
             "median_noerror": int(round(statistics.median(x["noerror"] for x in runs))),
             "idle_pss_kib": idle_pss_kib,
-            "loaded_pss_kib": int(round(statistics.median(loaded_pss_vals))) if loaded_pss_vals else None,
+            "median_in_load_pss_kib": int(round(statistics.median(in_load_med_vals))) if in_load_med_vals else None,
+            "peak_in_load_pss_kib": max(in_load_peak_vals) if in_load_peak_vals else None,
+            "post_load_pss_kib": post_load_pss,
+            "loaded_pss_kib": post_load_pss,
             "peak_rss_kib": peak_rss_kib,
             "cpu_secs": statistics.median(cpu_vals) if cpu_vals else None,
             "qps_per_cpu_core": statistics.median(eff_vals) if eff_vals else None,

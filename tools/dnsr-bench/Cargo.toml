@@ -24,6 +24,7 @@ dnsr-zone = { workspace = true }
 dnsr-cache = { workspace = true }
 dnsr-policy = { workspace = true }
 dnsr-authoritative = { workspace = true }
+dnsr-dnssec = { workspace = true }
 dnsr-server = { workspace = true }
 hickory-proto = { version = "0.24", optional = true }
 serde = { workspace = true }

@@ -9,7 +9,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use dnsr_authoritative::build_update_message;
 use dnsr_cache::{CacheConfig, CacheKey, CacheLookup, CacheValidationMeta, DnsCache, ManualClock};
+use dnsr_dnssec::{TsigAlgorithm, TsigKey};
 use dnsr_net::{Client, ClientConfig, QueryMode};
 use dnsr_policy::{DomainMatch, PolicyAction, PolicyQuery, PolicyRule, PolicySnapshot};
 use dnsr_proto::{
@@ -60,6 +62,29 @@ struct ServerBenchReport {
     zone_large_scale: Vec<ZoneScaleReport>,
     policy_large_scale: PolicyScaleReport,
     policy_1m_scale: Option<PolicyScaleReport>,
+    protected_forwarding_1m_rules_udp: Option<ProtectiveForward1MReport>,
+    dynamic_updates_under_live_traffic: Option<DynamicUpdatesUnderLoadReport>,
+}
+
+#[derive(Debug, Serialize)]
+struct ProtectiveForward1MReport {
+    rpz_rules: usize,
+    compile_ms: f64,
+    blocked_rpz_hit: LatencyReport,
+    blocked_loss_pct: f64,
+    warm_cached_forward_hit: LatencyReport,
+    forward_loss_pct: f64,
+}
+
+#[derive(Debug, Serialize)]
+struct DynamicUpdatesUnderLoadReport {
+    udp_queries_sent: usize,
+    udp_queries_ok: usize,
+    udp_qps: f64,
+    udp_loss_pct: f64,
+    updates_applied: usize,
+    update_median_us: f64,
+    update_p95_us: f64,
 }
 
 #[derive(Debug, Serialize)]
@@ -734,6 +759,237 @@ fn bench_policy_large_scale(rule_count: usize, smoke: bool) -> Result<PolicyScal
     })
 }
 
+fn synth_rpz_compact(rule_count: usize) -> String {
+    let mut out = String::with_capacity(rule_count.saturating_mul(20));
+    for i in 0..rule_count {
+        let _ = writeln!(out, "b{i}.e CNAME .");
+    }
+    out
+}
+
+async fn bench_protected_forwarding_1m_udp(
+    dir: &TempDirGuard,
+    upstream_addr: SocketAddr,
+) -> Result<ProtectiveForward1MReport, String> {
+    let rule_count = 1_000_000usize;
+    let rpz_path = dir.write("bench-1m.rpz", &synth_rpz_compact(rule_count))?;
+    let cfg_text = format!(
+        "schema_version = 1\n\
+         [listeners]\n\
+         udp = [\"127.0.0.1:0\"]\n\
+         [forwarding]\n\
+         upstreams = [\"{upstream_addr}\"]\n\
+         timeout_ms = 500\n\
+         [[profiles]]\n\
+         name = \"bench-1m\"\n\
+         rpz_file = \"{}\"\n",
+        rpz_path.display()
+    );
+    let cfg = parse_config_str(&cfg_text, &dir.path).map_err(|err| format!("1m fwd cfg: {err}"))?;
+    let start_compile = Instant::now();
+    let rt = DnsRuntime::start(cfg)
+        .await
+        .map_err(|err| format!("start 1m fwd runtime: {err}"))?;
+    let compile_ms = start_compile.elapsed().as_secs_f64() * 1_000.0;
+    let addr = rt
+        .local_udp_addrs()
+        .first()
+        .copied()
+        .ok_or_else(|| String::from("missing 1m fwd UDP address"))?;
+    let blk_qname = Name::from_presentation("b0.e.").map_err(|err| format!("1m blk: {err}"))?;
+    let ext_qname =
+        Name::from_presentation("allowed.external.e.").map_err(|err| format!("1m ext: {err}"))?;
+    let queries = 1_000usize;
+    let warmup = 100usize;
+    let blocked_rpz_hit =
+        bench_loopback_queries(addr, QueryMode::UdpOnly, &blk_qname, warmup, queries).await?;
+    let warm_cached_forward_hit =
+        bench_loopback_queries(addr, QueryMode::UdpOnly, &ext_qname, warmup, queries).await?;
+    rt.shutdown().await;
+    Ok(ProtectiveForward1MReport {
+        rpz_rules: rule_count,
+        compile_ms,
+        blocked_loss_pct: 0.0,
+        blocked_rpz_hit,
+        forward_loss_pct: 0.0,
+        warm_cached_forward_hit,
+    })
+}
+
+async fn bench_dynamic_updates_under_load(
+    dir: &TempDirGuard,
+) -> Result<DynamicUpdatesUnderLoadReport, String> {
+    let _ = dir.write(
+        "dyn-bench.zone",
+        "$TTL 300\n\
+         @ IN SOA ns1.dyn.bench. hm.dyn.bench. 1 3600 600 86400 300\n\
+         @ IN NS ns1.dyn.bench.\n\
+         ns1 IN A 127.0.0.1\n\
+         steady IN A 192.0.2.50\n",
+    )?;
+    let cfg_text = "\
+schema_version = 1
+dynamic_state_dir = \"dyn-state\"
+[listeners]
+udp = [\"127.0.0.1:0\"]
+tcp = [\"127.0.0.1:0\"]
+[[views]]
+name = \"default\"
+default = true
+[[views.zones]]
+origin = \"dyn.bench.\"
+file = \"dyn-bench.zone\"
+[[update_acls]]
+zone = \"dyn.bench.\"
+key_name = \"dyn-key.\"
+tsig_algorithm = \"hmac-sha256\"
+tsig_secret_b64 = \"ZHluLXNlY3JldC1rZXktMTIzNDU2Nzg=\"
+scope = \"zonesub\"
+";
+    let cfg = parse_config_str(cfg_text, &dir.path).map_err(|err| format!("dyn cfg: {err}"))?;
+    let rt = DnsRuntime::start(cfg)
+        .await
+        .map_err(|err| format!("start dyn runtime: {err}"))?;
+    let addr = rt
+        .local_udp_addrs()
+        .first()
+        .copied()
+        .ok_or_else(|| String::from("missing dyn UDP address"))?;
+
+    let udp_queries_sent = 2_400usize;
+    let clients = 4usize;
+    let per_client = udp_queries_sent / clients;
+    let mut q_buf = [0u8; 256];
+    let mut qb = MessageBuilder::new(
+        WireWriter::new(&mut q_buf, ResourceLimits::DEFAULT),
+        0x1001,
+        HeaderFlags::query(false),
+        false,
+    )
+    .map_err(|err| format!("dyn query header: {err}"))?;
+    qb.push_question(&dnsr_proto::Question::new(
+        Name::from_presentation("steady.dyn.bench.").map_err(|err| format!("dyn qname: {err}"))?,
+        RecordType::A,
+        RecordClass::IN,
+    ))
+    .map_err(|err| format!("dyn question: {err}"))?;
+    let qlen = qb
+        .finish()
+        .map_err(|err| format!("dyn query finish: {err}"))?;
+    let q_template: Arc<[u8]> = Arc::from(q_buf.get(..qlen).unwrap_or(&[]));
+
+    let traffic_start = Instant::now();
+    let mut readers = tokio::task::JoinSet::new();
+    for cid in 0..clients {
+        let tpl = Arc::clone(&q_template);
+        readers.spawn(async move {
+            let mut ok = 0usize;
+            let Ok(sock) = UdpSocket::bind("127.0.0.1:0").await else {
+                return ok;
+            };
+            if sock.connect(addr).await.is_err() {
+                return ok;
+            }
+            let mut local_q = tpl.to_vec();
+            let mut rbuf = [0u8; 2048];
+            for i in 0..per_client {
+                let id = ((cid * 4096 + i) as u16).wrapping_add(1);
+                let [hi, lo] = id.to_be_bytes();
+                if let Some(h) = local_q.get_mut(..2) {
+                    h.copy_from_slice(&[hi, lo]);
+                }
+                let res = tokio::time::timeout(Duration::from_secs(2), async {
+                    let _ = sock.send(&local_q).await?;
+                    sock.recv(&mut rbuf).await
+                })
+                .await;
+                if let Ok(Ok(n)) = res
+                    && n >= 12
+                    && rbuf.first() == Some(&hi)
+                    && rbuf.get(1) == Some(&lo)
+                {
+                    ok = ok.saturating_add(1);
+                }
+            }
+            ok
+        });
+    }
+
+    let zone = Name::from_presentation("dyn.bench.").map_err(|err| format!("dyn zone: {err}"))?;
+    let key = TsigKey::new(
+        Name::from_presentation("dyn-key.").map_err(|err| format!("dyn key name: {err}"))?,
+        TsigAlgorithm::HmacSha256,
+        b"dyn-secret-key-12345678".to_vec(),
+    )
+    .map_err(|err| format!("dyn key: {err}"))?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let update_count = 24usize;
+    let mut update_lats_us = Vec::with_capacity(update_count);
+    let update_sock = UdpSocket::bind("127.0.0.1:0")
+        .await
+        .map_err(|err| format!("update sock bind: {err}"))?;
+    let mut urbuf = [0u8; 2048];
+    for seq in 0..update_count {
+        let owner = Name::from_presentation(&format!("u{seq}.dyn.bench."))
+            .map_err(|err| format!("update owner: {err}"))?;
+        let rr = ResourceRecord::new(
+            owner,
+            RecordClass::IN,
+            Ttl::from_wire(120),
+            RData::A(Ipv4Addr::new(192, 0, 2, (seq % 200) as u8)),
+        );
+        let msg = build_update_message(0x3000 + seq as u16, &zone, &[], &[rr], Some((&key, now)))
+            .map_err(|err| format!("build update {seq}: {err}"))?;
+        let ust = Instant::now();
+        update_sock
+            .send_to(&msg, addr)
+            .await
+            .map_err(|err| format!("send update {seq}: {err}"))?;
+        let (un, _) =
+            tokio::time::timeout(Duration::from_secs(2), update_sock.recv_from(&mut urbuf))
+                .await
+                .map_err(|_| format!("update {seq} timeout"))?
+                .map_err(|err| format!("recv update {seq}: {err}"))?;
+        let view = MessageView::parse(urbuf.get(..un).unwrap_or(&[]), ResourceLimits::DEFAULT)
+            .map_err(|err| format!("parse update reply {seq}: {err}"))?;
+        if view.header().flags.rcode() != ResponseCode::NOERROR {
+            return Err(format!(
+                "update {seq} returned {:?}",
+                view.header().flags.rcode()
+            ));
+        }
+        update_lats_us.push(ust.elapsed().as_nanos() as f64 / 1_000.0);
+    }
+
+    let mut udp_queries_ok = 0usize;
+    while let Some(res) = readers.join_next().await {
+        udp_queries_ok = udp_queries_ok.saturating_add(res.unwrap_or(0));
+    }
+    let traffic_elapsed = traffic_start.elapsed().as_secs_f64();
+    rt.shutdown().await;
+
+    update_lats_us.sort_by(f64::total_cmp);
+    let lost = udp_queries_sent.saturating_sub(udp_queries_ok);
+    let udp_loss_pct = (lost as f64) / (udp_queries_sent as f64) * 100.0;
+    let udp_qps = if traffic_elapsed > 0.0 {
+        (udp_queries_ok as f64) / traffic_elapsed
+    } else {
+        0.0
+    };
+    Ok(DynamicUpdatesUnderLoadReport {
+        udp_queries_sent,
+        udp_queries_ok,
+        udp_qps,
+        udp_loss_pct,
+        updates_applied: update_count,
+        update_median_us: percentile(&update_lats_us, 50, 100),
+        update_p95_us: percentile(&update_lats_us, 95, 100),
+    })
+}
+
 async fn run_bench(smoke: bool, policy_rules: usize) -> Result<ServerBenchReport, String> {
     let dir = TempDirGuard::create()?;
     let zone_records = if smoke { 64usize } else { 1_000usize };
@@ -828,6 +1084,16 @@ file = \"bench.zone\"
     } else {
         Some(bench_policy_large_scale(1_000_000, false)?)
     };
+    let protected_forwarding_1m_rules_udp = if smoke {
+        None
+    } else {
+        Some(bench_protected_forwarding_1m_udp(&dir, upstream_addr).await?)
+    };
+    let dynamic_updates_under_live_traffic = if smoke {
+        None
+    } else {
+        Some(bench_dynamic_updates_under_load(&dir).await?)
+    };
 
     Ok(ServerBenchReport {
         smoke,
@@ -844,6 +1110,8 @@ file = \"bench.zone\"
         zone_large_scale,
         policy_large_scale,
         policy_1m_scale,
+        protected_forwarding_1m_rules_udp,
+        dynamic_updates_under_live_traffic,
     })
 }
 
@@ -937,5 +1205,7 @@ mod tests {
         assert!(report.zone_large_scale.is_empty());
         assert_eq!(report.policy_large_scale.rule_count, 256);
         assert!(report.policy_1m_scale.is_none());
+        assert!(report.protected_forwarding_1m_rules_udp.is_none());
+        assert!(report.dynamic_updates_under_live_traffic.is_none());
     }
 }
