@@ -81,14 +81,14 @@ On single-view UDP, `dnsrd` shared (135,897 QPS/core) and duplicated (135,103 QP
 <details>
 <summary>Full-server scaling, factorial matrix, and operational qualification baselines</summary>
 
-Evidence: [coverage/evidence/r4-server-baseline.json](coverage/evidence/r4-server-baseline.json) (commit `bec2dd9`, 3 repetitions; collected under higher transient host load than earlier standalone runs) · Operational qualification: [coverage/evidence/r4-operational-soak.json](coverage/evidence/r4-operational-soak.json) (commit `1702636`).
+Evidence: [coverage/evidence/r4-server-baseline.json](coverage/evidence/r4-server-baseline.json) (commit `dfeea61`, 3 repetitions) · Operational qualification: [coverage/evidence/r4-operational-soak.json](coverage/evidence/r4-operational-soak.json) (commit `8cf2992`) · Alternating A/B reproducibility: [coverage/evidence/r4-perf-reproducibility.json](coverage/evidence/r4-perf-reproducibility.json) (reproduce with [benchmarks/ab_perf_qual.sh](benchmarks/ab_perf_qual.sh)).
 
 | Workload | Median latency | p95 latency | Throughput |
 |---|---:|---:|---:|
-| Authoritative UDP multi-worker (1 / 4 / 8 workers, 16 clients, 127.0.0.1, 10,000 queries) | 117.2 / 51.4 / 39.6 us | 253.5 / 940.9 / 966.9 us | 114,794 / 123,503 / 113,941 QPS |
-| Authoritative UDP loopback (persistent connected socket, 1,000-record zone) | 36.4 us | 42.5 us | 28,341 QPS |
-| Authoritative UDP ephemeral client (default `UdpTransport`, 1,000-record zone) | 56.7 us | 70.4 us | 15,716 QPS |
-| Authoritative TCP loopback (1,000-record zone) | 46.4 us | 58.4 us | 20,434 QPS |
+| Authoritative UDP multi-worker (1 / 4 / 8 workers, 16 clients, 127.0.0.1, 10,000 queries) | 86.3 / 35.1 / 32.3 us | 103.0 / 63.0 / 51.4 us | 183,729 / 420,586 / 471,944 QPS |
+| Authoritative UDP loopback (persistent connected socket, 1,000-record zone) | 31.8 us | 33.2 us | 31,143 QPS |
+| Authoritative UDP ephemeral client (default `UdpTransport`, 1,000-record zone) | 54.2 us | 59.6 us | 18,136 QPS |
+| Authoritative TCP loopback (1,000-record zone) | 34.7 us | 40.7 us | 27,661 QPS |
 | Sharded cache hit scaling (1 / 4 / 8 threads) | — | — | 4.44M / 5.88M (1.32x) / 5.84M (1.31x) ops/s |
 | Authoritative zone scale (100,000 records, 803.1 ms compile, 74.5 MiB) | 4,437 ns | — | 225,360 QPS |
 | Authoritative zone scale (1,000,000 records, 14,404.0 ms compile, 689.9 MiB) | 7,604 ns | — | 131,514 QPS |
@@ -106,21 +106,33 @@ Controlled 2x2x2 UDP scaling matrix (20,000 queries per cell, 3 repetitions, 0.0
 
 | Workers | Clients | Addrs | Median QPS | p50 / p95 / p99 (us) | Total / Server / Client CPU (s) | 8w / 4w |
 |---:|---:|---:|---:|---:|---:|---:|
-| 4 | 16 | 1 | 124,407 | 46.6 / 798.2 / 1,710.6 | 0.34 / 0.18 / 0.16 | — |
-| 8 | 16 | 1 | 126,161 | 45.9 / 656.0 / 1,293.1 | 0.35 / 0.16 / 0.19 | 1.01x |
-| 4 | 16 | 4 | 127,557 | 42.1 / 753.6 / 1,508.6 | 0.33 / 0.15 / 0.18 | — |
-| 8 | 16 | 4 | 121,332 | 42.8 / 708.5 / 1,414.6 | 0.36 / 0.14 / 0.22 | 0.95x |
-| 4 | 64 | 1 | 148,569 | 235.4 / 1,398.4 / 3,830.6 | 0.30 / 0.14 / 0.16 | — |
-| 8 | 64 | 1 | 159,296 | 219.6 / 1,383.4 / 3,028.7 | 0.33 / 0.15 / 0.18 | 1.07x |
-| 4 | 64 | 4 | 145,666 | 271.1 / 1,321.9 / 3,533.7 | 0.31 / 0.13 / 0.18 | — |
-| 8 | 64 | 4 | 151,348 | 207.5 / 1,452.8 / 3,265.2 | 0.33 / 0.15 / 0.18 | 1.04x |
+| 4 | 16 | 1 | 481,774 | 31.7 / 51.3 / 61.4 | 0.32 / 0.10 / 0.22 | — |
+| 8 | 16 | 1 | 478,417 | 32.0 / 50.4 / 59.7 | 0.36 / 0.15 / 0.21 | 0.99x |
+| 4 | 16 | 4 | 480,752 | 31.7 / 51.6 / 62.2 | 0.32 / 0.13 / 0.19 | — |
+| 8 | 16 | 4 | 460,156 | 33.2 / 53.3 / 64.2 | 0.33 / 0.13 / 0.20 | 0.96x |
+| 4 | 64 | 1 | 568,910 | 98.9 / 191.6 / 447.9 | 0.28 / 0.11 / 0.17 | — |
+| 8 | 64 | 1 | 501,927 | 108.9 / 283.1 / 380.4 | 0.31 / 0.18 / 0.13 | 0.88x |
+| 4 | 64 | 4 | 552,896 | 101.1 / 216.5 / 450.8 | 0.28 / 0.09 / 0.19 | — |
+| 8 | 64 | 4 | 492,014 | 107.6 / 303.7 / 418.6 | 0.32 / 0.14 / 0.18 | 0.89x |
 
-Raising client concurrency from 16 to 64 increased median QPS across every pair (14% to 26%). Doubling workers from 4 to 8 stayed near flat (0.95x to 1.07x), spreading across 4 loopback addresses did not improve throughput over 1 address, and client CPU matched or exceeded server CPU in 7 of 8 cells. An earlier single-point 1.57x jump did not reproduce in the controlled matrix; isolating 8-worker server scaling requires a separate multi-core load generator process on dedicated cores.
+Raising client concurrency from 16 to 64 increased median QPS across every pair (5% to 18%). Doubling workers from 4 to 8 stayed near or below parity (0.88x to 0.99x), spreading across 4 loopback addresses did not improve throughput over 1 address, and client CPU matched or exceeded server CPU in 7 of 8 cells. Isolating multi-worker server scaling beyond 4 cores requires a separate multi-core load generator process on dedicated cores.
 
-Operational qualification ([coverage/evidence/r4-operational-soak.json](coverage/evidence/r4-operational-soak.json), commit `1702636`):
+Controlled separate-process alternating A/B reproducibility ([coverage/evidence/r4-perf-reproducibility.json](coverage/evidence/r4-perf-reproducibility.json), AMD EPYC 9V45, 16 vCPUs, virtualized CPU governor, 4 pinned server cores vs 12 pinned `dnsperf` cores, 3 alternating repetitions):
 
-- Reload and rollback (500 reloads + 500 rollbacks = 1,000 transitions in 0.04 s): 1,844/1,844 queries succeeded (0 failed), FDs 16 to 16 to 16, threads 18 to 18 to 18, PSS 6,062 to 6,498 to 6,582 KiB.
-- Concurrent 100 active views (20,000 queries): 20,000/20,000 succeeded (0 failed, 0 mismatches), 103,496 QPS, p50 809.0 us / p95 1,629.5 us / p99 2,534.7 us, loaded PSS 7.7 MiB, 100/100 per-view Prometheus latency histogram series populated.
+| Experiment | Baseline | Candidate | Delta QPS | Delta QPS / core | Delta latency |
+|---|---|---|---:|---:|---:|
+| Revision A/B UDP (15 s) | `79d0dac`: 460,327 QPS (136,842/core, 0/0 lost, 9.2 MiB PSS) | `dfeea61` + sharded view metrics: 477,651 QPS (137,707/core, 0/0 lost, 9.3 MiB PSS) | +3.76% | +0.63% | -3.92% |
+| Revision A/B TCP (10 s) | `79d0dac`: 237,305 QPS (193,889/core, 89/213 lost, 11.1 MiB PSS) | `dfeea61` + sharded view metrics: 395,103 QPS (273,109/core, 0/0 lost, 10.5 MiB PSS) | +66.50% | +40.86% | -29.65% |
+| Histogram overhead A/B UDP (15 s) | Observability off: 204,755 QPS (129,723/core, 0/0 lost, 6.9 MiB PSS) | Observability on (12-bucket histograms): 212,628 QPS (127,706/core, 0/0 lost, 7.1 MiB PSS) | +3.85% | -1.55% | -5.09% |
+
+Sharding per-view metric counters across cache-line-aligned per-thread shards reduced histogram QPS-per-core overhead from -15.25% (single shared slot per view) to -1.55% (+143 KiB PSS). The virtualized host throttled raw throughput during the histogram A/B window while QPS per core stayed consistent across runs.
+
+Operational qualification ([coverage/evidence/r4-operational-soak.json](coverage/evidence/r4-operational-soak.json)):
+
+- Reload and rollback (500 reloads + 500 rollbacks = 1,000 transitions in 0.0280 s): 4,577/4,577 queries succeeded (0 failed), FDs 16 to 16 to 15, threads 18 to 18 to 18, 5-point PSS checkpoints 6,008 / 6,204 / 6,236 / 6,248 / 6,332 KiB, VmRSS 8,384 to 8,688 KiB.
+- Revision-verified reload and rollback (50 reloads + 50 rollbacks = 100 transitions): 101 unique revisions observed, 100/100 UDP verified, 100/100 TCP verified, 0 mismatches, 0 errors.
+- Reload during slow upstream (150 ms reply delay): 8/8 in-flight queries succeeded (0 failed) across 3 reload/rollback pairs, and the initial serving snapshot dropped to zero strong references after completion.
+- Concurrent 100 active views (20,000 queries): 20,000/20,000 succeeded (0 failed, 0 mismatches), 181,864 QPS, p50 515.7 us / p95 542.2 us / p99 569.1 us, loaded PSS 8,495 KiB (8.3 MiB), 100/100 per-view Prometheus latency histogram series populated.
 - Repeated recovery restarts: 5/5 consecutive restarts (corrupt config, missing zone, broken SOA, missing RPZ) exited 0 on SIGTERM with identical recovered answers and active RPZ blocking.
 
 Single-core pre-encoded authoritative lookup and wire emit measured 38.8 ns median (25.79M QPS) in the frozen engine benchmark (`cargo run --release -p dnsr-bench --bin auth_bench`).
@@ -152,13 +164,13 @@ See [benchmarks/README.md](benchmarks/README.md) for methodology.
 
 | Area | Capabilities | Standards |
 |---|---|---|
-| **Full DNS Views** | Match source IP, Linux wildcard UDP PKTINFO destination IP (batched), verified TSIG key, or recursion flag via flat-arena compressed IPv4/IPv6 CIDR trie, share zone sets, compose ordered policy sets, isolate per-view caches by default, audit multi-file BIND `named.conf` bundles read-only (`dnsr bind-audit --root`, optional `bind-migration` feature excluded from `dnsrd`) with selector behavioural equivalence verification, scope-aware directive classification, and redacted secrets, detect shadowed or overlapping views, and simulate queries with dual-mode view comparison (namespaces and effective) | RFC 1035, 8945 |
+| **Full DNS Views** | Match source IP, Linux wildcard UDP PKTINFO destination IP (batched), verified TSIG key, or recursion flag via flat-arena compressed IPv4/IPv6 CIDR trie, share zone sets, compose ordered policy sets, isolate per-view caches by default, audit multi-file BIND `named.conf` bundles read-only (`dnsr bind-audit --root`, optional `bind-migration` feature excluded from `dnsrd`) with structural and targeted boundary selector equivalence verification, live BIND differential migration interop, scope-aware directive classification, and redacted secrets, detect shadowed or overlapping views, and simulate queries with dual-mode view comparison (namespaces and effective) | RFC 1035, 8945 |
 | **Authoritative DNS** | Streaming AXFR and IXFR, automated secondary replication with NOTIFY, dynamic updates with TSIG access lists, ZONEMD, catalog zones, NSID, CHAOS identity hiding | RFC 1035, 1995, 1996, 2136, 4592, 5001, 5936, 8945, 8976, 9432 |
 | **DNSSEC** | Typed trust chains, NSEC and NSEC3 proofs with modern defaults, inline signing, ZSK/KSK rollover, BIND key import, automated trust anchors, negative trust anchors | RFC 4034, 4035, 5011, 5155, 6840, 7646, 9276 |
 | **Encrypted & fast transport** | `SO_REUSEPORT` multi-worker UDP, pipelined TCP, DoT and DoH listeners with atomic certificate reload | RFC 7766, 7858, 8484, 9715 |
 | **Protective DNS & filtering** | Client admission control, conditional forwarding, named upstream groups with failover and serve-stale, response-phase RPZ for IP, NSIP, NSDNAME, and CNAME, truncate and mirror actions, hit counters, DNS64 | RFC 6147, 8767, 8914, 9520 |
 | **Abuse & rebinding defense** | Sharded per-subnet rate limiting with TCP slip, per-IP TCP and DoT connection limits, interoperable DNS Cookies, case randomization, selective EDNS Client Subnet, DNS rebinding guard covering private, loopback, transition, and special-use IPv4/IPv6 ranges plus HTTPS and SVCB hints | RFC 7871, 7873, 9018, 9460 |
-| **Operations & privacy** | Zero-drop hot reloads, compare-and-swap, instant rollback, fail-fast listener startup with worker-health `/healthz` and `/readyz`, lock-free fixed-cardinality per-view Prometheus metrics with bounded latency histograms, secret-free recovery bundles written with private permissions, zeroized key material, server-side role-bound admin tokens (`DNSR_ADMIN_AUTH_TOKEN`, `DNSR_ADMIN_OPERATOR_TOKEN`, `DNSR_ADMIN_READONLY_TOKEN`), optional native admin HTTPS, fail-closed access and redaction defaults | — |
+| **Operations & privacy** | Zero-drop hot reloads, compare-and-swap, instant rollback, fail-fast listener startup with worker-health `/healthz` and `/readyz`, sharded lock-free cache-line-aligned per-view Prometheus metrics with bounded latency histograms, secret-free recovery bundles written with private permissions, zeroized key material, server-side role-bound admin tokens (`DNSR_ADMIN_AUTH_TOKEN`, `DNSR_ADMIN_OPERATOR_TOKEN`, `DNSR_ADMIN_READONLY_TOKEN`), optional native admin HTTPS, fail-closed access and redaction defaults | — |
 
 ## Quick start
 
@@ -192,6 +204,7 @@ cargo nextest run --workspace --all-targets --all-features --locked
 cargo nextest run -p dnsr-authoritative --features server --test dig_interop --run-ignored all --locked
 cargo nextest run -p dnsr-server --test reference_interop --run-ignored all --locked
 cargo nextest run -p dnsr-server --test bind_views_interop --run-ignored all --locked
+cargo nextest run -p dnsr-server --features bind-migration --test bind_migration_interop --run-ignored all --locked
 cargo test --workspace --doc --locked
 cargo xtask verify
 ```

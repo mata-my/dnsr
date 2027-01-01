@@ -1,0 +1,383 @@
+{
+  "schema_version": 1,
+  "kind": "perf_reproducibility_ab",
+  "base_rev": "79d0dac",
+  "base_commit": "79d0dac",
+  "head_rev": "HEAD",
+  "head_commit": "dfeea61",
+  "timestamp_utc": "2027-01-01T15:37:58Z",
+  "reproduction_command": "benchmarks/ab_perf_qual.sh --base-rev 79d0dac --head-rev HEAD --udp-duration 15 --tcp-duration 10 --reps 3 --out coverage/evidence/r4-perf-reproducibility.json",
+  "versions": {
+    "base": "dnsrd 0.1.0",
+    "head": "dnsrd 0.1.0",
+    "dnsperf": "dnsperf 2.14.0-1build2"
+  },
+  "config": {
+    "workers": 4,
+    "reps": 3,
+    "udp_duration_s": 15,
+    "tcp_duration_s": 10,
+    "warmup_duration_s": 2,
+    "udp_clients": 16,
+    "udp_threads": 4,
+    "tcp_clients": 8,
+    "tcp_threads": 2,
+    "server_cpuset": "0-3",
+    "client_cpuset": "4-15",
+    "total_views": 20,
+    "shared_zones": 10,
+    "records_per_shared_zone": 50
+  },
+  "host": {
+    "cpu_model": "AMD EPYC 9V45 96-Core Processor",
+    "vcpus": 16,
+    "kernel": "Linux 7.0.0-1020-azure",
+    "arch": "x86_64",
+    "cpu_mhz_summary": {
+      "samples": 16,
+      "min_mhz": 4071.44,
+      "median_mhz": 4146.74,
+      "max_mhz": 4186.2
+    },
+    "scaling_governor": "virtualized/unavailable"
+  },
+  "revision_ab_udp": {
+    "base": {
+      "median_qps": 460326.95,
+      "min_qps": 283692.44,
+      "max_qps": 539417.26,
+      "qps_per_cpu_core": 136841.74,
+      "cpu_secs": 50.46,
+      "cpu_util_cores": 3.3639,
+      "avg_latency_us": 204.0,
+      "median_lost": 0,
+      "total_lost": 0,
+      "loaded_pss_kib": 9428,
+      "peak_rss_kib": 11784,
+      "reps": [
+        {
+          "rep": 1,
+          "qps": 460326.95,
+          "sent": 6905034,
+          "completed": 6905034,
+          "lost": 0,
+          "elapsed_s": 15.0003,
+          "cpu_secs": 50.46,
+          "cpu_util_cores": 3.3639,
+          "qps_per_cpu_core": 136841.74,
+          "avg_latency_us": 204.0,
+          "loaded_pss_kib": 9424
+        },
+        {
+          "rep": 2,
+          "qps": 283692.44,
+          "sent": 4255501,
+          "completed": 4255501,
+          "lost": 0,
+          "elapsed_s": 15.0004,
+          "cpu_secs": 34.29,
+          "cpu_util_cores": 2.2859,
+          "qps_per_cpu_core": 124103.27,
+          "avg_latency_us": 340.0,
+          "loaded_pss_kib": 9428
+        },
+        {
+          "rep": 3,
+          "qps": 539417.26,
+          "sent": 8091452,
+          "completed": 8091452,
+          "lost": 0,
+          "elapsed_s": 15.0004,
+          "cpu_secs": 56.83,
+          "cpu_util_cores": 3.7886,
+          "qps_per_cpu_core": 142379.94,
+          "avg_latency_us": 172.0,
+          "loaded_pss_kib": 9432
+        }
+      ]
+    },
+    "head": {
+      "median_qps": 477650.54,
+      "min_qps": 411963.33,
+      "max_qps": 569600.22,
+      "qps_per_cpu_core": 137706.67,
+      "cpu_secs": 52.03,
+      "cpu_util_cores": 3.4686,
+      "avg_latency_us": 196.0,
+      "median_lost": 0,
+      "total_lost": 0,
+      "loaded_pss_kib": 9499,
+      "peak_rss_kib": 11956,
+      "reps": [
+        {
+          "rep": 1,
+          "qps": 477650.54,
+          "sent": 7164878,
+          "completed": 7164878,
+          "lost": 0,
+          "elapsed_s": 15.0003,
+          "cpu_secs": 52.03,
+          "cpu_util_cores": 3.4686,
+          "qps_per_cpu_core": 137706.67,
+          "avg_latency_us": 196.0,
+          "loaded_pss_kib": 9499
+        },
+        {
+          "rep": 2,
+          "qps": 411963.33,
+          "sent": 6179609,
+          "completed": 6179609,
+          "lost": 0,
+          "elapsed_s": 15.0004,
+          "cpu_secs": 48.9,
+          "cpu_util_cores": 3.2599,
+          "qps_per_cpu_core": 126372.37,
+          "avg_latency_us": 229.0,
+          "loaded_pss_kib": 9499
+        },
+        {
+          "rep": 3,
+          "qps": 569600.22,
+          "sent": 8544193,
+          "completed": 8544193,
+          "lost": 0,
+          "elapsed_s": 15.0003,
+          "cpu_secs": 56.81,
+          "cpu_util_cores": 3.7872,
+          "qps_per_cpu_core": 150399.45,
+          "avg_latency_us": 159.0,
+          "loaded_pss_kib": 9499
+        }
+      ]
+    },
+    "delta_qps_pct": 3.76,
+    "delta_qps_per_core_pct": 0.63,
+    "delta_avg_latency_us_pct": -3.92
+  },
+  "revision_ab_tcp": {
+    "base": {
+      "median_qps": 237305.44,
+      "min_qps": 216294.38,
+      "max_qps": 266315.85,
+      "qps_per_cpu_core": 193889.37,
+      "cpu_secs": 13.5,
+      "cpu_util_cores": 1.35,
+      "avg_latency_us": 226.0,
+      "median_lost": 89,
+      "total_lost": 213,
+      "loaded_pss_kib": 11350,
+      "peak_rss_kib": 13640,
+      "reps": [
+        {
+          "rep": 1,
+          "qps": 237305.44,
+          "sent": 2373151,
+          "completed": 2373062,
+          "lost": 89,
+          "elapsed_s": 10.0,
+          "cpu_secs": 13.5,
+          "cpu_util_cores": 1.35,
+          "qps_per_cpu_core": 175782.37,
+          "avg_latency_us": 226.0,
+          "loaded_pss_kib": 10869
+        },
+        {
+          "rep": 2,
+          "qps": 266315.85,
+          "sent": 2664142,
+          "completed": 2664040,
+          "lost": 102,
+          "elapsed_s": 10.0033,
+          "cpu_secs": 13.74,
+          "cpu_util_cores": 1.3735,
+          "qps_per_cpu_core": 193889.37,
+          "avg_latency_us": 177.0,
+          "loaded_pss_kib": 11490
+        },
+        {
+          "rep": 3,
+          "qps": 216294.38,
+          "sent": 2163014,
+          "completed": 2162992,
+          "lost": 22,
+          "elapsed_s": 10.0002,
+          "cpu_secs": 11.15,
+          "cpu_util_cores": 1.115,
+          "qps_per_cpu_core": 193990.31,
+          "avg_latency_us": 241.0,
+          "loaded_pss_kib": 11350
+        }
+      ]
+    },
+    "head": {
+      "median_qps": 395102.64,
+      "min_qps": 368112.56,
+      "max_qps": 809751.24,
+      "qps_per_cpu_core": 273108.8,
+      "cpu_secs": 14.35,
+      "cpu_util_cores": 1.435,
+      "avg_latency_us": 159.0,
+      "median_lost": 0,
+      "total_lost": 0,
+      "loaded_pss_kib": 10754,
+      "peak_rss_kib": 13248,
+      "reps": [
+        {
+          "rep": 1,
+          "qps": 809751.24,
+          "sent": 8097676,
+          "completed": 8097676,
+          "lost": 0,
+          "elapsed_s": 10.0002,
+          "cpu_secs": 29.65,
+          "cpu_util_cores": 2.9649,
+          "qps_per_cpu_core": 273108.8,
+          "avg_latency_us": 88.0,
+          "loaded_pss_kib": 10523
+        },
+        {
+          "rep": 2,
+          "qps": 368112.56,
+          "sent": 3681250,
+          "completed": 3681250,
+          "lost": 0,
+          "elapsed_s": 10.0003,
+          "cpu_secs": 14.04,
+          "cpu_util_cores": 1.404,
+          "qps_per_cpu_core": 262197.29,
+          "avg_latency_us": 194.0,
+          "loaded_pss_kib": 10754
+        },
+        {
+          "rep": 3,
+          "qps": 395102.64,
+          "sent": 3951124,
+          "completed": 3951124,
+          "lost": 0,
+          "elapsed_s": 10.0002,
+          "cpu_secs": 14.35,
+          "cpu_util_cores": 1.435,
+          "qps_per_cpu_core": 275339.65,
+          "avg_latency_us": 159.0,
+          "loaded_pss_kib": 10886
+        }
+      ]
+    },
+    "delta_qps_pct": 66.5,
+    "delta_qps_per_core_pct": 40.86,
+    "delta_avg_latency_us_pct": -29.65
+  },
+  "histogram_overhead_ab_udp": {
+    "off": {
+      "median_qps": 204755.01,
+      "min_qps": 198509.61,
+      "max_qps": 219125.68,
+      "qps_per_cpu_core": 129722.81,
+      "cpu_secs": 23.95,
+      "cpu_util_cores": 1.5966,
+      "avg_latency_us": 275.0,
+      "median_lost": 0,
+      "total_lost": 0,
+      "loaded_pss_kib": 7101,
+      "peak_rss_kib": 11596,
+      "reps": [
+        {
+          "rep": 1,
+          "qps": 204755.01,
+          "sent": 3071369,
+          "completed": 3071369,
+          "lost": 0,
+          "elapsed_s": 15.0002,
+          "cpu_secs": 23.95,
+          "cpu_util_cores": 1.5966,
+          "qps_per_cpu_core": 128240.88,
+          "avg_latency_us": 275.0,
+          "loaded_pss_kib": 7102
+        },
+        {
+          "rep": 2,
+          "qps": 198509.61,
+          "sent": 2977824,
+          "completed": 2977824,
+          "lost": 0,
+          "elapsed_s": 15.0009,
+          "cpu_secs": 22.13,
+          "cpu_util_cores": 1.4752,
+          "qps_per_cpu_core": 134560.51,
+          "avg_latency_us": 292.0,
+          "loaded_pss_kib": 7101
+        },
+        {
+          "rep": 3,
+          "qps": 219125.68,
+          "sent": 3287176,
+          "completed": 3287176,
+          "lost": 0,
+          "elapsed_s": 15.0013,
+          "cpu_secs": 25.34,
+          "cpu_util_cores": 1.6892,
+          "qps_per_cpu_core": 129722.81,
+          "avg_latency_us": 237.0,
+          "loaded_pss_kib": 7101
+        }
+      ]
+    },
+    "on": {
+      "median_qps": 212627.88,
+      "min_qps": 210835.27,
+      "max_qps": 218421.95,
+      "qps_per_cpu_core": 127706.0,
+      "cpu_secs": 24.98,
+      "cpu_util_cores": 1.665,
+      "avg_latency_us": 261.0,
+      "median_lost": 0,
+      "total_lost": 0,
+      "loaded_pss_kib": 7244,
+      "peak_rss_kib": 11728,
+      "reps": [
+        {
+          "rep": 1,
+          "qps": 212627.88,
+          "sent": 3190096,
+          "completed": 3190096,
+          "lost": 0,
+          "elapsed_s": 15.0032,
+          "cpu_secs": 24.98,
+          "cpu_util_cores": 1.665,
+          "qps_per_cpu_core": 127706.0,
+          "avg_latency_us": 261.0,
+          "loaded_pss_kib": 7244
+        },
+        {
+          "rep": 2,
+          "qps": 210835.27,
+          "sent": 3162560,
+          "completed": 3162560,
+          "lost": 0,
+          "elapsed_s": 15.0001,
+          "cpu_secs": 24.58,
+          "cpu_util_cores": 1.6387,
+          "qps_per_cpu_core": 128663.95,
+          "avg_latency_us": 271.0,
+          "loaded_pss_kib": 7244
+        },
+        {
+          "rep": 3,
+          "qps": 218421.95,
+          "sent": 3276525,
+          "completed": 3276525,
+          "lost": 0,
+          "elapsed_s": 15.0009,
+          "cpu_secs": 25.96,
+          "cpu_util_cores": 1.7306,
+          "qps_per_cpu_core": 126214.37,
+          "avg_latency_us": 250.0,
+          "loaded_pss_kib": 7244
+        }
+      ]
+    },
+    "delta_qps_pct": 3.85,
+    "delta_qps_per_core_pct": -1.55,
+    "delta_avg_latency_us_pct": -5.09
+  }
+}

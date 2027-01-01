@@ -191,10 +191,10 @@ pub struct ViewMetricsSnapshot {
     pub policy_log: u64,
 }
 
-/// Cache-line-aligned per-view metric counters eliminating cross-view false sharing.
+/// Cache-line-aligned per-thread counter shard eliminating cross-core MESI contention per view.
 #[repr(align(64))]
 #[derive(Debug)]
-pub struct ViewMetricSlot {
+struct ViewMetricShard {
     queries_total: AtomicU64,
     latency_buckets: [AtomicU64; VIEW_LATENCY_BUCKET_COUNT],
     latency_sum_us: AtomicU64,
@@ -205,13 +205,10 @@ pub struct ViewMetricSlot {
     policy_block: AtomicU64,
     policy_redirect: AtomicU64,
     policy_log: AtomicU64,
-    name: Box<str>,
 }
 
-impl ViewMetricSlot {
-    /// Creates a zero-initialized metric slot for `name`.
-    #[must_use]
-    pub fn new(name: impl Into<Box<str>>) -> Self {
+impl ViewMetricShard {
+    fn new() -> Self {
         Self {
             queries_total: AtomicU64::new(0),
             latency_buckets: core::array::from_fn(|_| AtomicU64::new(0)),
@@ -223,6 +220,24 @@ impl ViewMetricSlot {
             policy_block: AtomicU64::new(0),
             policy_redirect: AtomicU64::new(0),
             policy_log: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Sharded, cache-line-aligned per-view metric counters eliminating cross-core false sharing.
+#[repr(align(64))]
+#[derive(Debug)]
+pub struct ViewMetricSlot {
+    shards: [ViewMetricShard; METRIC_SHARDS],
+    name: Box<str>,
+}
+
+impl ViewMetricSlot {
+    /// Creates a zero-initialized metric slot for `name`.
+    #[must_use]
+    pub fn new(name: impl Into<Box<str>>) -> Self {
+        Self {
+            shards: core::array::from_fn(|_| ViewMetricShard::new()),
             name: name.into(),
         }
     }
@@ -233,63 +248,98 @@ impl ViewMetricSlot {
         &self.name
     }
 
-    /// Records one completed query against this view slot using relaxed atomics.
+    /// Records one completed query against this thread's shard using relaxed atomics.
     pub fn record_query(
         &self,
         latency_us: u64,
         cache: Option<ViewCacheOutcome>,
         policy: Option<PolicyOutcome>,
     ) {
-        inc(&self.queries_total);
+        let Some(shard) = self
+            .shards
+            .get(current_shard_index())
+            .or_else(|| self.shards.first())
+        else {
+            return;
+        };
+        inc(&shard.queries_total);
         let bucket_idx = view_latency_bucket_index(latency_us);
-        if let Some(bucket) = self.latency_buckets.get(bucket_idx) {
+        if let Some(bucket) = shard.latency_buckets.get(bucket_idx) {
             inc(bucket);
         }
-        self.latency_sum_us.fetch_add(latency_us, Ordering::Relaxed);
+        shard
+            .latency_sum_us
+            .fetch_add(latency_us, Ordering::Relaxed);
         if let Some(c) = cache {
             match c {
-                ViewCacheOutcome::Hit => inc(&self.cache_hits),
-                ViewCacheOutcome::Miss => inc(&self.cache_misses),
-                ViewCacheOutcome::Stale => inc(&self.cache_stale),
+                ViewCacheOutcome::Hit => inc(&shard.cache_hits),
+                ViewCacheOutcome::Miss => inc(&shard.cache_misses),
+                ViewCacheOutcome::Stale => inc(&shard.cache_stale),
             }
         }
         if let Some(p) = policy {
             match p {
-                PolicyOutcome::Allow => inc(&self.policy_allow),
-                PolicyOutcome::Block => inc(&self.policy_block),
-                PolicyOutcome::Redirect => inc(&self.policy_redirect),
-                PolicyOutcome::Log => inc(&self.policy_log),
+                PolicyOutcome::Allow => inc(&shard.policy_allow),
+                PolicyOutcome::Block => inc(&shard.policy_block),
+                PolicyOutcome::Redirect => inc(&shard.policy_redirect),
+                PolicyOutcome::Log => inc(&shard.policy_log),
             }
         }
     }
 
-    /// Captures a point-in-time [`ViewMetricsSnapshot`] of this slot.
+    /// Captures a point-in-time [`ViewMetricsSnapshot`] summed across all shards.
     ///
-    /// Computes cumulative bucket counts from a single read of the per-bucket counters and sets
+    /// Computes cumulative bucket counts from a single pass over the per-bucket counters and sets
     /// `latency_count` equal to the `+Inf` cumulative total so Prometheus never observes
     /// `count < +Inf` under concurrent writes.
     #[must_use]
     pub fn snapshot(&self) -> ViewMetricsSnapshot {
+        let mut queries_total = 0u64;
+        let mut latency_sum_us = 0u64;
+        let mut per_bucket = [0u64; VIEW_LATENCY_BUCKET_COUNT];
+        let mut cache_hits = 0u64;
+        let mut cache_misses = 0u64;
+        let mut cache_stale = 0u64;
+        let mut policy_allow = 0u64;
+        let mut policy_block = 0u64;
+        let mut policy_redirect = 0u64;
+        let mut policy_log = 0u64;
+
+        for shard in &self.shards {
+            queries_total = queries_total.saturating_add(load(&shard.queries_total));
+            latency_sum_us = latency_sum_us.saturating_add(load(&shard.latency_sum_us));
+            for (dst, src) in per_bucket.iter_mut().zip(shard.latency_buckets.iter()) {
+                *dst = dst.saturating_add(load(src));
+            }
+            cache_hits = cache_hits.saturating_add(load(&shard.cache_hits));
+            cache_misses = cache_misses.saturating_add(load(&shard.cache_misses));
+            cache_stale = cache_stale.saturating_add(load(&shard.cache_stale));
+            policy_allow = policy_allow.saturating_add(load(&shard.policy_allow));
+            policy_block = policy_block.saturating_add(load(&shard.policy_block));
+            policy_redirect = policy_redirect.saturating_add(load(&shard.policy_redirect));
+            policy_log = policy_log.saturating_add(load(&shard.policy_log));
+        }
+
         let mut cumulative = [0u64; VIEW_LATENCY_BUCKET_COUNT];
-        let mut running: u64 = 0;
-        for (dst, src) in cumulative.iter_mut().zip(self.latency_buckets.iter()) {
-            running = running.saturating_add(load(src));
+        let mut running = 0u64;
+        for (dst, src) in cumulative.iter_mut().zip(per_bucket.iter()) {
+            running = running.saturating_add(*src);
             *dst = running;
         }
         let bucket_total = cumulative.last().copied().unwrap_or(0);
         ViewMetricsSnapshot {
             view: self.name.to_string(),
-            queries_total: load(&self.queries_total),
-            latency_sum_us: load(&self.latency_sum_us),
+            queries_total,
+            latency_sum_us,
             latency_count: bucket_total,
             latency_buckets_cumulative: cumulative,
-            cache_hits: load(&self.cache_hits),
-            cache_misses: load(&self.cache_misses),
-            cache_stale: load(&self.cache_stale),
-            policy_allow: load(&self.policy_allow),
-            policy_block: load(&self.policy_block),
-            policy_redirect: load(&self.policy_redirect),
-            policy_log: load(&self.policy_log),
+            cache_hits,
+            cache_misses,
+            cache_stale,
+            policy_allow,
+            policy_block,
+            policy_redirect,
+            policy_log,
         }
     }
 }
@@ -972,5 +1022,40 @@ mod tests {
         );
         assert_eq!(s2[1].latency_count, 8);
         assert_eq!(s2[1].latency_buckets_cumulative[11], s2[1].latency_count);
+    }
+
+    #[test]
+    fn sharded_view_metric_slot_sums_concurrent_threads_exactly() {
+        let reg = Arc::new(ViewMetricsRegistry::new(["shared"]));
+        let threads = 4usize;
+        let per_thread = 500u64;
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                let reg = Arc::clone(&reg);
+                std::thread::spawn(move || {
+                    for _ in 0..per_thread {
+                        reg.record(
+                            0,
+                            1_500,
+                            Some(ViewCacheOutcome::Hit),
+                            Some(PolicyOutcome::Allow),
+                        );
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let expected = (threads as u64) * per_thread;
+        let snap = reg.snapshot();
+        assert_eq!(snap[0].queries_total, expected);
+        assert_eq!(snap[0].latency_count, expected);
+        assert_eq!(snap[0].latency_sum_us, expected * 1_500);
+        assert_eq!(snap[0].cache_hits, expected);
+        assert_eq!(snap[0].policy_allow, expected);
+        assert_eq!(snap[0].latency_buckets_cumulative[4], 0);
+        assert_eq!(snap[0].latency_buckets_cumulative[5], expected);
+        assert_eq!(snap[0].latency_buckets_cumulative[11], expected);
     }
 }
