@@ -9,6 +9,7 @@ use serde::Serialize;
 
 use super::bundle::UnresolvedDependency;
 use super::lexer::SourceLocation;
+use super::migration::DirectiveScope;
 use super::parser::Statement;
 
 /// Canonical per-view namespace matrix: `view_name -> (normalized_zone_origin -> file_path)`.
@@ -98,6 +99,35 @@ impl CidrNet {
             _ => false,
         }
     }
+
+    pub(crate) const fn contains(self, ip: IpAddr) -> bool {
+        match (self, ip) {
+            (Self::V4 { network, mask }, IpAddr::V4(v4)) => (v4.to_bits() & mask) == network,
+            (Self::V6 { network, mask }, IpAddr::V6(v6)) => (v6.to_bits() & mask) == network,
+            _ => false,
+        }
+    }
+
+    pub(crate) const fn sample_ip(self) -> IpAddr {
+        match self {
+            Self::V4 { network, mask } => {
+                let addr = if mask.count_ones() <= 30 {
+                    network | 1
+                } else {
+                    network
+                };
+                IpAddr::V4(Ipv4Addr::from_bits(addr))
+            }
+            Self::V6 { network, mask } => {
+                let addr = if mask.count_ones() <= 126 {
+                    network | 1
+                } else {
+                    network
+                };
+                IpAddr::V6(Ipv6Addr::from_bits(addr))
+            }
+        }
+    }
 }
 
 impl std::fmt::Display for CidrNet {
@@ -165,6 +195,9 @@ pub struct BindViewSummary {
     /// `true` when at least one `match-clients` entry could not be translated directly (e.g.
     /// negated ACL `!10.0.0.0/8`, `localhost`, `localnets`, `none`, or unknown ACL).
     pub has_untranslatable_client: bool,
+    /// `true` when `match-clients` (or `match-destinations`) mixes IP/CIDR and TSIG key entries,
+    /// where BIND evaluates OR semantics and `dnsr` evaluates AND semantics.
+    pub has_mixed_or_tsig_selector: bool,
     /// Source location of this `view` block.
     pub location: Option<SourceLocation>,
 }
@@ -184,10 +217,13 @@ pub struct SharedZoneCandidate {
 
 #[derive(Debug, Clone)]
 pub(crate) struct RawDirective {
+    pub(crate) scope_kind: DirectiveScope,
     pub(crate) scope: String,
     pub(crate) keyword: String,
     pub(crate) detail_name: String,
     pub(crate) location: SourceLocation,
+    pub(crate) owner_view: Option<String>,
+    pub(crate) owner_zone_type: Option<String>,
 }
 
 pub(crate) struct SemanticModel {
@@ -198,6 +234,7 @@ pub(crate) struct SemanticModel {
     pub(crate) shared_zones: Vec<SharedZoneCandidate>,
     pub(crate) raw_directives: Vec<RawDirective>,
     pub(crate) namespace_matrix: NamespaceMatrix,
+    pub(crate) global_recursion: Option<bool>,
     pub(crate) diagnostics: Vec<String>,
     pub(crate) unresolved: Vec<UnresolvedDependency>,
 }
@@ -232,6 +269,7 @@ fn flatten_statement_words(stmts: &[Statement]) -> Vec<String> {
 fn parse_zone_stmt(
     stmt: &Statement,
     scope: &str,
+    owner_view: Option<&str>,
     raw_directives: &mut Vec<RawDirective>,
 ) -> BindZoneSummary {
     let origin = stmt.head.get(1).cloned().unwrap_or_default();
@@ -239,6 +277,7 @@ fn parse_zone_stmt(
     let mut zone_type = String::from("unknown");
     let mut file: Option<String> = None;
     let mut forwarders = Vec::new();
+    let pending_start = raw_directives.len();
     if let Some(ref body) = stmt.body {
         for sub in body {
             let kw = sub
@@ -250,10 +289,13 @@ fn parse_zone_stmt(
                 continue;
             }
             raw_directives.push(RawDirective {
+                scope_kind: DirectiveScope::Zone,
                 scope: zone_scope.clone(),
                 keyword: kw.clone(),
                 detail_name: format!("{zone_scope}:{kw}"),
                 location: sub.location.clone(),
+                owner_view: owner_view.map(str::to_owned),
+                owner_zone_type: None,
             });
             match kw.as_str() {
                 "type" => {
@@ -273,6 +315,11 @@ fn parse_zone_stmt(
                 }
                 _ => {}
             }
+        }
+    }
+    if let Some(slice) = raw_directives.get_mut(pending_start..) {
+        for item in slice {
+            item.owner_zone_type = Some(zone_type.clone());
         }
     }
     BindZoneSummary {
@@ -412,6 +459,7 @@ pub(crate) fn extract_semantic_model(
     let mut known_keys: BTreeSet<String> = BTreeSet::new();
     let mut raw_directives: Vec<RawDirective> = Vec::new();
     let mut top_level_zones: Vec<BindZoneSummary> = Vec::new();
+    let mut global_recursion: Option<bool> = None;
 
     // Pass 1: collect ACLs, keys, and top-level / options directives across the flattened bundle.
     for stmt in top_stmts {
@@ -426,10 +474,13 @@ pub(crate) fn extract_semantic_model(
                 {
                     acls.insert(name.clone(), flatten_statement_words(body));
                     raw_directives.push(RawDirective {
+                        scope_kind: DirectiveScope::TopLevel,
                         scope: String::from("top"),
                         keyword: kw,
                         detail_name: format!("acl:{name}"),
                         location: stmt.location.clone(),
+                        owner_view: None,
+                        owner_zone_type: None,
                     });
                 }
             }
@@ -457,10 +508,13 @@ pub(crate) fn extract_semantic_model(
                         location: Some(stmt.location.clone()),
                     });
                     raw_directives.push(RawDirective {
+                        scope_kind: DirectiveScope::TopLevel,
                         scope: String::from("top"),
                         keyword: kw,
                         detail_name: format!("key:{name}"),
                         location: stmt.location.clone(),
+                        owner_view: None,
+                        owner_zone_type: None,
                     });
                 }
             }
@@ -477,10 +531,13 @@ pub(crate) fn extract_semantic_model(
                     detail,
                 });
                 raw_directives.push(RawDirective {
+                    scope_kind: DirectiveScope::TopLevel,
                     scope: String::from("top"),
                     keyword: kw,
                     detail_name: format!("include \"{target}\""),
                     location: stmt.location.clone(),
+                    owner_view: None,
+                    owner_zone_type: None,
                 });
             }
             "options" => {
@@ -492,6 +549,11 @@ pub(crate) fn extract_semantic_model(
                             .map_or("", String::as_str)
                             .to_ascii_lowercase();
                         if !okw.is_empty() {
+                            if okw == "recursion"
+                                && let Some(v) = sub.head.get(1)
+                            {
+                                global_recursion = parse_yes_no(v);
+                            }
                             if okw == "include" && !includes_followed {
                                 let target = sub.head.get(1).map_or("<unknown>", String::as_str);
                                 let detail = format!(
@@ -506,10 +568,13 @@ pub(crate) fn extract_semantic_model(
                                 });
                             }
                             raw_directives.push(RawDirective {
+                                scope_kind: DirectiveScope::Options,
                                 scope: String::from("options"),
                                 keyword: okw.clone(),
                                 detail_name: format!("options:{okw}"),
                                 location: sub.location.clone(),
+                                owner_view: None,
+                                owner_zone_type: None,
                             });
                         }
                     }
@@ -518,10 +583,13 @@ pub(crate) fn extract_semantic_model(
             "view" | "zone" => {}
             other => {
                 raw_directives.push(RawDirective {
+                    scope_kind: DirectiveScope::TopLevel,
                     scope: String::from("top"),
                     keyword: other.to_owned(),
                     detail_name: other.to_owned(),
                     location: stmt.location.clone(),
+                    owner_view: None,
+                    owner_zone_type: None,
                 });
             }
         }
@@ -538,12 +606,15 @@ pub(crate) fn extract_semantic_model(
             .to_ascii_lowercase();
         match kw.as_str() {
             "zone" => {
-                let z = parse_zone_stmt(stmt, "top", &mut raw_directives);
+                let z = parse_zone_stmt(stmt, "top", None, &mut raw_directives);
                 raw_directives.push(RawDirective {
+                    scope_kind: DirectiveScope::TopLevel,
                     scope: String::from("top"),
                     keyword: String::from("zone"),
                     detail_name: format!("zone:{}", normalize_origin(&z.origin)),
                     location: stmt.location.clone(),
+                    owner_view: None,
+                    owner_zone_type: Some(z.zone_type.clone()),
                 });
                 top_level_zones.push(z);
             }
@@ -571,12 +642,16 @@ pub(crate) fn extract_semantic_model(
                             continue;
                         }
                         if skw == "zone" {
-                            let z = parse_zone_stmt(sub, &view_scope, &mut raw_directives);
+                            let z =
+                                parse_zone_stmt(sub, &view_scope, Some(&name), &mut raw_directives);
                             raw_directives.push(RawDirective {
+                                scope_kind: DirectiveScope::View,
                                 scope: view_scope.clone(),
                                 keyword: String::from("zone"),
                                 detail_name: format!("{name}:zone:{}", normalize_origin(&z.origin)),
                                 location: sub.location.clone(),
+                                owner_view: Some(name.clone()),
+                                owner_zone_type: Some(z.zone_type.clone()),
                             });
                             zones.push(z);
                             continue;
@@ -595,10 +670,13 @@ pub(crate) fn extract_semantic_model(
                             });
                         }
                         raw_directives.push(RawDirective {
+                            scope_kind: DirectiveScope::View,
                             scope: view_scope.clone(),
                             keyword: skw.clone(),
                             detail_name: format!("{name}:{skw}"),
                             location: sub.location.clone(),
+                            owner_view: Some(name.clone()),
+                            owner_zone_type: None,
                         });
                         match skw.as_str() {
                             "match-clients" => {
@@ -686,11 +764,43 @@ pub(crate) fn extract_semantic_model(
                 );
                 has_untranslatable_client |= dest_untranslatable;
 
+                let mut has_mixed_or_tsig_selector = false;
+                if !clients.is_empty() && !tsig_keys.is_empty() {
+                    has_mixed_or_tsig_selector = true;
+                    let detail = format!(
+                        "view `{name}` `match-clients` mixes IP/CIDR and TSIG key entries; BIND evaluates entries as OR whereas dnsr evaluates `match_clients` and `match_tsig_keys` as AND"
+                    );
+                    diagnostics.push(format!("{clients_loc}: {detail}"));
+                    unresolved.push(UnresolvedDependency {
+                        kind: String::from("selector_or_and_mismatch"),
+                        target: name.clone(),
+                        location: Some(clients_loc.clone()),
+                        detail,
+                    });
+                }
+                if !destinations.is_empty() && !ignored_dest_keys.is_empty() {
+                    has_mixed_or_tsig_selector = true;
+                    has_untranslatable_client = true;
+                    let detail = format!(
+                        "view `{name}` `match-destinations` mixes IP/CIDR and TSIG key entries; dnsr does not support TSIG keys inside `match_destinations`"
+                    );
+                    diagnostics.push(format!("{dests_loc}: {detail}"));
+                    unresolved.push(UnresolvedDependency {
+                        kind: String::from("selector_or_and_mismatch"),
+                        target: name.clone(),
+                        location: Some(dests_loc.clone()),
+                        detail,
+                    });
+                }
+
                 raw_directives.push(RawDirective {
+                    scope_kind: DirectiveScope::TopLevel,
                     scope: String::from("top"),
                     keyword: String::from("view"),
                     detail_name: format!("view:{name}"),
                     location: stmt.location.clone(),
+                    owner_view: Some(name.clone()),
+                    owner_zone_type: None,
                 });
 
                 let mut view_zones = BTreeMap::new();
@@ -712,6 +822,7 @@ pub(crate) fn extract_semantic_model(
                     rpz_zones,
                     zones,
                     has_untranslatable_client,
+                    has_mixed_or_tsig_selector,
                     location: Some(stmt.location.clone()),
                 });
             }
@@ -818,6 +929,7 @@ pub(crate) fn extract_semantic_model(
         shared_zones,
         raw_directives,
         namespace_matrix,
+        global_recursion,
         diagnostics,
         unresolved,
     }

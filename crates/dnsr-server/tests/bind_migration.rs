@@ -10,8 +10,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use dnsr_server::{
-    BindAuditOptions, DirectiveCategory, SourceLocation, audit_bind_bundle, audit_named_conf_text,
-    parse_config_str,
+    BindAuditOptions, DirectiveCategory, DirectiveScope, SourceLocation, audit_bind_bundle,
+    audit_named_conf_text, parse_config_str,
 };
 
 struct TempDirGuard(PathBuf);
@@ -199,10 +199,18 @@ fn multi_file_bundle_resolves_cross_file_acls_redacts_secrets_and_tracks_provena
     )
     .unwrap();
     assert_eq!(report.completeness.included_files.len(), 5);
-    assert!(report.completeness.unresolved_dependencies.is_empty());
+    assert!(
+        report
+            .completeness
+            .unresolved_dependencies
+            .iter()
+            .all(|d| d.kind == "selector_or_and_mismatch" && d.target == "internal")
+    );
+    assert_eq!(report.completeness.unresolved_dependencies.len(), 1);
     assert!(report.completeness.namespace_matrix_verified);
-    assert!(!report.completeness.requires_manual_review);
-    assert!((report.completeness.completeness_pct - 100.0).abs() < f64::EPSILON);
+    assert!(!report.completeness.selector_equivalence_verified);
+    assert!(report.completeness.requires_manual_review);
+    assert!(report.completeness.completeness_pct < 100.0);
 
     let internal = report.views.iter().find(|v| v.name == "internal").unwrap();
     assert_eq!(
@@ -448,5 +456,195 @@ view "a_b" {
         !report
             .starter_toml
             .contains("COLLISION_TEST_SECRET_REDACTED")
+    );
+}
+
+#[test]
+fn mixed_match_clients_or_and_mismatch_fails_selector_equivalence() {
+    let conf = r#"
+key "ops." {
+    algorithm hmac-sha256;
+    secret "MIXED_SELECTOR_SECRET_REDACTED";
+};
+view "ops" {
+    match-clients { key "ops."; 10.1.0.0/16; };
+    zone "ops.example." IN { type primary; file "ops.zone"; };
+};
+"#;
+    let report = audit_named_conf_text("named.conf", conf).unwrap();
+    assert!(report.completeness.namespace_matrix_verified);
+    assert!(!report.completeness.selector_equivalence_verified);
+    assert!(report.completeness.requires_manual_review);
+    assert!(report.starter_toml.contains("# WARNING:"));
+    assert!(
+        report
+            .completeness
+            .unresolved_dependencies
+            .iter()
+            .any(|d| d.kind == "selector_or_and_mismatch")
+    );
+    // 1. Matching network, unsigned -> BIND matches `ops`, dnsr does not.
+    assert!(
+        report.completeness.selector_diffs.iter().any(|d| {
+            d.client_ip == "10.1.0.1"
+                && d.tsig_key.is_none()
+                && d.bind_view.as_deref() == Some("ops")
+                && d.dnsr_view.is_none()
+        }),
+        "missing in-CIDR unsigned mismatch: {:?}",
+        report.completeness.selector_diffs
+    );
+    // 2. Outside network, valid TSIG key `ops.` -> BIND matches `ops`, dnsr does not.
+    assert!(
+        report.completeness.selector_diffs.iter().any(|d| {
+            d.client_ip == "198.51.100.250"
+                && d.tsig_key.as_deref() == Some("ops.")
+                && d.bind_view.as_deref() == Some("ops")
+                && d.dnsr_view.is_none()
+        }),
+        "missing outside-CIDR signed mismatch: {:?}",
+        report.completeness.selector_diffs
+    );
+    assert!(
+        !report
+            .starter_toml
+            .contains("MIXED_SELECTOR_SECRET_REDACTED")
+    );
+}
+
+#[test]
+fn pure_ip_pure_tsig_and_default_views_pass_selector_equivalence() {
+    let conf = r#"
+key "ops." {
+    algorithm hmac-sha256;
+    secret "PURE_SELECTOR_SECRET_REDACTED";
+};
+view "internal" {
+    match-clients { 10.0.0.0/8; };
+    zone "int.example." IN { type primary; file "int.zone"; };
+};
+view "signed" {
+    match-clients { key "ops."; };
+    zone "signed.example." IN { type primary; file "signed.zone"; };
+};
+view "public" {
+    match-clients { any; };
+    zone "pub.example." IN { type primary; file "pub.zone"; };
+};
+"#;
+    let report = audit_named_conf_text("named.conf", conf).unwrap();
+    assert!(report.completeness.namespace_matrix_verified);
+    assert!(
+        report.completeness.selector_equivalence_verified,
+        "unexpected selector diffs: {:?}",
+        report.completeness.selector_diffs
+    );
+    assert!(report.completeness.selector_diffs.is_empty());
+    assert!(report.completeness.selector_probes_evaluated > 0);
+}
+
+#[test]
+fn options_recursion_is_scope_aware_and_inherited_by_views() {
+    let dir = TempDirGuard::new("scope-recursion");
+    let conf = r#"
+options {
+    recursion no;
+};
+view "auth_only" {
+    match-clients { 10.1.0.0/16; };
+    zone "a.example." IN { type primary; file "a.zone"; };
+};
+view "rec_override" {
+    match-clients { 10.2.0.0/16; };
+    recursion yes;
+    zone "b.example." IN { type primary; file "b.zone"; };
+};
+"#;
+    let report = audit_named_conf_text("named.conf", conf).unwrap();
+    assert!(report.completeness.namespace_matrix_verified);
+    assert!(report.completeness.selector_equivalence_verified);
+
+    let opt_rec = report
+        .completeness
+        .classified_directives
+        .iter()
+        .find(|d| d.scope == DirectiveScope::Options && d.keyword == "recursion")
+        .unwrap();
+    assert_eq!(
+        opt_rec.category,
+        DirectiveCategory::AutomaticallyTransferable
+    );
+    assert!(opt_rec.emitted);
+    assert!(opt_rec.verified);
+
+    let view_rec = report
+        .completeness
+        .classified_directives
+        .iter()
+        .find(|d| d.scope == DirectiveScope::View && d.keyword == "recursion")
+        .unwrap();
+    assert_eq!(
+        view_rec.category,
+        DirectiveCategory::AutomaticallyTransferable
+    );
+    assert!(view_rec.emitted);
+    assert!(view_rec.verified);
+
+    let parsed = parse_config_str(&report.starter_toml, &dir.0).unwrap();
+    let auth_only = parsed.views.iter().find(|v| v.name == "auth_only").unwrap();
+    assert_eq!(
+        auth_only.resolution.as_ref().and_then(|r| r.recursion),
+        Some(false)
+    );
+    let rec_override = parsed
+        .views
+        .iter()
+        .find(|v| v.name == "rec_override")
+        .unwrap();
+    assert_eq!(
+        rec_override.resolution.as_ref().and_then(|r| r.recursion),
+        Some(true)
+    );
+}
+
+#[test]
+fn selector_probe_budget_truncation_fails_closed() {
+    use std::fmt::Write as _;
+
+    let mut conf = String::new();
+    for i in 0..30usize {
+        let _ = writeln!(
+            conf,
+            "key \"k{i}.\" {{ algorithm hmac-sha256; secret \"TEST_TRUNC_SECRET_{i}\"; }};"
+        );
+    }
+    // 35 distinct client CIDRs + 1 sentinel = 36; 30 keys + None = 31; rd in {false, true} => 2,232 > 2,000.
+    for i in 0..35usize {
+        let _ = writeln!(
+            conf,
+            "view \"net{i}\" {{ match-clients {{ 10.{i}.0.0/24; }}; zone \"z{i}.example.\" IN {{ type primary; file \"z{i}.zone\"; }}; }};"
+        );
+    }
+    for i in 0..30usize {
+        let _ = writeln!(
+            conf,
+            "view \"sig{i}\" {{ match-clients {{ key \"k{i}.\"; }}; zone \"s{i}.example.\" IN {{ type primary; file \"s{i}.zone\"; }}; }};"
+        );
+    }
+
+    let report = audit_named_conf_text("named.conf", &conf).unwrap();
+    assert!(report.completeness.namespace_matrix_verified);
+    assert_eq!(report.completeness.selector_probes_evaluated, 2_000);
+    assert!(
+        !report.completeness.selector_equivalence_verified,
+        "truncated selector verification must fail closed"
+    );
+    assert!(report.completeness.requires_manual_review);
+    assert!(
+        report
+            .completeness
+            .selector_diffs
+            .iter()
+            .any(|d| d.reason.contains("probe budget exceeded"))
     );
 }

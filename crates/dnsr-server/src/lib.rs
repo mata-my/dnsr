@@ -4,6 +4,7 @@
 //! UDP and RFC 7766 TCP listeners with bounded concurrency, dry-run validation prior to reload,
 //! and graceful shutdown.
 
+#[cfg(feature = "bind-migration")]
 pub mod bind_migration;
 pub mod config;
 pub mod doh;
@@ -17,11 +18,14 @@ pub mod secondary;
 pub mod simulate;
 mod update;
 
+#[cfg(feature = "bind-migration")]
 pub use bind_migration::{
     BindAuditOptions, BindAuditReport, BindKeySummary, BindViewSummary, BindZoneSummary,
-    ClassificationBreakdown, ClassifiedDirective, DirectiveCategory, MigrationCompleteness,
-    MigrationItem, NamespaceMatrix, SharedZoneCandidate, SourceLocation, UnresolvedDependency,
+    ClassificationBreakdown, ClassifiedDirective, DirectiveCategory, DirectiveScope,
+    MigrationCompleteness, MigrationItem, NamespaceMatrix, SelectorBehaviourDiff,
+    SelectorEquivalenceReport, SharedZoneCandidate, SourceLocation, UnresolvedDependency,
     audit_bind_bundle, audit_named_conf_text, format_bind_audit_human, verify_namespace_matrix,
+    verify_selector_equivalence,
 };
 pub use config::{
     AccessControlConfig, CONFIG_SCHEMA_VERSION, CompilationSource, CompiledCandidate,

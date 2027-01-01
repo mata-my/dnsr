@@ -9,9 +9,14 @@ mod report;
 mod semantic;
 
 pub use bundle::UnresolvedDependency;
-pub use emit::verify_namespace_matrix;
+pub use emit::{
+    SelectorBehaviourDiff, SelectorEquivalenceReport, verify_namespace_matrix,
+    verify_selector_equivalence,
+};
 pub use lexer::SourceLocation;
-pub use migration::{ClassificationBreakdown, ClassifiedDirective, DirectiveCategory};
+pub use migration::{
+    ClassificationBreakdown, ClassifiedDirective, DirectiveCategory, DirectiveScope,
+};
 pub use report::{
     BindAuditOptions, BindAuditReport, MigrationCompleteness, MigrationItem, audit_bind_bundle,
     audit_named_conf_text, format_bind_audit_human,

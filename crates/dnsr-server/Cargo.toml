@@ -8,6 +8,14 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+[features]
+default = ["bind-migration"]
+bind-migration = []
+
+[[test]]
+name = "bind_migration"
+required-features = ["bind-migration"]
+
 [dependencies]
 dnsr-proto = { workspace = true, features = ["std"] }
 dnsr-net = { workspace = true, features = ["tokio", "tls"] }

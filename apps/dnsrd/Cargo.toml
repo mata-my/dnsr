@@ -15,7 +15,7 @@ doc = false
 
 [dependencies]
 dnsr-axp = { workspace = true }
-dnsr-server = { workspace = true }
+dnsr-server = { version = "0.1.0", path = "../../crates/dnsr-server", default-features = false }
 serde = { workspace = true }
 sonic-rs = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal"] }

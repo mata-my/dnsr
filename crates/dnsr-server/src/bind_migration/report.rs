@@ -7,10 +7,11 @@ use std::path::Path;
 use serde::Serialize;
 
 use super::bundle::{UnresolvedDependency, load_bundle};
-use super::emit::emit_starter_toml;
+use super::emit::{SelectorBehaviourDiff, emit_starter_toml};
 use super::lexer::{SourceLocation, tokenize};
 use super::migration::{
-    ClassificationBreakdown, ClassifiedDirective, DirectiveCategory, classify_all,
+    ClassificationBreakdown, ClassificationContext, ClassifiedDirective, DirectiveCategory,
+    classify_all,
 };
 use super::parser::Parser;
 use super::semantic::{
@@ -58,7 +59,13 @@ pub struct MigrationCompleteness {
     pub zone_set_count: usize,
     /// `true` when emitted starter TOML matches the original BIND view-zone matrix exactly.
     pub namespace_matrix_verified: bool,
-    /// `true` when matrix verification failed, unresolved deps exist, or review items exist.
+    /// `true` when BIND and emitted `dnsrd.toml` select identical views across all probes.
+    pub selector_equivalence_verified: bool,
+    /// Total deterministic selector probes evaluated.
+    pub selector_probes_evaluated: usize,
+    /// Every probe where BIND and emitted `dnsrd.toml` selected different views.
+    pub selector_diffs: Vec<SelectorBehaviourDiff>,
+    /// `true` when matrix/selector verification failed, unresolved deps exist, or review items exist.
     pub requires_manual_review: bool,
 }
 
@@ -95,8 +102,22 @@ fn build_report(
     included_files: Vec<String>,
     includes_followed: bool,
 ) -> BindAuditReport {
+    let emitted = emit_starter_toml(
+        &model.keys,
+        &model.views,
+        &model.top_level_zones,
+        &model.namespace_matrix,
+        model.global_recursion,
+    );
+    let class_ctx = ClassificationContext {
+        views: &model.views,
+        includes_followed,
+        emitted_global_recursion: emitted.emitted_global_recursion,
+        namespace_matrix_verified: emitted.namespace_matrix_verified,
+        selector_equivalence_verified: emitted.selector_equivalence.selector_equivalence_verified,
+    };
     let (classified_directives, breakdown, unsupported_directives, completeness_pct) =
-        classify_all(&model.raw_directives, &model.unresolved, includes_followed);
+        classify_all(&model.raw_directives, &model.unresolved, &class_ctx);
 
     let mut supported_items = Vec::new();
     let mut manual_conversion_items = Vec::new();
@@ -118,19 +139,21 @@ fn build_report(
         }
     }
 
-    let emitted = emit_starter_toml(
-        &model.keys,
-        &model.views,
-        &model.top_level_zones,
-        &model.namespace_matrix,
-    );
     let mut diagnostics = model.diagnostics;
     if !emitted.namespace_matrix_verified {
         diagnostics.push(String::from(
             "emitted starter TOML failed namespace matrix equivalence check; manual review required",
         ));
     }
+    if !emitted.selector_equivalence.selector_equivalence_verified {
+        diagnostics.push(format!(
+            "emitted starter TOML failed selector behavioural equivalence check ({} mismatch(es) across {} probe(s)); manual review required",
+            emitted.selector_equivalence.selector_diffs.len(),
+            emitted.selector_equivalence.probes_evaluated
+        ));
+    }
     let requires_manual_review = !emitted.namespace_matrix_verified
+        || !emitted.selector_equivalence.selector_equivalence_verified
         || !model.unresolved.is_empty()
         || breakdown.has_review_items();
 
@@ -154,6 +177,11 @@ fn build_report(
             completeness_pct,
             zone_set_count: emitted.zone_set_count,
             namespace_matrix_verified: emitted.namespace_matrix_verified,
+            selector_equivalence_verified: emitted
+                .selector_equivalence
+                .selector_equivalence_verified,
+            selector_probes_evaluated: emitted.selector_equivalence.probes_evaluated,
+            selector_diffs: emitted.selector_equivalence.selector_diffs,
             requires_manual_review,
         },
         starter_toml: emitted.toml,
@@ -223,9 +251,32 @@ pub fn format_bind_audit_human(report: &BindAuditReport) -> String {
     );
     let _ = writeln!(
         out,
-        "  Namespace matrix verified: {}  Requires manual review: {}",
-        report.completeness.namespace_matrix_verified, report.completeness.requires_manual_review
+        "  Namespace matrix verified: {}  Selector equivalence verified: {} ({} probes, {} diffs)  Requires manual review: {}",
+        report.completeness.namespace_matrix_verified,
+        report.completeness.selector_equivalence_verified,
+        report.completeness.selector_probes_evaluated,
+        report.completeness.selector_diffs.len(),
+        report.completeness.requires_manual_review
     );
+    if !report.completeness.selector_diffs.is_empty() {
+        let _ = writeln!(
+            out,
+            "\nSelector behavioural mismatches (BIND OR vs dnsr AND):"
+        );
+        for diff in report.completeness.selector_diffs.iter().take(16) {
+            let _ = writeln!(
+                out,
+                "  ! client={} dest={:?} tsig={:?} rd={} -> bind={:?} dnsr={:?} ({})",
+                diff.client_ip,
+                diff.destination_ip,
+                diff.tsig_key,
+                diff.rd,
+                diff.bind_view,
+                diff.dnsr_view,
+                diff.reason
+            );
+        }
+    }
     if !report.completeness.included_files.is_empty() {
         let _ = writeln!(
             out,

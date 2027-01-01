@@ -3,6 +3,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::net::{IpAddr, Ipv4Addr};
+
+use dnsr_authoritative::{
+    AuthoritativeConfig, AuthoritativeEngine, DnsView, IpNet, ViewMatch, ViewRouter,
+    ViewSelectContext,
+};
+use dnsr_proto::Name;
+use dnsr_zone::ZoneCatalog;
+use serde::Serialize;
 
 use super::semantic::{
     BindKeySummary, BindViewSummary, BindZoneSummary, NamespaceMatrix, normalize_origin,
@@ -91,10 +100,42 @@ fn zone_set_name_for_members(
     candidate
 }
 
+/// One deterministic probe where BIND and emitted `dnsrd.toml` select different views.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SelectorBehaviourDiff {
+    /// Probed client IP address.
+    pub client_ip: String,
+    /// Optional probed local destination IP address.
+    pub destination_ip: Option<String>,
+    /// Optional probed verified TSIG key name.
+    pub tsig_key: Option<String>,
+    /// Probed recursion-desired (`RD`) flag.
+    pub rd: bool,
+    /// View name selected under BIND ordered disjunctive match-list semantics.
+    pub bind_view: Option<String>,
+    /// View name selected by the emitted `dnsrd.toml` [`ViewRouter`].
+    pub dnsr_view: Option<String>,
+    /// Explanation of the behavioural mismatch.
+    pub reason: String,
+}
+
+/// Behavioural selector equivalence check comparing BIND match-list order against emitted TOML.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SelectorEquivalenceReport {
+    /// `true` when every probe selects the same view and no selector is untranslatable.
+    pub selector_equivalence_verified: bool,
+    /// Total deterministic client probes evaluated.
+    pub probes_evaluated: usize,
+    /// Every probe where BIND and emitted `dnsrd.toml` diverged.
+    pub selector_diffs: Vec<SelectorBehaviourDiff>,
+}
+
 pub(crate) struct EmittedConfig {
     pub(crate) toml: String,
     pub(crate) zone_set_count: usize,
+    pub(crate) emitted_global_recursion: bool,
     pub(crate) namespace_matrix_verified: bool,
+    pub(crate) selector_equivalence: SelectorEquivalenceReport,
 }
 
 /// Emits starter `dnsrd.toml`, partitioning shared `(origin, file)` pairs strictly by their
@@ -104,6 +145,7 @@ pub(crate) fn emit_starter_toml(
     views: &[BindViewSummary],
     top_level_zones: &[BindZoneSummary],
     original_matrix: &NamespaceMatrix,
+    global_recursion: Option<bool>,
 ) -> EmittedConfig {
     let mut out = String::new();
     let _ = writeln!(
@@ -131,9 +173,16 @@ pub(crate) fn emit_starter_toml(
     }
 
     if views.is_empty() {
+        let mut emitted_global_recursion = false;
         let _ = writeln!(out, "[[views]]");
         let _ = writeln!(out, "name = \"default\"");
-        let _ = writeln!(out, "default = true\n");
+        let _ = writeln!(out, "default = true");
+        if let Some(rec) = global_recursion {
+            let _ = writeln!(out, "\n[views.resolution]");
+            let _ = writeln!(out, "recursion = {rec}");
+            emitted_global_recursion = true;
+        }
+        let _ = writeln!(out);
         let mut expected_default: BTreeMap<String, Option<String>> = BTreeMap::new();
         for z in top_level_zones {
             let norm = normalize_origin(&z.origin);
@@ -164,7 +213,13 @@ pub(crate) fn emit_starter_toml(
         return EmittedConfig {
             toml: out,
             zone_set_count: 0,
+            emitted_global_recursion,
             namespace_matrix_verified,
+            selector_equivalence: SelectorEquivalenceReport {
+                selector_equivalence_verified: namespace_matrix_verified,
+                probes_evaluated: 0,
+                selector_diffs: Vec::new(),
+            },
         };
     }
 
@@ -244,6 +299,12 @@ pub(crate) fn emit_starter_toml(
             && v.destinations.is_empty()
             && v.tsig_keys.is_empty()
             && v.match_recursive_only != Some(true);
+        if v.has_mixed_or_tsig_selector {
+            let _ = writeln!(
+                out,
+                "# WARNING: BIND match-clients/match-destinations mixes IP/CIDR and TSIG key entries (OR semantics); dnsr evaluates match_clients AND match_tsig_keys (AND semantics) — split into separate ordered views"
+            );
+        }
         if v.has_untranslatable_client {
             let _ = writeln!(
                 out,
@@ -286,7 +347,7 @@ pub(crate) fn emit_starter_toml(
             let quoted: Vec<String> = sets.iter().map(|s| toml_basic_string(s)).collect();
             let _ = writeln!(out, "zone_sets = [{}]", quoted.join(", "));
         }
-        if let Some(rec) = v.recursion {
+        if let Some(rec) = v.recursion.or(global_recursion) {
             let _ = writeln!(out, "\n[views.resolution]");
             let _ = writeln!(out, "recursion = {rec}");
         }
@@ -333,12 +394,254 @@ pub(crate) fn emit_starter_toml(
             (mapped, v.clone())
         })
         .collect();
+    let emitted_global_recursion = global_recursion.is_some();
     let namespace_matrix_verified = verify_namespace_matrix(&expected_mapped, &out);
+    let selector_equivalence = verify_selector_equivalence_with_names(views, &view_names, &out);
     EmittedConfig {
         toml: out,
         zone_set_count,
+        emitted_global_recursion,
         namespace_matrix_verified,
+        selector_equivalence,
     }
+}
+
+fn eval_bind_view(
+    bind_views: &[BindViewSummary],
+    client_ip: IpAddr,
+    dest_ip: Option<IpAddr>,
+    tsig_key: Option<&str>,
+    rd: bool,
+) -> Option<String> {
+    for v in bind_views {
+        let clients_ok = if v.clients.is_empty() && v.tsig_keys.is_empty() {
+            true
+        } else {
+            let addr_match = v.clients.iter().any(|entry| {
+                if entry.eq_ignore_ascii_case("any") {
+                    true
+                } else if entry.starts_with('!') {
+                    false
+                } else {
+                    parse_ip_or_net(entry).is_some_and(|net| net.contains(client_ip))
+                }
+            });
+            let key_match = tsig_key.is_some_and(|probe_key| {
+                v.tsig_keys.iter().any(|k| normalize_origin(k) == probe_key)
+            });
+            addr_match || key_match
+        };
+        let dests_ok = if v.destinations.is_empty() {
+            true
+        } else {
+            dest_ip.is_some_and(|dip| {
+                v.destinations.iter().any(|entry| {
+                    if entry.eq_ignore_ascii_case("any") {
+                        true
+                    } else if entry.starts_with('!') {
+                        false
+                    } else {
+                        parse_ip_or_net(entry).is_some_and(|net| net.contains(dip))
+                    }
+                })
+            })
+        };
+        let rd_ok = v.match_recursive_only != Some(true) || rd;
+        if clients_ok && dests_ok && rd_ok {
+            return Some(v.name.clone());
+        }
+    }
+    None
+}
+
+fn build_router_from_toml(emitted_toml: &str) -> Option<ViewRouter> {
+    let parsed = toml::from_str::<ServerFileConfig>(emitted_toml).ok()?;
+    let mut named_views = Vec::new();
+    let mut default_view: Option<DnsView> = None;
+    for v in &parsed.views {
+        let clients: Vec<IpNet> = v
+            .match_clients
+            .iter()
+            .filter_map(|s| s.parse::<IpNet>().ok())
+            .collect();
+        let destinations: Vec<IpNet> = v
+            .match_destinations
+            .iter()
+            .filter_map(|s| s.parse::<IpNet>().ok())
+            .collect();
+        let tsig_keys: Vec<Name> = v
+            .match_tsig_keys
+            .iter()
+            .filter_map(|k| Name::from_presentation(k).ok())
+            .collect();
+        let engine = AuthoritativeEngine::new(ZoneCatalog::new(), AuthoritativeConfig::default());
+        let dns_view = DnsView::with_match(
+            v.name.clone(),
+            ViewMatch {
+                clients,
+                destinations,
+                tsig_keys,
+                match_recursive_only: v.match_recursive_only,
+            },
+            engine,
+        );
+        if v.default {
+            default_view = Some(dns_view);
+        } else {
+            named_views.push(dns_view);
+        }
+    }
+    Some(ViewRouter::new(named_views, default_view))
+}
+
+fn verify_selector_equivalence_with_names(
+    bind_views: &[BindViewSummary],
+    view_names: &BTreeMap<String, String>,
+    emitted_toml: &str,
+) -> SelectorEquivalenceReport {
+    let has_untranslatable = bind_views.iter().any(|v| v.has_untranslatable_client);
+    let Some(router) = build_router_from_toml(emitted_toml) else {
+        return SelectorEquivalenceReport {
+            selector_equivalence_verified: false,
+            probes_evaluated: 0,
+            selector_diffs: vec![SelectorBehaviourDiff {
+                client_ip: String::from("0.0.0.0"),
+                destination_ip: None,
+                tsig_key: None,
+                rd: false,
+                bind_view: None,
+                dnsr_view: None,
+                reason: String::from("failed to parse emitted TOML into ViewRouter"),
+            }],
+        };
+    };
+
+    let mut client_set: BTreeSet<IpAddr> = BTreeSet::new();
+    let mut dest_set: BTreeSet<IpAddr> = BTreeSet::new();
+    let mut key_set: BTreeSet<String> = BTreeSet::new();
+    let mut has_any_mixed = false;
+    for v in bind_views {
+        has_any_mixed |= v.has_mixed_or_tsig_selector;
+        for c in &v.clients {
+            if !c.eq_ignore_ascii_case("any")
+                && !c.starts_with('!')
+                && let Some(net) = parse_ip_or_net(c)
+            {
+                client_set.insert(net.sample_ip());
+            }
+        }
+        for d in &v.destinations {
+            if !d.eq_ignore_ascii_case("any")
+                && !d.starts_with('!')
+                && let Some(net) = parse_ip_or_net(d)
+            {
+                dest_set.insert(net.sample_ip());
+            }
+        }
+        for k in &v.tsig_keys {
+            key_set.insert(normalize_origin(k));
+        }
+    }
+    // Outside-CIDR sentinel probes so `(outside_cidr, key)` and `(outside_cidr, unsigned)` run.
+    client_set.insert(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 250)));
+    if !dest_set.is_empty() {
+        dest_set.insert(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 251)));
+    }
+
+    let dest_probes: Vec<Option<IpAddr>> = std::iter::once(None)
+        .chain(dest_set.into_iter().map(Some))
+        .collect();
+    let key_probes: Vec<Option<String>> = std::iter::once(None)
+        .chain(key_set.into_iter().map(Some))
+        .collect();
+
+    const MAX_PROBES: usize = 2_000;
+    let mut probes_evaluated = 0usize;
+    let mut truncated = false;
+    let mut selector_diffs = Vec::new();
+    'probe: for client_ip in client_set {
+        for &dest_ip in &dest_probes {
+            for key_opt in &key_probes {
+                let tsig_name = key_opt
+                    .as_deref()
+                    .and_then(|k| Name::from_presentation(k).ok());
+                for rd in [false, true] {
+                    if probes_evaluated >= MAX_PROBES {
+                        truncated = true;
+                        break 'probe;
+                    }
+                    probes_evaluated = probes_evaluated.saturating_add(1);
+                    let bind_raw =
+                        eval_bind_view(bind_views, client_ip, dest_ip, key_opt.as_deref(), rd);
+                    let bind_mapped = bind_raw.as_ref().map(|n| {
+                        view_names
+                            .get(n)
+                            .cloned()
+                            .unwrap_or_else(|| sanitize_toml_ident(n))
+                    });
+                    let dnsr_view = router
+                        .select_context(&ViewSelectContext {
+                            client_ip,
+                            destination_ip: dest_ip,
+                            tsig_key: tsig_name.as_ref(),
+                            rd,
+                        })
+                        .map(|v| v.name().to_owned());
+                    if bind_mapped != dnsr_view {
+                        let reason = if has_any_mixed {
+                            String::from(
+                                "BIND OR match-list differs from dnsr AND selector conjunction",
+                            )
+                        } else {
+                            String::from("view selection mismatch between BIND and emitted TOML")
+                        };
+                        selector_diffs.push(SelectorBehaviourDiff {
+                            client_ip: client_ip.to_string(),
+                            destination_ip: dest_ip.map(|ip| ip.to_string()),
+                            tsig_key: key_opt.clone(),
+                            rd,
+                            bind_view: bind_mapped,
+                            dnsr_view,
+                            reason,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    if truncated {
+        selector_diffs.push(SelectorBehaviourDiff {
+            client_ip: String::from("*"),
+            destination_ip: None,
+            tsig_key: None,
+            rd: false,
+            bind_view: None,
+            dnsr_view: None,
+            reason: format!(
+                "selector probe budget exceeded ({MAX_PROBES} probes); verification incomplete — manual review required"
+            ),
+        });
+    }
+
+    SelectorEquivalenceReport {
+        selector_equivalence_verified: selector_diffs.is_empty()
+            && !has_untranslatable
+            && !truncated,
+        probes_evaluated,
+        selector_diffs,
+    }
+}
+
+/// Evaluates deterministic client probes comparing BIND's ordered disjunctive view selection
+/// against the parsed emitted `dnsrd.toml` [`ViewRouter`].
+#[must_use]
+pub fn verify_selector_equivalence(
+    bind_views: &[BindViewSummary],
+    emitted_toml: &str,
+) -> SelectorEquivalenceReport {
+    let view_names = unique_view_names(bind_views);
+    verify_selector_equivalence_with_names(bind_views, &view_names, emitted_toml)
 }
 
 /// Parses `emitted_toml` with [`ServerFileConfig`], reconstructs every view's effective
