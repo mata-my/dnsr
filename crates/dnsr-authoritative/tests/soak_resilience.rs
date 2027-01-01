@@ -64,7 +64,7 @@ async fn authoritative_soak_under_concurrent_reloads_and_malformed_udp() {
     let server = AuthoritativeServer::bind(cfg, build_router(1, IP_A))
         .await
         .unwrap();
-    let handle = Arc::new(server.spawn());
+    let handle = Arc::new(server.try_spawn().unwrap());
     let udp_addr = handle.local_udp_addrs()[0];
     let tcp_addr = handle.local_tcp_addrs()[0];
 

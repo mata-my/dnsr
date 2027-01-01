@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use dnsr_net::{PreparedTlsConfig, ReloadableTlsAcceptor, TlsError, TlsServerCertConfig};
+use dnsr_net::{
+    PreparedTlsConfig, ReloadableTlsAcceptor, TlsError, TlsServerCertConfig, WorkerHealth,
+};
 use dnsr_observe::{MetricsRegistry, render_prometheus};
 use dnsr_service::DecisionLog;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -35,6 +37,11 @@ pub(crate) struct AdminHttpState {
     pub snapshot: Arc<RwLock<Arc<ServingSnapshot>>>,
     pub metrics: Arc<MetricsRegistry>,
     pub readiness: Arc<AtomicU8>,
+    pub worker_health: Arc<WorkerHealth>,
+    pub dot_configured: bool,
+    pub dot_active: bool,
+    pub doh_configured: bool,
+    pub doh_active: bool,
     pub decisions: Arc<DecisionLog>,
     pub diagnostics_enabled: bool,
     pub admin_auth_token: Option<Arc<str>>,
@@ -50,6 +57,12 @@ impl AdminHttpState {
         self.admin_auth_token.is_some()
             || self.admin_operator_token.is_some()
             || self.admin_readonly_token.is_some()
+    }
+
+    fn listeners_healthy(&self) -> bool {
+        self.worker_health.listeners_healthy()
+            && (!self.dot_configured || self.dot_active)
+            && (!self.doh_configured || self.doh_active)
     }
 }
 
@@ -552,6 +565,14 @@ fn route_request(
         }
         "/readyz" => {
             let ready = ReadinessState::from_u8(state.readiness.load(Ordering::Acquire));
+            if !state.listeners_healthy() {
+                return (
+                    "503 Service Unavailable",
+                    "text/plain; charset=utf-8",
+                    "",
+                    String::from("degraded\n"),
+                );
+            }
             match ready {
                 ReadinessState::Ready => (
                     "200 OK",
@@ -584,12 +605,18 @@ fn route_request(
                 let guard = state.snapshot.read().unwrap_or_else(|err| err.into_inner());
                 Arc::clone(&guard)
             };
+            let configured_udp = state.worker_health.configured_udp_workers();
+            let running_udp = state.worker_health.running_udp_workers();
+            let tcp_configured = state.worker_health.tcp_configured();
+            let tcp_running = state.worker_health.tcp_running();
+            let listeners_healthy = state.listeners_healthy();
+            let status_str = if listeners_healthy { "ok" } else { "degraded" };
             (
                 "200 OK",
                 "application/json",
                 "",
                 format!(
-                    "{{\"status\":\"ok\",\"runtime_epoch_id\":\"{}\",\"revision\":{},\"publication_revision\":{},\"content_revision\":{},\"recovered_from_lkg\":{},\"published_at_epoch_secs\":{}}}",
+                    "{{\"status\":\"{status_str}\",\"runtime_epoch_id\":\"{}\",\"revision\":{},\"publication_revision\":{},\"content_revision\":{},\"recovered_from_lkg\":{},\"published_at_epoch_secs\":{},\"configured_udp_workers\":{configured_udp},\"running_udp_workers\":{running_udp},\"tcp_configured\":{tcp_configured},\"tcp_running\":{tcp_running},\"listeners_healthy\":{listeners_healthy}}}",
                     state.runtime_epoch_id,
                     snap.revision,
                     snap.publication_revision,
@@ -637,5 +664,103 @@ fn route_request(
             "",
             String::from("not found\n"),
         ),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn healthz_reports_worker_counts_and_readyz_flips_503_when_degraded() {
+        let dir =
+            std::env::temp_dir().join(format!("dnsr-http-health-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let zone_path = dir.join("h.zone");
+        std::fs::write(
+            &zone_path,
+            "$TTL 300\n@ IN SOA ns1.h.example. hm.h.example. 1 3600 600 86400 300\n@ IN NS ns1.h.example.\nns1 IN A 127.0.0.1\n",
+        )
+        .unwrap();
+        let cfg_text = r#"
+schema_version = 1
+[listeners]
+udp = ["127.0.0.1:0"]
+tcp = ["127.0.0.1:0"]
+[[views]]
+name = "default"
+default = true
+[[views.zones]]
+origin = "h.example."
+file = "h.zone"
+"#;
+        let cfg = crate::config::parse_config_str(cfg_text, &dir).unwrap();
+        let dep = crate::config::compile_deployment(cfg, 0).unwrap();
+        let (cfg, cand, pub_rev, content_rev, _, _) = dep.into_parts();
+        let metrics = Arc::new(MetricsRegistry::new());
+        let events = Arc::new(dnsr_observe::BoundedEventQueue::new(16));
+        let (_publisher, snap) = crate::publish::PublicationCoordinator::from_initial(
+            crate::publish::InitialSnapshotParts {
+                publication_revision: pub_rev,
+                content_revision: content_rev,
+                published_at_epoch_secs: 0,
+                config: Arc::new(cfg),
+                router: cand.router,
+                zone_generations: Arc::new(cand.zone_generations),
+                zone_states: Arc::new(cand.zone_states),
+                pipeline: None,
+                resolver_caches: std::collections::BTreeMap::new(),
+                dynamic_snapshots: Arc::new(std::collections::BTreeMap::new()),
+                dynamic_seed_contents: Arc::new(std::collections::BTreeMap::new()),
+                compiled_profiles: Arc::from(cand.profiles.as_slice()),
+                compiled_view_policies: cand.compiled_view_policies,
+                env: cand.env,
+                inlined_zones: Arc::new(cand.inlined_zones),
+                inlined_rpz: Arc::new(cand.inlined_rpz),
+            },
+            Arc::clone(&metrics),
+            events,
+        );
+        let healthy_state = AdminHttpState {
+            snapshot: Arc::new(RwLock::new(snap)),
+            metrics,
+            readiness: Arc::new(AtomicU8::new(ReadinessState::Ready as u8)),
+            worker_health: Arc::new(WorkerHealth::with_counts(4, 4, 1, 1)),
+            dot_configured: false,
+            dot_active: false,
+            doh_configured: false,
+            doh_active: false,
+            decisions: Arc::new(DecisionLog::new(8)),
+            diagnostics_enabled: false,
+            admin_auth_token: None,
+            admin_operator_token: None,
+            admin_readonly_token: None,
+            admin_command_handler: Arc::new(RwLock::new(None)),
+            runtime_epoch_id: Arc::from("test-epoch"),
+            recovered_from_lkg: false,
+        };
+        let (status, _, _, body) = route_request("GET", "/readyz", None, &healthy_state);
+        assert_eq!(status, "200 OK");
+        assert_eq!(body, "ready\n");
+        let (hstatus, _, _, hbody) = route_request("GET", "/healthz", None, &healthy_state);
+        assert_eq!(hstatus, "200 OK");
+        assert!(hbody.contains("\"configured_udp_workers\":4"));
+        assert!(hbody.contains("\"running_udp_workers\":4"));
+        assert!(hbody.contains("\"listeners_healthy\":true"));
+
+        let degraded_state = AdminHttpState {
+            worker_health: Arc::new(WorkerHealth::with_counts(4, 3, 1, 1)),
+            ..healthy_state
+        };
+        let (dstatus, _, _, dbody) = route_request("GET", "/readyz", None, &degraded_state);
+        assert_eq!(dstatus, "503 Service Unavailable");
+        assert_eq!(dbody, "degraded\n");
+        let (_, _, _, dhbody) = route_request("GET", "/healthz", None, &degraded_state);
+        assert!(dhbody.contains("\"configured_udp_workers\":4"));
+        assert!(dhbody.contains("\"running_udp_workers\":3"));
+        assert!(dhbody.contains("\"listeners_healthy\":false"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

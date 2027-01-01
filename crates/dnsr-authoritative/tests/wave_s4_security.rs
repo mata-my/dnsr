@@ -217,7 +217,7 @@ async fn auth_02_server_and_axfr_honor_extended_view_selectors() {
     )
     .await
     .unwrap();
-    let handle = srv.spawn();
+    let handle = srv.try_spawn().unwrap();
     let udp_addr = handle.local_udp_addrs()[0];
     let tcp_addr = handle.local_tcp_addrs()[0];
     let now = now_epoch_secs();

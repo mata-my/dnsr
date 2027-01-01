@@ -269,13 +269,13 @@ impl AuthoritativeServer {
         write_router(&self.router, next);
     }
 
-    /// Spawns all bound UDP and TCP listener loops and returns a [`ServerHandle`].
-    #[must_use]
-    pub fn spawn(self) -> ServerHandle {
-        ServerHandle {
-            inner: self.inner.spawn(),
+    /// Spawns all bound UDP and TCP listener loops, failing fast if any worker thread fails to
+    /// spawn, and returns a [`ServerHandle`].
+    pub fn try_spawn(self) -> io::Result<ServerHandle> {
+        Ok(ServerHandle {
+            inner: self.inner.try_spawn()?,
             router: self.router,
-        }
+        })
     }
 }
 
@@ -387,7 +387,7 @@ mod tests {
                 ..ServerConfig::default()
             };
             if let Ok(srv) = AuthoritativeServer::bind(cfg, router.clone()).await {
-                return srv.spawn();
+                return srv.try_spawn().unwrap();
             }
         }
         panic!("failed to bind shared IPv4 UDP/TCP port");
@@ -485,7 +485,7 @@ mod tests {
         let Ok(srv) = AuthoritativeServer::bind(cfg, router).await else {
             return;
         };
-        let handle = srv.spawn();
+        let handle = srv.try_spawn().unwrap();
         let udp_addr = handle.local_udp_addrs()[0];
         let tcp_addr = handle.local_tcp_addrs()[0];
 
@@ -585,7 +585,7 @@ mod tests {
             ..ServerConfig::default()
         };
         let srv = AuthoritativeServer::bind(cfg, router).await.unwrap();
-        let handle = srv.spawn();
+        let handle = srv.try_spawn().unwrap();
         let tcp_addr = handle.local_tcp_addrs()[0];
 
         let fetched = axfr_fetch(

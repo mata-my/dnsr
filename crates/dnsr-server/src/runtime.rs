@@ -551,7 +551,7 @@ impl DnsRuntime {
             });
             let server = BoundDnsServer::bind_async(listener_cfg, handler.clone())
                 .await?
-                .spawn();
+                .try_spawn()?;
             let dot_server = if !cfg_arc.listeners.dot.is_empty() {
                 let cert = match load_dot_cert(&cfg_arc) {
                     Ok(Some(c)) => c,
@@ -630,7 +630,7 @@ impl DnsRuntime {
             });
             let server = BoundDnsServer::bind(listener_cfg, handler.clone())
                 .await?
-                .spawn();
+                .try_spawn()?;
             let dot_server = if !cfg_arc.listeners.dot.is_empty() {
                 let cert = match load_dot_cert(&cfg_arc) {
                     Ok(Some(c)) => c,
@@ -700,10 +700,17 @@ impl DnsRuntime {
         let admin_command_handler: Arc<std::sync::RwLock<Option<AdminCommandCallback>>> =
             Arc::new(std::sync::RwLock::new(None));
         let admin_http = if let Some(addr) = admin_http_cfg {
+            let dot_configured = !cfg_arc.listeners.dot.is_empty();
+            let doh_configured = cfg_arc.listeners.doh.is_some();
             let http_state = AdminHttpState {
                 snapshot: publisher.snapshot_arc(),
                 metrics: Arc::clone(&metrics),
                 readiness: Arc::clone(&readiness),
+                worker_health: server.health(),
+                dot_configured,
+                dot_active: dot_server.is_some(),
+                doh_configured,
+                doh_active: doh_server.is_some(),
                 decisions: Arc::clone(&decision_log),
                 diagnostics_enabled,
                 admin_auth_token,

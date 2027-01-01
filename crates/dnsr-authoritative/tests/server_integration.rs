@@ -78,7 +78,7 @@ async fn bind_shared_v4(router: ViewRouter) -> ServerHandle {
             ..ServerConfig::default()
         };
         if let Ok(srv) = AuthoritativeServer::bind(cfg, router.clone()).await {
-            return srv.spawn();
+            return srv.try_spawn().unwrap();
         }
     }
     panic!("failed to bind shared IPv4 UDP/TCP loopback port");

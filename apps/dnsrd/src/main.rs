@@ -215,6 +215,16 @@ async fn run_daemon(
         config_path.clone(),
         env_auth_token.clone(),
     )));
+    // Install signal handlers BEFORE printing the readiness banner so an immediate SIGTERM/SIGHUP
+    // sent right after banner receipt is never lost to the default process disposition.
+    #[cfg(unix)]
+    let (sigterm, sighup) = {
+        use tokio::signal::unix::{SignalKind, signal};
+        (
+            signal(SignalKind::terminate()).ok(),
+            signal(SignalKind::hangup()).ok(),
+        )
+    };
     if let Some(http_addr) = runtime.admin_http_addr() {
         println!(
             "dnsrd listening: udp={:?} tcp={:?} admin_http={http_addr}",
@@ -230,6 +240,17 @@ async fn run_daemon(
     }
     let _ = std::io::Write::flush(&mut std::io::stdout());
 
+    #[cfg(unix)]
+    run_until_shutdown(
+        &config_path,
+        explicit_lkg_path.as_deref(),
+        env_auth_token.as_deref(),
+        &runtime,
+        sigterm,
+        sighup,
+    )
+    .await;
+    #[cfg(not(unix))]
     run_until_shutdown(
         &config_path,
         explicit_lkg_path.as_deref(),
@@ -250,12 +271,9 @@ async fn run_until_shutdown(
     explicit_lkg_path: Option<&Path>,
     env_auth_token: Option<&str>,
     runtime: &DnsRuntime,
+    mut sigterm: Option<tokio::signal::unix::Signal>,
+    mut sighup: Option<tokio::signal::unix::Signal>,
 ) {
-    use tokio::signal::unix::{SignalKind, signal};
-
-    let mut sigterm = signal(SignalKind::terminate()).ok();
-    let mut sighup = signal(SignalKind::hangup()).ok();
-
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {

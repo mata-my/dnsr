@@ -141,7 +141,8 @@ async fn net02_tcp_server_closes_slowloris_trickle_within_frame_deadline() {
     let srv = BoundDnsServer::bind(cfg, Arc::new(EchoHandler))
         .await
         .unwrap()
-        .spawn();
+        .try_spawn()
+        .unwrap();
     let addr = srv.local_tcp_addrs()[0];
 
     let mut client = TcpStream::connect(addr).await.unwrap();
@@ -208,7 +209,8 @@ async fn net04_per_ip_connection_cap_blocks_excess_and_releases_on_drop() {
     let srv = BoundDnsServer::bind(cfg, Arc::new(EchoHandler))
         .await
         .unwrap()
-        .spawn();
+        .try_spawn()
+        .unwrap();
     let addr = srv.local_tcp_addrs()[0];
 
     let mut c1 = TcpStream::connect(addr).await.unwrap();

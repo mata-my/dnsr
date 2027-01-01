@@ -136,7 +136,7 @@ async fn initial_tsig_axfr_sync_activates_secondary_snapshot() {
     let srv = AuthoritativeServer::bind(cfg, primary_router(primary_snap))
         .await
         .unwrap();
-    let handle = srv.spawn();
+    let handle = srv.try_spawn().unwrap();
     let tcp_addr = handle.local_tcp_addrs()[0];
 
     // Secondary starts on an older seed generation (id = 1, serial = 1).
@@ -192,7 +192,7 @@ async fn unauthorized_and_wrong_tsig_axfr_preserve_secondary_state() {
     let srv = AuthoritativeServer::bind(cfg, primary_router(primary_snap))
         .await
         .unwrap();
-    let handle = srv.spawn();
+    let handle = srv.try_spawn().unwrap();
     let tcp_addr = handle.local_tcp_addrs()[0];
 
     let seed = build_snapshot(1, 10, "app IN A 192.0.2.10\n");

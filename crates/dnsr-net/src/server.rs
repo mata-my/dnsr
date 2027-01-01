@@ -8,7 +8,7 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -367,6 +367,101 @@ impl std::fmt::Debug for dyn DnsServerHandler {
     }
 }
 
+/// Live UDP worker and TCP listener health counters shared with readiness and health endpoints.
+#[derive(Debug)]
+pub struct WorkerHealth {
+    configured_udp_workers: AtomicUsize,
+    running_udp_workers: AtomicUsize,
+    tcp_configured: AtomicUsize,
+    tcp_running: AtomicUsize,
+}
+
+impl WorkerHealth {
+    /// Creates a new [`WorkerHealth`] initialized with configured listener/worker counts and
+    /// zero active workers.
+    #[must_use]
+    pub const fn new(configured_udp_workers: usize, tcp_configured: usize) -> Self {
+        Self::with_counts(configured_udp_workers, 0, tcp_configured, 0)
+    }
+
+    /// Creates a [`WorkerHealth`] with explicit configured and active worker counts.
+    #[must_use]
+    pub const fn with_counts(
+        configured_udp_workers: usize,
+        running_udp_workers: usize,
+        tcp_configured: usize,
+        tcp_running: usize,
+    ) -> Self {
+        Self {
+            configured_udp_workers: AtomicUsize::new(configured_udp_workers),
+            running_udp_workers: AtomicUsize::new(running_udp_workers),
+            tcp_configured: AtomicUsize::new(tcp_configured),
+            tcp_running: AtomicUsize::new(tcp_running),
+        }
+    }
+
+    /// Returns the number of UDP worker threads configured.
+    #[must_use]
+    pub fn configured_udp_workers(&self) -> usize {
+        self.configured_udp_workers.load(Ordering::Acquire)
+    }
+
+    /// Returns the number of UDP worker threads currently active.
+    #[must_use]
+    pub fn running_udp_workers(&self) -> usize {
+        self.running_udp_workers.load(Ordering::Acquire)
+    }
+
+    /// Returns the number of TCP listener tasks configured.
+    #[must_use]
+    pub fn tcp_configured(&self) -> usize {
+        self.tcp_configured.load(Ordering::Acquire)
+    }
+
+    /// Returns the number of TCP listener tasks currently active.
+    #[must_use]
+    pub fn tcp_running(&self) -> usize {
+        self.tcp_running.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` when every configured UDP worker and TCP listener is active.
+    #[must_use]
+    pub fn listeners_healthy(&self) -> bool {
+        self.running_udp_workers() >= self.configured_udp_workers()
+            && self.tcp_running() >= self.tcp_configured()
+    }
+}
+
+struct UdpWorkerGuard(Arc<WorkerHealth>);
+
+impl UdpWorkerGuard {
+    fn enter(health: Arc<WorkerHealth>) -> Self {
+        health.running_udp_workers.fetch_add(1, Ordering::AcqRel);
+        Self(health)
+    }
+}
+
+impl Drop for UdpWorkerGuard {
+    fn drop(&mut self) {
+        self.0.running_udp_workers.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct TcpListenerGuard(Arc<WorkerHealth>);
+
+impl TcpListenerGuard {
+    fn enter(health: Arc<WorkerHealth>) -> Self {
+        health.tcp_running.fetch_add(1, Ordering::AcqRel);
+        Self(health)
+    }
+}
+
+impl Drop for TcpListenerGuard {
+    fn drop(&mut self) {
+        self.0.tcp_running.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 impl BoundDnsServer {
     /// Binds all configured UDP and TCP sockets and attaches synchronous `handler`.
     pub async fn bind(
@@ -440,10 +535,21 @@ impl BoundDnsServer {
         &self.local_tcp_addrs
     }
 
-    /// Spawns dedicated OS-thread UDP workers and Tokio TCP listener loops, returning a
-    /// [`RunningDnsServer`] handle.
-    #[must_use]
-    pub fn spawn(self) -> RunningDnsServer {
+    /// Spawns dedicated OS-thread UDP workers and Tokio TCP listener loops, failing fast and
+    /// cleaning up any already-started workers if any thread fails to spawn or initialize.
+    pub fn try_spawn(self) -> io::Result<RunningDnsServer> {
+        self.try_spawn_with(|name, body| std::thread::Builder::new().name(name).spawn(body))
+    }
+
+    /// Like [`Self::try_spawn`], accepting a custom thread spawner (useful for deterministic
+    /// startup-failure and cleanup tests).
+    pub fn try_spawn_with<F>(self, mut spawner: F) -> io::Result<RunningDnsServer>
+    where
+        F: FnMut(
+            String,
+            Box<dyn FnOnce() + Send + 'static>,
+        ) -> io::Result<std::thread::JoinHandle<()>>,
+    {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let in_flight = Arc::new(Semaphore::new(self.config.max_in_flight.max(1)));
@@ -459,36 +565,69 @@ impl BoundDnsServer {
             None
         };
         let tokio_handle = tokio::runtime::Handle::current();
+        let health = Arc::new(WorkerHealth::new(
+            self.udp_sockets.len(),
+            self.tcp_listeners.len(),
+        ));
 
-        let mut udp_threads = Vec::with_capacity(self.udp_sockets.len());
+        let mut udp_threads: Vec<std::thread::JoinHandle<()>> =
+            Vec::with_capacity(self.udp_sockets.len());
         for (idx, socket) in self.udp_sockets.into_iter().enumerate() {
             let handler = self.handler.clone();
             let in_flight = Arc::clone(&in_flight);
             let buf_pool = Arc::clone(&buf_pool);
             let rrl = rrl.clone();
-            let shutdown_flag = Arc::clone(&shutdown_flag);
+            let shutdown_flag_worker = Arc::clone(&shutdown_flag);
             let rt_handle = tokio_handle.clone();
+            let health_worker = Arc::clone(&health);
+            let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
             let name = format!("dnsr-udp-{idx}");
-            let thread = std::thread::Builder::new().name(name).spawn(move || {
-                run_udp_worker_thread(
-                    socket,
-                    handler,
-                    in_flight,
-                    buf_pool,
-                    udp_buf_bytes,
-                    rrl,
-                    shutdown_flag,
-                    rt_handle,
-                );
-            });
-            if let Ok(handle) = thread {
-                udp_threads.push(handle);
+            let spawn_res = spawner(
+                name,
+                Box::new(move || {
+                    let _guard = UdpWorkerGuard::enter(health_worker);
+                    let _ = ready_tx.send(());
+                    run_udp_worker_thread(
+                        socket,
+                        handler,
+                        in_flight,
+                        buf_pool,
+                        udp_buf_bytes,
+                        rrl,
+                        shutdown_flag_worker,
+                        rt_handle,
+                    );
+                }),
+            );
+            let handle = match spawn_res {
+                Ok(h) => h,
+                Err(err) => {
+                    shutdown_flag.store(true, Ordering::Release);
+                    let _ = shutdown_tx.send(true);
+                    for prev in udp_threads {
+                        let _ = prev.join();
+                    }
+                    return Err(err);
+                }
+            };
+            if ready_rx.recv().is_err() {
+                shutdown_flag.store(true, Ordering::Release);
+                let _ = shutdown_tx.send(true);
+                let _ = handle.join();
+                for prev in udp_threads {
+                    let _ = prev.join();
+                }
+                return Err(io::Error::other(format!(
+                    "UDP worker dnsr-udp-{idx} exited before entering serve loop"
+                )));
             }
+            udp_threads.push(handle);
         }
 
         let mut tcp_tasks = Vec::with_capacity(self.tcp_listeners.len());
         let per_ip_limiter = Arc::new(PerIpConnLimiter::new(self.config.max_connections_per_ip));
         for listener in self.tcp_listeners {
+            let tcp_guard = TcpListenerGuard::enter(Arc::clone(&health));
             tcp_tasks.push(tokio::spawn(run_tcp_listener(
                 listener,
                 self.handler.clone(),
@@ -500,17 +639,19 @@ impl BoundDnsServer {
                 self.config.tcp_read_timeout,
                 self.config.transport_limits,
                 shutdown_rx.clone(),
+                tcp_guard,
             )));
         }
 
-        RunningDnsServer {
+        Ok(RunningDnsServer {
             local_udp_addrs: self.local_udp_addrs,
             local_tcp_addrs: self.local_tcp_addrs,
             shutdown_tx,
             shutdown_flag,
+            health,
             udp_threads,
             tcp_tasks,
-        }
+        })
     }
 }
 
@@ -521,6 +662,7 @@ pub struct RunningDnsServer {
     local_tcp_addrs: Vec<SocketAddr>,
     shutdown_tx: watch::Sender<bool>,
     shutdown_flag: Arc<AtomicBool>,
+    health: Arc<WorkerHealth>,
     udp_threads: Vec<std::thread::JoinHandle<()>>,
     tcp_tasks: Vec<JoinHandle<()>>,
 }
@@ -543,6 +685,12 @@ impl RunningDnsServer {
     #[must_use]
     pub fn local_tcp_addrs(&self) -> &[SocketAddr] {
         &self.local_tcp_addrs
+    }
+
+    /// Returns a cloned handle to the shared live [`WorkerHealth`] counters.
+    #[must_use]
+    pub fn health(&self) -> Arc<WorkerHealth> {
+        Arc::clone(&self.health)
     }
 
     /// Signals graceful shutdown and waits for every UDP worker thread and TCP task to exit.
@@ -1410,6 +1558,7 @@ async fn run_tcp_listener(
     read_timeout: Duration,
     limits: TransportLimits,
     mut shutdown_rx: watch::Receiver<bool>,
+    _tcp_guard: TcpListenerGuard,
 ) {
     let mut conn_tasks: JoinSet<()> = JoinSet::new();
     let mut accept_backoff = ACCEPT_BACKOFF_MIN;
@@ -1489,6 +1638,7 @@ async fn handle_tcp_connection(
     let mut head: usize = 0;
     let mut tail: usize = 0;
     let mut frame_deadline: Option<std::time::Instant> = None;
+    let mut eof = false;
     let mut handled_queries: usize = 0;
     let query_cap = max_queries_per_conn.max(1);
     let mut write_buf = Vec::with_capacity(TCP_WRITE_BUF_INIT);
@@ -1622,6 +1772,10 @@ async fn handle_tcp_connection(
         if !flush_write_buf(&mut stream, &mut write_buf, read_timeout, &mut shutdown_rx).await {
             break 'conn;
         }
+        if eof {
+            let _ = tokio::time::timeout(read_timeout, stream.shutdown()).await;
+            break 'conn;
+        }
         if *shutdown_rx.borrow() {
             break 'conn;
         }
@@ -1683,7 +1837,11 @@ async fn handle_tcp_connection(
             res = tokio::time::timeout(wait_timeout, stream.read(dst)) => res,
         };
         match read_res {
-            Ok(Ok(0)) => break 'conn,
+            Ok(Ok(0)) => {
+                // Drain any complete frames already buffered and flush pending replies before FIN.
+                eof = true;
+                continue 'conn;
+            }
             Ok(Ok(n)) => {
                 if tail == 0 && n > 0 {
                     frame_deadline = Some(std::time::Instant::now() + read_timeout);
@@ -1848,7 +2006,7 @@ mod tests {
             ..ServerListenerConfig::default()
         };
         let bound = BoundDnsServer::bind(cfg, handler).await.unwrap();
-        let running = bound.spawn();
+        let running = bound.try_spawn().unwrap();
         let udp_addr = running.local_udp_addrs()[0];
         let tcp_addr = running.local_tcp_addrs()[0];
 
@@ -1892,7 +2050,7 @@ mod tests {
         let bound = BoundDnsServer::bind(cfg, Arc::clone(&handler) as Arc<dyn DnsServerHandler>)
             .await
             .unwrap();
-        let running = bound.spawn();
+        let running = bound.try_spawn().unwrap();
         let tcp_addr = running.local_tcp_addrs()[0];
 
         let mut c1 = TcpStream::connect(tcp_addr).await.unwrap();
@@ -1957,7 +2115,7 @@ mod tests {
         let bound = BoundDnsServer::bind_async(cfg, Arc::new(AsyncEchoHandler))
             .await
             .unwrap();
-        let running = bound.spawn();
+        let running = bound.try_spawn().unwrap();
         let udp_addr = running.local_udp_addrs()[0];
         let tcp_addr = running.local_tcp_addrs()[0];
 
@@ -2023,7 +2181,8 @@ mod tests {
         let eph = BoundDnsServer::bind_async(eph_cfg, Arc::new(AsyncEchoHandler))
             .await
             .unwrap()
-            .spawn();
+            .try_spawn()
+            .unwrap();
         assert_eq!(eph.local_udp_addrs().len(), 1);
         let eph_addr = eph.local_udp_addrs()[0];
         let cli = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -2048,7 +2207,8 @@ mod tests {
         let rp = BoundDnsServer::bind_async(rp_cfg, Arc::new(AsyncEchoHandler))
             .await
             .unwrap()
-            .spawn();
+            .try_spawn()
+            .unwrap();
         assert_eq!(rp.local_udp_addrs(), &[fixed_addr]);
         for i in 0..8u8 {
             let msg = [b'r', i];
@@ -2125,7 +2285,8 @@ mod tests {
         let running = BoundDnsServer::bind_async(cfg, handler_dyn)
             .await
             .unwrap()
-            .spawn();
+            .try_spawn()
+            .unwrap();
         let udp_addr = running.local_udp_addrs()[0];
         let tcp_addr = running.local_tcp_addrs()[0];
 
@@ -2176,7 +2337,8 @@ mod tests {
         let running = BoundDnsServer::bind_async(cfg, Arc::new(AsyncEchoHandler))
             .await
             .unwrap()
-            .spawn();
+            .try_spawn()
+            .unwrap();
 
         let burst = 128usize;
         let cli = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -2212,7 +2374,8 @@ mod tests {
         let running = BoundDnsServer::bind_async(cfg, Arc::new(AsyncEchoHandler))
             .await
             .unwrap()
-            .spawn();
+            .try_spawn()
+            .unwrap();
         let port = running.local_udp_addrs()[0].port();
         let target_1: SocketAddr = SocketAddr::from(([127, 0, 0, 1], port));
         let target_2: SocketAddr = SocketAddr::from(([127, 0, 0, 2], port));
@@ -2263,6 +2426,80 @@ mod tests {
                 got_2.insert(buf[1]);
             }
             assert_eq!(got_2.len(), per_dest);
+        }
+
+        running.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn try_spawn_failure_cleans_up_previously_started_workers() {
+        let cfg = ServerListenerConfig {
+            udp_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            udp_workers: 3,
+            ..ServerListenerConfig::default()
+        };
+        let bound = BoundDnsServer::bind_async(cfg, Arc::new(AsyncEchoHandler))
+            .await
+            .unwrap();
+        let spawned = std::sync::Arc::new(AtomicUsize::new(0));
+        let exited = std::sync::Arc::new(AtomicUsize::new(0));
+        let spawned_cb = Arc::clone(&spawned);
+        let exited_cb = Arc::clone(&exited);
+        let err = bound
+            .try_spawn_with(move |name, body| {
+                let n = spawned_cb.fetch_add(1, Ordering::AcqRel);
+                if n == 2 {
+                    return Err(io::Error::other("simulated thread spawn failure"));
+                }
+                let ex = Arc::clone(&exited_cb);
+                std::thread::Builder::new().name(name).spawn(move || {
+                    body();
+                    ex.fetch_add(1, Ordering::AcqRel);
+                })
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("simulated thread spawn failure"));
+        // Workers 0 and 1 were started and must have been signaled and joined cleanly.
+        assert_eq!(spawned.load(Ordering::Acquire), 3);
+        assert_eq!(exited.load(Ordering::Acquire), 2);
+    }
+
+    #[tokio::test]
+    async fn tcp_pipelined_immediate_fin_drains_all_frames_without_loss() {
+        let cfg = ServerListenerConfig {
+            tcp_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            tcp_idle_timeout: Duration::from_secs(2),
+            tcp_read_timeout: Duration::from_secs(2),
+            ..ServerListenerConfig::default()
+        };
+        let running = BoundDnsServer::bind_async(cfg, Arc::new(AsyncEchoHandler))
+            .await
+            .unwrap()
+            .try_spawn()
+            .unwrap();
+        let tcp_addr = running.local_tcp_addrs()[0];
+
+        let mut stream = TcpStream::connect(tcp_addr).await.unwrap();
+        let count = 50usize;
+        let mut batch = Vec::new();
+        for i in 0..count {
+            let payload = format!("pipe-{i:02}");
+            let mut frame = vec![0u8; payload.len() + TCP_LEN_PREFIX_BYTES];
+            let flen = encode_tcp_frame(payload.as_bytes(), &mut frame, &TransportLimits::DEFAULT)
+                .unwrap();
+            batch.extend_from_slice(&frame[..flen]);
+        }
+        stream.write_all(&batch).await.unwrap();
+        stream.flush().await.unwrap();
+        // Send TCP FIN immediately after pipelined queries.
+        stream.shutdown().await.unwrap();
+
+        for i in 0..count {
+            let expected = format!("pipe-{i:02}");
+            let got = tokio::time::timeout(Duration::from_secs(2), recv_frame(&mut stream))
+                .await
+                .unwrap();
+            assert_eq!(got, expected.as_bytes());
         }
 
         running.shutdown().await;
