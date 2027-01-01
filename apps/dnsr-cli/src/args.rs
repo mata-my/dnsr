@@ -49,6 +49,7 @@ Options:
   --rd                 Set Recursion Desired (RD=1)
   --tsig-key <NAME>    Authenticated TSIG key name for view matching
   --compare-views      Compare resolution across every configured view side-by-side
+  --compare-mode <M>   namespaces (default) or effective (marks selected/shadowed)
   --json               Emit JSON output (sonic-rs)
   -h, --help           Show this help text";
 
@@ -146,6 +147,8 @@ pub struct SimulateArgs {
     pub tsig_key: Option<Name>,
     /// Compare resolution across all configured views side-by-side.
     pub compare_views: bool,
+    /// Comparison mode (`namespaces` or `effective`).
+    pub compare_mode: String,
     /// Emit JSON output when `true`.
     pub json: bool,
 }
@@ -314,6 +317,7 @@ where
     let mut rd = false;
     let mut tsig_key: Option<Name> = None;
     let mut compare_views = false;
+    let mut compare_mode = String::from("namespaces");
     let mut json = false;
 
     while let Some(arg) = iter.next() {
@@ -376,6 +380,18 @@ where
                 );
             }
             "--compare-views" => compare_views = true,
+            "--compare-mode" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| String::from("--compare-mode requires namespaces or effective"))?
+                    .to_ascii_lowercase();
+                if val != "namespaces" && val != "effective" {
+                    return Err(format!(
+                        "invalid --compare-mode `{val}` (expected namespaces or effective)"
+                    ));
+                }
+                compare_mode = val;
+            }
             "--json" => json = true,
             other => return Err(format!("unknown simulate option `{other}`")),
         }
@@ -399,6 +415,7 @@ where
         rd,
         tsig_key,
         compare_views,
+        compare_mode,
         json,
     }))
 }

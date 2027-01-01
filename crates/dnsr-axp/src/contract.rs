@@ -101,11 +101,30 @@ pub struct AdminSimulationSummary {
     pub trace: Vec<String>,
 }
 
+/// Comparison mode for [`AdminCommand::CompareViews`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdminCompareMode {
+    /// Evaluates every view independently as a namespace comparison.
+    #[default]
+    Namespaces,
+    /// Evaluates every view against the supplied request context, flagging selected/shadowed.
+    Effective,
+}
+
 /// Serializable row returned by [`AdminCommand::CompareViews`].
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct AdminViewComparisonRow {
     /// View name evaluated.
     pub view_name: String,
+    /// Whether this view's selector matches the request context.
+    pub eligible: bool,
+    /// Whether this view is the selected winner.
+    pub selected: bool,
+    /// Whether this view was eligible but shadowed by an earlier view.
+    pub shadowed: bool,
+    /// Human-readable reason explaining selection, shadowing, or mismatch.
+    pub match_reason: String,
     /// Most specific authoritative zone covering the query name, if any.
     pub matched_zone: Option<String>,
     /// Resolution mode taken by this view.
@@ -116,6 +135,10 @@ pub struct AdminViewComparisonRow {
     pub answers: Vec<String>,
     /// Ordered policy sets configured on this view.
     pub applied_policy_sets: Vec<String>,
+    /// Effective upstream resolver group when forwarding, if any.
+    pub resolver_group: Option<String>,
+    /// Effective cache partition key when forwarding, if any.
+    pub cache_partition: Option<String>,
 }
 
 /// Caller request submitted to [`AdminHandler`] / [`AuthorizedDispatcher`].

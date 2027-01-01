@@ -1530,6 +1530,7 @@ impl DnsRuntime {
         crate::simulate::simulate_query_for_state(
             &snap.config,
             &snap.router,
+            &snap.compiled_profiles,
             &snap.compiled_view_policies,
             snap.config_revision,
             snap.publication_revision,
@@ -1537,7 +1538,8 @@ impl DnsRuntime {
         )
     }
 
-    /// Compares how every configured view in the active snapshot resolves `(qname, qtype, rd)`.
+    /// Compares how every configured view in the active snapshot resolves `(qname, qtype, rd)`
+    /// using [`crate::simulate::CompareMode::Namespaces`].
     #[must_use]
     pub fn compare_all_views(
         &self,
@@ -1545,14 +1547,33 @@ impl DnsRuntime {
         qtype: dnsr_proto::RecordType,
         rd: bool,
     ) -> Vec<crate::simulate::ViewComparisonRow> {
+        let req = crate::simulate::SimulationRequest {
+            client_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            destination_ip: None,
+            qname: qname.clone(),
+            qtype,
+            transport: String::from("udp"),
+            rd,
+            tsig_key: None,
+        };
+        self.compare_all_views_with_mode(&req, crate::simulate::CompareMode::Namespaces)
+    }
+
+    /// Compares how every configured view in the active snapshot resolves `req` under `mode`.
+    #[must_use]
+    pub fn compare_all_views_with_mode(
+        &self,
+        req: &crate::simulate::SimulationRequest,
+        mode: crate::simulate::CompareMode,
+    ) -> Vec<crate::simulate::ViewComparisonRow> {
         let snap = self.active_snapshot();
-        crate::simulate::compare_all_views_for_state(
+        crate::simulate::compare_all_views_with_mode_for_state(
             &snap.config,
             &snap.router,
+            &snap.compiled_profiles,
             &snap.compiled_view_policies,
-            qname,
-            qtype,
-            rd,
+            req,
+            mode,
         )
     }
 

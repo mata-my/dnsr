@@ -1,8 +1,8 @@
 //! Offline deterministic resolution simulator CLI command (`dnsr simulate`).
 
 use dnsr_server::{
-    SimulationRequest, compare_all_views_for_deployment, compile_deployment, load_config,
-    simulate_query_for_deployment,
+    CompareMode, SimulationRequest, compare_all_views_with_mode_for_deployment, compile_deployment,
+    load_config, simulate_query_for_deployment,
 };
 
 use crate::args::SimulateArgs;
@@ -14,23 +14,61 @@ pub fn execute_simulate(args: &SimulateArgs) -> Result<QueryOutcome, String> {
     let deployment = compile_deployment(cfg, 0).map_err(|err| err.to_string())?;
 
     if args.compare_views {
-        let rows = compare_all_views_for_deployment(&deployment, &args.qname, args.qtype, args.rd);
+        let mode = if args.compare_mode == "effective" {
+            CompareMode::Effective
+        } else {
+            CompareMode::Namespaces
+        };
+        let req = SimulationRequest {
+            client_ip: args.client_ip,
+            destination_ip: args.destination_ip,
+            qname: args.qname.clone(),
+            qtype: args.qtype,
+            transport: args.transport.clone(),
+            rd: args.rd,
+            tsig_key: args.tsig_key.clone(),
+        };
+        let rows = compare_all_views_with_mode_for_deployment(&deployment, &req, mode);
         let output = if args.json {
             sonic_rs::to_string_pretty(&rows).map_err(|err| err.to_string())?
         } else {
             let mut lines = Vec::with_capacity(rows.len().saturating_add(1));
-            lines.push(format!(
-                "{:<16} {:<16} {:<10} {}",
-                "VIEW", "MODE", "RCODE", "ANSWERS"
-            ));
-            for row in rows {
+            if mode == CompareMode::Effective {
                 lines.push(format!(
-                    "{:<16} {:<16} {:<10} {}",
-                    row.view_name,
-                    row.resolution_mode,
-                    row.rcode,
-                    row.answers.join(", ")
+                    "{:<16} {:<10} {:<18} {:<10} {}",
+                    "VIEW", "STATE", "MODE", "RCODE", "ANSWERS"
                 ));
+                for row in rows {
+                    let state = if row.selected {
+                        "selected"
+                    } else if row.shadowed {
+                        "shadowed"
+                    } else {
+                        "skip"
+                    };
+                    lines.push(format!(
+                        "{:<16} {:<10} {:<18} {:<10} {}",
+                        row.view_name,
+                        state,
+                        row.resolution_mode,
+                        row.rcode,
+                        row.answers.join(", ")
+                    ));
+                }
+            } else {
+                lines.push(format!(
+                    "{:<16} {:<18} {:<10} {}",
+                    "VIEW", "MODE", "RCODE", "ANSWERS"
+                ));
+                for row in rows {
+                    lines.push(format!(
+                        "{:<16} {:<18} {:<10} {}",
+                        row.view_name,
+                        row.resolution_mode,
+                        row.rcode,
+                        row.answers.join(", ")
+                    ));
+                }
             }
             lines.join("\n")
         };

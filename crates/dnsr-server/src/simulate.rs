@@ -1,16 +1,36 @@
 //! Pure in-memory deterministic DNS resolution simulator and cross-view comparison engine.
+//!
+//! Delegates all view/profile/policy/ACL/conditional-forwarding/cache-partition decisions to
+//! [`dnsr_service::plan_resolution_inputs`] / [`dnsr_service::plan_resolution_for_forced_view`]
+//! so simulation results match live sync and async runtime execution identically with zero I/O.
 
 use std::net::IpAddr;
 
-use dnsr_authoritative::{DnsView, ViewRouter, ViewSelectContext};
-use dnsr_policy::{PolicyAction, PolicyQuery};
+use dnsr_authoritative::{DnsView, ViewMatch, ViewRouter, ViewSelectContext};
+use dnsr_policy::PolicyAction;
 use dnsr_proto::{
-    HeaderFlags, MessageBuilder, MessageView, Name, Question, RDataRef, RecordClass, RecordType,
-    ResourceLimits, WireWriter,
+    HeaderFlags, MessageBuilder, MessageView, Name, Question, RData, RDataRef, RecordClass,
+    RecordType, ResourceLimits, WireWriter,
+};
+use dnsr_service::{
+    AccessControl, ClientProfile, ConditionalForwardRule, PlanInputs, PlanResolutionMode,
+    ViewContext, plan_resolution_for_forced_view, plan_resolution_inputs,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::config::{ResolvedConfig, ResolvedViewConfig, ValidatedDeployment, ViewPolicyMap};
+
+/// Controls how multi-view comparison evaluates each configured view.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompareMode {
+    /// Evaluates every view independently as if selected (namespace/zone/policy comparison).
+    #[default]
+    Namespaces,
+    /// Evaluates every view against the supplied request context, marking `selected` and
+    /// `shadowed` views according to actual first-match precedence.
+    Effective,
+}
 
 /// Deterministic query simulation input evaluated purely in memory (zero network I/O).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,8 +96,9 @@ pub struct SimulationResult {
     pub applied_policy_sets: Vec<String>,
     /// Most specific authoritative zone covering `qname`, if selected.
     pub selected_zone: Option<String>,
-    /// Resolution path (`"authoritative"`, `"forward"`, `"policy_block"`, `"policy_redirect"`,
-    /// `"policy_refuse"`, `"policy_nodata"`, or `"refused"`).
+    /// Resolution path (`"authoritative"`, `"conditional_forward"`, `"forward"`,
+    /// `"policy_block"`, `"policy_redirect"`, `"policy_refuse"`, `"policy_nodata"`,
+    /// `"policy_truncate"`, or `"refused"`).
     pub resolution_mode: String,
     /// Resulting DNS response code (or `"FORWARD"` when forwarded upstream).
     pub rcode: String,
@@ -102,6 +123,15 @@ pub struct SimulationResult {
 pub struct ViewComparisonRow {
     /// Evaluated view name.
     pub view_name: String,
+    /// Whether this view's selector matches the request context (`true` for all in `namespaces`
+    /// mode).
+    pub eligible: bool,
+    /// Whether this view is the winning selected view for the request.
+    pub selected: bool,
+    /// Whether this view was eligible but shadowed by an earlier matching view.
+    pub shadowed: bool,
+    /// Human-readable reason describing selection, shadowing, or mismatch.
+    pub match_reason: String,
     /// Most specific authoritative zone covering `qname` in this view, if any.
     pub matched_zone: Option<String>,
     /// Resolution path taken in this view.
@@ -112,6 +142,10 @@ pub struct ViewComparisonRow {
     pub answers: Vec<String>,
     /// Ordered `[policy_sets]` configured on this view.
     pub applied_policy_sets: Vec<String>,
+    /// Effective upstream resolver group when forwarded, if any.
+    pub resolver_group: Option<String>,
+    /// Effective cache partition key when forwarded, if any.
+    pub cache_partition: Option<String>,
 }
 
 fn format_rdata_summary(rdata: RDataRef<'_>) -> String {
@@ -123,6 +157,19 @@ fn format_rdata_summary(rdata: RDataRef<'_>) -> String {
         RDataRef::PTR(n) => n.to_string(),
         RDataRef::MX(mx) => format!("{} {}", mx.preference(), mx.exchange()),
         RDataRef::SOA(soa) => format!("{} {} {}", soa.mname(), soa.rname(), soa.serial().to_u32()),
+        other => format!("{other:?}"),
+    }
+}
+
+fn format_owned_rdata_summary(rdata: &RData) -> String {
+    match rdata {
+        RData::A(ip) => ip.to_string(),
+        RData::AAAA(ip) => ip.to_string(),
+        RData::CNAME(n) => n.to_string(),
+        RData::NS(n) => n.to_string(),
+        RData::PTR(n) => n.to_string(),
+        RData::MX(mx) => format!("{} {}", mx.preference, mx.exchange),
+        RData::SOA(soa) => format!("{} {} {}", soa.mname, soa.rname, soa.serial.to_u32()),
         other => format!("{other:?}"),
     }
 }
@@ -188,158 +235,216 @@ fn evaluate_authoritative_in_view(
     (selected_zone, rcode, answers, min_ttl)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn simulate_single_view(
+fn build_view_contexts(
     cfg: &ResolvedConfig,
-    view_cfg: &ResolvedViewConfig,
-    view: &DnsView,
     compiled_view_policies: &ViewPolicyMap,
+) -> Vec<ViewContext> {
+    let mut contexts = Vec::with_capacity(cfg.views.len());
+    for view_cfg in &cfg.views {
+        let policy = compiled_view_policies.get(&view_cfg.name).cloned();
+        let (recursion, resolver_group, cache_partition, conditional_forwards) =
+            match view_cfg.resolution {
+                Some(ref res) => {
+                    let mut conds = Vec::with_capacity(res.conditional_forward.len());
+                    for rule in &res.conditional_forward {
+                        if let Ok(suffix) = Name::from_presentation(&rule.suffix) {
+                            conds.push(ConditionalForwardRule {
+                                suffix,
+                                group: rule.group.clone(),
+                                no_cache: rule.no_cache,
+                                no_edns: rule.no_edns,
+                            });
+                        }
+                    }
+                    (
+                        res.recursion,
+                        res.resolver_group.clone(),
+                        res.cache_partition.clone(),
+                        conds,
+                    )
+                }
+                None => (None, None, None, Vec::new()),
+            };
+        contexts.push(ViewContext {
+            name: view_cfg.name.clone(),
+            view_match: ViewMatch {
+                clients: view_cfg.match_clients.clone(),
+                destinations: view_cfg.match_destinations.clone(),
+                tsig_keys: view_cfg.match_tsig_keys.clone(),
+                match_recursive_only: view_cfg.match_recursive_only,
+            },
+            recursion,
+            resolver_group,
+            cache_partition,
+            policy,
+            conditional_forwards,
+        });
+    }
+    contexts
+}
+
+fn build_global_conditionals(cfg: &ResolvedConfig) -> Vec<ConditionalForwardRule> {
+    let Some(ref fwd) = cfg.forwarding else {
+        return Vec::new();
+    };
+    let mut rules = Vec::with_capacity(fwd.rules.len());
+    for rule in &fwd.rules {
+        if let Ok(suffix) = Name::from_presentation(&rule.suffix) {
+            rules.push(ConditionalForwardRule {
+                suffix,
+                group: rule.group.clone(),
+                no_cache: rule.no_cache,
+                no_edns: rule.no_edns,
+            });
+        }
+    }
+    rules
+}
+
+fn build_access_control(cfg: &ResolvedConfig) -> AccessControl {
+    AccessControl {
+        permitted_authoritative_clients: cfg.access_control.permitted_authoritative_clients.clone(),
+        permitted_recursive_clients: cfg.access_control.permitted_recursive_clients.clone(),
+        unmatched_client_policy: cfg.access_control.unmatched_client_policy,
+        default_profile: cfg.access_control.default_profile.clone(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn materialize_plan(
+    cfg: &ResolvedConfig,
+    router: &ViewRouter,
+    view_cfg: Option<&ResolvedViewConfig>,
+    plan: &dnsr_service::ResolutionPlan<'_>,
     req: &SimulationRequest,
     config_revision: u64,
     publication_revision: u64,
     mut trace: Vec<String>,
 ) -> SimulationResult {
-    let matched_profile = cfg
-        .profiles
-        .iter()
-        .find(|p| p.networks.iter().any(|cidr| cidr.contains(req.client_ip)));
-    let matched_profile_name = matched_profile.map(|p| p.name.clone());
-    if let Some(ref pname) = matched_profile_name {
-        trace.push(format!("profile_select: matched `{pname}`"));
-    } else {
-        trace.push(String::from("profile_select: none"));
+    let matched_view = plan.matched_view_name.map(str::to_owned);
+    let matched_profile = plan.matched_profile.map(|p| p.name.clone());
+    let applied_policy_sets = view_cfg.map(|v| v.policy_sets.clone()).unwrap_or_default();
+
+    trace.push(match plan.matched_view_name {
+        Some(name) => format!("view_select: matched `{name}`"),
+        None => String::from("view_select: no matching view"),
+    });
+    trace.push(match matched_profile.as_deref() {
+        Some(name) => format!("profile_select: matched `{name}`"),
+        None => String::from("profile_select: none"),
+    });
+    if let Some(ref dec) = plan.policy_decision {
+        trace.push(format!(
+            "policy_eval: sets={applied_policy_sets:?} action={:?}",
+            dec.action
+        ));
     }
 
-    let applied_policy_sets = view_cfg.policy_sets.clone();
-    let mut force_forward_group: Option<String> = None;
-    if !view_cfg.policy_sets.is_empty() {
-        if let Some(pol) = compiled_view_policies.get(&view_cfg.name) {
-            let dec = pol.evaluate(&PolicyQuery {
-                client_ip: req.client_ip,
-                qname: req.qname.clone(),
-                qtype: req.qtype,
-            });
-            trace.push(format!(
-                "policy_eval: sets={:?} action={:?}",
-                view_cfg.policy_sets, dec.action
-            ));
-            match dec.action {
-                PolicyAction::Allow
-                | PolicyAction::Observe
-                | PolicyAction::Tag(_)
-                | PolicyAction::Mirror(_) => {}
-                PolicyAction::Forward(group) => {
-                    force_forward_group = Some(group);
-                }
-                PolicyAction::NxDomain => {
-                    return SimulationResult {
-                        matched_view: Some(view_cfg.name.clone()),
-                        matched_profile: matched_profile_name,
-                        applied_policy_sets,
-                        selected_zone: None,
-                        resolution_mode: String::from("policy_block"),
-                        rcode: String::from("NXDOMAIN"),
-                        answers: Vec::new(),
-                        min_ttl: None,
-                        cache_partition: None,
-                        resolver_group: None,
-                        config_revision,
-                        publication_revision,
-                        trace,
-                    };
-                }
-                PolicyAction::NoData => {
-                    return SimulationResult {
-                        matched_view: Some(view_cfg.name.clone()),
-                        matched_profile: matched_profile_name,
-                        applied_policy_sets,
-                        selected_zone: None,
-                        resolution_mode: String::from("policy_nodata"),
-                        rcode: String::from("NOERROR"),
-                        answers: Vec::new(),
-                        min_ttl: None,
-                        cache_partition: None,
-                        resolver_group: None,
-                        config_revision,
-                        publication_revision,
-                        trace,
-                    };
-                }
-                PolicyAction::Refuse => {
-                    return SimulationResult {
-                        matched_view: Some(view_cfg.name.clone()),
-                        matched_profile: matched_profile_name,
-                        applied_policy_sets,
-                        selected_zone: None,
-                        resolution_mode: String::from("policy_refuse"),
-                        rcode: String::from("REFUSED"),
-                        answers: Vec::new(),
-                        min_ttl: None,
-                        cache_partition: None,
-                        resolver_group: None,
-                        config_revision,
-                        publication_revision,
-                        trace,
-                    };
-                }
-                PolicyAction::Truncate => {
-                    return SimulationResult {
-                        matched_view: Some(view_cfg.name.clone()),
-                        matched_profile: matched_profile_name,
-                        applied_policy_sets,
-                        selected_zone: None,
-                        resolution_mode: String::from("policy_truncate"),
-                        rcode: String::from("NOERROR"),
-                        answers: Vec::new(),
-                        min_ttl: None,
-                        cache_partition: None,
-                        resolver_group: None,
-                        config_revision,
-                        publication_revision,
-                        trace,
-                    };
-                }
-                PolicyAction::Redirect(rdatas) => {
-                    let answers = rdatas.into_iter().map(|rd| format!("{rd:?}")).collect();
-                    return SimulationResult {
-                        matched_view: Some(view_cfg.name.clone()),
-                        matched_profile: matched_profile_name,
-                        applied_policy_sets,
-                        selected_zone: None,
-                        resolution_mode: String::from("policy_redirect"),
-                        rcode: String::from("NOERROR"),
-                        answers,
-                        min_ttl: Some(60),
-                        cache_partition: None,
-                        resolver_group: None,
-                        config_revision,
-                        publication_revision,
-                        trace,
-                    };
-                }
-            }
-        }
-    } else if let Some(prof) = matched_profile {
-        let blocked = prof
-            .blocked_domains
-            .iter()
-            .any(|d| req.qname.is_subdomain_of(d));
-        let allowed = prof
-            .allowed_domains
-            .iter()
-            .any(|d| req.qname.is_subdomain_of(d));
-        if blocked && !allowed {
-            trace.push(format!(
-                "policy_eval: profile `{}` blocked qname",
-                prof.name
-            ));
-            return SimulationResult {
-                matched_view: Some(view_cfg.name.clone()),
-                matched_profile: matched_profile_name,
+    let is_tcp = matches!(
+        req.transport.to_ascii_lowercase().as_str(),
+        "tcp" | "dot" | "doh"
+    );
+
+    match plan.resolution_mode {
+        PlanResolutionMode::PolicyBlock => SimulationResult {
+            matched_view,
+            matched_profile,
+            applied_policy_sets,
+            selected_zone: None,
+            resolution_mode: String::from(plan.resolution_mode.as_str()),
+            rcode: String::from("NXDOMAIN"),
+            answers: Vec::new(),
+            min_ttl: None,
+            cache_partition: None,
+            resolver_group: None,
+            config_revision,
+            publication_revision,
+            trace,
+        },
+        PlanResolutionMode::PolicyNoData => SimulationResult {
+            matched_view,
+            matched_profile,
+            applied_policy_sets,
+            selected_zone: None,
+            resolution_mode: String::from(plan.resolution_mode.as_str()),
+            rcode: String::from("NOERROR"),
+            answers: Vec::new(),
+            min_ttl: None,
+            cache_partition: None,
+            resolver_group: None,
+            config_revision,
+            publication_revision,
+            trace,
+        },
+        PlanResolutionMode::PolicyTruncate => SimulationResult {
+            matched_view,
+            matched_profile,
+            applied_policy_sets,
+            selected_zone: None,
+            resolution_mode: String::from(plan.resolution_mode.as_str()),
+            rcode: String::from("NOERROR"),
+            answers: Vec::new(),
+            min_ttl: None,
+            cache_partition: None,
+            resolver_group: None,
+            config_revision,
+            publication_revision,
+            trace,
+        },
+        PlanResolutionMode::PolicyRefuse => SimulationResult {
+            matched_view,
+            matched_profile,
+            applied_policy_sets,
+            selected_zone: None,
+            resolution_mode: String::from(plan.resolution_mode.as_str()),
+            rcode: String::from("REFUSED"),
+            answers: Vec::new(),
+            min_ttl: None,
+            cache_partition: None,
+            resolver_group: None,
+            config_revision,
+            publication_revision,
+            trace,
+        },
+        PlanResolutionMode::PolicyRedirect => {
+            let answers = plan
+                .policy_decision
+                .as_ref()
+                .and_then(|d| match &d.action {
+                    PolicyAction::Redirect(rdatas) => {
+                        Some(rdatas.iter().map(format_owned_rdata_summary).collect())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_default();
+            SimulationResult {
+                matched_view,
+                matched_profile,
                 applied_policy_sets,
                 selected_zone: None,
-                resolution_mode: String::from("policy_block"),
-                rcode: String::from("NXDOMAIN"),
+                resolution_mode: String::from(plan.resolution_mode.as_str()),
+                rcode: String::from("NOERROR"),
+                answers,
+                min_ttl: Some(60),
+                cache_partition: None,
+                resolver_group: None,
+                config_revision,
+                publication_revision,
+                trace,
+            }
+        }
+        PlanResolutionMode::Refused => {
+            trace.push(format!(
+                "refused: {}",
+                plan.admission_refusal.unwrap_or(plan.decision_reason)
+            ));
+            SimulationResult {
+                matched_view,
+                matched_profile,
+                applied_policy_sets,
+                selected_zone: None,
+                resolution_mode: String::from(plan.resolution_mode.as_str()),
+                rcode: String::from("REFUSED"),
                 answers: Vec::new(),
                 min_ttl: None,
                 cache_partition: None,
@@ -347,255 +452,246 @@ fn simulate_single_view(
                 config_revision,
                 publication_revision,
                 trace,
-            };
+            }
         }
-    }
-
-    let cond_rule = view_cfg
-        .resolution
-        .as_ref()
-        .and_then(|res| {
-            res.conditional_forward.iter().find(|r| {
-                Name::from_presentation(&r.suffix).is_ok_and(|s| req.qname.is_subdomain_of(&s))
-            })
-        })
-        .or_else(|| {
-            cfg.forwarding.as_ref().and_then(|fwd| {
-                fwd.rules.iter().find(|r| {
-                    Name::from_presentation(&r.suffix).is_ok_and(|s| req.qname.is_subdomain_of(&s))
-                })
-            })
-        });
-    let auth_labels = view
-        .engine()
-        .find_zone_label_count(req.qname.as_name_ref(), RecordClass::IN);
-    let cond_labels = cond_rule
-        .and_then(|r| Name::from_presentation(&r.suffix).ok())
-        .map(|s| s.label_count());
-    let cond_overrides_auth = cond_labels.zip(auth_labels).is_some_and(|(cl, al)| cl > al);
-
-    let is_tcp = matches!(
-        req.transport.to_ascii_lowercase().as_str(),
-        "tcp" | "dot" | "doh"
-    );
-
-    if force_forward_group.is_none() && !cond_overrides_auth && auth_labels.is_some() {
-        let (selected_zone, rcode, answers, min_ttl) =
-            evaluate_authoritative_in_view(view, &req.qname, req.qtype, req.rd, is_tcp);
-        trace.push(format!(
-            "authoritative: zone={} rcode={rcode} answers={}",
-            selected_zone.as_deref().unwrap_or("<none>"),
-            answers.len()
-        ));
-        return SimulationResult {
-            matched_view: Some(view_cfg.name.clone()),
-            matched_profile: matched_profile_name,
-            applied_policy_sets,
-            selected_zone,
-            resolution_mode: String::from("authoritative"),
-            rcode,
-            answers,
-            min_ttl,
-            cache_partition: None,
-            resolver_group: None,
-            config_revision,
-            publication_revision,
-            trace,
-        };
-    }
-
-    let view_recursion = view_cfg.resolution.as_ref().and_then(|r| r.recursion);
-    if view_recursion == Some(false) {
-        trace.push(String::from(
-            "recursion_check: denied by view.resolution.recursion = false",
-        ));
-        return SimulationResult {
-            matched_view: Some(view_cfg.name.clone()),
-            matched_profile: matched_profile_name,
-            applied_policy_sets,
-            selected_zone: None,
-            resolution_mode: String::from("refused"),
-            rcode: String::from("REFUSED"),
-            answers: Vec::new(),
-            min_ttl: None,
-            cache_partition: None,
-            resolver_group: None,
-            config_revision,
-            publication_revision,
-            trace,
-        };
-    }
-
-    let resolver_group = force_forward_group
-        .or_else(|| cond_rule.map(|r| r.group.clone()))
-        .or_else(|| {
-            view_cfg
-                .resolution
-                .as_ref()
-                .and_then(|r| r.resolver_group.clone())
-        })
-        .or_else(|| {
-            matched_profile.and_then(|p| {
-                p.resolver_group
-                    .clone()
-                    .or_else(|| p.resolver_profile.clone())
-            })
-        });
-    let cache_partition = view_cfg
-        .resolution
-        .as_ref()
-        .and_then(|r| r.cache_partition.clone())
-        .or_else(|| matched_profile.and_then(|p| p.cache_partition.clone()))
-        .or_else(|| Some(format!("view::{}", view_cfg.name)));
-
-    if cfg.forwarding.is_none() && resolver_group.is_none() {
-        trace.push(String::from(
-            "forward_plan: no forwarding configured -> REFUSED",
-        ));
-        return SimulationResult {
-            matched_view: Some(view_cfg.name.clone()),
-            matched_profile: matched_profile_name,
-            applied_policy_sets,
-            selected_zone: None,
-            resolution_mode: String::from("refused"),
-            rcode: String::from("REFUSED"),
-            answers: Vec::new(),
-            min_ttl: None,
-            cache_partition: None,
-            resolver_group: None,
-            config_revision,
-            publication_revision,
-            trace,
-        };
-    }
-
-    trace.push(format!(
-        "forward_plan: group={} cache_partition={}",
-        resolver_group.as_deref().unwrap_or("<default>"),
-        cache_partition.as_deref().unwrap_or("<default>")
-    ));
-    SimulationResult {
-        matched_view: Some(view_cfg.name.clone()),
-        matched_profile: matched_profile_name,
-        applied_policy_sets,
-        selected_zone: None,
-        resolution_mode: String::from("forward"),
-        rcode: String::from("FORWARD"),
-        answers: Vec::new(),
-        min_ttl: None,
-        cache_partition,
-        resolver_group,
-        config_revision,
-        publication_revision,
-        trace,
+        PlanResolutionMode::Authoritative => {
+            let (selected_zone, rcode, answers, min_ttl) = plan
+                .matched_view_name
+                .and_then(|n| router.find_view(n))
+                .map_or_else(
+                    || (None, String::from("SERVFAIL"), Vec::new(), None),
+                    |v| evaluate_authoritative_in_view(v, &req.qname, req.qtype, req.rd, is_tcp),
+                );
+            trace.push(format!(
+                "authoritative: zone={} rcode={rcode} answers={}",
+                selected_zone.as_deref().unwrap_or("<none>"),
+                answers.len()
+            ));
+            SimulationResult {
+                matched_view,
+                matched_profile,
+                applied_policy_sets,
+                selected_zone,
+                resolution_mode: String::from(plan.resolution_mode.as_str()),
+                rcode,
+                answers,
+                min_ttl,
+                cache_partition: None,
+                resolver_group: None,
+                config_revision,
+                publication_revision,
+                trace,
+            }
+        }
+        PlanResolutionMode::ConditionalForward | PlanResolutionMode::Forward => {
+            let resolver_group = plan.resolver_group.as_deref().map(str::to_owned);
+            let cache_partition = Some(plan.cache_partition.as_ref().to_owned());
+            if let Some(ref grp) = resolver_group {
+                let exists = cfg
+                    .forwarding
+                    .as_ref()
+                    .is_some_and(|f| f.groups.contains_key(grp));
+                if !exists {
+                    trace.push(format!("missing_resolver_group: group={grp}"));
+                    return SimulationResult {
+                        matched_view,
+                        matched_profile,
+                        applied_policy_sets,
+                        selected_zone: None,
+                        resolution_mode: String::from("servfail"),
+                        rcode: String::from("SERVFAIL"),
+                        answers: Vec::new(),
+                        min_ttl: None,
+                        cache_partition,
+                        resolver_group,
+                        config_revision,
+                        publication_revision,
+                        trace,
+                    };
+                }
+            }
+            trace.push(format!(
+                "{}: group={} cache_partition={}",
+                plan.resolution_mode.as_str(),
+                resolver_group.as_deref().unwrap_or("<default>"),
+                cache_partition.as_deref().unwrap_or("<default>")
+            ));
+            SimulationResult {
+                matched_view,
+                matched_profile,
+                applied_policy_sets,
+                selected_zone: None,
+                resolution_mode: String::from(plan.resolution_mode.as_str()),
+                rcode: String::from("FORWARD"),
+                answers: Vec::new(),
+                min_ttl: None,
+                cache_partition,
+                resolver_group,
+                config_revision,
+                publication_revision,
+                trace,
+            }
+        }
     }
 }
 
 pub(crate) fn simulate_query_for_state(
     cfg: &ResolvedConfig,
     router: &ViewRouter,
+    profiles: &[ClientProfile],
     compiled_view_policies: &ViewPolicyMap,
     config_revision: u64,
     publication_revision: u64,
     req: &SimulationRequest,
 ) -> SimulationResult {
-    let mut trace = Vec::new();
+    let view_contexts = build_view_contexts(cfg, compiled_view_policies);
+    let global_conditionals = build_global_conditionals(cfg);
+    let access_control = build_access_control(cfg);
+    let has_default_resolver = cfg
+        .forwarding
+        .as_ref()
+        .is_some_and(|f| !f.upstreams.is_empty());
     let vctx = ViewSelectContext {
         client_ip: req.client_ip,
         destination_ip: req.destination_ip,
         tsig_key: req.tsig_key.as_ref(),
         rd: req.rd,
     };
-    let Some(view) = router.select_context(&vctx) else {
-        trace.push(String::from("view_select: no matching view -> REFUSED"));
-        return SimulationResult {
-            matched_view: None,
-            matched_profile: None,
-            applied_policy_sets: Vec::new(),
-            selected_zone: None,
-            resolution_mode: String::from("refused"),
-            rcode: String::from("REFUSED"),
-            answers: Vec::new(),
-            min_ttl: None,
-            cache_partition: None,
-            resolver_group: None,
-            config_revision,
-            publication_revision,
-            trace,
-        };
-    };
-    trace.push(format!("view_select: matched `{}`", view.name()));
-    let Some(view_cfg) = cfg.views.iter().find(|v| v.name == view.name()) else {
-        trace.push(String::from(
-            "view_select: view missing from ResolvedConfig",
-        ));
-        return SimulationResult {
-            matched_view: Some(view.name().to_owned()),
-            matched_profile: None,
-            applied_policy_sets: Vec::new(),
-            selected_zone: None,
-            resolution_mode: String::from("refused"),
-            rcode: String::from("REFUSED"),
-            answers: Vec::new(),
-            min_ttl: None,
-            cache_partition: None,
-            resolver_group: None,
-            config_revision,
-            publication_revision,
-            trace,
-        };
-    };
-    simulate_single_view(
+    let plan = plan_resolution_inputs(PlanInputs {
+        router,
+        view_contexts: &view_contexts,
+        profiles,
+        default_policy: None,
+        access_control: &access_control,
+        global_conditional_rules: &global_conditionals,
+        default_resolver_profile: "default",
+        has_default_resolver,
+        view_select_ctx: &vctx,
+        qname: &req.qname,
+        qtype: req.qtype,
+        qclass: RecordClass::IN,
+    });
+    let view_cfg = plan
+        .matched_view_name
+        .and_then(|name| cfg.views.iter().find(|v| v.name == name));
+    materialize_plan(
         cfg,
+        router,
         view_cfg,
-        view,
-        compiled_view_policies,
+        &plan,
         req,
         config_revision,
         publication_revision,
-        trace,
+        Vec::new(),
     )
 }
 
-pub(crate) fn compare_all_views_for_state(
+fn selector_mismatch_reason(view: &DnsView, vctx: &ViewSelectContext<'_>) -> String {
+    let m = view.view_match();
+    if m.is_empty() {
+        return String::from("empty_selector");
+    }
+    if !m.clients.is_empty() && !m.clients.iter().any(|net| net.contains(vctx.client_ip)) {
+        return String::from("client_mismatch");
+    }
+    if !m.destinations.is_empty()
+        && !vctx
+            .destination_ip
+            .is_some_and(|dst| m.destinations.iter().any(|net| net.contains(dst)))
+    {
+        return String::from("destination_mismatch");
+    }
+    if !m.tsig_keys.is_empty()
+        && !vctx
+            .tsig_key
+            .is_some_and(|k| m.tsig_keys.iter().any(|allowed| allowed == k))
+    {
+        return String::from("tsig_mismatch");
+    }
+    if m.match_recursive_only && !vctx.rd {
+        return String::from("rd_required");
+    }
+    String::from("selector_mismatch")
+}
+
+pub(crate) fn compare_all_views_with_mode_for_state(
     cfg: &ResolvedConfig,
     router: &ViewRouter,
+    profiles: &[ClientProfile],
     compiled_view_policies: &ViewPolicyMap,
-    qname: &Name,
-    qtype: RecordType,
-    rd: bool,
+    req: &SimulationRequest,
+    mode: CompareMode,
 ) -> Vec<ViewComparisonRow> {
+    let view_contexts = build_view_contexts(cfg, compiled_view_policies);
+    let global_conditionals = build_global_conditionals(cfg);
+    let access_control = build_access_control(cfg);
+    let has_default_resolver = cfg
+        .forwarding
+        .as_ref()
+        .is_some_and(|f| !f.upstreams.is_empty());
+    let vctx = ViewSelectContext {
+        client_ip: req.client_ip,
+        destination_ip: req.destination_ip,
+        tsig_key: req.tsig_key.as_ref(),
+        rd: req.rd,
+    };
+    let inputs = PlanInputs {
+        router,
+        view_contexts: &view_contexts,
+        profiles,
+        default_policy: None,
+        access_control: &access_control,
+        global_conditional_rules: &global_conditionals,
+        default_resolver_profile: "default",
+        has_default_resolver,
+        view_select_ctx: &vctx,
+        qname: &req.qname,
+        qtype: req.qtype,
+        qclass: RecordClass::IN,
+    };
+
+    let selected_view_name = router.select_context(&vctx).map(DnsView::name);
     let mut rows = Vec::with_capacity(cfg.views.len());
     for view_cfg in &cfg.views {
         let Some(view) = router.find_view(&view_cfg.name) else {
             continue;
         };
-        let req = SimulationRequest {
-            client_ip: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-            destination_ip: None,
-            qname: qname.clone(),
-            qtype,
-            transport: String::from("udp"),
-            rd,
-            tsig_key: None,
+        let (eligible, selected, shadowed, match_reason) = match mode {
+            CompareMode::Namespaces => (true, false, false, String::from("namespace_eval")),
+            CompareMode::Effective => {
+                let is_selected = selected_view_name == Some(view_cfg.name.as_str());
+                if view_cfg.is_default {
+                    if is_selected {
+                        (true, true, false, String::from("default_fallback"))
+                    } else {
+                        (true, false, true, String::from("shadowed_by_named_view"))
+                    }
+                } else if view.matches_context(&vctx) {
+                    if is_selected {
+                        (true, true, false, String::from("first_match"))
+                    } else {
+                        (true, false, true, String::from("shadowed_by_earlier_view"))
+                    }
+                } else {
+                    (false, false, false, selector_mismatch_reason(view, &vctx))
+                }
+            }
         };
-        let res = simulate_single_view(
-            cfg,
-            view_cfg,
-            view,
-            compiled_view_policies,
-            &req,
-            0,
-            0,
-            Vec::new(),
-        );
+        let plan = plan_resolution_for_forced_view(inputs, &view_cfg.name);
+        let res = materialize_plan(cfg, router, Some(view_cfg), &plan, req, 0, 0, Vec::new());
         rows.push(ViewComparisonRow {
             view_name: view_cfg.name.clone(),
+            eligible,
+            selected,
+            shadowed,
+            match_reason,
             matched_zone: res.selected_zone,
             resolution_mode: res.resolution_mode,
             rcode: res.rcode,
             answers: res.answers,
             applied_policy_sets: res.applied_policy_sets,
+            resolver_group: res.resolver_group,
+            cache_partition: res.cache_partition,
         });
     }
     rows
@@ -607,17 +703,20 @@ pub fn simulate_query_for_deployment(
     deployment: &ValidatedDeployment,
     req: &SimulationRequest,
 ) -> SimulationResult {
+    let cand = deployment.candidate();
     simulate_query_for_state(
         deployment.config(),
-        &deployment.candidate().router,
-        &deployment.candidate().compiled_view_policies,
+        &cand.router,
+        &cand.profiles,
+        &cand.compiled_view_policies,
         1,
         deployment.initial_publication_revision(),
         req,
     )
 }
 
-/// Evaluates `(qname, qtype, rd)` across every view in an offline [`ValidatedDeployment`].
+/// Evaluates `(qname, qtype, rd)` across every view in an offline [`ValidatedDeployment`] using
+/// [`CompareMode::Namespaces`].
 #[must_use]
 pub fn compare_all_views_for_deployment(
     deployment: &ValidatedDeployment,
@@ -625,12 +724,32 @@ pub fn compare_all_views_for_deployment(
     qtype: RecordType,
     rd: bool,
 ) -> Vec<ViewComparisonRow> {
-    compare_all_views_for_state(
-        deployment.config(),
-        &deployment.candidate().router,
-        &deployment.candidate().compiled_view_policies,
-        qname,
+    let req = SimulationRequest {
+        client_ip: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        destination_ip: None,
+        qname: qname.clone(),
         qtype,
+        transport: String::from("udp"),
         rd,
+        tsig_key: None,
+    };
+    compare_all_views_with_mode_for_deployment(deployment, &req, CompareMode::Namespaces)
+}
+
+/// Evaluates `req` across every view in an offline [`ValidatedDeployment`] under `mode`.
+#[must_use]
+pub fn compare_all_views_with_mode_for_deployment(
+    deployment: &ValidatedDeployment,
+    req: &SimulationRequest,
+    mode: CompareMode,
+) -> Vec<ViewComparisonRow> {
+    let cand = deployment.candidate();
+    compare_all_views_with_mode_for_state(
+        deployment.config(),
+        &cand.router,
+        &cand.profiles,
+        &cand.compiled_view_policies,
+        req,
+        mode,
     )
 }

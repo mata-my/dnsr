@@ -3,6 +3,7 @@
 //! [`Observer`](dnsr_observe::Observer) telemetry.
 
 mod async_dispatch;
+mod decision;
 mod encode;
 mod sync_fast_path;
 #[cfg(test)]
@@ -10,6 +11,10 @@ mod sync_fast_path;
 mod tests;
 mod types;
 
+pub use decision::{
+    PlanInputs, PlanResolutionMode, ResolutionPlan, plan_resolution_for_forced_view,
+    plan_resolution_inputs, select_cache_partition, select_profile,
+};
 pub use types::{
     AccessControl, ClientProfile, ConditionalForwardRule, DnsPipeline, EcsConfig, PipelineConfig,
     SyncFastPathMeta, UnmatchedClientPolicy, ViewContext,

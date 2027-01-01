@@ -52,6 +52,7 @@ pub use secondary::{
     zone_file_path, zone_meta_path,
 };
 pub use simulate::{
-    SimulationRequest, SimulationResult, ViewComparisonRow, compare_all_views_for_deployment,
+    CompareMode, SimulationRequest, SimulationResult, ViewComparisonRow,
+    compare_all_views_for_deployment, compare_all_views_with_mode_for_deployment,
     simulate_query_for_deployment,
 };

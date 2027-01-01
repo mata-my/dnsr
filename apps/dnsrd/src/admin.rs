@@ -4,13 +4,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use dnsr_axp::{
-    AdminCommand, AdminError, AdminHandler, AdminPayload, AdminRequest, AdminResponse, AdminRole,
-    AdminSimulationSummary, AdminViewComparisonRow, AuthorizedDispatcher, CapabilityInventory,
-    RedactedDiagnostics,
+    AdminCommand, AdminCompareMode, AdminError, AdminHandler, AdminPayload, AdminRequest,
+    AdminResponse, AdminRole, AdminSimulationSummary, AdminViewComparisonRow, AuthorizedDispatcher,
+    CapabilityInventory, RedactedDiagnostics,
 };
 use dnsr_server::{
-    AdminCommandCallback, DnsRuntime, ReadinessState, SimulationRequest, dry_run_validate,
-    load_config_with_token_override,
+    AdminCommandCallback, CompareMode, DnsRuntime, ReadinessState, SimulationRequest,
+    dry_run_validate, load_config_with_token_override,
 };
 use serde::Deserialize;
 
@@ -31,6 +31,8 @@ struct AdminSimulateParams {
     rd: bool,
     #[serde(default)]
     tsig_key: Option<String>,
+    #[serde(default)]
+    compare_mode: AdminCompareMode,
 }
 
 const fn default_sim_client() -> std::net::IpAddr {
@@ -309,17 +311,27 @@ impl AdminHandler for RuntimeAdminBackend<'_> {
                     params.tsig_key.as_deref(),
                 )
                 .map_err(AdminError::ExecutionFailed)?;
+                let mode = match params.compare_mode {
+                    AdminCompareMode::Namespaces => CompareMode::Namespaces,
+                    AdminCompareMode::Effective => CompareMode::Effective,
+                };
                 let rows = self
                     .runtime
-                    .compare_all_views(&req.qname, req.qtype, req.rd)
+                    .compare_all_views_with_mode(&req, mode)
                     .into_iter()
                     .map(|r| AdminViewComparisonRow {
                         view_name: r.view_name,
+                        eligible: r.eligible,
+                        selected: r.selected,
+                        shadowed: r.shadowed,
+                        match_reason: r.match_reason,
                         matched_zone: r.matched_zone,
                         resolution_mode: r.resolution_mode,
                         rcode: r.rcode,
                         answers: r.answers,
                         applied_policy_sets: r.applied_policy_sets,
+                        resolver_group: r.resolver_group,
+                        cache_partition: r.cache_partition,
                     })
                     .collect();
                 AdminPayload::CompareViews(rows)
