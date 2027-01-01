@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use dnsr_server::{
     BindAuditOptions, DirectiveCategory, DirectiveScope, MigrationAssuranceLevel, SourceLocation,
-    audit_bind_bundle, audit_named_conf_text, parse_config_str,
+    audit_bind_bundle, audit_named_conf_text, format_bind_audit_human, parse_config_str,
 };
 
 struct TempDirGuard(PathBuf);
@@ -775,4 +775,86 @@ view "corp" {
         rev_report.assurance_level,
         MigrationAssuranceLevel::Translated
     );
+}
+
+#[test]
+fn destination_only_view_is_positively_and_negatively_exercised() {
+    let conf = r#"
+view "dest_vip" {
+    match-destinations { 192.0.2.53; };
+    zone "vip.example." IN { type primary; file "vip.zone"; };
+};
+view "default" {
+    match-clients { any; };
+    zone "public.example." IN { type primary; file "public.zone"; };
+};
+"#;
+    let report = audit_named_conf_text("named.conf", conf).unwrap();
+    let sc = &report.selector_coverage;
+    assert_eq!(sc.total_views, 2);
+    assert_eq!(sc.reachable_views, 2);
+    assert_eq!(sc.positively_exercised_views, 2);
+    assert_eq!(sc.negatively_exercised_views, 2);
+    assert!(sc.shadowed_views.is_empty());
+    assert!(sc.unexercised_views.is_empty());
+    assert_eq!(sc.mismatched_decisions, 0);
+    assert!(report.completeness.selector_equivalence_verified);
+    assert_eq!(
+        report.assurance_level,
+        MigrationAssuranceLevel::ProbeVerified
+    );
+    let human = format_bind_audit_human(&report);
+    assert!(human.contains("Selector coverage: views=2 reachable=2 pos=2 neg=2"));
+}
+
+#[test]
+fn shadowed_view_is_reported_in_selector_coverage() {
+    let conf = r#"
+view "catch_all" {
+    match-clients { any; };
+    zone "all.example." IN { type primary; file "all.zone"; };
+};
+view "later" {
+    match-clients { 10.1.0.0/16; };
+    zone "later.example." IN { type primary; file "later.zone"; };
+};
+"#;
+    let report = audit_named_conf_text("named.conf", conf).unwrap();
+    let sc = &report.selector_coverage;
+    assert_eq!(sc.total_views, 2);
+    assert_eq!(sc.reachable_views, 1);
+    assert_eq!(sc.positively_exercised_views, 1);
+    assert_eq!(sc.shadowed_views, vec![String::from("later")]);
+    assert!(sc.unexercised_views.is_empty());
+    assert!(!report.completeness.selector_equivalence_verified);
+}
+
+#[test]
+fn any_clients_with_destination_passes_structural_equivalence() {
+    let conf = r#"
+view "vip_any" {
+    match-clients { any; };
+    match-destinations { 192.0.2.53; };
+    zone "vip.example." IN { type primary; file "vip.zone"; };
+};
+view "default" {
+    match-clients { any; };
+    zone "public.example." IN { type primary; file "public.zone"; };
+};
+"#;
+    let report = audit_named_conf_text("named.conf", conf).unwrap();
+    assert!(
+        report.completeness.structural_equivalence_verified,
+        "unexpected diffs: {:?}",
+        report.completeness.selector_diffs
+    );
+    assert!(report.completeness.selector_equivalence_verified);
+    assert_eq!(
+        report.assurance_level,
+        MigrationAssuranceLevel::ProbeVerified
+    );
+    assert_eq!(report.selector_coverage.positively_exercised_views, 2);
+    assert_eq!(report.selector_coverage.negatively_exercised_views, 2);
+    assert!(report.selector_coverage.shadowed_views.is_empty());
+    assert!(report.selector_coverage.unexercised_views.is_empty());
 }

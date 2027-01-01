@@ -23,9 +23,9 @@ pub use bind_migration::{
     BindAuditOptions, BindAuditReport, BindKeySummary, BindViewSummary, BindZoneSummary,
     ClassificationBreakdown, ClassifiedDirective, DirectiveCategory, DirectiveScope,
     MigrationAssuranceLevel, MigrationCompleteness, MigrationItem, NamespaceMatrix,
-    SelectorBehaviourDiff, SelectorEquivalenceReport, SharedZoneCandidate, SourceLocation,
-    UnresolvedDependency, audit_bind_bundle, audit_named_conf_text, format_bind_audit_human,
-    verify_namespace_matrix, verify_selector_equivalence,
+    SelectorBehaviourDiff, SelectorCoverageSummary, SelectorEquivalenceReport, SharedZoneCandidate,
+    SourceLocation, UnresolvedDependency, audit_bind_bundle, audit_named_conf_text,
+    format_bind_audit_human, verify_namespace_matrix, verify_selector_equivalence,
 };
 pub use config::{
     AccessControlConfig, CONFIG_SCHEMA_VERSION, CompilationSource, CompiledCandidate,

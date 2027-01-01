@@ -7,7 +7,7 @@ use std::path::Path;
 use serde::Serialize;
 
 use super::bundle::{UnresolvedDependency, load_bundle};
-use super::emit::{SelectorBehaviourDiff, emit_starter_toml};
+use super::emit::{SelectorBehaviourDiff, SelectorCoverageSummary, emit_starter_toml};
 use super::lexer::{SourceLocation, tokenize};
 use super::migration::{
     ClassificationBreakdown, ClassificationContext, ClassifiedDirective, DirectiveCategory,
@@ -108,6 +108,8 @@ pub struct BindAuditReport {
     pub unsupported_directives: Vec<String>,
     /// Four-level migration assurance grade derived strictly from verified checks.
     pub assurance_level: MigrationAssuranceLevel,
+    /// Per-view positive/negative probe coverage and shadowing ledger.
+    pub selector_coverage: SelectorCoverageSummary,
     /// Structured migration completeness report with `file:line` provenance.
     pub completeness: MigrationCompleteness,
     /// Comment-annotated starter `dnsrd.toml` skeleton derived from the parsed inventory.
@@ -194,6 +196,7 @@ fn build_report(
         diagnostics,
         unsupported_directives,
         assurance_level,
+        selector_coverage: emitted.selector_equivalence.selector_coverage,
         completeness: MigrationCompleteness {
             included_files,
             supported_items,
@@ -290,6 +293,28 @@ pub fn format_bind_audit_human(report: &BindAuditReport) -> String {
         report.completeness.selector_diffs.len(),
         report.completeness.requires_manual_review
     );
+    let sc = &report.selector_coverage;
+    let _ = writeln!(
+        out,
+        "  Selector coverage: views={} reachable={} pos={} neg={} shadowed={} unexercised={} mismatches={}",
+        sc.total_views,
+        sc.reachable_views,
+        sc.positively_exercised_views,
+        sc.negatively_exercised_views,
+        sc.shadowed_views.len(),
+        sc.unexercised_views.len(),
+        sc.mismatched_decisions
+    );
+    if !sc.shadowed_views.is_empty() {
+        let _ = writeln!(out, "  Shadowed views: {}", sc.shadowed_views.join(", "));
+    }
+    if !sc.unexercised_views.is_empty() {
+        let _ = writeln!(
+            out,
+            "  Unexercised views: {}",
+            sc.unexercised_views.join(", ")
+        );
+    }
     if !report.completeness.selector_diffs.is_empty() {
         let _ = writeln!(
             out,

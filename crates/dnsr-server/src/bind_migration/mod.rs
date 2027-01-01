@@ -10,8 +10,8 @@ mod semantic;
 
 pub use bundle::UnresolvedDependency;
 pub use emit::{
-    SelectorBehaviourDiff, SelectorEquivalenceReport, verify_namespace_matrix,
-    verify_selector_equivalence,
+    SelectorBehaviourDiff, SelectorCoverageSummary, SelectorEquivalenceReport,
+    verify_namespace_matrix, verify_selector_equivalence,
 };
 pub use lexer::SourceLocation;
 pub use migration::{

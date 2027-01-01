@@ -119,10 +119,30 @@ pub struct SelectorBehaviourDiff {
     pub reason: String,
 }
 
+/// Per-view positive/negative probe coverage and shadowing ledger.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct SelectorCoverageSummary {
+    /// Total BIND views inspected.
+    pub total_views: usize,
+    /// Reachable views (`total_views - shadowed_views.len()`).
+    pub reachable_views: usize,
+    /// Views positively selected by at least one evaluated probe in BIND semantics.
+    pub positively_exercised_views: usize,
+    /// Views rejected on at least one evaluated probe in BIND semantics.
+    pub negatively_exercised_views: usize,
+    /// Views whose own positive probe(s) were intercepted by an earlier view.
+    pub shadowed_views: Vec<String>,
+    /// Reachable non-shadowed views never positively selected by any evaluated probe.
+    pub unexercised_views: Vec<String>,
+    /// Total structural and probe decision mismatches (`selector_diffs.len()`).
+    pub mismatched_decisions: usize,
+}
+
 /// Behavioural selector equivalence check comparing BIND match-list order against emitted TOML.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SelectorEquivalenceReport {
-    /// `true` when exact structural check passed, every targeted probe matched, and no truncation occurred.
+    /// `true` when exact structural check passed, every targeted probe matched, every reachable
+    /// view was positively exercised, and no truncation occurred.
     pub selector_equivalence_verified: bool,
     /// `true` when exact `O(V + CIDRs)` structural selector equivalence passed.
     pub structural_equivalence_verified: bool,
@@ -130,6 +150,8 @@ pub struct SelectorEquivalenceReport {
     pub probes_evaluated: usize,
     /// Every probe or structural check where BIND and emitted `dnsrd.toml` diverged.
     pub selector_diffs: Vec<SelectorBehaviourDiff>,
+    /// Per-view positive/negative probe coverage and shadowing ledger.
+    pub selector_coverage: SelectorCoverageSummary,
 }
 
 pub(crate) struct EmittedConfig {
@@ -222,6 +244,7 @@ pub(crate) fn emit_starter_toml(
                 structural_equivalence_verified: namespace_matrix_verified,
                 probes_evaluated: 0,
                 selector_diffs: Vec::new(),
+                selector_coverage: SelectorCoverageSummary::default(),
             },
         };
     }
@@ -613,6 +636,8 @@ fn check_structural_selector_equivalence(
         }
 
         if !bind_is_any_only {
+            let bind_clients_any =
+                !bv.clients.is_empty() && bv.clients.iter().all(|c| c.eq_ignore_ascii_case("any"));
             let bind_clients: BTreeSet<String> = bv
                 .clients
                 .iter()
@@ -623,6 +648,11 @@ fn check_structural_selector_equivalence(
                 .iter()
                 .filter_map(|c| parse_ip_or_net(c).map(|n| n.to_string()))
                 .collect();
+            let clients_eq = if bind_clients_any {
+                dnsr_clients.is_empty() || dnsr_clients == bind_clients
+            } else {
+                bind_clients == dnsr_clients
+            };
             let bind_dests: BTreeSet<String> = bv
                 .destinations
                 .iter()
@@ -641,7 +671,7 @@ fn check_structural_selector_equivalence(
                 .map(|k| normalize_origin(k))
                 .collect();
             let bind_rd = bv.match_recursive_only == Some(true);
-            if bind_clients != dnsr_clients
+            if !clients_eq
                 || bind_dests != dnsr_dests
                 || bind_keys != dnsr_keys
                 || bind_rd != dv.match_recursive_only
@@ -684,35 +714,59 @@ fn verify_selector_equivalence_with_names(
         .iter()
         .any(|v| v.has_untranslatable_client || !v.match_destination_keys.is_empty());
     let Ok(parsed) = toml::from_str::<ServerFileConfig>(emitted_toml) else {
+        let diffs = vec![SelectorBehaviourDiff {
+            client_ip: String::from("0.0.0.0"),
+            destination_ip: None,
+            tsig_key: None,
+            rd: false,
+            bind_view: None,
+            dnsr_view: None,
+            reason: String::from("failed to parse emitted TOML"),
+        }];
+        let unexercised_views: Vec<String> = bind_views.iter().map(|v| v.name.clone()).collect();
+        let coverage = SelectorCoverageSummary {
+            total_views: bind_views.len(),
+            reachable_views: bind_views.len(),
+            positively_exercised_views: 0,
+            negatively_exercised_views: 0,
+            shadowed_views: Vec::new(),
+            unexercised_views,
+            mismatched_decisions: diffs.len(),
+        };
         return SelectorEquivalenceReport {
             selector_equivalence_verified: false,
             structural_equivalence_verified: false,
             probes_evaluated: 0,
-            selector_diffs: vec![SelectorBehaviourDiff {
-                client_ip: String::from("0.0.0.0"),
-                destination_ip: None,
-                tsig_key: None,
-                rd: false,
-                bind_view: None,
-                dnsr_view: None,
-                reason: String::from("failed to parse emitted TOML"),
-            }],
+            selector_diffs: diffs,
+            selector_coverage: coverage,
         };
     };
     let Some(router) = build_router_from_toml(emitted_toml) else {
+        let diffs = vec![SelectorBehaviourDiff {
+            client_ip: String::from("0.0.0.0"),
+            destination_ip: None,
+            tsig_key: None,
+            rd: false,
+            bind_view: None,
+            dnsr_view: None,
+            reason: String::from("failed to parse emitted TOML into ViewRouter"),
+        }];
+        let unexercised_views: Vec<String> = bind_views.iter().map(|v| v.name.clone()).collect();
+        let coverage = SelectorCoverageSummary {
+            total_views: bind_views.len(),
+            reachable_views: bind_views.len(),
+            positively_exercised_views: 0,
+            negatively_exercised_views: 0,
+            shadowed_views: Vec::new(),
+            unexercised_views,
+            mismatched_decisions: diffs.len(),
+        };
         return SelectorEquivalenceReport {
             selector_equivalence_verified: false,
             structural_equivalence_verified: false,
             probes_evaluated: 0,
-            selector_diffs: vec![SelectorBehaviourDiff {
-                client_ip: String::from("0.0.0.0"),
-                destination_ip: None,
-                tsig_key: None,
-                rd: false,
-                bind_view: None,
-                dnsr_view: None,
-                reason: String::from("failed to parse emitted TOML into ViewRouter"),
-            }],
+            selector_diffs: diffs,
+            selector_coverage: coverage,
         };
     };
 
@@ -720,15 +774,18 @@ fn verify_selector_equivalence_with_names(
     let mut selector_diffs = check_structural_selector_equivalence(bind_views, view_names, &parsed);
     let structural_equivalence_verified = selector_diffs.is_empty() && !has_untranslatable;
 
-    // 2. Linear O(V) per-view targeted boundary probes (no cubic Cartesian blowup at 100+ views).
+    // 2. Linear O(V) per-view targeted positive & negative probes for every selector type
+    //    (destination-only, TSIG-only, RD-only, client-only, combined, and default).
     let outside_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 250));
     let outside_dest = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 251));
-    let mut probe_set: BTreeSet<(IpAddr, Option<IpAddr>, Option<String>, bool)> = BTreeSet::new();
+    type ProbeKey = (IpAddr, Option<IpAddr>, Option<String>, bool);
+    let mut probe_set: BTreeSet<ProbeKey> = BTreeSet::new();
+    let mut positive_owners: BTreeMap<ProbeKey, Vec<usize>> = BTreeMap::new();
     probe_set.insert((outside_ip, None, None, false));
     probe_set.insert((outside_ip, None, None, true));
 
     let mut has_any_mixed = false;
-    for v in bind_views {
+    for (v_idx, v) in bind_views.iter().enumerate() {
         has_any_mixed |= v.has_mixed_or_tsig_selector;
         let in_ip = v
             .clients
@@ -745,7 +802,19 @@ fn verify_selector_equivalence_with_names(
             .first()
             .or_else(|| v.match_destination_keys.first())
             .map(|k| normalize_origin(k));
+        let rd_only = v.match_recursive_only == Some(true);
 
+        // Positive probe satisfying every active predicate on this view (covers destination-only,
+        // TSIG-only, RD-only, client-only, combined, and default views).
+        let pos_client = in_ip.unwrap_or(outside_ip);
+        let pos_probe = (pos_client, in_dest, in_key.clone(), rd_only);
+        probe_set.insert(pos_probe.clone());
+        positive_owners.entry(pos_probe).or_default().push(v_idx);
+        if !rd_only {
+            probe_set.insert((pos_client, in_dest, in_key.clone(), true));
+        }
+
+        // Additional positive/mixed probes for OR-vs-AND mismatch detection.
         if let Some(ip) = in_ip {
             probe_set.insert((ip, in_dest, None, false));
             probe_set.insert((ip, in_dest, None, true));
@@ -754,32 +823,73 @@ fn verify_selector_equivalence_with_names(
             probe_set.insert((outside_ip, in_dest, Some(k.clone()), false));
             probe_set.insert((outside_ip, in_dest, Some(k.clone()), true));
             if let Some(ip) = in_ip {
-                probe_set.insert((ip, in_dest, Some(k.clone()), false));
+                probe_set.insert((ip, in_dest, Some(k.clone()), rd_only));
             }
         }
+
+        // Negative probes failing each active predicate on this view.
+        if in_ip.is_some() {
+            probe_set.insert((outside_ip, in_dest, None, rd_only));
+        }
         if in_dest.is_some() {
-            probe_set.insert((
-                in_ip.unwrap_or(outside_ip),
-                Some(outside_dest),
-                in_key.clone(),
-                false,
-            ));
+            probe_set.insert((pos_client, Some(outside_dest), in_key.clone(), rd_only));
+        }
+        if in_key.is_some() {
+            probe_set.insert((pos_client, in_dest, None, rd_only));
+        }
+        if rd_only {
+            probe_set.insert((pos_client, in_dest, in_key.clone(), false));
         }
     }
+
+    let view_pos_by_name: BTreeMap<&str, usize> = bind_views
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (v.name.as_str(), i))
+        .collect();
+    let mut positively_exercised = vec![false; bind_views.len()];
+    let mut negatively_exercised = vec![false; bind_views.len()];
+    let mut positive_intercepted = vec![false; bind_views.len()];
 
     const MAX_PROBES: usize = 4_000;
     let mut probes_evaluated = 0usize;
     let mut truncated = false;
-    for (client_ip, dest_ip, key_opt, rd) in probe_set {
+    for probe in probe_set {
         if probes_evaluated >= MAX_PROBES {
             truncated = true;
             break;
         }
         probes_evaluated = probes_evaluated.saturating_add(1);
+        let (client_ip, dest_ip, key_opt, rd) = probe;
         let tsig_name = key_opt
             .as_deref()
             .and_then(|k| Name::from_presentation(k).ok());
         let bind_raw = eval_bind_view(bind_views, client_ip, dest_ip, key_opt.as_deref(), rd);
+        let selected_idx = bind_raw
+            .as_deref()
+            .and_then(|n| view_pos_by_name.get(n).copied());
+        if let Some(sel_idx) = selected_idx {
+            if let Some(slot) = positively_exercised.get_mut(sel_idx) {
+                *slot = true;
+            }
+            for (idx, neg_slot) in negatively_exercised.iter_mut().enumerate() {
+                if idx != sel_idx {
+                    *neg_slot = true;
+                }
+            }
+            if let Some(owners) = positive_owners.get(&(client_ip, dest_ip, key_opt.clone(), rd)) {
+                for &owner_idx in owners {
+                    if sel_idx < owner_idx
+                        && let Some(slot) = positive_intercepted.get_mut(owner_idx)
+                    {
+                        *slot = true;
+                    }
+                }
+            }
+        } else {
+            negatively_exercised.fill(true);
+        }
+
         let bind_mapped = bind_raw.as_ref().map(|n| {
             view_names
                 .get(n)
@@ -826,14 +936,48 @@ fn verify_selector_equivalence_with_names(
         });
     }
 
+    let mut shadowed_views = Vec::new();
+    let mut unexercised_views = Vec::new();
+    let mut positively_exercised_views = 0usize;
+    let mut negatively_exercised_views = 0usize;
+    for (idx, v) in bind_views.iter().enumerate() {
+        let pos = positively_exercised.get(idx).copied().unwrap_or(false);
+        let neg = negatively_exercised.get(idx).copied().unwrap_or(false);
+        let intercepted = positive_intercepted.get(idx).copied().unwrap_or(false);
+        if pos {
+            positively_exercised_views = positively_exercised_views.saturating_add(1);
+        } else if intercepted {
+            shadowed_views.push(v.name.clone());
+        } else {
+            unexercised_views.push(v.name.clone());
+        }
+        if neg {
+            negatively_exercised_views = negatively_exercised_views.saturating_add(1);
+        }
+    }
+    let total_views = bind_views.len();
+    let reachable_views = total_views.saturating_sub(shadowed_views.len());
+    let unexercised_empty = unexercised_views.is_empty();
+    let selector_coverage = SelectorCoverageSummary {
+        total_views,
+        reachable_views,
+        positively_exercised_views,
+        negatively_exercised_views,
+        shadowed_views,
+        unexercised_views,
+        mismatched_decisions: selector_diffs.len(),
+    };
+
     SelectorEquivalenceReport {
         selector_equivalence_verified: selector_diffs.is_empty()
             && structural_equivalence_verified
+            && unexercised_empty
             && !has_untranslatable
             && !truncated,
         structural_equivalence_verified,
         probes_evaluated,
         selector_diffs,
+        selector_coverage,
     }
 }
 
