@@ -50,6 +50,67 @@ const MAX_BUFFER_POOL_CAP: usize = 256;
 /// Default maximum concurrent in-flight queries across UDP and TCP listeners.
 pub const DEFAULT_MAX_IN_FLIGHT: usize = 1024;
 
+/// Default maximum concurrent active TCP/DoT connections permitted from one client IP.
+pub const DEFAULT_MAX_CONNECTIONS_PER_IP: usize = 64;
+
+/// Default maximum DNS queries served on a single persistent TCP/DoT connection.
+pub const DEFAULT_MAX_QUERIES_PER_CONNECTION: usize = 100_000;
+
+/// Minimum and maximum accept-error backoff durations (`EMFILE` spin prevention).
+const ACCEPT_BACKOFF_MIN: Duration = Duration::from_millis(5);
+const ACCEPT_BACKOFF_MAX: Duration = Duration::from_millis(50);
+
+/// Thread-safe per-IP active connection counter with RAII decrement guards.
+#[derive(Debug)]
+pub(crate) struct PerIpConnLimiter {
+    max_per_ip: usize,
+    counts: Mutex<std::collections::HashMap<std::net::IpAddr, usize>>,
+}
+
+impl PerIpConnLimiter {
+    pub(crate) fn new(max_per_ip: usize) -> Self {
+        Self {
+            max_per_ip: max_per_ip.max(1),
+            counts: Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    pub(crate) fn try_acquire(self: &Arc<Self>, ip: std::net::IpAddr) -> Option<PerIpConnGuard> {
+        let mut guard = self.counts.lock().unwrap_or_else(|err| err.into_inner());
+        let entry = guard.entry(ip).or_insert(0);
+        if *entry >= self.max_per_ip {
+            return None;
+        }
+        *entry = entry.saturating_add(1);
+        Some(PerIpConnGuard {
+            limiter: Arc::clone(self),
+            ip,
+        })
+    }
+}
+
+pub(crate) struct PerIpConnGuard {
+    limiter: Arc<PerIpConnLimiter>,
+    ip: std::net::IpAddr,
+}
+
+impl Drop for PerIpConnGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .limiter
+            .counts
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if let Some(count) = guard.get_mut(&self.ip) {
+            if *count <= 1 {
+                let _ = guard.remove(&self.ip);
+            } else {
+                *count = count.saturating_sub(1);
+            }
+        }
+    }
+}
+
 /// Default maximum concurrent active TCP connections.
 pub const DEFAULT_MAX_TCP_CONNECTIONS: usize = 256;
 
@@ -70,6 +131,10 @@ pub struct ServerListenerConfig {
     pub max_in_flight: usize,
     /// Maximum concurrent live TCP connections.
     pub max_tcp_connections: usize,
+    /// Maximum concurrent active TCP connections permitted from a single client IP.
+    pub max_connections_per_ip: usize,
+    /// Maximum DNS queries served on one persistent TCP connection before closing cleanly.
+    pub max_queries_per_connection: usize,
     /// Maximum idle duration waiting for the next TCP frame prefix.
     pub tcp_idle_timeout: Duration,
     /// Maximum duration reading a TCP payload or writing a framed response.
@@ -94,6 +159,8 @@ impl Default for ServerListenerConfig {
             tcp_addrs: Vec::new(),
             max_in_flight: DEFAULT_MAX_IN_FLIGHT,
             max_tcp_connections: DEFAULT_MAX_TCP_CONNECTIONS,
+            max_connections_per_ip: DEFAULT_MAX_CONNECTIONS_PER_IP,
+            max_queries_per_connection: DEFAULT_MAX_QUERIES_PER_CONNECTION,
             tcp_idle_timeout: DEFAULT_TCP_IDLE_TIMEOUT,
             tcp_read_timeout: DEFAULT_TCP_READ_TIMEOUT,
             transport_limits: TransportLimits::DEFAULT,
@@ -420,12 +487,15 @@ impl BoundDnsServer {
         }
 
         let mut tcp_tasks = Vec::with_capacity(self.tcp_listeners.len());
+        let per_ip_limiter = Arc::new(PerIpConnLimiter::new(self.config.max_connections_per_ip));
         for listener in self.tcp_listeners {
             tcp_tasks.push(tokio::spawn(run_tcp_listener(
                 listener,
                 self.handler.clone(),
                 Arc::clone(&in_flight),
                 Arc::clone(&tcp_conns),
+                Arc::clone(&per_ip_limiter),
+                self.config.max_queries_per_connection,
                 self.config.tcp_idle_timeout,
                 self.config.tcp_read_timeout,
                 self.config.transport_limits,
@@ -780,6 +850,32 @@ fn spawn_async_udp_miss(
     #[cfg(target_os = "linux")] reply_pktinfo: Option<nix::sys::socket::ControlMessageOwned>,
     query_pkt: &[u8],
 ) {
+    // NET-05: enforce source-IP RRL BEFORE spawning any async task for cache misses.
+    if let Some(limiter) = rrl {
+        match limiter.check(peer.ip()) {
+            RrlDecision::Allow => {}
+            RrlDecision::Drop => {
+                async_handler.on_drop();
+                return;
+            }
+            RrlDecision::Slip => {
+                let mut slip_buf = [0u8; 512];
+                if let Some(slip_len) = build_truncated_slip(query_pkt, &mut slip_buf)
+                    && let Some(slip_pkt) = slip_buf.get(..slip_len)
+                {
+                    #[cfg(target_os = "linux")]
+                    if let Some(ref info) = reply_pktinfo {
+                        send_udp_with_pktinfo(socket, slip_pkt, peer, info);
+                    } else {
+                        let _ = socket.send_to(slip_pkt, peer);
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    let _ = socket.send_to(slip_pkt, peer);
+                }
+                return;
+            }
+        }
+    }
     let Ok(permit) = Arc::clone(in_flight).try_acquire_owned() else {
         async_handler.on_drop();
         return;
@@ -789,7 +885,6 @@ fn spawn_async_udp_miss(
     let task_sock = Arc::clone(socket);
     let task_handler = Arc::clone(async_handler);
     let task_handler_kind = handler_kind.clone();
-    let task_rrl = rrl.cloned();
     let task_shutdown = Arc::clone(shutdown_flag);
     rt_handle.spawn(async move {
         let _permit = permit;
@@ -812,7 +907,7 @@ fn spawn_async_udp_miss(
                 peer,
                 reply_pktinfo.as_ref(),
                 &task_handler_kind,
-                task_rrl.as_deref(),
+                None,
                 &mut task_slip_buf,
             );
             #[cfg(not(target_os = "linux"))]
@@ -822,7 +917,7 @@ fn spawn_async_udp_miss(
                 &query_pooled.buf,
                 peer,
                 &task_handler_kind,
-                task_rrl.as_deref(),
+                None,
                 &mut task_slip_buf,
             );
         }
@@ -1179,12 +1274,15 @@ async fn run_tcp_listener(
     handler: HandlerKind,
     in_flight: Arc<Semaphore>,
     tcp_conns: Arc<Semaphore>,
+    per_ip: Arc<PerIpConnLimiter>,
+    max_queries_per_conn: usize,
     idle_timeout: Duration,
     read_timeout: Duration,
     limits: TransportLimits,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let mut conn_tasks: JoinSet<()> = JoinSet::new();
+    let mut accept_backoff = ACCEPT_BACKOFF_MIN;
 
     loop {
         while conn_tasks.try_join_next().is_some() {}
@@ -1204,9 +1302,17 @@ async fn run_tcp_listener(
             if *shutdown_rx.borrow() {
                 break;
             }
+            tokio::time::sleep(accept_backoff).await;
+            accept_backoff = accept_backoff.saturating_mul(2).min(ACCEPT_BACKOFF_MAX);
             continue;
         };
+        accept_backoff = ACCEPT_BACKOFF_MIN;
         let Ok(conn_permit) = Arc::clone(&tcp_conns).try_acquire_owned() else {
+            handler.on_drop();
+            drop(stream);
+            continue;
+        };
+        let Some(per_ip_guard) = per_ip.try_acquire(peer.ip()) else {
             handler.on_drop();
             drop(stream);
             continue;
@@ -1217,11 +1323,13 @@ async fn run_tcp_listener(
             peer,
             handler.clone(),
             Arc::clone(&in_flight),
+            max_queries_per_conn,
             idle_timeout,
             read_timeout,
             limits,
             shutdown_rx.clone(),
             conn_permit,
+            per_ip_guard,
         ));
     }
 
@@ -1234,11 +1342,13 @@ async fn handle_tcp_connection(
     peer: SocketAddr,
     handler: HandlerKind,
     in_flight: Arc<Semaphore>,
+    max_queries_per_conn: usize,
     idle_timeout: Duration,
     read_timeout: Duration,
     limits: TransportLimits,
     mut shutdown_rx: watch::Receiver<bool>,
     _conn_permit: OwnedSemaphorePermit,
+    _per_ip_guard: PerIpConnGuard,
 ) {
     let local_ip = stream
         .local_addr()
@@ -1248,6 +1358,9 @@ async fn handle_tcp_connection(
     let mut read_buf = vec![0u8; TCP_READ_BUF_INIT];
     let mut head: usize = 0;
     let mut tail: usize = 0;
+    let mut frame_deadline: Option<std::time::Instant> = None;
+    let mut handled_queries: usize = 0;
+    let query_cap = max_queries_per_conn.max(1);
     let mut write_buf = Vec::with_capacity(TCP_WRITE_BUF_INIT);
     let mut resp_buf = vec![0u8; usize::from(u16::MAX)];
     let mut frame_buf = vec![0u8; usize::from(u16::MAX).saturating_add(TCP_LEN_PREFIX_BYTES)];
@@ -1311,7 +1424,9 @@ async fn handle_tcp_connection(
             if head == tail {
                 head = 0;
                 tail = 0;
+                frame_deadline = None;
             }
+            handled_queries = handled_queries.saturating_add(1);
             match outcome {
                 TcpQueryOutcome::Single(resp_len) => {
                     let Some(resp_slice) = resp_buf.get(..resp_len) else {
@@ -1369,6 +1484,11 @@ async fn handle_tcp_connection(
             }
         }
 
+        if handled_queries >= query_cap {
+            let _ =
+                flush_write_buf(&mut stream, &mut write_buf, read_timeout, &mut shutdown_rx).await;
+            break 'conn;
+        }
         if !flush_write_buf(&mut stream, &mut write_buf, read_timeout, &mut shutdown_rx).await {
             break 'conn;
         }
@@ -1382,6 +1502,7 @@ async fn handle_tcp_connection(
                 tail = tail.saturating_sub(head);
             } else {
                 tail = 0;
+                frame_deadline = None;
             }
             head = 0;
         }
@@ -1408,7 +1529,19 @@ async fn handle_tcp_connection(
         if dst.is_empty() {
             break 'conn;
         }
-        let wait_timeout = if tail > 0 { read_timeout } else { idle_timeout };
+        // NET-02: bound all remaining reads for an in-progress frame to ONE Instant deadline.
+        let wait_timeout = if tail > 0 {
+            let dl =
+                *frame_deadline.get_or_insert_with(|| std::time::Instant::now() + read_timeout);
+            let rem = dl.saturating_duration_since(std::time::Instant::now());
+            if rem.is_zero() {
+                break 'conn;
+            }
+            rem
+        } else {
+            frame_deadline = None;
+            idle_timeout
+        };
         let read_res = tokio::select! {
             biased;
             changed = shutdown_rx.changed() => {
@@ -1421,7 +1554,12 @@ async fn handle_tcp_connection(
         };
         match read_res {
             Ok(Ok(0)) => break 'conn,
-            Ok(Ok(n)) => tail = tail.saturating_add(n),
+            Ok(Ok(n)) => {
+                if tail == 0 && n > 0 {
+                    frame_deadline = Some(std::time::Instant::now() + read_timeout);
+                }
+                tail = tail.saturating_add(n);
+            }
             _ => break 'conn,
         }
     }

@@ -78,7 +78,7 @@ impl<'a> OptRecordRef<'a> {
         }
         let mut sub = cursor.sub_cursor(rdlength)?;
         let raw_rdata = sub.read_slice(rdlength)?;
-        validate_options_rdata(raw_rdata)?;
+        validate_options_rdata(raw_rdata, cursor.limits().max_edns_options)?;
         let remaining = sub.remaining();
         if remaining != 0 {
             return Err(DecodeError::TrailingBytes { remaining });
@@ -98,6 +98,19 @@ impl<'a> OptRecordRef<'a> {
     #[must_use]
     pub const fn udp_payload_size(&self) -> u16 {
         self.udp_payload_size
+    }
+
+    /// Returns the advertised UDP payload size clamped to `512..=max_cap.max(512)` (RFC 6891).
+    #[must_use]
+    pub const fn effective_udp_payload_size(&self, max_cap: u16) -> u16 {
+        let hi = if max_cap < 512 { 512 } else { max_cap };
+        if self.udp_payload_size < 512 {
+            512
+        } else if self.udp_payload_size > hi {
+            hi
+        } else {
+            self.udp_payload_size
+        }
     }
 
     /// Returns the upper 8 bits of the extended `RCODE`.
@@ -263,6 +276,19 @@ impl OptRecord {
     #[must_use]
     pub const fn udp_payload_size(&self) -> u16 {
         self.udp_payload_size
+    }
+
+    /// Returns the advertised UDP payload size clamped to `512..=max_cap.max(512)` (RFC 6891).
+    #[must_use]
+    pub const fn effective_udp_payload_size(&self, max_cap: u16) -> u16 {
+        let hi = if max_cap < 512 { 512 } else { max_cap };
+        if self.udp_payload_size < 512 {
+            512
+        } else if self.udp_payload_size > hi {
+            hi
+        } else {
+            self.udp_payload_size
+        }
     }
 
     /// Returns the upper 8 bits of the extended `RCODE`.
@@ -462,11 +488,21 @@ mod tests {
 
     #[test]
     fn multiple_options_round_trip_and_hash_parity() {
+        // RFC 7873 permits at most one COOKIE option per OPT record; verify 16/40-byte forms in
+        // separate OPT records alongside the combined multi-option round-trip.
+        for cookie_len in [8usize, 16, 40] {
+            let mut single = OptRecord::new(1400);
+            single.push_option(EdnsOption::Cookie(Box::from(vec![0x22u8; cookie_len])));
+            let mut cbuf = [0u8; 64];
+            let mut cw = WireWriter::new(&mut cbuf, ResourceLimits::DEFAULT);
+            single.encode(&mut cw).unwrap();
+            let cdec = decode_full_opt(cw.written()).unwrap();
+            assert_eq!(cdec, single);
+        }
+
         let mut opt = OptRecord::new(1400).with_dnssec_ok(true);
         opt.push_option(EdnsOption::Nsid(Box::from(&b"kul-01"[..])));
         opt.push_option(EdnsOption::Cookie(Box::from(&[0x11; 8][..])));
-        opt.push_option(EdnsOption::Cookie(Box::from(&[0x22; 16][..])));
-        opt.push_option(EdnsOption::Cookie(Box::from(&[0x33; 40][..])));
         opt.push_option(EdnsOption::ExtendedDnsError(ExtendedDnsError::new(
             ExtendedDnsErrorCode::FILTERED,
             Box::from(&b"policy block"[..]),
@@ -489,7 +525,7 @@ mod tests {
             assert_eq!(hash_of(r), hash_of(o));
         }
 
-        if let EdnsOptionRef::ExtendedDnsError(ede) = opts_ref[4] {
+        if let EdnsOptionRef::ExtendedDnsError(ede) = opts_ref[2] {
             assert_eq!(ede.info_code(), ExtendedDnsErrorCode::FILTERED);
             assert_eq!(ede.extra_text_str(), Some("policy block"));
         } else {

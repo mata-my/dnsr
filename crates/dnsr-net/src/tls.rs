@@ -20,8 +20,9 @@ use crate::config::{TransportLimits, TransportProtocol};
 use crate::error::TransportError;
 use crate::framing::{TCP_LEN_PREFIX_BYTES, encode_tcp_frame, read_tcp_frame_len};
 use crate::server::{
-    AsyncDnsServerHandler, DEFAULT_MAX_IN_FLIGHT, DEFAULT_MAX_TCP_CONNECTIONS,
-    DEFAULT_TCP_IDLE_TIMEOUT, DEFAULT_TCP_READ_TIMEOUT, DnsServerHandler, TcpQueryOutcome,
+    AsyncDnsServerHandler, DEFAULT_MAX_CONNECTIONS_PER_IP, DEFAULT_MAX_IN_FLIGHT,
+    DEFAULT_MAX_QUERIES_PER_CONNECTION, DEFAULT_MAX_TCP_CONNECTIONS, DEFAULT_TCP_IDLE_TIMEOUT,
+    DEFAULT_TCP_READ_TIMEOUT, DnsServerHandler, PerIpConnGuard, PerIpConnLimiter, TcpQueryOutcome,
 };
 use crate::transport::{DnsTransport, ExchangeRequest, ExchangeResponse};
 
@@ -250,6 +251,10 @@ pub struct DotListenerConfig {
     pub max_in_flight: usize,
     /// Maximum concurrent active TLS connections.
     pub max_tcp_connections: usize,
+    /// Maximum concurrent active TLS connections permitted from one client IP.
+    pub max_connections_per_ip: usize,
+    /// Maximum DNS queries served on one persistent DoT session before closing cleanly.
+    pub max_queries_per_connection: usize,
     /// Idle timeout waiting for the next framed query on an established TLS session.
     pub tcp_idle_timeout: Duration,
     /// TLS handshake and frame read/write timeout.
@@ -268,6 +273,8 @@ impl DotListenerConfig {
             addrs,
             max_in_flight: DEFAULT_MAX_IN_FLIGHT,
             max_tcp_connections: DEFAULT_MAX_TCP_CONNECTIONS,
+            max_connections_per_ip: DEFAULT_MAX_CONNECTIONS_PER_IP,
+            max_queries_per_connection: DEFAULT_MAX_QUERIES_PER_CONNECTION,
             tcp_idle_timeout: DEFAULT_TCP_IDLE_TIMEOUT,
             tcp_read_timeout: DEFAULT_TCP_READ_TIMEOUT,
             transport_limits: TransportLimits::DEFAULT,
@@ -358,6 +365,7 @@ impl BoundDotServer {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let in_flight = Arc::new(Semaphore::new(self.cfg.max_in_flight.max(1)));
         let conn_sem = Arc::new(Semaphore::new(self.cfg.max_tcp_connections.max(1)));
+        let per_ip = Arc::new(PerIpConnLimiter::new(self.cfg.max_connections_per_ip));
         let handler = Arc::new(self.handler);
         let mut tasks = Vec::with_capacity(self.listeners.len());
 
@@ -365,9 +373,11 @@ impl BoundDotServer {
             let acceptor = Arc::clone(&self.acceptor);
             let in_flight = Arc::clone(&in_flight);
             let conn_sem = Arc::clone(&conn_sem);
+            let per_ip = Arc::clone(&per_ip);
             let handler = Arc::clone(&handler);
             let idle_timeout = self.cfg.tcp_idle_timeout;
             let read_timeout = self.cfg.tcp_read_timeout;
+            let max_queries_per_conn = self.cfg.max_queries_per_connection;
             let limits = self.cfg.transport_limits;
             let rx = shutdown_rx.clone();
 
@@ -377,6 +387,8 @@ impl BoundDotServer {
                 handler,
                 in_flight,
                 conn_sem,
+                per_ip,
+                max_queries_per_conn,
                 idle_timeout,
                 read_timeout,
                 limits,
@@ -494,12 +506,15 @@ async fn run_dot_listener(
     handler: Arc<DotDispatch>,
     in_flight: Arc<Semaphore>,
     conn_sem: Arc<Semaphore>,
+    per_ip: Arc<PerIpConnLimiter>,
+    max_queries_per_conn: usize,
     idle_timeout: Duration,
     read_timeout: Duration,
     limits: TransportLimits,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let mut conns = JoinSet::new();
+    let mut accept_backoff = Duration::from_millis(5);
     loop {
         if *shutdown_rx.borrow() {
             break;
@@ -514,9 +529,16 @@ async fn run_dot_listener(
             Some(_) = conns.join_next(), if !conns.is_empty() => {}
             accepted = listener.accept() => {
                 let Ok((stream, peer)) = accepted else {
+                    tokio::time::sleep(accept_backoff).await;
+                    accept_backoff = accept_backoff.saturating_mul(2).min(Duration::from_millis(50));
                     continue;
                 };
+                accept_backoff = Duration::from_millis(5);
                 let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
+                let Some(per_ip_guard) = per_ip.try_acquire(peer.ip()) else {
                     drop(stream);
                     continue;
                 };
@@ -532,6 +554,8 @@ async fn run_dot_listener(
                     handler,
                     in_flight,
                     permit,
+                    per_ip_guard,
+                    max_queries_per_conn,
                     idle_timeout,
                     read_timeout,
                     limits,
@@ -551,6 +575,8 @@ async fn handle_dot_conn(
     handler: Arc<DotDispatch>,
     in_flight: Arc<Semaphore>,
     _conn_permit: OwnedSemaphorePermit,
+    _per_ip_guard: PerIpConnGuard,
+    max_queries_per_conn: usize,
     idle_timeout: Duration,
     read_timeout: Duration,
     limits: TransportLimits,
@@ -564,9 +590,11 @@ async fn handle_dot_conn(
     let mut query_buf: Vec<u8> = Vec::with_capacity(4096);
     let mut resp_buf = vec![0u8; u16::MAX as usize];
     let mut frame_buf = vec![0u8; TCP_LEN_PREFIX_BYTES.saturating_add(u16::MAX as usize)];
+    let mut handled_queries: usize = 0;
+    let query_cap = max_queries_per_conn.max(1);
 
     loop {
-        if *shutdown_rx.borrow() {
+        if *shutdown_rx.borrow() || handled_queries >= query_cap {
             break;
         }
         let read_prefix = tokio::select! {
@@ -598,6 +626,7 @@ async fn handle_dot_conn(
             DotDispatch::Sync(h) => h.handle_tcp(peer, &query_buf, &mut resp_buf),
             DotDispatch::Async(h) => h.handle_tcp(peer, &query_buf, &mut resp_buf).await,
         };
+        handled_queries = handled_queries.saturating_add(1);
 
         match outcome {
             TcpQueryOutcome::Single(rlen) => {

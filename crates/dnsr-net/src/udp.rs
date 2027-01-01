@@ -80,17 +80,28 @@ pub struct UdpTransport {
     limits: TransportLimits,
     semaphore: Arc<Semaphore>,
     pool: Arc<Mutex<IdleSocketPool>>,
+    /// Reuses idle connected UDP sockets across queries when `true`. Defaults to `false` so
+    /// every outbound query obtains a fresh ephemeral source port (RFC 5452 entropy).
+    pub pool_idle_sockets: bool,
 }
 
 impl UdpTransport {
-    /// Creates a `UdpTransport` enforcing explicit `limits`.
+    /// Creates a `UdpTransport` enforcing explicit `limits` with socket pooling disabled.
     #[must_use]
     pub fn new(limits: TransportLimits) -> Self {
         Self {
             semaphore: Arc::new(Semaphore::new(limits.max_in_flight)),
             limits,
             pool: Arc::new(Mutex::new(IdleSocketPool::default())),
+            pool_idle_sockets: false,
         }
+    }
+
+    /// Enables or disables idle connected UDP socket reuse (defaults to `false`).
+    #[must_use]
+    pub const fn with_socket_pooling(mut self, enabled: bool) -> Self {
+        self.pool_idle_sockets = enabled;
+        self
     }
 
     /// Creates a `UdpTransport` configured with [`TransportLimits::DEFAULT`].
@@ -150,9 +161,11 @@ impl DnsTransport for UdpTransport {
         let recv_cap = usize::from(self.limits.max_udp_payload).max(MIN_UDP_RECV_BUF_BYTES);
 
         tokio::time::timeout(req.timeout, async {
-            let cached = {
+            let cached = if self.pool_idle_sockets {
                 let mut guard = self.pool.lock().unwrap_or_else(|err| err.into_inner());
                 guard.pop(req.server)
+            } else {
+                None
             };
             let socket = match cached {
                 Some(sock) => sock,
@@ -194,8 +207,9 @@ impl DnsTransport for UdpTransport {
                 };
                 match response.validate_for_request(req, &self.limits.decode_limits) {
                     Ok(()) => {
-                        // Return socket to pool ONLY when no stray/invalid datagram occurred.
-                        pooled.reusable = !saw_dirty;
+                        // Return socket to pool ONLY when pooling is explicitly enabled and no
+                        // stray/invalid datagram occurred.
+                        pooled.reusable = self.pool_idle_sockets && !saw_dirty;
                         return Ok(response);
                     }
                     // Ignore stray/spoofed datagrams (RFC 5452) and keep waiting within timeout,
@@ -373,7 +387,7 @@ mod tests {
             let _ = server.send_to(&good, peer).await;
         });
 
-        let transport = UdpTransport::with_default_limits();
+        let transport = UdpTransport::with_default_limits().with_socket_pooling(true);
         let req = ExchangeRequest::new(
             build_query(0x3333, "example.com."),
             addr,
@@ -514,7 +528,7 @@ mod tests {
             }
         });
 
-        let transport = UdpTransport::with_default_limits();
+        let transport = UdpTransport::with_default_limits().with_socket_pooling(true);
         let make_req = |id: u16, timeout: Duration| {
             ExchangeRequest::new(
                 build_query(id, "example.com."),

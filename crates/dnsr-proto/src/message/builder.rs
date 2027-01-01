@@ -290,6 +290,7 @@ impl<'a> MessageBuilder<'a> {
         }
         self.check_total_rrs(rdatas.len())?;
 
+        let saved_section = self.section;
         self.section = target;
         let saved_pos = self.writer.position();
         let saved_table = if rdatas.len() == 1 {
@@ -319,6 +320,7 @@ impl<'a> MessageBuilder<'a> {
                     return Ok(false);
                 }
                 Err(err) => {
+                    self.section = saved_section;
                     self.writer.truncate(saved_pos);
                     if let Some(backup) = saved_table {
                         self.table = Some(backup);
@@ -477,6 +479,7 @@ impl<'a> MessageBuilder<'a> {
         }
         self.check_total_rrs(records.len())?;
 
+        let saved_section = self.section;
         self.section = target;
         let saved_pos = self.writer.position();
         let can_skip_backup = records.len() == 1
@@ -506,6 +509,7 @@ impl<'a> MessageBuilder<'a> {
                     return Ok(false);
                 }
                 Err(err) => {
+                    self.section = saved_section;
                     self.writer.truncate(saved_pos);
                     if let Some(backup) = saved_table {
                         self.table = Some(backup);

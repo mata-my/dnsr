@@ -4,7 +4,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use dnsr_proto::{DecodeError, MessageView, ResourceLimits};
+use dnsr_proto::{DecodeError, MAX_NAME_LEN, MessageView, ResourceLimits, ResponseCode};
 
 use crate::config::TransportProtocol;
 use crate::error::TransportError;
@@ -20,6 +20,8 @@ pub struct ExchangeRequest {
     pub timeout: Duration,
     /// Requested transport protocol.
     pub protocol: TransportProtocol,
+    /// Optional exact uncompressed wire QNAME bytes enforced case-sensitively (`0x20` defense).
+    pub expected_qname_case: Option<Vec<u8>>,
 }
 
 impl ExchangeRequest {
@@ -36,7 +38,15 @@ impl ExchangeRequest {
             server,
             timeout,
             protocol,
+            expected_qname_case: None,
         }
+    }
+
+    /// Requires responses to echo `qname_wire` with exact ASCII casing (`0x20` defense).
+    #[must_use]
+    pub fn with_expected_qname_case(mut self, qname_wire: Vec<u8>) -> Self {
+        self.expected_qname_case = Some(qname_wire);
+        self
     }
 
     /// Reads the 16-bit transaction identifier from the leading two bytes of `query_wire`.
@@ -82,12 +92,37 @@ impl ExchangeResponse {
         if !resp_view.header().flags.is_response() {
             return Err(TransportError::InvalidResponse("response missing QR flag"));
         }
-        if let (Some(qq), Some(rq)) = (query_view.questions().next(), resp_view.questions().next())
-            && (qq.qname() != rq.qname() || qq.qtype() != rq.qtype() || qq.qclass() != rq.qclass())
-        {
-            return Err(TransportError::InvalidResponse(
-                "response question mismatch",
-            ));
+        if let Some(qq) = query_view.questions().next() {
+            let allow_questionless = matches!(
+                resp_view.header().flags.rcode(),
+                ResponseCode::FORMERR
+                    | ResponseCode::NOTIMP
+                    | ResponseCode::REFUSED
+                    | ResponseCode::SERVFAIL
+            );
+            if let Some(rq) = resp_view.questions().next() {
+                if qq.qname() != rq.qname()
+                    || qq.qtype() != rq.qtype()
+                    || qq.qclass() != rq.qclass()
+                {
+                    return Err(TransportError::InvalidResponse(
+                        "response question mismatch",
+                    ));
+                }
+                if let Some(ref expected) = req.expected_qname_case {
+                    let mut actual = [0u8; MAX_NAME_LEN];
+                    let actual_len = rq.qname().write_uncompressed(&mut actual)?;
+                    if actual.get(..actual_len) != Some(expected.as_slice()) {
+                        return Err(TransportError::InvalidResponse(
+                            "response qname case mismatch",
+                        ));
+                    }
+                }
+            } else if !allow_questionless {
+                return Err(TransportError::InvalidResponse(
+                    "response missing question section",
+                ));
+            }
         }
         Ok(())
     }

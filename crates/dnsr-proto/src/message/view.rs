@@ -55,6 +55,7 @@ impl<'a> MessageView<'a> {
     ) -> Result<(Self, usize), DecodeError> {
         let mut cursor = WireCursor::new(bytes, limits)?;
         let header = Header::decode(&mut cursor)?;
+        cursor = cursor.with_min_pointer_offset(crate::header::HEADER_LEN);
         let question_start = cursor.position();
 
         for _ in 0..header.qdcount {

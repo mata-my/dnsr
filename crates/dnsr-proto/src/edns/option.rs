@@ -277,7 +277,54 @@ impl<'a> EdnsOptionRef<'a> {
     pub fn parse(code: EdnsOptionCode, data: &'a [u8]) -> Result<Self, DecodeError> {
         match code {
             EdnsOptionCode::NSID => Ok(Self::Nsid(data)),
-            EdnsOptionCode::CLIENT_SUBNET => Ok(Self::ClientSubnet(data)),
+            EdnsOptionCode::CLIENT_SUBNET => {
+                // RFC 7871 §6: family (2) + source_prefix (1) + scope_prefix (1) + ceil(source/8).
+                if data.len() < 4 {
+                    return Err(DecodeError::InvalidEdnsOption {
+                        code: code.to_u16(),
+                        reason: "CLIENT_SUBNET must be at least 4 bytes",
+                    });
+                }
+                let f0 = data.first().copied().unwrap_or(0);
+                let f1 = data.get(1).copied().unwrap_or(0);
+                let family = u16::from_be_bytes([f0, f1]);
+                let src_prefix = data.get(2).copied().unwrap_or(0);
+                let scope_prefix = data.get(3).copied().unwrap_or(0);
+                let max_bits = match family {
+                    1 => 32u8,
+                    2 => 128u8,
+                    _ => {
+                        return Err(DecodeError::InvalidEdnsOption {
+                            code: code.to_u16(),
+                            reason: "CLIENT_SUBNET family must be 1 (IPv4) or 2 (IPv6)",
+                        });
+                    }
+                };
+                if src_prefix > max_bits || scope_prefix > max_bits {
+                    return Err(DecodeError::InvalidEdnsOption {
+                        code: code.to_u16(),
+                        reason: "CLIENT_SUBNET prefix length out of range",
+                    });
+                }
+                let expected_addr_len = usize::from(src_prefix.div_ceil(8));
+                if data.len().saturating_sub(4) != expected_addr_len {
+                    return Err(DecodeError::InvalidEdnsOption {
+                        code: code.to_u16(),
+                        reason: "CLIENT_SUBNET address length does not match source prefix",
+                    });
+                }
+                Ok(Self::ClientSubnet(data))
+            }
+            EdnsOptionCode::TCP_KEEPALIVE => {
+                // RFC 7828 §3.1: OPTION-LENGTH must be 0 (query) or 2 (timeout in 100ms units).
+                if !data.is_empty() && data.len() != 2 {
+                    return Err(DecodeError::InvalidEdnsOption {
+                        code: code.to_u16(),
+                        reason: "TCP_KEEPALIVE length must be 0 or 2 bytes",
+                    });
+                }
+                Ok(Self::Unknown { code, data })
+            }
             EdnsOptionCode::COOKIE => {
                 let len = data.len();
                 let valid = len == COOKIE_CLIENT_LEN
@@ -469,10 +516,20 @@ impl<'a> Iterator for EdnsOptionIter<'a> {
     }
 }
 
-/// Validates every `(code, len, data)` TLV and option-specific length rules inside `OPT` RDATA.
-pub(crate) fn validate_options_rdata(raw: &[u8]) -> Result<(), DecodeError> {
+/// Validates every `(code, len, data)` TLV, option count bound, duplicate-option rules
+/// (`COOKIE`, `CLIENT_SUBNET`), and option-specific length rules inside `OPT` RDATA.
+pub(crate) fn validate_options_rdata(raw: &[u8], max_options: u16) -> Result<(), DecodeError> {
     let mut offset = 0usize;
+    let mut count = 0usize;
+    let mut saw_cookie = false;
+    let mut saw_ecs = false;
     while offset < raw.len() {
+        count = count.saturating_add(1);
+        if count > usize::from(max_options) {
+            return Err(DecodeError::ResourceLimitExceeded {
+                limit: "max_edns_options",
+            });
+        }
         let header_end = offset.checked_add(4).ok_or(DecodeError::UnexpectedEof)?;
         let header = raw
             .get(offset..header_end)
@@ -488,6 +545,23 @@ pub(crate) fn validate_options_rdata(raw: &[u8]) -> Result<(), DecodeError> {
             .try_into()
             .map_err(|_| DecodeError::UnexpectedEof)?;
         let code = EdnsOptionCode::from_u16(u16::from_be_bytes(code_bytes));
+        if code == EdnsOptionCode::COOKIE {
+            if saw_cookie {
+                return Err(DecodeError::InvalidEdnsOption {
+                    code: code.to_u16(),
+                    reason: "duplicate COOKIE option",
+                });
+            }
+            saw_cookie = true;
+        } else if code == EdnsOptionCode::CLIENT_SUBNET {
+            if saw_ecs {
+                return Err(DecodeError::InvalidEdnsOption {
+                    code: code.to_u16(),
+                    reason: "duplicate CLIENT_SUBNET option",
+                });
+            }
+            saw_ecs = true;
+        }
         let opt_len = usize::from(u16::from_be_bytes(len_bytes));
         let data_end = header_end
             .checked_add(opt_len)

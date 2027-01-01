@@ -1,9 +1,15 @@
 //! Bounded per-subnet token-bucket Response Rate Limiting (RRL) with `SLIP` truncation.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Mutex;
 use std::time::Instant;
+
+/// Number of independent RRL mutex shards reducing cross-worker contention.
+const RRL_SHARDS: usize = 16;
+
+/// Maximum entries inspected per approximate-LRU eviction pass.
+const RRL_LRU_SCAN_CAP: usize = 64;
 
 /// Default RRL sustained responses per second per subnet.
 pub const DEFAULT_RRL_RPS: u32 = 20;
@@ -86,6 +92,22 @@ impl SubnetKey {
             }
         }
     }
+
+    fn shard_index(self, shard_count: usize) -> usize {
+        if shard_count <= 1 {
+            return 0;
+        }
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let bytes: &[u8] = match &self {
+            Self::V4(b) => b,
+            Self::V6(b) => b,
+        };
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        (h as usize) % shard_count
+    }
 }
 
 const fn ipv4_mask(prefix: u8) -> u32 {
@@ -116,31 +138,40 @@ struct TokenBucket {
     limited_count: u32,
 }
 
-#[derive(Debug)]
-struct RrlInner {
+#[derive(Debug, Default)]
+struct RrlShard {
     buckets: HashMap<SubnetKey, TokenBucket>,
-    order: VecDeque<SubnetKey>,
 }
 
-/// Thread-safe, memory-bounded per-subnet token-bucket response rate limiter.
+/// Thread-safe, sharded, memory-bounded per-subnet token-bucket response rate limiter using
+/// approximate-LRU eviction so prefix churn cannot evict active attackers.
 #[derive(Debug)]
 pub struct ResponseRateLimiter {
     config: RrlConfig,
     epoch: Instant,
-    inner: Mutex<RrlInner>,
+    shards: Vec<Mutex<RrlShard>>,
+    per_shard_cap: usize,
 }
 
 impl ResponseRateLimiter {
-    /// Constructs a new `ResponseRateLimiter` governed by `config`.
+    /// Constructs a new sharded `ResponseRateLimiter` governed by `config`.
     #[must_use]
     pub fn new(config: RrlConfig) -> Self {
+        let max_buckets = config.max_buckets.max(1);
+        let shard_count = if max_buckets >= RRL_SHARDS {
+            RRL_SHARDS
+        } else {
+            1
+        };
+        let per_shard_cap = (max_buckets / shard_count).max(1);
+        let shards = (0..shard_count)
+            .map(|_| Mutex::new(RrlShard::default()))
+            .collect();
         Self {
             config,
             epoch: Instant::now(),
-            inner: Mutex::new(RrlInner {
-                buckets: HashMap::new(),
-                order: VecDeque::new(),
-            }),
+            shards,
+            per_shard_cap,
         }
     }
 
@@ -166,21 +197,31 @@ impl ResponseRateLimiter {
         if !self.config.enabled {
             return RrlDecision::Allow;
         }
-        let max_buckets = self.config.max_buckets.max(1);
         let burst_milli = u64::from(self.config.burst.max(1)).saturating_mul(1_000);
         let rps = u64::from(self.config.responses_per_second);
         let key = SubnetKey::from_ip(client_ip, self.config.ipv4_prefix, self.config.ipv6_prefix);
+        let shard_idx = key.shard_index(self.shards.len());
+        let Some(shard_lock) = self.shards.get(shard_idx) else {
+            return RrlDecision::Allow;
+        };
 
-        let mut inner = self.inner.lock().unwrap_or_else(|err| err.into_inner());
-        if !inner.buckets.contains_key(&key) {
-            while inner.buckets.len() >= max_buckets {
-                if let Some(oldest) = inner.order.pop_front() {
-                    let _ = inner.buckets.remove(&oldest);
+        let mut shard = shard_lock.lock().unwrap_or_else(|err| err.into_inner());
+        if !shard.buckets.contains_key(&key) {
+            while shard.buckets.len() >= self.per_shard_cap {
+                // Approximate-LRU eviction: drop the oldest `last_refill_ms` among sampled keys.
+                let victim = shard
+                    .buckets
+                    .iter()
+                    .take(RRL_LRU_SCAN_CAP)
+                    .min_by_key(|(_, b)| b.last_refill_ms)
+                    .map(|(k, _)| *k);
+                if let Some(oldest) = victim {
+                    let _ = shard.buckets.remove(&oldest);
                 } else {
                     break;
                 }
             }
-            let _ = inner.buckets.insert(
+            let _ = shard.buckets.insert(
                 key,
                 TokenBucket {
                     tokens_milli: burst_milli,
@@ -188,10 +229,9 @@ impl ResponseRateLimiter {
                     limited_count: 0,
                 },
             );
-            inner.order.push_back(key);
         }
 
-        let Some(bucket) = inner.buckets.get_mut(&key) else {
+        let Some(bucket) = shard.buckets.get_mut(&key) else {
             return RrlDecision::Allow;
         };
         let elapsed_ms = now_ms.saturating_sub(bucket.last_refill_ms);
@@ -215,14 +255,18 @@ impl ResponseRateLimiter {
         }
     }
 
-    /// Returns the number of currently tracked subnet buckets.
+    /// Returns the total number of currently tracked subnet buckets across all shards.
     #[must_use]
     pub fn tracked_buckets(&self) -> usize {
-        self.inner
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .buckets
-            .len()
+        self.shards
+            .iter()
+            .map(|s| {
+                s.lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .buckets
+                    .len()
+            })
+            .sum()
     }
 }
 

@@ -22,6 +22,8 @@ pub struct ResourceLimits {
     pub max_section_records: usize,
     /// Maximum total resource records permitted across an entire message.
     pub max_total_records: usize,
+    /// Maximum number of EDNS(0) options permitted inside a single `OPT` pseudo-record.
+    pub max_edns_options: u16,
 }
 
 impl ResourceLimits {
@@ -33,6 +35,7 @@ impl ResourceLimits {
         max_compression_hops: 128,
         max_section_records: 4_096,
         max_total_records: 8_192,
+        max_edns_options: 64,
     };
 
     /// Tighter limits suitable for untrusted UDP edge listeners (RFC 9715).
@@ -43,6 +46,7 @@ impl ResourceLimits {
         max_compression_hops: 32,
         max_section_records: 256,
         max_total_records: 512,
+        max_edns_options: 64,
     };
 
     /// Checks whether `message_bytes` is within `max_message_bytes`.
@@ -100,6 +104,16 @@ impl ResourceLimits {
         if label_bytes > self.max_label_bytes {
             return Err(DecodeError::ResourceLimitExceeded {
                 limit: "max_label_bytes",
+            });
+        }
+        Ok(())
+    }
+
+    /// Checks whether `option_count` is within `max_edns_options`.
+    pub const fn check_edns_options(&self, option_count: usize) -> Result<(), DecodeError> {
+        if option_count > self.max_edns_options as usize {
+            return Err(DecodeError::ResourceLimitExceeded {
+                limit: "max_edns_options",
             });
         }
         Ok(())

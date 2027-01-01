@@ -13,6 +13,7 @@ pub struct WireCursor<'a> {
     msg: &'a [u8],
     pos: usize,
     end: usize,
+    min_pointer_offset: usize,
     limits: ResourceLimits,
 }
 
@@ -26,6 +27,7 @@ impl<'a> WireCursor<'a> {
             msg,
             pos: 0,
             end: msg.len(),
+            min_pointer_offset: 0,
             limits,
         })
     }
@@ -46,8 +48,17 @@ impl<'a> WireCursor<'a> {
             msg,
             pos: offset,
             end: msg.len(),
+            min_pointer_offset: 0,
             limits,
         })
+    }
+
+    /// Restricts backward compression pointers to offsets `>= min_offset` (for example `12` to
+    /// prevent pointers into the DNS message header).
+    #[must_use]
+    pub const fn with_min_pointer_offset(mut self, min_offset: usize) -> Self {
+        self.min_pointer_offset = min_offset;
+        self
     }
 
     /// Returns the full underlying DNS message slice.
@@ -151,6 +162,7 @@ impl<'a> WireCursor<'a> {
             msg: self.msg,
             pos: self.pos,
             end: sub_end,
+            min_pointer_offset: self.min_pointer_offset,
             limits: self.limits,
         };
         self.pos = sub_end;
@@ -162,7 +174,13 @@ impl<'a> WireCursor<'a> {
     /// Advances `position()` past the name's initial wire representation (stopping after the first
     /// compression pointer's second byte or the terminating `0x00`).
     pub fn read_name(&mut self) -> Result<CompressedNameRef<'a>, DecodeError> {
-        let name = CompressedNameRef::parse(self.msg, self.pos, self.end, self.limits)?;
+        let name = CompressedNameRef::parse_with_min_pointer(
+            self.msg,
+            self.pos,
+            self.end,
+            self.min_pointer_offset,
+            self.limits,
+        )?;
         self.pos = name.wire_end();
         Ok(name)
     }

@@ -118,6 +118,7 @@ impl AuthoritativeServer {
             udp_buf_bytes: DEFAULT_UDP_BUF_BYTES,
             udp_workers: dnsr_net::DEFAULT_UDP_WORKERS,
             rrl: dnsr_net::RrlConfig::default(),
+            ..ServerListenerConfig::default()
         };
         let inner = BoundDnsServer::bind(listener_cfg, handler).await?;
         Ok(Self { inner, router })

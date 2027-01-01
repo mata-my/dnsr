@@ -36,6 +36,7 @@ fn clone_terminal_error(err: &TransportError) -> TransportError {
             max: *max,
         },
         TransportError::EmptyFrame => TransportError::EmptyFrame,
+        TransportError::Timeout => TransportError::Timeout,
         _ => TransportError::Closed,
     }
 }
@@ -172,6 +173,7 @@ fn spawn_reader(
     mut read_half: OwnedReadHalf,
     limits: TransportLimits,
     idle_timeout: Duration,
+    read_timeout: Duration,
     closed: Arc<AtomicBool>,
     in_flight: Arc<Mutex<InFlightMap>>,
     shutdown: Arc<Notify>,
@@ -179,6 +181,7 @@ fn spawn_reader(
     tokio::spawn(async move {
         let mut prefix = [0u8; TCP_LEN_PREFIX_BYTES];
         let mut filled = 0usize;
+        let mut frame_deadline: Option<Instant> = None;
 
         loop {
             while filled < TCP_LEN_PREFIX_BYTES {
@@ -194,12 +197,24 @@ fn spawn_reader(
                     shutdown.notify_waiters();
                     return;
                 };
+                let wait_timeout = if filled > 0 {
+                    let dl = *frame_deadline.get_or_insert_with(|| Instant::now() + read_timeout);
+                    let rem = dl.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        fail_all_waiters(&closed, &in_flight, &TransportError::Timeout);
+                        shutdown.notify_waiters();
+                        return;
+                    }
+                    rem
+                } else {
+                    idle_timeout
+                };
                 let read_res = tokio::select! {
                     () = &mut notified => {
                         fail_all_waiters(&closed, &in_flight, &TransportError::Closed);
                         return;
                     }
-                    res = tokio::time::timeout(idle_timeout, read_half.read(slice)) => res,
+                    res = tokio::time::timeout(wait_timeout, read_half.read(slice)) => res,
                 };
 
                 match read_res {
@@ -218,6 +233,11 @@ fn spawn_reader(
                                 shutdown.notify_waiters();
                                 return;
                             }
+                        } else {
+                            // Partial frame prefix timed out — fail waiters and close socket.
+                            fail_all_waiters(&closed, &in_flight, &TransportError::Timeout);
+                            shutdown.notify_waiters();
+                            return;
                         }
                     }
                     Ok(Ok(0)) | Ok(Err(_)) => {
@@ -226,6 +246,9 @@ fn spawn_reader(
                         return;
                     }
                     Ok(Ok(n)) => {
+                        if filled == 0 && n > 0 {
+                            frame_deadline = Some(Instant::now() + read_timeout);
+                        }
                         filled = filled.saturating_add(n);
                     }
                 }
@@ -249,17 +272,33 @@ fn spawn_reader(
                 fail_all_waiters(&closed, &in_flight, &TransportError::Closed);
                 return;
             }
+            let body_timeout = frame_deadline.take().map_or(read_timeout, |dl| {
+                dl.saturating_duration_since(Instant::now())
+            });
+            if body_timeout.is_zero() {
+                fail_all_waiters(&closed, &in_flight, &TransportError::Timeout);
+                shutdown.notify_waiters();
+                return;
+            }
             let body_res = tokio::select! {
                 () = &mut notified => {
                     fail_all_waiters(&closed, &in_flight, &TransportError::Closed);
                     return;
                 }
-                res = read_half.read_exact(&mut payload) => res,
+                res = tokio::time::timeout(body_timeout, read_half.read_exact(&mut payload)) => res,
             };
-            if body_res.is_err() {
-                fail_all_waiters(&closed, &in_flight, &TransportError::Closed);
-                shutdown.notify_waiters();
-                return;
+            match body_res {
+                Ok(Ok(_)) => {}
+                Err(_elapsed) => {
+                    fail_all_waiters(&closed, &in_flight, &TransportError::Timeout);
+                    shutdown.notify_waiters();
+                    return;
+                }
+                Ok(Err(_)) => {
+                    fail_all_waiters(&closed, &in_flight, &TransportError::Closed);
+                    shutdown.notify_waiters();
+                    return;
+                }
             }
 
             if let Some(id_bytes) = payload.get(0..2)
@@ -283,6 +322,7 @@ fn spawn_reader(
 pub struct TcpTransport {
     limits: TransportLimits,
     idle_timeout: Duration,
+    read_timeout: Duration,
     semaphore: Arc<Semaphore>,
     pool: Arc<Mutex<PoolMap>>,
 }
@@ -308,7 +348,15 @@ impl TcpTransport {
             pool: Arc::new(Mutex::new(HashMap::new())),
             limits,
             idle_timeout,
+            read_timeout: limits.default_timeout,
         }
+    }
+
+    /// Sets the per-frame read deadline bounding partial prefixes and payload reads.
+    #[must_use]
+    pub const fn with_read_timeout(mut self, read_timeout: Duration) -> Self {
+        self.read_timeout = read_timeout;
+        self
     }
 
     /// Returns the active [`TransportLimits`].
@@ -412,6 +460,7 @@ impl TcpTransport {
             read_half,
             self.limits,
             self.idle_timeout,
+            self.read_timeout,
             closed,
             in_flight,
             shutdown,

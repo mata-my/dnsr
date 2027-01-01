@@ -520,6 +520,7 @@ impl DnsRuntime {
             udp_buf_bytes: DEFAULT_UDP_BUF_BYTES,
             udp_workers: cfg.listeners.udp_workers,
             rrl: cfg.security.rrl.to_net_config(),
+            ..ServerListenerConfig::default()
         };
         let cookies = if cfg.security.cookies.enabled {
             Some(Arc::new(CookieEngine::generate()?))

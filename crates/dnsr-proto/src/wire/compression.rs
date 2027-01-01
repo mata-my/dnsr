@@ -81,6 +81,18 @@ impl<'a> CompressedNameRef<'a> {
         end: usize,
         limits: ResourceLimits,
     ) -> Result<Self, DecodeError> {
+        Self::parse_with_min_pointer(msg, start, end, 0, limits)
+    }
+
+    /// Like [`Self::parse`], additionally rejecting any compression pointer targeting an offset
+    /// strictly below `min_ptr_offset` (set to `HEADER_LEN` when decoding DNS wire messages).
+    pub fn parse_with_min_pointer(
+        msg: &'a [u8],
+        start: usize,
+        end: usize,
+        min_ptr_offset: usize,
+        limits: ResourceLimits,
+    ) -> Result<Self, DecodeError> {
         limits.check_message_len(msg.len())?;
         if start > end || end > msg.len() {
             return Err(DecodeError::UnexpectedEof);
@@ -145,7 +157,7 @@ impl<'a> CompressedNameRef<'a> {
                     jumped = true;
                 }
 
-                if target_usize >= msg.len() {
+                if target_usize >= msg.len() || target_usize < min_ptr_offset {
                     return Err(DecodeError::InvalidCompressionPointer { offset: target });
                 }
                 if target_usize == pos {
