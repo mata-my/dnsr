@@ -1,120 +1,120 @@
 {
   "schema_version": 1,
   "kind": "server_baseline_benchmark",
-  "commit": "d719389",
+  "commit": "e9f0c1e",
   "smoke": false,
   "reproduction_command": "cargo run --release -p dnsr-bench --bin server_bench",
   "authoritative_udp_loopback": {
     "queries": 1000,
-    "median_us": 25.339,
-    "p95_us": 26.43,
-    "p99_us": 37.557,
-    "qps": 38962.03881803512
+    "median_us": 31.848,
+    "p95_us": 33.3,
+    "p99_us": 42.575,
+    "qps": 31005.91561864088
   },
   "authoritative_tcp_loopback": {
     "queries": 1000,
-    "median_us": 34.963,
-    "p95_us": 43.846,
-    "p99_us": 49.775,
-    "qps": 27151.626575208407
+    "median_us": 33.44,
+    "p95_us": 40.261,
+    "p99_us": 46.841,
+    "qps": 28516.285408208198
   },
   "authoritative_udp_multicore": [
     {
       "udp_workers": 1,
       "clients": 16,
       "queries": 10000,
-      "qps": 167095.15713286033,
+      "qps": 207285.22581807966,
       "loss_pct": 0.0,
-      "p50_us": 94.652,
-      "p95_us": 105.009,
-      "p99_us": 109.736
+      "p50_us": 75.56,
+      "p95_us": 92.649,
+      "p99_us": 102.755
     },
     {
       "udp_workers": 4,
       "clients": 16,
       "queries": 10000,
-      "qps": 368616.1126378781,
+      "qps": 436242.4085641364,
       "loss_pct": 0.0,
-      "p50_us": 37.116,
-      "p95_us": 70.776,
-      "p99_us": 90.492
+      "p50_us": 34.438,
+      "p95_us": 57.988,
+      "p99_us": 74.457
     },
     {
       "udp_workers": 8,
       "clients": 16,
       "queries": 10000,
-      "qps": 403763.82174408686,
+      "qps": 447952.02827974904,
       "loss_pct": 0.0,
-      "p50_us": 35.644,
-      "p95_us": 60.777,
-      "p99_us": 74.978
+      "p50_us": 34.121,
+      "p95_us": 54.352,
+      "p99_us": 66.336
     }
   ],
   "protective_forwarding_loopback": {
     "rpz_rules": 10000,
     "blocked_rpz_hit": {
       "queries": 1000,
-      "median_us": 24.848,
-      "p95_us": 26.05,
-      "p99_us": 34.162,
-      "qps": 39691.39149286468
+      "median_us": 32.439,
+      "p95_us": 34.833,
+      "p99_us": 43.646,
+      "qps": 30346.758142315917
     },
     "warm_cached_forward_hit": {
       "queries": 1000,
-      "median_us": 24.687,
-      "p95_us": 30.486,
-      "p99_us": 35.774,
-      "qps": 38450.91417817477
+      "median_us": 32.149,
+      "p95_us": 39.159,
+      "p99_us": 59.581,
+      "qps": 30083.84397399396
     }
   },
   "cache_multicore_scaling": [
     {
       "threads": 1,
       "ops_total": 50000,
-      "ops_per_sec": 4109234.9713976695,
+      "ops_per_sec": 5133229.902172958,
       "scaling_vs_1t": 1.0
     },
     {
       "threads": 4,
       "ops_total": 200000,
-      "ops_per_sec": 11391367.872036666,
-      "scaling_vs_1t": 2.7721383545419727
+      "ops_per_sec": 12177658.149876405,
+      "scaling_vs_1t": 2.3723188678382505
     },
     {
       "threads": 8,
       "ops_total": 400000,
-      "ops_per_sec": 15103350.9087252,
-      "scaling_vs_1t": 3.6754653880471855
+      "ops_per_sec": 15078956.810625717,
+      "scaling_vs_1t": 2.9375183067960027
     }
   ],
   "zone_large_scale": [
     {
       "record_count": 100000,
-      "compile_ms": 713.0111850000001,
-      "lookup_median_ns": 2090.47228,
-      "qps": 478360.8037127381,
+      "compile_ms": 733.252236,
+      "lookup_median_ns": 2191.09716,
+      "qps": 456392.3582466786,
       "delta_rss_kib": 75860
     },
     {
       "record_count": 1000000,
-      "compile_ms": 8647.488346999999,
-      "lookup_median_ns": 2567.49026,
-      "qps": 389485.4113292722,
-      "delta_rss_kib": 706440
+      "compile_ms": 8906.912607,
+      "lookup_median_ns": 2664.68784,
+      "qps": 375278.47914823674,
+      "delta_rss_kib": 706436
     }
   ],
   "policy_large_scale": {
     "rule_count": 100000,
-    "compile_ms": 47.532593999999996,
-    "median_ns_per_query": 275.60174,
-    "qps": 3628424.1166256787,
+    "compile_ms": 36.026347,
+    "median_ns_per_query": 271.64028,
+    "qps": 3681339.159273433,
     "delta_rss_kib": 0
   },
   "policy_1m_scale": {
     "rule_count": 1000000,
-    "compile_ms": 757.6878270000001,
-    "median_ns_per_query": 278.19466,
-    "qps": 3594605.3026323365,
+    "compile_ms": 665.68364,
+    "median_ns_per_query": 303.16894,
+    "qps": 3298490.933800804,
     "delta_rss_kib": 179688
   }
 }

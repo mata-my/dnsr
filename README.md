@@ -15,9 +15,9 @@ Run a standalone authoritative and protective DNS server, or embed the zero-depe
 
 </div>
 
-| **3.59M QPS** | **4.2 MiB PSS** | **Zero `unsafe`** | **0.00% drop reloads** |
+| **1.10M QPS** | **490,164 QPS** | **Zero `unsafe`** | **0.00% drop reloads** |
 | :---: | :---: | :---: | :---: |
-| 1M protective RPZ rules · **278.2 ns** median eval | Live authoritative UDP memory · **7.5x** leaner than BIND 9 | `#![forbid(unsafe_code)]` across first-party crates · `no_std` core | Atomic hot reloads and durable dynamic updates under load |
+| Authoritative TCP on 4 cores · **5.00x** BIND 9 · **6.63x** Knot DNS | Warm-cache forwarding UDP · **1.07x** Unbound at **3.5x** less PSS | `#![forbid(unsafe_code)]` across first-party crates · `no_std` core | Atomic hot reloads and durable dynamic updates under load |
 
 ## Why dnsr
 
@@ -30,48 +30,48 @@ Run a standalone authoritative and protective DNS server, or embed the zero-depe
 Equal CPU budget: 4 pinned cores per server (taskset -c 0-3, --workers 4) · dnsperf 2.14.0 on cores 4-15 · 3 alternating runs · 0.00% packet loss · 1,000-record zone.
 Evidence: [coverage/evidence/r4-server-vs-competitors.json](coverage/evidence/r4-server-vs-competitors.json) · Reproduce: [benchmarks/compare_servers.sh](benchmarks/compare_servers.sh).
 
-#### Authoritative UDP
-
-| Server | Median QPS | QPS / core | Loaded PSS | Comparison |
-|---|---:|---:|---:|---|
-| **dnsrd** | **342,749** | **101,900** | **4.2 MiB** | **Lowest PSS · 1.11x BIND 9 QPS/core** |
-| BIND 9.18.39 | 345,214 | 91,484 | 31.4 MiB | 7.5x PSS |
-| Knot DNS 3.3.4 | 460,551 | 126,607 | 5.0 MiB | 1.34x faster · 1.2x PSS |
-| NSD 4.8.0 | 510,327 | 131,396 | 137.3 MiB | 1.49x faster · 32.9x PSS |
-
 #### Authoritative TCP
 
 | Server | Median QPS | QPS / core | Loaded PSS | Comparison |
 |---|---:|---:|---:|---|
-| **dnsrd** | **174,067** | **193,976** | **5.0 MiB** | **Highest QPS/core · 2.49x BIND 9 · 1.66x Knot · 2.97x NSD** |
-| BIND 9.18.39 | 176,365 | 77,949 | 35.7 MiB | 7.2x PSS |
-| Knot DNS 3.3.4 | 130,703 | 116,730 | 4.9 MiB | 1.66x lower QPS/core |
-| NSD 4.8.0 | 69,015 | 65,354 | 137.5 MiB | 2.97x lower QPS/core · 27.7x PSS |
+| **dnsrd** | **1,100,236** | **282,405** | **7.9 MiB** | **#1 · 5.00x BIND 9 · 6.63x Knot · 10.37x NSD** |
+| BIND 9.18.39 | 220,091 | 98,349 | 36.0 MiB | 5.00x slower · 4.5x PSS |
+| Knot DNS 3.3.4 | 165,864 | 140,208 | 4.9 MiB | 6.63x slower |
+| NSD 4.8.0 | 106,097 | 74,193 | 137.6 MiB | 10.37x slower · 17.4x PSS |
+
+#### Authoritative UDP
+
+| Server | Median QPS | QPS / core | Loaded PSS | Comparison |
+|---|---:|---:|---:|---|
+| **dnsrd** | **439,722** | **137,675** | **6.8 MiB** | **#1 · 1.20x BIND 9 · 1.08x NSD · 1.02x Knot** |
+| Knot DNS 3.3.4 | 430,837 | 131,038 | 4.9 MiB | 1.02x slower |
+| NSD 4.8.0 | 406,360 | 123,257 | 137.4 MiB | 1.08x slower · 20.1x PSS |
+| BIND 9.18.39 | 365,015 | 94,395 | 30.9 MiB | 1.20x slower · 4.5x PSS |
 
 #### Warm-cache forwarding UDP
 
 | Server | Median QPS | QPS / core | Loaded PSS | Comparison |
 |---|---:|---:|---:|---|
-| **dnsrd** | **162,904** | **116,752** | **6.2 MiB** | **1.16x Unbound QPS · 4.1x less PSS** |
-| Unbound 1.19.2 | 140,514 | 119,185 | 25.5 MiB | 4.1x PSS |
+| **dnsrd** | **490,164** | **141,343** | **7.4 MiB** | **#1 · 1.07x Unbound · 3.5x less PSS** |
+| Unbound 1.19.2 | 458,517 | 129,866 | 25.9 MiB | 1.07x slower · 3.5x PSS |
 
 <details>
 <summary>Full-server scaling, 1M-record zone, and 1M-rule policy baselines</summary>
 
-Evidence: [coverage/evidence/r4-server-baseline.json](coverage/evidence/r4-server-baseline.json) (commit d719389). Reproduce with `cargo run --release -p dnsr-bench --bin server_bench`.
+Evidence: [coverage/evidence/r4-server-baseline.json](coverage/evidence/r4-server-baseline.json) (commit e9f0c1e). Reproduce with `cargo run --release -p dnsr-bench --bin server_bench`.
 
 | Workload | Median latency | p95 latency | Throughput |
 |---|---:|---:|---:|
-| Authoritative UDP multi-worker (1 / 4 / 8 workers, 16 clients, 10,000 queries) | 94.7 / 37.1 / 35.6 us | — | 167,095 / 368,616 (2.21x) / 403,764 (2.42x) QPS |
-| Authoritative UDP loopback (1,000-record zone) | 25.3 us | — | 38,962 QPS |
-| Authoritative TCP loopback (1,000-record zone) | 35.0 us | — | 27,152 QPS |
-| Sharded cache hit scaling (1 / 4 / 8 threads) | — | — | 4.11M / 11.39M (2.77x) / 15.10M (3.68x) ops/s |
-| Authoritative zone scale (100,000 records, 713.0 ms compile, 74.1 MiB) | 2,090 ns | — | 478,361 QPS |
-| Authoritative zone scale (1,000,000 records, 8,647.5 ms compile, 689.9 MiB) | 2,567 ns | — | 389,485 QPS |
-| Protective policy evaluation (100,000 rules, 47.5 ms compile) | 275.6 ns | — | 3.63M QPS |
-| Protective policy evaluation (1,000,000 rules, 757.7 ms compile, 175.5 MiB) | 278.2 ns | — | 3.59M QPS |
+| Authoritative UDP multi-worker (1 / 4 / 8 workers, 16 clients, 10,000 queries) | 75.6 / 34.4 / 34.1 us | — | 207,285 / 436,242 (2.10x) / 447,952 (2.16x) QPS |
+| Authoritative UDP loopback (1,000-record zone) | 31.8 us | — | 31,006 QPS |
+| Authoritative TCP loopback (1,000-record zone) | 33.4 us | — | 28,516 QPS |
+| Sharded cache hit scaling (1 / 4 / 8 threads) | — | — | 5.13M / 12.18M (2.37x) / 15.08M (2.94x) ops/s |
+| Authoritative zone scale (100,000 records, 733.3 ms compile, 74.1 MiB) | 2,191 ns | — | 456,392 QPS |
+| Authoritative zone scale (1,000,000 records, 8,906.9 ms compile, 689.9 MiB) | 2,665 ns | — | 375,278 QPS |
+| Protective policy evaluation (100,000 rules, 36.0 ms compile) | 271.6 ns | — | 3.68M QPS |
+| Protective policy evaluation (1,000,000 rules, 665.7 ms compile, 175.5 MiB) | 303.2 ns | — | 3.30M QPS |
 
-Authoritative TCP loopback reached 850,033 QPS peak across alternating dnsperf repetitions with 0.00% packet loss.
+Single-core pre-encoded authoritative lookup and wire emit measured 38.8 ns median (25.79M QPS) in the frozen engine benchmark (`cargo run --release -p dnsr-bench --bin auth_bench`).
 
 </details>
 
