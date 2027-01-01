@@ -38,10 +38,11 @@ Options:
 /// Usage text printed for `dnsr bind-audit --help`.
 pub const BIND_AUDIT_USAGE_TEXT: &str = "\
 Usage:
-  dnsr bind-audit --named-conf <FILE> [--json] [--emit-toml <FILE>]
+  dnsr bind-audit --named-conf <FILE> [--root <DIR>] [--json] [--emit-toml <FILE>]
 
 Options:
   --named-conf <FILE>  Path to BIND named.conf file to audit read-only (required)
+  --root <DIR>         Root directory bounding recursive include resolution (default: parent of --named-conf)
   --emit-toml <FILE>   Write comment-annotated starter dnsrd.toml skeleton to <FILE>
   --json               Emit versioned JSON output (sonic-rs, secrets redacted)
   -h, --help           Show this help text";
@@ -147,6 +148,8 @@ pub enum CliCommand {
 pub struct BindAuditArgs {
     /// Path to the BIND `named.conf` file to read.
     pub named_conf: PathBuf,
+    /// Optional root directory bounding recursive `include` resolution.
+    pub root: Option<PathBuf>,
     /// Emit JSON output when `true`.
     pub json: bool,
     /// Optional output path for the generated starter `dnsrd.toml`.
@@ -337,6 +340,7 @@ where
     I: Iterator<Item = String>,
 {
     let mut named_conf: Option<PathBuf> = None;
+    let mut root: Option<PathBuf> = None;
     let mut emit_toml: Option<PathBuf> = None;
     let mut json = false;
     while let Some(arg) = iter.next() {
@@ -347,6 +351,12 @@ where
                     .next()
                     .ok_or_else(|| String::from("--named-conf requires a file path"))?;
                 named_conf = Some(PathBuf::from(val));
+            }
+            "--root" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| String::from("--root requires a directory path"))?;
+                root = Some(PathBuf::from(val));
             }
             "--emit-toml" => {
                 let val = iter
@@ -362,6 +372,7 @@ where
         named_conf.ok_or_else(|| String::from("`bind-audit` requires --named-conf <FILE>"))?;
     Ok(CliCommand::BindAudit(BindAuditArgs {
         named_conf,
+        root,
         json,
         emit_toml,
     }))
