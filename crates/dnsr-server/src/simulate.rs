@@ -10,9 +10,7 @@ use dnsr_proto::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::config::{
-    ResolvedConfig, ResolvedViewConfig, ValidatedDeployment, compile_view_policy_sets,
-};
+use crate::config::{ResolvedConfig, ResolvedViewConfig, ValidatedDeployment, ViewPolicyMap};
 
 /// Deterministic query simulation input evaluated purely in memory (zero network I/O).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,10 +188,12 @@ fn evaluate_authoritative_in_view(
     (selected_zone, rcode, answers, min_ttl)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn simulate_single_view(
     cfg: &ResolvedConfig,
     view_cfg: &ResolvedViewConfig,
     view: &DnsView,
+    compiled_view_policies: &ViewPolicyMap,
     req: &SimulationRequest,
     config_revision: u64,
     publication_revision: u64,
@@ -213,7 +213,7 @@ fn simulate_single_view(
     let applied_policy_sets = view_cfg.policy_sets.clone();
     let mut force_forward_group: Option<String> = None;
     if !view_cfg.policy_sets.is_empty() {
-        if let Ok(Some(pol)) = compile_view_policy_sets(cfg, view_cfg, 1) {
+        if let Some(pol) = compiled_view_policies.get(&view_cfg.name) {
             let dec = pol.evaluate(&PolicyQuery {
                 client_ip: req.client_ip,
                 qname: req.qname.clone(),
@@ -445,15 +445,8 @@ fn simulate_single_view(
         .resolution
         .as_ref()
         .and_then(|r| r.cache_partition.clone())
-        .or_else(|| {
-            matched_profile.map(|p| {
-                p.cache_partition
-                    .clone()
-                    .or_else(|| p.resolver_profile.clone())
-                    .unwrap_or_else(|| p.name.clone())
-            })
-        })
-        .or_else(|| cfg.forwarding.as_ref().map(|_| String::from("default")));
+        .or_else(|| matched_profile.and_then(|p| p.cache_partition.clone()))
+        .or_else(|| Some(format!("view::{}", view_cfg.name)));
 
     if cfg.forwarding.is_none() && resolver_group.is_none() {
         trace.push(String::from(
@@ -501,6 +494,7 @@ fn simulate_single_view(
 pub(crate) fn simulate_query_for_state(
     cfg: &ResolvedConfig,
     router: &ViewRouter,
+    compiled_view_policies: &ViewPolicyMap,
     config_revision: u64,
     publication_revision: u64,
     req: &SimulationRequest,
@@ -555,6 +549,7 @@ pub(crate) fn simulate_query_for_state(
         cfg,
         view_cfg,
         view,
+        compiled_view_policies,
         req,
         config_revision,
         publication_revision,
@@ -565,6 +560,7 @@ pub(crate) fn simulate_query_for_state(
 pub(crate) fn compare_all_views_for_state(
     cfg: &ResolvedConfig,
     router: &ViewRouter,
+    compiled_view_policies: &ViewPolicyMap,
     qname: &Name,
     qtype: RecordType,
     rd: bool,
@@ -583,7 +579,16 @@ pub(crate) fn compare_all_views_for_state(
             rd,
             tsig_key: None,
         };
-        let res = simulate_single_view(cfg, view_cfg, view, &req, 0, 0, Vec::new());
+        let res = simulate_single_view(
+            cfg,
+            view_cfg,
+            view,
+            compiled_view_policies,
+            &req,
+            0,
+            0,
+            Vec::new(),
+        );
         rows.push(ViewComparisonRow {
             view_name: view_cfg.name.clone(),
             matched_zone: res.selected_zone,
@@ -605,6 +610,7 @@ pub fn simulate_query_for_deployment(
     simulate_query_for_state(
         deployment.config(),
         &deployment.candidate().router,
+        &deployment.candidate().compiled_view_policies,
         1,
         deployment.initial_publication_revision(),
         req,
@@ -622,6 +628,7 @@ pub fn compare_all_views_for_deployment(
     compare_all_views_for_state(
         deployment.config(),
         &deployment.candidate().router,
+        &deployment.candidate().compiled_view_policies,
         qname,
         qtype,
         rd,

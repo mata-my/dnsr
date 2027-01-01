@@ -420,6 +420,7 @@ pub(crate) fn handle_inbound_update(
                 &current.config,
                 Arc::clone(&next_router),
                 current.compiled_profiles.to_vec(),
+                &current.compiled_view_policies,
                 Arc::clone(ctx.decision_log),
                 &current.resolver_caches,
             ) {

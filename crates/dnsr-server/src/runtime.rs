@@ -26,9 +26,9 @@ use dnsr_zone::{ZoneDocument, ZoneGeneration, ZoneLimits, format_zone, parse_zon
 use crate::config::{
     CompilationSource, CompiledZoneState, DynamicSeedMap, ResolvedConfig,
     ResolvedSecondaryZoneConfig, ResolverCacheMap, RollbackSerialPolicy, ValidatedDeployment,
-    ZoneGenMap, ZoneOwnership, ZoneStateMap, build_resolvers_with_cache,
+    ViewPolicyMap, ZoneGenMap, ZoneOwnership, ZoneStateMap, build_resolvers_with_cache,
     compile_candidate_for_reload, compile_candidate_from_source, compile_deployment,
-    compile_view_policy_sets, current_epoch_secs, diff_configs, normalize_bundle_key,
+    current_epoch_secs, diff_configs, normalize_bundle_key,
 };
 #[cfg(test)]
 use crate::config::{ReloadSerialPolicy, compile_candidate, compile_profiles};
@@ -85,6 +85,8 @@ pub struct ServingSnapshot {
     pub(crate) dynamic_seed_contents: Arc<DynamicSeedMap>,
     /// Compiled client profiles retained so secondary updates can rebuild `DnsPipeline`.
     pub(crate) compiled_profiles: Arc<[ClientProfile]>,
+    /// Pre-compiled composable `[policy_sets]` snapshots keyed by view name.
+    pub(crate) compiled_view_policies: Arc<ViewPolicyMap>,
     /// Inlined zone file contents captured for self-contained LKG bundle persistence.
     pub(crate) inlined_zones: Arc<BTreeMap<String, String>>,
     /// Inlined RPZ file contents captured for self-contained LKG bundle persistence.
@@ -137,6 +139,7 @@ pub(crate) fn build_pipeline(
     cfg: &ResolvedConfig,
     router: Arc<ViewRouter>,
     profiles: Vec<ClientProfile>,
+    compiled_view_policies: &ViewPolicyMap,
     decisions: Arc<DecisionLog>,
     prev_caches: &ResolverCacheMap,
 ) -> Result<
@@ -169,7 +172,7 @@ pub(crate) fn build_pipeline(
         if view_cfg.resolution.is_none() && view_cfg.policy_sets.is_empty() {
             continue;
         }
-        let policy = compile_view_policy_sets(cfg, view_cfg, 1)?;
+        let policy = compiled_view_policies.get(&view_cfg.name).cloned();
         let (recursion, resolver_group, cache_partition, conditional_forwards) =
             match view_cfg.resolution {
                 Some(ref res) => {
@@ -488,6 +491,7 @@ impl DnsRuntime {
             &cfg,
             Arc::clone(&initial_router),
             candidate.profiles,
+            &candidate.compiled_view_policies,
             Arc::clone(&decision_log),
             &empty_caches,
         )?;
@@ -538,6 +542,7 @@ impl DnsRuntime {
                 dynamic_snapshots: Arc::new(initial_dynamic),
                 dynamic_seed_contents: Arc::new(initial_dynamic_seeds),
                 compiled_profiles,
+                compiled_view_policies: Arc::clone(&candidate.compiled_view_policies),
                 inlined_zones: Arc::new(initial_inlined_zones),
                 inlined_rpz: Arc::new(candidate.inlined_rpz),
             },
@@ -966,6 +971,7 @@ impl DnsRuntime {
             cfg,
             Arc::clone(&effective_router),
             candidate.profiles,
+            &candidate.compiled_view_policies,
             Arc::clone(&self.decision_log),
             &current.resolver_caches,
         ) {
@@ -1060,6 +1066,7 @@ impl DnsRuntime {
                 dynamic_seed_contents: Arc::new(next_dynamic_seeds),
                 expired_secondary_zones: Arc::new(next_expired_secondary),
                 compiled_profiles,
+                compiled_view_policies: Arc::clone(&candidate.compiled_view_policies),
                 inlined_zones: Arc::new(effective_inlined),
                 inlined_rpz: Arc::new(candidate.inlined_rpz),
                 event_message: format!("reloaded {zone_count} zone(s)"),
@@ -1202,6 +1209,7 @@ impl DnsRuntime {
                     &prev.config,
                     Arc::clone(&effective_router),
                     candidate.profiles,
+                    &candidate.compiled_view_policies,
                     Arc::clone(&self.decision_log),
                     &prev.resolver_caches,
                 )?;
@@ -1237,6 +1245,7 @@ impl DnsRuntime {
                                 &prev.config,
                                 Arc::clone(&r),
                                 prev.compiled_profiles.to_vec(),
+                                &prev.compiled_view_policies,
                                 Arc::clone(&self.decision_log),
                                 &prev.resolver_caches,
                             )?
@@ -1278,6 +1287,7 @@ impl DnsRuntime {
                             &prev.config,
                             Arc::clone(&r),
                             prev.compiled_profiles.to_vec(),
+                            &prev.compiled_view_policies,
                             Arc::clone(&self.decision_log),
                             &prev.resolver_caches,
                         )?
@@ -1323,6 +1333,7 @@ impl DnsRuntime {
                 dynamic_snapshots: restored_dynamic,
                 dynamic_seed_contents: Arc::clone(&prev.dynamic_seed_contents),
                 compiled_profiles: restored_profiles,
+                compiled_view_policies: Arc::clone(&prev.compiled_view_policies),
                 inlined_zones: restored_inlined_zones,
                 inlined_rpz: Arc::clone(&prev.inlined_rpz),
                 restored_content_revision: prev.content_revision,
@@ -1397,6 +1408,7 @@ impl DnsRuntime {
             &prev_dep.config,
             Arc::clone(&effective_router),
             prev_dep.compiled_profiles.to_vec(),
+            &prev_dep.compiled_view_policies,
             Arc::clone(&self.decision_log),
             &prev_dep.resolver_caches,
         )?;
@@ -1420,6 +1432,7 @@ impl DnsRuntime {
                 secondary_snapshots: Arc::new(kept_secondary),
                 expired_secondary_zones: Arc::new(kept_expired),
                 compiled_profiles: Arc::clone(&prev_dep.compiled_profiles),
+                compiled_view_policies: Arc::clone(&prev_dep.compiled_view_policies),
                 inlined_zones: Arc::new(dyn_inlined),
                 inlined_rpz: Arc::clone(&prev_dep.inlined_rpz),
                 restored_config_revision: prev_dep.config_revision,
@@ -1517,6 +1530,7 @@ impl DnsRuntime {
         crate::simulate::simulate_query_for_state(
             &snap.config,
             &snap.router,
+            &snap.compiled_view_policies,
             snap.config_revision,
             snap.publication_revision,
             req,
@@ -1532,7 +1546,14 @@ impl DnsRuntime {
         rd: bool,
     ) -> Vec<crate::simulate::ViewComparisonRow> {
         let snap = self.active_snapshot();
-        crate::simulate::compare_all_views_for_state(&snap.config, &snap.router, qname, qtype, rd)
+        crate::simulate::compare_all_views_for_state(
+            &snap.config,
+            &snap.router,
+            &snap.compiled_view_policies,
+            qname,
+            qtype,
+            rd,
+        )
     }
 
     /// Returns the actual bound DNS-over-TLS socket addresses (empty when DoT is disabled).

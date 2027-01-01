@@ -1126,6 +1126,7 @@ fn publish_secondary_snapshot(
             &current.config,
             Arc::clone(&next_router),
             current.compiled_profiles.to_vec(),
+            &current.compiled_view_policies,
             Arc::clone(&ctx.decision_log),
             &current.resolver_caches,
         )?
@@ -1186,6 +1187,7 @@ fn withdraw_secondary_snapshot(
             &current.config,
             Arc::clone(&next_router),
             current.compiled_profiles.to_vec(),
+            &current.compiled_view_policies,
             Arc::clone(&ctx.decision_log),
             &current.resolver_caches,
         )?

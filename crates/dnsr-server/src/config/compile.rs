@@ -88,6 +88,9 @@ pub(crate) fn current_epoch_secs() -> u64 {
         .as_secs()
 }
 
+/// Map of compiled per-view composable policy snapshots keyed by view name.
+pub type ViewPolicyMap = BTreeMap<String, Arc<PolicySnapshot>>;
+
 /// Fully validated, compiled serving candidate produced by [`compile_candidate`].
 #[derive(Debug)]
 pub struct CompiledCandidate {
@@ -99,6 +102,8 @@ pub struct CompiledCandidate {
     pub zone_generations: ZoneGenMap,
     /// Compiled CIDR-scoped protective client profiles (including parsed RPZ policies).
     pub profiles: Vec<ClientProfile>,
+    /// Pre-compiled composable `[policy_sets]` snapshots keyed by view name.
+    pub compiled_view_policies: Arc<ViewPolicyMap>,
     /// Inlined zone file contents keyed by normalized resolved path string.
     pub inlined_zones: BTreeMap<String, String>,
     /// Inlined RPZ file contents keyed by normalized resolved path string.
@@ -219,6 +224,7 @@ pub(super) struct CandidateParts {
     zone_states: ZoneStateMap,
     zone_generations: ZoneGenMap,
     profiles: Vec<ClientProfile>,
+    compiled_view_policies: Arc<ViewPolicyMap>,
     inlined_zones: BTreeMap<String, String>,
     inlined_rpz: BTreeMap<String, String>,
 }
@@ -690,11 +696,16 @@ pub(super) fn compile_candidate_inner(
     }
 
     let (profiles, mut inlined_rpz) = compile_profiles_with_source(cfg, 1, source)?;
-    // Ensure policy_sets RPZ files are also validated and captured in inlined_rpz for LKG bundles.
+    // Compile every view's composable `policy_sets` ONCE here using `source` and capture all
+    // RPZ file contents into `inlined_rpz` so LKG recovery, rollback, and simulation never hit disk.
+    let mut compiled_view_policies = ViewPolicyMap::new();
     for view_cfg in &cfg.views {
         if !view_cfg.policy_sets.is_empty() {
-            let (_snap, view_inlined) =
+            let (snap, view_inlined) =
                 compile_view_policy_sets_with_source(cfg, view_cfg, 1, source)?;
+            if let Some(pol) = snap {
+                compiled_view_policies.insert(view_cfg.name.clone(), pol);
+            }
             inlined_rpz.extend(view_inlined);
         }
     }
@@ -703,6 +714,7 @@ pub(super) fn compile_candidate_inner(
         zone_states: next_states,
         zone_generations: next_gens,
         profiles,
+        compiled_view_policies: Arc::new(compiled_view_policies),
         inlined_zones,
         inlined_rpz,
     })
@@ -757,6 +769,7 @@ pub(crate) fn compile_candidate_for_reload(
         zone_states: parts.zone_states,
         zone_generations: parts.zone_generations,
         profiles: parts.profiles,
+        compiled_view_policies: parts.compiled_view_policies,
         inlined_zones: parts.inlined_zones,
         inlined_rpz: parts.inlined_rpz,
     })
@@ -775,6 +788,7 @@ pub fn compile_candidate_from_source(
         zone_states: parts.zone_states,
         zone_generations: parts.zone_generations,
         profiles: parts.profiles,
+        compiled_view_policies: parts.compiled_view_policies,
         inlined_zones: parts.inlined_zones,
         inlined_rpz: parts.inlined_rpz,
     })

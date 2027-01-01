@@ -682,10 +682,20 @@ where
             .and_then(|v| v.policy.clone())
             .or_else(|| matched_profile.and_then(|p| p.policy.clone()))
             .or_else(|| self.active_default_policy());
-        let cache_partition = matched_view_ctx
-            .and_then(|v| v.cache_partition.as_deref())
-            .or_else(|| matched_profile.map(ClientProfile::effective_cache_partition))
-            .unwrap_or(self.default_resolver_profile.as_str());
+        let cache_partition_owned: std::borrow::Cow<'_, str> =
+            if let Some(part) = matched_view_ctx.and_then(|v| v.cache_partition.as_deref()) {
+                std::borrow::Cow::Borrowed(part)
+            } else if let Some(part) = matched_profile.and_then(|p| p.cache_partition.as_deref()) {
+                std::borrow::Cow::Borrowed(part)
+            } else if let Some(v) = matched_view_ctx {
+                std::borrow::Cow::Owned(format!("view::{}", v.name))
+            } else {
+                std::borrow::Cow::Borrowed(matched_profile.map_or(
+                    self.default_resolver_profile.as_str(),
+                    ClientProfile::effective_cache_partition,
+                ))
+            };
+        let cache_partition = cache_partition_owned.as_ref();
 
         let mut policy_decision: Option<PolicyDecision> = None;
         let mut policy_forward_group: Option<String> = None;

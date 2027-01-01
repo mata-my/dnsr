@@ -397,3 +397,248 @@ file = "portal-public.zone"
     task_a.abort();
     task_b.abort();
 }
+
+#[tokio::test]
+async fn lkg_recovery_and_simulation_survive_deleted_policy_set_rpz() {
+    let dir = TempDirGuard::new("lkg-zero-fs-policyset");
+    let rpz_path = dir.0.join("view-block.rpz");
+    std::fs::write(&rpz_path, "$TTL 60\nblocked-lkg.example IN CNAME .\n").unwrap();
+    let cfg_path = dir.0.join("dnsr.toml");
+    let lkg_path = dir.0.join("dnsr-lkg.toml");
+
+    let toml = r#"
+schema_version = 1
+lkg_state_path = "dnsr-lkg.toml"
+
+[listeners]
+udp = ["127.0.0.1:0"]
+tcp = ["127.0.0.1:0"]
+
+[policy_sets.edge]
+rpz_files = ["view-block.rpz"]
+
+[[views]]
+name = "default"
+default = true
+policy_sets = ["edge"]
+
+[views.resolution]
+recursion = false
+"#;
+    std::fs::write(&cfg_path, toml).unwrap();
+
+    // 1. Start normally, verify RPZ block works, persist LKG bundle on reload.
+    let cfg = parse_config_str(toml, &dir.0).unwrap();
+    let rt1 = DnsRuntime::start(cfg.clone()).await.unwrap();
+    let udp1 = rt1.local_udp_addrs()[0];
+    assert_eq!(
+        send_query(udp1, "blocked-lkg.example.", false, None).await,
+        (ResponseCode::NXDOMAIN, None)
+    );
+    // Trigger LKG bundle persistence.
+    rt1.reload_from_config(&cfg).unwrap();
+    assert!(lkg_path.is_file(), "LKG bundle must exist after reload");
+    rt1.shutdown().await;
+
+    // 2. Corrupt primary config AND delete the external `[policy_sets]` RPZ file completely.
+    std::fs::write(&cfg_path, "schema_version = 999\nBROKEN").unwrap();
+    std::fs::remove_file(&rpz_path).unwrap();
+    assert!(!rpz_path.exists());
+
+    // 3. Recover strictly from LKG bundle with ZERO filesystem access to the deleted RPZ file.
+    let recovered =
+        dnsr_server::load_and_compile_with_lkg_fallback(&cfg_path, &lkg_path, None, 1_700_000_000)
+            .unwrap();
+    assert!(recovered.recovered_from_lkg());
+    let rt2 = DnsRuntime::start_from_deployment(recovered, None)
+        .await
+        .unwrap();
+    let udp2 = rt2.local_udp_addrs()[0];
+
+    // Live UDP AND deterministic simulator both enforce the embedded policy_set RPZ rule.
+    assert_eq!(
+        send_query(udp2, "blocked-lkg.example.", false, None).await,
+        (ResponseCode::NXDOMAIN, None)
+    );
+    let sim = rt2.simulate_query(&dnsr_server::SimulationRequest {
+        client_ip: "127.0.0.1".parse().unwrap(),
+        destination_ip: None,
+        qname: Name::from_presentation("blocked-lkg.example.").unwrap(),
+        qtype: RecordType::A,
+        transport: String::from("udp"),
+        rd: false,
+        tsig_key: None,
+    });
+    assert_eq!(sim.resolution_mode, "policy_block");
+    assert_eq!(sim.rcode, "NXDOMAIN");
+
+    rt2.shutdown().await;
+}
+
+#[tokio::test]
+async fn views_isolate_cache_by_default_and_share_when_explicit() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    let spawn_counting_upstream = || async {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
+        let task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            let mut out = [0u8; 2048];
+            loop {
+                let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                let Ok(view) = MessageView::parse(&buf[..n], ResourceLimits::DEFAULT) else {
+                    continue;
+                };
+                let Some(q) = view.questions().next() else {
+                    continue;
+                };
+                let seq = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                let qname = q.qname().to_owned_name();
+                let mut flags =
+                    HeaderFlags::response_from(view.header().flags, ResponseCode::NOERROR);
+                flags.set_recursion_available(true);
+                let mut mb = MessageBuilder::new(
+                    WireWriter::new(&mut out, ResourceLimits::DEFAULT),
+                    view.header().id,
+                    flags,
+                    false,
+                )
+                .unwrap();
+                mb.push_question(&q.to_owned_question()).unwrap();
+                let rr = ResourceRecord::new(
+                    qname,
+                    RecordClass::IN,
+                    Ttl::from_wire(300),
+                    RData::A(Ipv4Addr::new(
+                        198,
+                        51,
+                        100,
+                        u8::try_from(seq).unwrap_or(250),
+                    )),
+                );
+                mb.try_push_answer(&rr).unwrap();
+                let len = mb.finish().unwrap();
+                let _ = sock.send_to(&out[..len], peer).await;
+            }
+        });
+        (addr, hits, task)
+    };
+
+    let view_a_key = TsigKey::new(
+        Name::from_presentation("view-a-key.").unwrap(),
+        TsigAlgorithm::HmacSha256,
+        b"staff-view-secret-12345".to_vec(),
+    )
+    .unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    // Case 1: Two views sharing the SAME resolver_group with NO explicit cache_partition MUST
+    // stay isolated by default (`view::view-a` vs `view::view-b`). Both send RD=1 so upstream
+    // recursion is allowed for both views.
+    let dir1 = TempDirGuard::new("cache-iso-default");
+    let (up1, hits1, task1) = spawn_counting_upstream().await;
+    let toml_iso = format!(
+        r#"
+schema_version = 1
+[listeners]
+udp = ["127.0.0.1:0"]
+tcp = ["127.0.0.1:0"]
+[forwarding]
+upstreams = ["{up1}"]
+timeout_ms = 500
+[forwarding.groups.shared_pool]
+upstreams = ["{up1}"]
+[[tsig_keys]]
+name = "view-a-key."
+algorithm = "hmac-sha256"
+secret_b64 = "c3RhZmYtdmlldy1zZWNyZXQtMTIzNDU="
+[[views]]
+name = "view-a"
+match_tsig_keys = ["view-a-key."]
+[views.resolution]
+recursion = true
+resolver_group = "shared_pool"
+[[views]]
+name = "view-b"
+default = true
+[views.resolution]
+recursion = true
+resolver_group = "shared_pool"
+"#
+    );
+    let rt1 = DnsRuntime::start(parse_config_str(&toml_iso, &dir1.0).unwrap())
+        .await
+        .unwrap();
+    let udp1 = rt1.local_udp_addrs()[0];
+    let r_a1 = send_query(udp1, "iso.example.", true, Some((&view_a_key, now))).await;
+    let r_a2 = send_query(udp1, "iso.example.", true, Some((&view_a_key, now))).await;
+    let r_b1 = send_query(udp1, "iso.example.", true, None).await;
+    assert_eq!(r_a1.0, ResponseCode::NOERROR);
+    assert_eq!(r_b1.0, ResponseCode::NOERROR);
+    assert_eq!(r_a1, r_a2, "view-a second query must hit view-a cache");
+    assert_ne!(
+        r_a1.1, r_b1.1,
+        "view-b MUST NOT reuse view-a cache entry when cache_partition is omitted"
+    );
+    assert_eq!(hits1.load(Ordering::SeqCst), 2);
+    rt1.shutdown().await;
+    task1.abort();
+
+    // Case 2: Two views setting the SAME explicit `cache_partition = "shared-campus"` share cache.
+    let dir2 = TempDirGuard::new("cache-iso-explicit-share");
+    let (up2, hits2, task2) = spawn_counting_upstream().await;
+    let toml_share = format!(
+        r#"
+schema_version = 1
+[listeners]
+udp = ["127.0.0.1:0"]
+tcp = ["127.0.0.1:0"]
+[forwarding]
+upstreams = ["{up2}"]
+timeout_ms = 500
+[forwarding.groups.shared_pool]
+upstreams = ["{up2}"]
+[[tsig_keys]]
+name = "view-a-key."
+algorithm = "hmac-sha256"
+secret_b64 = "c3RhZmYtdmlldy1zZWNyZXQtMTIzNDU="
+[[views]]
+name = "view-a"
+match_tsig_keys = ["view-a-key."]
+[views.resolution]
+recursion = true
+resolver_group = "shared_pool"
+cache_partition = "shared-campus"
+[[views]]
+name = "view-b"
+default = true
+[views.resolution]
+recursion = true
+resolver_group = "shared_pool"
+cache_partition = "shared-campus"
+"#
+    );
+    let rt2 = DnsRuntime::start(parse_config_str(&toml_share, &dir2.0).unwrap())
+        .await
+        .unwrap();
+    let udp2 = rt2.local_udp_addrs()[0];
+    let s_a1 = send_query(udp2, "shared.example.", true, Some((&view_a_key, now))).await;
+    let s_b1 = send_query(udp2, "shared.example.", true, None).await;
+    assert_eq!(s_a1.0, ResponseCode::NOERROR);
+    assert_eq!(
+        s_a1, s_b1,
+        "views sharing explicit cache_partition must hit the same cache entry"
+    );
+    assert_eq!(hits2.load(Ordering::SeqCst), 1);
+    rt2.shutdown().await;
+    task2.abort();
+}

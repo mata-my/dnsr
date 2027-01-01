@@ -11,7 +11,9 @@ use dnsr_net::{TcpTransport, UdpTransport};
 use dnsr_observe::{BoundedEventQueue, EventLevel, MetricsRegistry, OperationalEvent};
 use dnsr_service::{ClientProfile, DnsPipeline};
 
-use crate::config::{DynamicSeedMap, ResolvedConfig, ResolverCacheMap, ZoneGenMap, ZoneStateMap};
+use crate::config::{
+    DynamicSeedMap, ResolvedConfig, ResolverCacheMap, ViewPolicyMap, ZoneGenMap, ZoneStateMap,
+};
 use crate::runtime::{ServingSnapshot, persist_lkg_snapshot};
 use crate::secondary::{ExpiredSecondarySet, SecondarySnapshotMap};
 use crate::update::DynamicSnapshotMap;
@@ -35,6 +37,7 @@ pub(crate) enum PublicationChange {
         dynamic_seed_contents: Arc<DynamicSeedMap>,
         expired_secondary_zones: Arc<ExpiredSecondarySet>,
         compiled_profiles: Arc<[ClientProfile]>,
+        compiled_view_policies: Arc<ViewPolicyMap>,
         inlined_zones: Arc<BTreeMap<String, String>>,
         inlined_rpz: Arc<BTreeMap<String, String>>,
         event_message: String,
@@ -87,6 +90,7 @@ pub(crate) enum PublicationChange {
         dynamic_snapshots: Arc<DynamicSnapshotMap>,
         dynamic_seed_contents: Arc<DynamicSeedMap>,
         compiled_profiles: Arc<[ClientProfile]>,
+        compiled_view_policies: Arc<ViewPolicyMap>,
         inlined_zones: Arc<BTreeMap<String, String>>,
         inlined_rpz: Arc<BTreeMap<String, String>>,
         restored_content_revision: u64,
@@ -107,6 +111,7 @@ pub(crate) enum PublicationChange {
         secondary_snapshots: Arc<SecondarySnapshotMap>,
         expired_secondary_zones: Arc<ExpiredSecondarySet>,
         compiled_profiles: Arc<[ClientProfile]>,
+        compiled_view_policies: Arc<ViewPolicyMap>,
         inlined_zones: Arc<BTreeMap<String, String>>,
         inlined_rpz: Arc<BTreeMap<String, String>>,
         restored_config_revision: u64,
@@ -131,6 +136,7 @@ pub(crate) struct InitialSnapshotParts {
     pub dynamic_snapshots: Arc<DynamicSnapshotMap>,
     pub dynamic_seed_contents: Arc<DynamicSeedMap>,
     pub compiled_profiles: Arc<[ClientProfile]>,
+    pub compiled_view_policies: Arc<ViewPolicyMap>,
     pub inlined_zones: Arc<BTreeMap<String, String>>,
     pub inlined_rpz: Arc<BTreeMap<String, String>>,
 }
@@ -175,6 +181,7 @@ impl PublicationCoordinator {
             dynamic_snapshots: parts.dynamic_snapshots,
             dynamic_seed_contents: parts.dynamic_seed_contents,
             compiled_profiles: parts.compiled_profiles,
+            compiled_view_policies: parts.compiled_view_policies,
             inlined_zones: parts.inlined_zones,
             inlined_rpz: parts.inlined_rpz,
         });
@@ -301,6 +308,7 @@ impl PublicationCoordinator {
                 dynamic_seed_contents,
                 expired_secondary_zones,
                 compiled_profiles,
+                compiled_view_policies,
                 inlined_zones,
                 inlined_rpz,
                 event_message: msg,
@@ -327,6 +335,7 @@ impl PublicationCoordinator {
                     dynamic_snapshots,
                     dynamic_seed_contents,
                     compiled_profiles,
+                    compiled_view_policies,
                     inlined_zones,
                     inlined_rpz,
                 }
@@ -361,6 +370,7 @@ impl PublicationCoordinator {
                     dynamic_snapshots,
                     dynamic_seed_contents: Arc::clone(&current.dynamic_seed_contents),
                     compiled_profiles: Arc::clone(&current.compiled_profiles),
+                    compiled_view_policies: Arc::clone(&current.compiled_view_policies),
                     inlined_zones,
                     inlined_rpz: Arc::clone(&current.inlined_rpz),
                 }
@@ -402,6 +412,7 @@ impl PublicationCoordinator {
                     dynamic_snapshots: Arc::clone(&current.dynamic_snapshots),
                     dynamic_seed_contents: Arc::clone(&current.dynamic_seed_contents),
                     compiled_profiles: Arc::clone(&current.compiled_profiles),
+                    compiled_view_policies: Arc::clone(&current.compiled_view_policies),
                     inlined_zones: Arc::clone(&current.inlined_zones),
                     inlined_rpz: Arc::clone(&current.inlined_rpz),
                 }
@@ -416,6 +427,7 @@ impl PublicationCoordinator {
                 dynamic_snapshots,
                 dynamic_seed_contents,
                 compiled_profiles,
+                compiled_view_policies,
                 inlined_zones,
                 inlined_rpz,
                 restored_content_revision,
@@ -445,6 +457,7 @@ impl PublicationCoordinator {
                     dynamic_snapshots,
                     dynamic_seed_contents,
                     compiled_profiles,
+                    compiled_view_policies,
                     inlined_zones,
                     inlined_rpz,
                 }
@@ -461,6 +474,7 @@ impl PublicationCoordinator {
                 secondary_snapshots,
                 expired_secondary_zones,
                 compiled_profiles,
+                compiled_view_policies,
                 inlined_zones,
                 inlined_rpz,
                 restored_config_revision,
@@ -493,6 +507,7 @@ impl PublicationCoordinator {
                     dynamic_snapshots,
                     dynamic_seed_contents,
                     compiled_profiles,
+                    compiled_view_policies,
                     inlined_zones,
                     inlined_rpz,
                 }
