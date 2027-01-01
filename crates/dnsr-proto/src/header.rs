@@ -224,13 +224,14 @@ impl Header {
         limits.check_section_records(usize::from(nscount))?;
         limits.check_section_records(usize::from(arcount))?;
 
-        let total_rrs = usize::from(ancount)
-            .checked_add(usize::from(nscount))
+        let total_entries = usize::from(qdcount)
+            .checked_add(usize::from(ancount))
+            .and_then(|v| v.checked_add(usize::from(nscount)))
             .and_then(|v| v.checked_add(usize::from(arcount)))
             .ok_or(DecodeError::ResourceLimitExceeded {
                 limit: "max_total_records",
             })?;
-        limits.check_total_records(total_rrs)?;
+        limits.check_total_records(total_entries)?;
 
         Ok(Self {
             id,
@@ -415,13 +416,13 @@ mod tests {
 
     #[test]
     fn enforces_strict_udp_section_and_total_rr_bounds() {
-        // Exact boundary: qdcount=256 (max_section_records), ancount+nscount+arcount=512 (max_total_records).
+        // Exact boundary: qdcount+ancount+nscount+arcount=512 (max_total_records).
         let exact = Header {
             id: 0x0042,
             flags: HeaderFlags::query(true),
             qdcount: 256,
             ancount: 256,
-            nscount: 256,
+            nscount: 0,
             arcount: 0,
         };
         let mut buf = [0u8; HEADER_LEN];
@@ -457,7 +458,7 @@ mod tests {
             })
         );
 
-        // ancount + nscount + arcount = 513 exceeds max_total_records (512).
+        // qdcount + ancount + nscount + arcount = 513 exceeds max_total_records (512).
         let mut bad_total = exact;
         bad_total.arcount = 1;
         writer.truncate(0);

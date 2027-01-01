@@ -81,7 +81,7 @@ impl TsigAlgorithm {
 pub struct TsigKey {
     name: Name,
     algorithm: TsigAlgorithm,
-    secret: Vec<u8>,
+    secret: zeroize::Zeroizing<Vec<u8>>,
 }
 
 impl fmt::Debug for TsigKey {
@@ -103,7 +103,7 @@ impl TsigKey {
         Ok(Self {
             name,
             algorithm,
-            secret,
+            secret: zeroize::Zeroizing::new(secret),
         })
     }
 

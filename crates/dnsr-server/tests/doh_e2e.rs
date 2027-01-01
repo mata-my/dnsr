@@ -288,7 +288,7 @@ file = "doh.example.zone"
 
     // Wrong SNI fails strict TLS verification.
     let mut bad_cfg = TlsClientConfig::new("wrong.example");
-    bad_cfg.custom_ca_pem = Some(cert1.cert_chain_pem);
+    bad_cfg.custom_ca_pem = Some(cert1.cert_chain_pem.clone());
     let bad_client = TlsTransport::new(&bad_cfg).unwrap();
     assert!(
         bad_client
@@ -301,7 +301,7 @@ file = "doh.example.zone"
     let cert2 = write_self_signed(&dir.0, "doh2.example");
     runtime.reload_doh_cert(&cert2).unwrap();
     let mut ccfg2 = TlsClientConfig::new("doh2.example");
-    ccfg2.custom_ca_pem = Some(cert2.cert_chain_pem);
+    ccfg2.custom_ca_pem = Some(cert2.cert_chain_pem.clone());
     let client2 = TlsTransport::new(&ccfg2).unwrap();
     let req2 = format!("GET /dns-query?dns={encoded} HTTP/1.1\r\nHost: doh2.example\r\n\r\n");
     let (h2, b2) = send_https(&client2, addr, req2.as_bytes()).await;

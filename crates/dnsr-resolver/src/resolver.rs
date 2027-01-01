@@ -237,11 +237,18 @@ where
         let isolate_do = dnssec_ok && !self.config.dnssec_ok;
         if !checking_disabled && !isolate_do {
             self.cache
-                .lookup_positive_shared(profile, qname, qtype, qclass)
+                .lookup_positive_shared_isolated(profile, qname, qtype, qclass, false, false, None)
         } else {
             let partition = cache_partition(profile, checking_disabled, isolate_do, None);
-            self.cache
-                .lookup_positive_shared(&partition, qname, qtype, qclass)
+            self.cache.lookup_positive_shared_isolated(
+                &partition,
+                qname,
+                qtype,
+                qclass,
+                checking_disabled,
+                isolate_do,
+                None,
+            )
         }
     }
 
@@ -297,7 +304,9 @@ where
             isolate_do,
             effective_ecs,
         );
-        let key = CacheKey::new(partition, req.qname.clone(), req.qtype, req.qclass);
+        let ecs_scope = effective_ecs.map(|s| s.to_string());
+        let key = CacheKey::new(partition, req.qname.clone(), req.qtype, req.qclass)
+            .with_isolation(req.checking_disabled, isolate_do, ecs_scope);
 
         if !req.no_cache
             && let Some(hit) = self.check_fresh_cache(&key, started)

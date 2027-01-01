@@ -24,7 +24,8 @@ pub mod udp;
 pub use client::{Client, ClientConfig, ClientStats, ClientStatsSnapshot, QueryMode};
 pub use config::{DEFAULT_TIMEOUT, DEFAULT_UDP_PAYLOAD_SIZE, TransportLimits, TransportProtocol};
 pub use cookies::{
-    CLIENT_COOKIE_LEN, COOKIE_OPTION_LEN, CookieEngine, SERVER_COOKIE_LEN, apply_cookie_echo,
+    CLIENT_COOKIE_LEN, COOKIE_OPTION_LEN, CookieConfig, CookieEngine, CookieVerifyOutcome,
+    SERVER_COOKIE_LEN, apply_cookie_echo,
 };
 #[cfg(feature = "tokio")]
 pub use dual::DualTransport;

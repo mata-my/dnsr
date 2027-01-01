@@ -78,6 +78,13 @@ pub struct TlsServerCertConfig {
     pub private_key_pem: Vec<u8>,
 }
 
+impl Drop for TlsServerCertConfig {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.private_key_pem.zeroize();
+    }
+}
+
 impl std::fmt::Debug for TlsServerCertConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TlsServerCertConfig")
@@ -790,7 +797,7 @@ mod tests {
 
         // 2. Wrong SNI hostname fails strict TLS verification.
         let mut wrong_sni = TlsClientConfig::new("wrong.example");
-        wrong_sni.custom_ca_pem = Some(cert1.cert_chain_pem);
+        wrong_sni.custom_ca_pem = Some(cert1.cert_chain_pem.clone());
         let bad_client = TlsTransport::new(&wrong_sni).unwrap();
         assert!(
             bad_client
@@ -803,7 +810,7 @@ mod tests {
         let cert2 = gen_self_signed("dns2.corp.example");
         server.reload_cert(&cert2).unwrap();
         let mut ccfg2 = TlsClientConfig::new("dns2.corp.example");
-        ccfg2.custom_ca_pem = Some(cert2.cert_chain_pem);
+        ccfg2.custom_ca_pem = Some(cert2.cert_chain_pem.clone());
         let client2 = TlsTransport::new(&ccfg2).unwrap();
         let resp2 = client2
             .exchange_tls(addr, &query, Duration::from_secs(2))

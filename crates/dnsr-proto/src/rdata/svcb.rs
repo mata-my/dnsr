@@ -17,6 +17,86 @@ use crate::wire::encode::WireWriter;
 /// Fixed prefix size before `target_name` (`svc_priority`).
 const SVCB_HEADER_LEN: usize = 2;
 
+fn validate_svc_param_value(key: u16, val: &[u8]) -> Result<(), DecodeError> {
+    match SvcParamKey::from_u16(key) {
+        SvcParamKey::MANDATORY => {
+            if val.is_empty() || !val.len().is_multiple_of(2) {
+                return Err(DecodeError::InvalidSvcParam {
+                    reason: "mandatory value must be non-empty even-length key list",
+                });
+            }
+            let mut prev: Option<u16> = None;
+            let mut off = 0usize;
+            while off < val.len() {
+                let b0 = *val.get(off).ok_or(DecodeError::UnexpectedEof)?;
+                let b1 = *val.get(off + 1).ok_or(DecodeError::UnexpectedEof)?;
+                let k = u16::from_be_bytes([b0, b1]);
+                if k == SvcParamKey::MANDATORY.to_u16() {
+                    return Err(DecodeError::InvalidSvcParam {
+                        reason: "mandatory key 0 cannot list itself",
+                    });
+                }
+                if let Some(p) = prev
+                    && k <= p
+                {
+                    return Err(DecodeError::InvalidSvcParam {
+                        reason: "mandatory keys must be strictly ascending",
+                    });
+                }
+                prev = Some(k);
+                off = off.saturating_add(2);
+            }
+        }
+        SvcParamKey::ALPN => {
+            if val.is_empty() {
+                return Err(DecodeError::InvalidSvcParam {
+                    reason: "alpn value must contain at least one protocol ID",
+                });
+            }
+            let mut off = 0usize;
+            while off < val.len() {
+                let slen = usize::from(*val.get(off).ok_or(DecodeError::UnexpectedEof)?);
+                if slen == 0 {
+                    return Err(DecodeError::InvalidSvcParam {
+                        reason: "alpn protocol ID must be non-empty",
+                    });
+                }
+                off = off
+                    .checked_add(1)
+                    .and_then(|v| v.checked_add(slen))
+                    .ok_or(DecodeError::UnexpectedEof)?;
+                if off > val.len() {
+                    return Err(DecodeError::InvalidSvcParam {
+                        reason: "alpn protocol ID exceeds parameter length",
+                    });
+                }
+            }
+        }
+        SvcParamKey::NO_DEFAULT_ALPN if !val.is_empty() => {
+            return Err(DecodeError::InvalidSvcParam {
+                reason: "no-default-alpn must have empty value",
+            });
+        }
+        SvcParamKey::PORT if val.len() != 2 => {
+            return Err(DecodeError::InvalidSvcParam {
+                reason: "port value must be exactly 2 bytes",
+            });
+        }
+        SvcParamKey::IPV4_HINT if val.is_empty() || !val.len().is_multiple_of(4) => {
+            return Err(DecodeError::InvalidSvcParam {
+                reason: "ipv4hint value must be non-empty multiple of 4 bytes",
+            });
+        }
+        SvcParamKey::IPV6_HINT if val.is_empty() || !val.len().is_multiple_of(16) => {
+            return Err(DecodeError::InvalidSvcParam {
+                reason: "ipv6hint value must be non-empty multiple of 16 bytes",
+            });
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// 16-bit `SvcParamKey` identifier (RFC 9460 section 2.1).
 ///
 /// Unknown numeric keys are preserved losslessly.
@@ -120,9 +200,10 @@ impl<'a> SvcParamsRef<'a> {
             let val_end = header_end
                 .checked_add(val_len)
                 .ok_or(DecodeError::UnexpectedEof)?;
-            if raw.get(header_end..val_end).is_none() {
-                return Err(DecodeError::UnexpectedEof);
-            }
+            let val = raw
+                .get(header_end..val_end)
+                .ok_or(DecodeError::UnexpectedEof)?;
+            validate_svc_param_value(key, val)?;
             prev_key = Some(key);
             offset = val_end;
         }

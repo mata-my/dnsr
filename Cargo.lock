@@ -305,6 +305,7 @@ dependencies = [
  "sha2",
  "subtle",
  "thiserror 2.0.27",
+ "zeroize",
 ]
 
 [[package]]
@@ -317,11 +318,13 @@ dependencies = [
  "rcgen",
  "rustls",
  "rustls-pki-types",
+ "siphasher",
  "socket2",
  "thiserror 2.0.27",
  "tokio",
  "tokio-rustls",
  "webpki-roots",
+ "zeroize",
 ]
 
 [[package]]
@@ -1242,6 +1245,12 @@ name = "simdutf8"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
+
+[[package]]
+name = "siphasher"
+version = "1.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cec46f711611ccc34f2e73b2c8a1ae785dc993c84467a374c7f9f70cc30acfb5"
 
 [[package]]
 name = "slab"

@@ -8,6 +8,9 @@ use crate::cookies::append_edns_option_to_response;
 /// carried an EDNS(0) `NSID` option (code `3`), respecting the client's advertised UDP payload
 /// budget (RFC 6891 section 6.2.5).
 ///
+/// Operators must supply opaque, non-identifying byte strings (never internal hostnames, private
+/// IP addresses, or version strings) to avoid topology disclosure to unauthenticated clients.
+///
 /// Returns the updated response length (unchanged when the client did not request `NSID`, sent
 /// no EDNS, the response already carries `NSID`, or appending would exceed budget).
 #[must_use]

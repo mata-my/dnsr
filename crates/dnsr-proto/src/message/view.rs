@@ -36,7 +36,11 @@ pub struct MessageView<'a> {
 }
 
 impl<'a> MessageView<'a> {
-    /// Parses and validates an entire DNS message, rejecting any trailing bytes.
+    /// Parses and validates a complete DNS message occupying all of `bytes` under `limits`.
+    ///
+    /// At L1, generic framing permits `qdcount != 1` and non-final `TSIG` records so specialized
+    /// protocols and diagnostic parsers can inspect raw wire messages. Upper layers (`dnsr-service`,
+    /// RFC 2136 `UPDATE` handling) must enforce strict single-question and final-`TSIG` rules.
     pub fn parse(bytes: &'a [u8], limits: ResourceLimits) -> Result<Self, DecodeError> {
         let (view, consumed) = Self::parse_prefix(bytes, limits)?;
         if consumed != bytes.len() {

@@ -7,12 +7,128 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use dnsr_proto::{Name, RData};
+use dnsr_proto::{MAX_NAME_LEN, Name, RData};
 
 use crate::types::{
     DomainMatch, PolicyAction, PolicyDecision, PolicyQuery, PolicyResponseContext, PolicyRule,
     ResponseTrigger,
 };
+
+type DomainIndex = HashMap<Box<[u8]>, Vec<usize>>;
+
+fn lowercase_wire_key(name: &Name) -> Box<[u8]> {
+    let raw = name.as_name_ref().as_wire();
+    let mut out = Vec::with_capacity(raw.len());
+    let mut pos = 0usize;
+    while let Some(&label_len) = raw.get(pos) {
+        out.push(label_len);
+        pos = pos.saturating_add(1);
+        if label_len == 0 {
+            break;
+        }
+        let end = pos.saturating_add(usize::from(label_len));
+        if let Some(label) = raw.get(pos..end) {
+            out.extend(label.iter().map(u8::to_ascii_lowercase));
+        }
+        pos = end;
+    }
+    out.into_boxed_slice()
+}
+
+fn fill_lowercase_wire(name: &Name, dst: &mut [u8; MAX_NAME_LEN]) -> usize {
+    let raw = name.as_name_ref().as_wire();
+    let len = raw.len().min(MAX_NAME_LEN);
+    let mut pos = 0usize;
+    while pos < len {
+        let Some(&label_len) = raw.get(pos) else {
+            break;
+        };
+        if let Some(slot) = dst.get_mut(pos) {
+            *slot = label_len;
+        }
+        pos = pos.saturating_add(1);
+        if label_len == 0 {
+            break;
+        }
+        let end = pos.saturating_add(usize::from(label_len)).min(len);
+        if let (Some(src), Some(out)) = (raw.get(pos..end), dst.get_mut(pos..end)) {
+            for (d, &s) in out.iter_mut().zip(src.iter()) {
+                *d = s.to_ascii_lowercase();
+            }
+        }
+        pos = end;
+    }
+    pos
+}
+
+fn insert_domain_index(
+    dm: &DomainMatch,
+    idx: usize,
+    exact: &mut DomainIndex,
+    suffix: &mut DomainIndex,
+    strict: &mut DomainIndex,
+) {
+    match dm {
+        DomainMatch::Exact(name) => {
+            exact.entry(lowercase_wire_key(name)).or_default().push(idx);
+        }
+        DomainMatch::Suffix(name) => {
+            suffix
+                .entry(lowercase_wire_key(name))
+                .or_default()
+                .push(idx);
+        }
+        DomainMatch::StrictSubdomain(name) => {
+            strict
+                .entry(lowercase_wire_key(name))
+                .or_default()
+                .push(idx);
+        }
+    }
+}
+
+fn visit_domain_indexes(
+    name: &Name,
+    exact: &DomainIndex,
+    suffix: &DomainIndex,
+    strict: &DomainIndex,
+    mut visit: impl FnMut(&[usize]),
+) {
+    if exact.is_empty() && suffix.is_empty() && strict.is_empty() {
+        return;
+    }
+    let mut wire_buf = [0u8; MAX_NAME_LEN];
+    let len = fill_lowercase_wire(name, &mut wire_buf);
+    let Some(full) = wire_buf.get(..len) else {
+        return;
+    };
+    if let Some(indices) = exact.get(full) {
+        visit(indices);
+    }
+    if suffix.is_empty() && strict.is_empty() {
+        return;
+    }
+    let mut offset = 0usize;
+    let mut is_first = true;
+    while let Some(slice) = full.get(offset..) {
+        if let Some(indices) = suffix.get(slice) {
+            visit(indices);
+        }
+        if !is_first && let Some(indices) = strict.get(slice) {
+            visit(indices);
+        }
+        let Some(&label_len) = slice.first() else {
+            break;
+        };
+        if label_len == 0 {
+            break;
+        }
+        offset = offset
+            .saturating_add(1)
+            .saturating_add(usize::from(label_len));
+        is_first = false;
+    }
+}
 
 /// Immutable, compiled policy generation safe to share across query worker threads.
 #[derive(Debug)]
@@ -20,14 +136,18 @@ pub struct PolicySnapshot {
     generation: u64,
     rules: Vec<PolicyRule>,
     rule_id_index: HashMap<String, usize>,
-    exact_map: HashMap<Name, Vec<usize>>,
-    suffix_map: HashMap<Name, Vec<usize>>,
-    strict_subdomain_map: HashMap<Name, Vec<usize>>,
+    exact_map: DomainIndex,
+    suffix_map: DomainIndex,
+    strict_subdomain_map: DomainIndex,
     global_rules: Vec<usize>,
     ip_rules: Vec<usize>,
     nsip_rules: Vec<usize>,
-    nsdname_rules: Vec<usize>,
-    cname_rules: Vec<usize>,
+    nsdname_exact_map: DomainIndex,
+    nsdname_suffix_map: DomainIndex,
+    nsdname_strict_map: DomainIndex,
+    cname_exact_map: DomainIndex,
+    cname_suffix_map: DomainIndex,
+    cname_strict_map: DomainIndex,
     match_cname_against_domain_rules: bool,
     hit_counters: Box<[AtomicU64]>,
     suspended: Box<[AtomicBool]>,
@@ -55,8 +175,12 @@ impl Clone for PolicySnapshot {
             global_rules: self.global_rules.clone(),
             ip_rules: self.ip_rules.clone(),
             nsip_rules: self.nsip_rules.clone(),
-            nsdname_rules: self.nsdname_rules.clone(),
-            cname_rules: self.cname_rules.clone(),
+            nsdname_exact_map: self.nsdname_exact_map.clone(),
+            nsdname_suffix_map: self.nsdname_suffix_map.clone(),
+            nsdname_strict_map: self.nsdname_strict_map.clone(),
+            cname_exact_map: self.cname_exact_map.clone(),
+            cname_suffix_map: self.cname_suffix_map.clone(),
+            cname_strict_map: self.cname_strict_map.clone(),
             match_cname_against_domain_rules: self.match_cname_against_domain_rules,
             hit_counters: hit_counters.into_boxed_slice(),
             suspended: suspended.into_boxed_slice(),
@@ -75,14 +199,18 @@ impl PolicySnapshot {
     #[must_use]
     pub fn compile(generation: u64, rules: Vec<PolicyRule>) -> Arc<Self> {
         let mut rule_id_index: HashMap<String, usize> = HashMap::with_capacity(rules.len());
-        let mut exact_map: HashMap<Name, Vec<usize>> = HashMap::new();
-        let mut suffix_map: HashMap<Name, Vec<usize>> = HashMap::new();
-        let mut strict_subdomain_map: HashMap<Name, Vec<usize>> = HashMap::new();
+        let mut exact_map: DomainIndex = HashMap::new();
+        let mut suffix_map: DomainIndex = HashMap::new();
+        let mut strict_subdomain_map: DomainIndex = HashMap::new();
         let mut global_rules: Vec<usize> = Vec::new();
         let mut ip_rules: Vec<usize> = Vec::new();
         let mut nsip_rules: Vec<usize> = Vec::new();
-        let mut nsdname_rules: Vec<usize> = Vec::new();
-        let mut cname_rules: Vec<usize> = Vec::new();
+        let mut nsdname_exact_map: DomainIndex = HashMap::new();
+        let mut nsdname_suffix_map: DomainIndex = HashMap::new();
+        let mut nsdname_strict_map: DomainIndex = HashMap::new();
+        let mut cname_exact_map: DomainIndex = HashMap::new();
+        let mut cname_suffix_map: DomainIndex = HashMap::new();
+        let mut cname_strict_map: DomainIndex = HashMap::new();
 
         for (idx, rule) in rules.iter().enumerate() {
             rule_id_index.insert(rule.id.clone(), idx);
@@ -90,24 +218,31 @@ impl PolicySnapshot {
                 match rt {
                     ResponseTrigger::Ip(_) => ip_rules.push(idx),
                     ResponseTrigger::NsIp(_) => nsip_rules.push(idx),
-                    ResponseTrigger::NsDname(_) => nsdname_rules.push(idx),
-                    ResponseTrigger::CnameTarget(_) => cname_rules.push(idx),
+                    ResponseTrigger::NsDname(dm) => insert_domain_index(
+                        dm,
+                        idx,
+                        &mut nsdname_exact_map,
+                        &mut nsdname_suffix_map,
+                        &mut nsdname_strict_map,
+                    ),
+                    ResponseTrigger::CnameTarget(dm) => insert_domain_index(
+                        dm,
+                        idx,
+                        &mut cname_exact_map,
+                        &mut cname_suffix_map,
+                        &mut cname_strict_map,
+                    ),
                 }
                 continue;
             }
             match &rule.domain {
-                Some(DomainMatch::Exact(name)) => {
-                    exact_map.entry(name.clone()).or_default().push(idx);
-                }
-                Some(DomainMatch::Suffix(name)) => {
-                    suffix_map.entry(name.clone()).or_default().push(idx);
-                }
-                Some(DomainMatch::StrictSubdomain(name)) => {
-                    strict_subdomain_map
-                        .entry(name.clone())
-                        .or_default()
-                        .push(idx);
-                }
+                Some(dm) => insert_domain_index(
+                    dm,
+                    idx,
+                    &mut exact_map,
+                    &mut suffix_map,
+                    &mut strict_subdomain_map,
+                ),
                 None => {
                     global_rules.push(idx);
                 }
@@ -127,8 +262,12 @@ impl PolicySnapshot {
             global_rules,
             ip_rules,
             nsip_rules,
-            nsdname_rules,
-            cname_rules,
+            nsdname_exact_map,
+            nsdname_suffix_map,
+            nsdname_strict_map,
+            cname_exact_map,
+            cname_suffix_map,
+            cname_strict_map,
             match_cname_against_domain_rules: true,
             hit_counters: hit_counters.into_boxed_slice(),
             suspended: suspended.into_boxed_slice(),
@@ -143,13 +282,25 @@ impl PolicySnapshot {
         Arc::new(cloned)
     }
 
+    fn has_nsdname_rules(&self) -> bool {
+        !self.nsdname_exact_map.is_empty()
+            || !self.nsdname_suffix_map.is_empty()
+            || !self.nsdname_strict_map.is_empty()
+    }
+
+    fn has_cname_rules(&self) -> bool {
+        !self.cname_exact_map.is_empty()
+            || !self.cname_suffix_map.is_empty()
+            || !self.cname_strict_map.is_empty()
+    }
+
     /// Returns `true` when any explicit response-phase policy trigger is active in this snapshot.
     #[must_use]
     pub fn has_response_rules(&self) -> bool {
         !self.ip_rules.is_empty()
             || !self.nsip_rules.is_empty()
-            || !self.nsdname_rules.is_empty()
-            || !self.cname_rules.is_empty()
+            || self.has_nsdname_rules()
+            || self.has_cname_rules()
     }
 
     /// Returns `true` when CNAME targets must be checked against request-phase domain rules.
@@ -263,88 +414,43 @@ impl PolicySnapshot {
             }
         }
 
-        // 3. rpz-nsdname against authority NS hostnames.
-        if !self.nsdname_rules.is_empty() {
+        // 3. rpz-nsdname against authority NS hostnames (indexed O(label_count), zero heap alloc).
+        if self.has_nsdname_rules() {
             for rr in ctx.authorities {
                 let RData::NS(ref ns_name) = rr.rdata else {
                     continue;
                 };
-                for &idx in &self.nsdname_rules {
-                    if self.is_idx_suspended(idx) {
-                        continue;
-                    }
-                    let Some(rule) = self.rules.get(idx) else {
-                        continue;
-                    };
-                    if let Some(ResponseTrigger::NsDname(ref dm)) = rule.response_trigger
-                        && domain_match_hits(dm, ns_name)
-                        && matches_scope(rule, &query)
-                    {
-                        consider_ranked(idx, rule, &mut best);
-                    }
-                }
+                visit_domain_indexes(
+                    ns_name,
+                    &self.nsdname_exact_map,
+                    &self.nsdname_suffix_map,
+                    &self.nsdname_strict_map,
+                    |indices| self.consider_indices(indices, &query, &mut best),
+                );
             }
         }
 
-        // 4. CNAME target matching against answer CNAME targets.
-        if !self.cname_rules.is_empty() || self.match_cname_against_domain_rules {
+        // 4. CNAME target matching against answer CNAME targets (indexed O(label_count), zero heap alloc).
+        if self.has_cname_rules() || self.match_cname_against_domain_rules {
             for rr in ctx.answers {
                 let RData::CNAME(ref target) = rr.rdata else {
                     continue;
                 };
-                for &idx in &self.cname_rules {
-                    if self.is_idx_suspended(idx) {
-                        continue;
-                    }
-                    let Some(rule) = self.rules.get(idx) else {
-                        continue;
-                    };
-                    if let Some(ResponseTrigger::CnameTarget(ref dm)) = rule.response_trigger
-                        && domain_match_hits(dm, target)
-                        && matches_scope(rule, &query)
-                    {
-                        consider_ranked(idx, rule, &mut best);
-                    }
-                }
+                visit_domain_indexes(
+                    target,
+                    &self.cname_exact_map,
+                    &self.cname_suffix_map,
+                    &self.cname_strict_map,
+                    |indices| self.consider_indices(indices, &query, &mut best),
+                );
                 if self.match_cname_against_domain_rules {
-                    let target_query = PolicyQuery {
-                        client_ip: ctx.client_ip,
-                        qname: target.clone(),
-                        qtype: ctx.qtype,
-                    };
-                    let mut dom_best = None;
-                    if let Some(indices) = self.exact_map.get(target) {
-                        self.consider_indices(indices, &target_query, &mut dom_best);
-                    }
-                    if !self.suffix_map.is_empty() {
-                        let mut cursor = Some(target.as_name_ref());
-                        while let Some(name_ref) = cursor {
-                            let candidate_name = name_ref.to_owned_name();
-                            if let Some(indices) = self.suffix_map.get(&candidate_name) {
-                                self.consider_indices(indices, &target_query, &mut dom_best);
-                            }
-                            cursor = name_ref.parent();
-                        }
-                    }
-                    if !self.strict_subdomain_map.is_empty() {
-                        let mut cursor = target.as_name_ref().parent();
-                        while let Some(name_ref) = cursor {
-                            let candidate_name = name_ref.to_owned_name();
-                            if let Some(indices) = self.strict_subdomain_map.get(&candidate_name) {
-                                self.consider_indices(indices, &target_query, &mut dom_best);
-                            }
-                            cursor = name_ref.parent();
-                        }
-                    }
-                    if let Some((bp, be, bi, widx, rule)) = dom_best {
-                        let replace = match best {
-                            Some((cp, ce, ci, _, _)) => (bp, be, bi) > (cp, ce, ci),
-                            None => true,
-                        };
-                        if replace {
-                            best = Some((bp, be, bi, widx, rule));
-                        }
-                    }
+                    visit_domain_indexes(
+                        target,
+                        &self.exact_map,
+                        &self.suffix_map,
+                        &self.strict_subdomain_map,
+                        |indices| self.consider_indices(indices, &query, &mut best),
+                    );
                 }
             }
         }
@@ -398,31 +504,13 @@ impl PolicySnapshot {
     pub fn evaluate(&self, query: &PolicyQuery) -> PolicyDecision {
         let mut best: Option<(u32, bool, Reverse<usize>, usize, &PolicyRule)> = None;
 
-        if let Some(indices) = self.exact_map.get(&query.qname) {
-            self.consider_indices(indices, query, &mut best);
-        }
-
-        if !self.suffix_map.is_empty() {
-            let mut cursor = Some(query.qname.as_name_ref());
-            while let Some(name_ref) = cursor {
-                let candidate_name = name_ref.to_owned_name();
-                if let Some(indices) = self.suffix_map.get(&candidate_name) {
-                    self.consider_indices(indices, query, &mut best);
-                }
-                cursor = name_ref.parent();
-            }
-        }
-
-        if !self.strict_subdomain_map.is_empty() {
-            let mut cursor = query.qname.as_name_ref().parent();
-            while let Some(name_ref) = cursor {
-                let candidate_name = name_ref.to_owned_name();
-                if let Some(indices) = self.strict_subdomain_map.get(&candidate_name) {
-                    self.consider_indices(indices, query, &mut best);
-                }
-                cursor = name_ref.parent();
-            }
-        }
+        visit_domain_indexes(
+            &query.qname,
+            &self.exact_map,
+            &self.suffix_map,
+            &self.strict_subdomain_map,
+            |indices| self.consider_indices(indices, query, &mut best),
+        );
 
         if !self.global_rules.is_empty() {
             self.consider_indices(&self.global_rules, query, &mut best);
@@ -488,21 +576,6 @@ fn consider_ranked<'a>(
     };
     if replace {
         *best = Some((rank.0, rank.1, rank.2, idx, rule));
-    }
-}
-
-fn domain_match_hits(dm: &DomainMatch, candidate: &Name) -> bool {
-    match dm {
-        DomainMatch::Exact(exact) => candidate == exact,
-        DomainMatch::Suffix(suffix) => candidate
-            .as_name_ref()
-            .is_subdomain_of(suffix.as_name_ref()),
-        DomainMatch::StrictSubdomain(suffix) => {
-            candidate != suffix
-                && candidate
-                    .as_name_ref()
-                    .is_subdomain_of(suffix.as_name_ref())
-        }
     }
 }
 

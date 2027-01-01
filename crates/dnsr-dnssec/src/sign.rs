@@ -115,7 +115,7 @@ enum InnerKey {
 pub struct SigningKeyPair {
     dnskey: Dnskey,
     key_tag: u16,
-    pkcs8_der: Option<Vec<u8>>,
+    pkcs8_der: Option<zeroize::Zeroizing<Vec<u8>>>,
     inner: InnerKey,
 }
 
@@ -157,7 +157,7 @@ impl SigningKeyPair {
         Ok(Self {
             dnskey,
             key_tag,
-            pkcs8_der: Some(pkcs8.as_ref().to_vec()),
+            pkcs8_der: Some(zeroize::Zeroizing::new(pkcs8.as_ref().to_vec())),
             inner: InnerKey::EcdsaP256(kp),
         })
     }
@@ -184,7 +184,7 @@ impl SigningKeyPair {
         Ok(Self {
             dnskey,
             key_tag,
-            pkcs8_der: Some(pkcs8.as_ref().to_vec()),
+            pkcs8_der: Some(zeroize::Zeroizing::new(pkcs8.as_ref().to_vec())),
             inner: InnerKey::Ed25519(kp),
         })
     }
@@ -210,7 +210,7 @@ impl SigningKeyPair {
     /// Returns the exported PKCS#8 DER bytes when generated with `ring`.
     #[must_use]
     pub fn pkcs8_der(&self) -> Option<&[u8]> {
-        self.pkcs8_der.as_deref()
+        self.pkcs8_der.as_deref().map(Vec::as_slice)
     }
 
     /// Computes a [`Ds`] record authenticating this key at `zone`.

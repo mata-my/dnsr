@@ -1,12 +1,15 @@
 //! RFC 7873 / RFC 9018 interoperable DNS Cookies using SipHash-2-4 with secret rotation,
 //! timestamp window validation, and constant-time verification.
 
+use std::hash::Hasher;
 use std::io;
 use std::net::IpAddr;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dnsr_proto::{EdnsOptionCode, EdnsOptionRef, MessageView, ResourceLimits};
+use siphasher::sip::SipHasher24;
+use zeroize::Zeroizing;
 
 /// RFC 9018 section 4 cookie format version (`1`).
 pub const COOKIE_VERSION: u8 = 1;
@@ -30,10 +33,40 @@ pub const MAX_COOKIE_FUTURE_SECS: i32 = 300;
 #[cfg(test)]
 const COOKIE_WIRE_TLV_LEN: usize = 4 + COOKIE_OPTION_LEN;
 
-#[derive(Debug, Clone, Copy)]
+/// Policy options governing RFC 7873 / RFC 9018 DNS Cookie enforcement.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CookieConfig {
+    /// When `true`, callers can reject queries carrying an invalid/stale server cookie with
+    /// RFC 7873 `BADCOOKIE` (`RCODE 23`).
+    pub require_valid_cookie: bool,
+}
+
+/// Classification of an incoming DNS query's EDNS Cookie option (RFC 7873 / RFC 9018).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CookieVerifyOutcome {
+    /// Query carried no EDNS Cookie option.
+    Missing,
+    /// Query carried a valid client + server cookie matching current or previous secret.
+    Valid,
+    /// Query carried a client cookie only (initial handshake) without a server cookie.
+    ClientOnly([u8; 8]),
+    /// Query carried an invalid, expired, or mismatched server cookie (`BADCOOKIE`, RCODE 23).
+    BadCookie,
+}
+
+#[derive(Clone)]
 struct CookieSecrets {
-    current: [u8; 16],
-    previous: Option<[u8; 16]>,
+    current: Zeroizing<[u8; 16]>,
+    previous: Option<Zeroizing<[u8; 16]>>,
+}
+
+impl std::fmt::Debug for CookieSecrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CookieSecrets")
+            .field("current", &"[REDACTED]")
+            .field("previous", &self.previous.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 fn current_epoch_secs_u32() -> u32 {
@@ -54,10 +87,10 @@ pub struct CookieEngine {
 impl CookieEngine {
     /// Creates a `CookieEngine` initialized with a 16-byte SipHash-2-4 server secret.
     #[must_use]
-    pub const fn new(secret: [u8; 16]) -> Self {
+    pub fn new(secret: [u8; 16]) -> Self {
         Self {
             secrets: Mutex::new(CookieSecrets {
-                current: secret,
+                current: Zeroizing::new(secret),
                 previous: None,
             }),
         }
@@ -65,16 +98,21 @@ impl CookieEngine {
 
     /// Creates a `CookieEngine` with a cryptographically random 16-byte server secret.
     pub fn generate() -> io::Result<Self> {
-        let mut secret = [0u8; 16];
-        getrandom::fill(&mut secret).map_err(|err| io::Error::other(err.to_string()))?;
-        Ok(Self::new(secret))
+        let mut secret = Zeroizing::new([0u8; 16]);
+        getrandom::fill(&mut *secret).map_err(|err| io::Error::other(err.to_string()))?;
+        Ok(Self {
+            secrets: Mutex::new(CookieSecrets {
+                current: secret,
+                previous: None,
+            }),
+        })
     }
 
     /// Rotates the active secret, keeping the prior secret valid during the rollover window.
     pub fn rotate_secret(&self, new_secret: [u8; 16]) {
         let mut guard = self.secrets.lock().unwrap_or_else(|err| err.into_inner());
-        guard.previous = Some(guard.current);
-        guard.current = new_secret;
+        let old = std::mem::replace(&mut guard.current, Zeroizing::new(new_secret));
+        guard.previous = Some(old);
     }
 
     /// Computes the 16-byte RFC 9018 server cookie for `(client_ip, client_cookie)` at
@@ -86,12 +124,8 @@ impl CookieEngine {
         client_cookie: [u8; 8],
         now_epoch_secs: u32,
     ) -> [u8; 16] {
-        let current = self
-            .secrets
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .current;
-        siphash_server_cookie(&current, client_ip, client_cookie, now_epoch_secs)
+        let guard = self.secrets.lock().unwrap_or_else(|err| err.into_inner());
+        siphash_server_cookie(&guard.current, client_ip, client_cookie, now_epoch_secs)
     }
 
     /// Computes the 16-byte RFC 9018 server cookie using the current wall-clock timestamp.
@@ -135,17 +169,61 @@ impl CookieEngine {
         let Some(candidate_mac) = server_cookie.get(8..16) else {
             return false;
         };
-        let secrets = *self.secrets.lock().unwrap_or_else(|err| err.into_inner());
+        let secrets = self
+            .secrets
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone();
         let expected_curr = siphash_server_cookie(&secrets.current, client_ip, client_cookie, ts);
         let match_curr = ct_eq_8(expected_curr.get(8..16).unwrap_or(&[]), candidate_mac);
         let match_prev = match secrets.previous {
-            Some(prev) => {
-                let expected_prev = siphash_server_cookie(&prev, client_ip, client_cookie, ts);
+            Some(ref prev) => {
+                let expected_prev = siphash_server_cookie(prev, client_ip, client_cookie, ts);
                 ct_eq_8(expected_prev.get(8..16).unwrap_or(&[]), candidate_mac)
             }
             None => false,
         };
         match_curr || match_prev
+    }
+
+    /// Inspects and verifies any EDNS Cookie option in `query_wire` under `cfg`.
+    #[must_use]
+    pub fn verify_query_cookie(
+        &self,
+        client_ip: IpAddr,
+        query_wire: &[u8],
+        cfg: CookieConfig,
+    ) -> CookieVerifyOutcome {
+        let Ok(view) = MessageView::parse(query_wire, ResourceLimits::DEFAULT) else {
+            return CookieVerifyOutcome::Missing;
+        };
+        let Some(opt) = view.edns() else {
+            return CookieVerifyOutcome::Missing;
+        };
+        for o in opt.options() {
+            if let EdnsOptionRef::Cookie(raw) = o {
+                let Some(cc_bytes) = raw.get(..CLIENT_COOKIE_LEN) else {
+                    return CookieVerifyOutcome::BadCookie;
+                };
+                let Ok(cc) = <[u8; 8]>::try_from(cc_bytes) else {
+                    return CookieVerifyOutcome::BadCookie;
+                };
+                let sc = raw.get(CLIENT_COOKIE_LEN..).unwrap_or(&[]);
+                if sc.is_empty() {
+                    return if cfg.require_valid_cookie {
+                        CookieVerifyOutcome::BadCookie
+                    } else {
+                        CookieVerifyOutcome::ClientOnly(cc)
+                    };
+                }
+                return if self.verify_cookie(client_ip, cc, sc) {
+                    CookieVerifyOutcome::Valid
+                } else {
+                    CookieVerifyOutcome::BadCookie
+                };
+            }
+        }
+        CookieVerifyOutcome::Missing
     }
 
     /// Verifies an RFC 9018 `server_cookie` using the current wall-clock timestamp.
@@ -382,61 +460,13 @@ fn ct_eq_8(expected: &[u8], candidate: &[u8]) -> bool {
     diff == 0
 }
 
-#[inline]
-const fn sip_round(mut v0: u64, mut v1: u64, mut v2: u64, mut v3: u64) -> (u64, u64, u64, u64) {
-    v0 = v0.wrapping_add(v1);
-    v1 = v1.rotate_left(13);
-    v1 ^= v0;
-    v0 = v0.rotate_left(32);
-    v2 = v2.wrapping_add(v3);
-    v3 = v3.rotate_left(16);
-    v3 ^= v2;
-    v0 = v0.wrapping_add(v3);
-    v3 = v3.rotate_left(21);
-    v3 ^= v0;
-    v2 = v2.wrapping_add(v1);
-    v1 = v1.rotate_left(17);
-    v1 ^= v2;
-    v2 = v2.rotate_left(32);
-    (v0, v1, v2, v3)
-}
-
-/// Pure safe SipHash-2-4 PRF (Aumasson & Bernstein; RFC 7873 Appendix A.1).
+/// Audited SipHash-2-4 PRF via `siphasher` (RFC 7873 Appendix A.1 / RFC 9018 §4).
 fn siphash_2_4(key: &[u8; 16], data: &[u8]) -> u64 {
     let k0 = read_u64_le(key, 0);
     let k1 = read_u64_le(key, 8);
-    let mut v0 = 0x736f_6d65_7073_6575u64 ^ k0;
-    let mut v1 = 0x646f_7261_6e64_6f6du64 ^ k1;
-    let mut v2 = 0x6c79_6765_6e65_7261u64 ^ k0;
-    let mut v3 = 0x7465_6462_7974_6573u64 ^ k1;
-
-    let full_blocks = data.len() / 8;
-    for blk in 0..full_blocks {
-        let m = read_u64_le(data, blk.saturating_mul(8));
-        v3 ^= m;
-        (v0, v1, v2, v3) = sip_round(v0, v1, v2, v3);
-        (v0, v1, v2, v3) = sip_round(v0, v1, v2, v3);
-        v0 ^= m;
-    }
-
-    let rem_start = full_blocks.saturating_mul(8);
-    let mut last = ((data.len() & 0xff) as u64) << 56;
-    if let Some(tail) = data.get(rem_start..) {
-        for (i, &byte) in tail.iter().enumerate() {
-            last |= u64::from(byte) << (i.saturating_mul(8));
-        }
-    }
-    v3 ^= last;
-    (v0, v1, v2, v3) = sip_round(v0, v1, v2, v3);
-    (v0, v1, v2, v3) = sip_round(v0, v1, v2, v3);
-    v0 ^= last;
-
-    v2 ^= 0xff;
-    (v0, v1, v2, v3) = sip_round(v0, v1, v2, v3);
-    (v0, v1, v2, v3) = sip_round(v0, v1, v2, v3);
-    (v0, v1, v2, v3) = sip_round(v0, v1, v2, v3);
-    (v0, v1, v2, v3) = sip_round(v0, v1, v2, v3);
-    v0 ^ v1 ^ v2 ^ v3
+    let mut hasher = SipHasher24::new_with_keys(k0, k1);
+    hasher.write(data);
+    hasher.finish()
 }
 
 fn read_u64_le(src: &[u8], offset: usize) -> u64 {

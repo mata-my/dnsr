@@ -155,6 +155,9 @@ impl DnsCache {
             key.qname.as_name_ref(),
             key.qtype,
             key.qclass,
+            key.checking_disabled,
+            key.dnssec_ok,
+            key.ecs_scope.as_deref(),
         );
         let Some(shard) = self.shard_for_bytes(key_buf.as_slice()) else {
             return false;
@@ -274,6 +277,9 @@ impl DnsCache {
             key.qname.as_name_ref(),
             key.qtype,
             key.qclass,
+            key.checking_disabled,
+            key.dnssec_ok,
+            key.ecs_scope.as_deref(),
         );
         let Some(shard) = self.shard_for_bytes(key_buf.as_slice()) else {
             return false;
@@ -386,6 +392,9 @@ impl DnsCache {
             key.qname.as_name_ref(),
             key.qtype,
             key.qclass,
+            key.checking_disabled,
+            key.dnssec_ok,
+            key.ecs_scope.as_deref(),
         );
         let Some(shard) = self.shard_for_bytes(key_buf.as_slice()) else {
             return false;
@@ -456,8 +465,33 @@ impl DnsCache {
         qtype: RecordType,
         qclass: RecordClass,
     ) -> Option<SharedPositiveHit> {
+        self.lookup_positive_shared_isolated(partition, qname, qtype, qclass, false, false, None)
+    }
+
+    /// Zero-allocation borrowed lookup for a fresh positive cache entry with explicit typed
+    /// `CD`/`DO`/ECS isolation fields matching [`CacheKey::with_isolation`].
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn lookup_positive_shared_isolated(
+        &self,
+        partition: &str,
+        qname: NameRef<'_>,
+        qtype: RecordType,
+        qclass: RecordClass,
+        checking_disabled: bool,
+        dnssec_ok: bool,
+        ecs_scope: Option<&str>,
+    ) -> Option<SharedPositiveHit> {
         let now_ms = self.clock.now_ms();
-        let key_buf = encode_canonical_key(partition, qname, qtype, qclass);
+        let key_buf = encode_canonical_key(
+            partition,
+            qname,
+            qtype,
+            qclass,
+            checking_disabled,
+            dnssec_ok,
+            ecs_scope,
+        );
         let key_bytes = key_buf.as_slice();
         let shard = self.shard_for_bytes(key_bytes)?;
         let mut guard = shard.lock();
@@ -510,6 +544,9 @@ impl DnsCache {
             key.qname.as_name_ref(),
             key.qtype,
             key.qclass,
+            key.checking_disabled,
+            key.dnssec_ok,
+            key.ecs_scope.as_deref(),
         );
         let key_bytes = key_buf.as_slice();
         let Some(shard) = self.shard_for_bytes(key_bytes) else {
@@ -996,6 +1033,7 @@ pub(super) fn filter_supporting_with_elapsed(
 pub(super) fn estimate_key_bytes(key: &CacheKey) -> usize {
     size_of::<CacheKey>()
         .saturating_add(key.partition.len())
+        .saturating_add(key.ecs_scope.as_deref().map_or(0, str::len))
         .saturating_add(key.qname.wire_len())
 }
 
@@ -1010,10 +1048,21 @@ pub(super) fn estimate_rr_bytes(rr: &ResourceRecord) -> usize {
             .saturating_add(soa.rname.wire_len())
             .saturating_add(20),
         RData::MX(mx) => mx.exchange.wire_len().saturating_add(2),
+        RData::TXT(txt) => txt.iter().fold(0usize, |acc, chunk| {
+            acc.saturating_add(1).saturating_add(chunk.len())
+        }),
         other => {
             let mut scratch = [0u8; 2048];
             let mut writer = WireWriter::new(&mut scratch, ResourceLimits::DEFAULT);
-            other.encode_uncompressed(&mut writer).unwrap_or(2048)
+            if let Ok(n) = other.encode_uncompressed(&mut writer) {
+                n
+            } else {
+                let mut heap_buf = vec![0u8; usize::from(u16::MAX).saturating_add(MAX_NAME_LEN)];
+                let mut heap_writer = WireWriter::new(&mut heap_buf, ResourceLimits::DEFAULT);
+                other
+                    .encode_uncompressed(&mut heap_writer)
+                    .unwrap_or_else(|_| heap_writer.position())
+            }
         }
     };
     size_of::<ResourceRecord>()

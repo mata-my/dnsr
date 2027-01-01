@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use dnsr_proto::{Name, NameRef, RecordClass, RecordType, ResourceRecord, Ttl};
 
-/// Partitioned cache lookup key enforcing strict profile/view isolation.
+/// Partitioned cache lookup key enforcing strict profile/view and EDNS/DNSSEC isolation.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
     /// Logical profile or view namespace isolating unrelated callers.
@@ -16,10 +16,16 @@ pub struct CacheKey {
     pub qtype: RecordType,
     /// Queried DNS record class.
     pub qclass: RecordClass,
+    /// Checking Disabled (`CD`) flag isolating unvalidated responses from validated cache entries.
+    pub checking_disabled: bool,
+    /// DNSSEC OK (`DO`) flag isolating DNSSEC-record-bearing responses when requested.
+    pub dnssec_ok: bool,
+    /// Optional EDNS Client Subnet scope isolating geo-targeted responses.
+    pub ecs_scope: Option<Box<str>>,
 }
 
 impl CacheKey {
-    /// Constructs a new partitioned `CacheKey`.
+    /// Constructs a new partitioned `CacheKey` with default isolation flags (`CD=0`, `DO=0`, no ECS).
     #[must_use]
     pub fn new(
         partition: impl Into<String>,
@@ -32,7 +38,24 @@ impl CacheKey {
             qname,
             qtype,
             qclass,
+            checking_disabled: false,
+            dnssec_ok: false,
+            ecs_scope: None,
         }
+    }
+
+    /// Attaches explicit typed isolation parameters (`CD`, `DO`, and optional ECS scope).
+    #[must_use]
+    pub fn with_isolation(
+        mut self,
+        checking_disabled: bool,
+        dnssec_ok: bool,
+        ecs_scope: Option<String>,
+    ) -> Self {
+        self.checking_disabled = checking_disabled;
+        self.dnssec_ok = dnssec_ok;
+        self.ecs_scope = ecs_scope.map(String::into_boxed_str);
+        self
     }
 }
 
@@ -304,57 +327,68 @@ pub(super) fn encode_canonical_key(
     qname: NameRef<'_>,
     qtype: RecordType,
     qclass: RecordClass,
+    checking_disabled: bool,
+    dnssec_ok: bool,
+    ecs_scope: Option<&str>,
 ) -> CanonicalKeyBuf {
     let p_bytes = partition.as_bytes();
+    let ecs_bytes = ecs_scope.map_or(&[][..], str::as_bytes);
     let name_len = qname.wire_len();
     let total = CANONICAL_KEY_HEADER_BYTES
         .saturating_add(p_bytes.len())
+        .saturating_add(3) // [flags:1B][ecs_len:2B]
+        .saturating_add(ecs_bytes.len())
         .saturating_add(name_len);
     let qtype_be = qtype.to_u16().to_be_bytes();
     let qclass_be = qclass.to_u16().to_be_bytes();
     let plen_be = u32::try_from(p_bytes.len())
         .unwrap_or(u32::MAX)
         .to_be_bytes();
+    let flags_byte = u8::from(checking_disabled) | (u8::from(dnssec_ok) << 1);
+    let ecs_len_be = u16::try_from(ecs_bytes.len())
+        .unwrap_or(u16::MAX)
+        .to_be_bytes();
+    let p_end = CANONICAL_KEY_HEADER_BYTES.saturating_add(p_bytes.len());
+    let ecs_start = p_end.saturating_add(3);
+    let ecs_end = ecs_start.saturating_add(ecs_bytes.len());
+
+    let write_into = |dst: &mut [u8]| -> usize {
+        if let Some(hdr) = dst.get_mut(..2) {
+            hdr.copy_from_slice(&qtype_be);
+        }
+        if let Some(hdr) = dst.get_mut(2..4) {
+            hdr.copy_from_slice(&qclass_be);
+        }
+        if let Some(hdr) = dst.get_mut(4..8) {
+            hdr.copy_from_slice(&plen_be);
+        }
+        if let Some(slot) = dst.get_mut(CANONICAL_KEY_HEADER_BYTES..p_end) {
+            slot.copy_from_slice(p_bytes);
+        }
+        if let Some(slot) = dst.get_mut(p_end) {
+            *slot = flags_byte;
+        }
+        if let Some(slot) = dst.get_mut(p_end.saturating_add(1)..ecs_start) {
+            slot.copy_from_slice(&ecs_len_be);
+        }
+        if let Some(slot) = dst.get_mut(ecs_start..ecs_end) {
+            slot.copy_from_slice(ecs_bytes);
+        }
+        let written_name = dst
+            .get_mut(ecs_end..total)
+            .map_or(0, |slot| lowercase_wire_into_slice(qname, slot));
+        ecs_end.saturating_add(written_name)
+    };
 
     if total <= CANONICAL_KEY_STACK_BYTES {
         let mut buf = [0u8; CANONICAL_KEY_STACK_BYTES];
-        if let Some(hdr) = buf.get_mut(..2) {
-            hdr.copy_from_slice(&qtype_be);
-        }
-        if let Some(hdr) = buf.get_mut(2..4) {
-            hdr.copy_from_slice(&qclass_be);
-        }
-        if let Some(hdr) = buf.get_mut(4..8) {
-            hdr.copy_from_slice(&plen_be);
-        }
-        let p_end = CANONICAL_KEY_HEADER_BYTES.saturating_add(p_bytes.len());
-        if let Some(dst) = buf.get_mut(CANONICAL_KEY_HEADER_BYTES..p_end) {
-            dst.copy_from_slice(p_bytes);
-        }
-        let written_name = buf
-            .get_mut(p_end..total)
-            .map_or(0, |dst| lowercase_wire_into_slice(qname, dst));
-        return CanonicalKeyBuf::Stack(buf, p_end.saturating_add(written_name));
+        let written = write_into(&mut buf);
+        return CanonicalKeyBuf::Stack(buf, written);
     }
 
     let mut vec = vec![0u8; total];
-    if let Some(hdr) = vec.get_mut(..2) {
-        hdr.copy_from_slice(&qtype_be);
-    }
-    if let Some(hdr) = vec.get_mut(2..4) {
-        hdr.copy_from_slice(&qclass_be);
-    }
-    if let Some(hdr) = vec.get_mut(4..8) {
-        hdr.copy_from_slice(&plen_be);
-    }
-    let p_end = CANONICAL_KEY_HEADER_BYTES.saturating_add(p_bytes.len());
-    if let Some(dst) = vec.get_mut(CANONICAL_KEY_HEADER_BYTES..p_end) {
-        dst.copy_from_slice(p_bytes);
-    }
-    let written_name = vec
-        .get_mut(p_end..total)
-        .map_or(0, |dst| lowercase_wire_into_slice(qname, dst));
-    vec.truncate(p_end.saturating_add(written_name));
+    let written = write_into(&mut vec);
+    vec.truncate(written);
     CanonicalKeyBuf::Heap(vec)
 }
 
@@ -368,6 +402,10 @@ pub(super) fn canonical_key_partition(key: &[u8]) -> Option<&[u8]> {
 pub(super) fn canonical_key_qname(key: &[u8]) -> Option<&[u8]> {
     let plen_slice = key.get(4..8)?;
     let plen = usize::try_from(u32::from_be_bytes(<[u8; 4]>::try_from(plen_slice).ok()?)).ok()?;
-    let start = CANONICAL_KEY_HEADER_BYTES.checked_add(plen)?;
+    let flags_off = CANONICAL_KEY_HEADER_BYTES.checked_add(plen)?;
+    let ecs_len_hi = *key.get(flags_off.checked_add(1)?)?;
+    let ecs_len_lo = *key.get(flags_off.checked_add(2)?)?;
+    let ecs_len = usize::from(u16::from_be_bytes([ecs_len_hi, ecs_len_lo]));
+    let start = flags_off.checked_add(3)?.checked_add(ecs_len)?;
     key.get(start..)
 }
