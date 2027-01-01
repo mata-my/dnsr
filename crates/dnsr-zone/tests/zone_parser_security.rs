@@ -1,4 +1,4 @@
-//! Regression tests for Wave S-4 zone parser/source/writer security fixes (`ZONE-01`..`ZONE-04`).
+//! Security regression tests for zone file parser, source reader, and writer bounds.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
@@ -18,7 +18,7 @@ impl TempDirGuard {
     fn create() -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(1);
         let path = std::env::temp_dir().join(format!(
-            "dnsr-zone-wave-s4-{}-{}",
+            "dnsr-zone-sec-{}-{}",
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));

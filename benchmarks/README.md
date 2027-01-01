@@ -41,7 +41,7 @@ Modes and tuning flags:
 - Memory and efficiency accounting: samples idle, continuous in-load (`0.5 s` interval: `median_in_load_pss_kib`, `peak_in_load_pss_kib`), and post-load (`post_load_pss_kib` / `loaded_pss_kib`) **PSS** (`/proc/<pid>/smaps_rollup`), peak RSS (`VmHWM`), and CPU-seconds (`/proc/<pid>/stat`) to report `min_qps`, `median_qps`, `max_qps`, and `qps_per_cpu_core`.
 - Qualification override (60s sustained runs): `UDP_DURATION=60 TCP_DURATION=30 REPS=5 bash benchmarks/compare_servers.sh --output compare-servers-60s.json`.
 
-On hosts where Ubuntu AppArmor restricts `named` or `unbound` from reading `/tmp` or `/mnt/tmp`, pass sanctioned temp directories via `BIND_WORKDIR` and `UNBOUND_WORKDIR` (for example under `/var/cache/bind/` and `/var/lib/unbound/`) and remove them on exit.
+On hosts where Ubuntu AppArmor restricts `named` or `unbound` from reading temporary directories, pass sanctioned temp directories via `BIND_WORKDIR` and `UNBOUND_WORKDIR` (for example under `/var/cache/bind/` and `/var/lib/unbound/`) and remove them on exit.
 
 Run the wire-codec comparison against Hickory Proto:
 

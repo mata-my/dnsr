@@ -1,4 +1,4 @@
-//! Regression tests for Wave S-5 cache security fixes (`CACHE-01`, `CACHE-02`, `CACHE-04`).
+//! Security regression tests for DNS cache credibility and provenance enforcement.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 

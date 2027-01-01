@@ -1,4 +1,4 @@
-//! Regression tests for `dnsr-recursor` security fixes (`REC-01`..`REC-07`, `REC-09`).
+//! Security regression tests for `dnsr-recursor` bailiwick filtering, budgets, and egress bounds.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 

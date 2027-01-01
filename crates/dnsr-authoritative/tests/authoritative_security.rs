@@ -1,4 +1,4 @@
-//! Regression tests for Wave S-4 authoritative security fixes (`AUTH-01`..`AUTH-04`, `AUTH-06`).
+//! Security regression tests for authoritative serving, dynamic updates, and TSIG handling.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
@@ -181,13 +181,13 @@ async fn auth_02_server_and_axfr_honor_extended_view_selectors() {
     let key_a = TsigKey::new(
         Name::from_presentation("key-a.example.my.").unwrap(),
         TsigAlgorithm::HmacSha256,
-        b"wave-s4-auth02-secret-a".to_vec(),
+        b"auth-tsig-test-secret-a".to_vec(),
     )
     .unwrap();
     let key_wrong = TsigKey::new(
         Name::from_presentation("key-a.example.my.").unwrap(),
         TsigAlgorithm::HmacSha256,
-        b"wave-s4-auth02-wrong-secret".to_vec(),
+        b"auth-tsig-test-wrong-secret".to_vec(),
     )
     .unwrap();
 

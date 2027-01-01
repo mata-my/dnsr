@@ -94,7 +94,7 @@ jobs:
           tool: nextest
 
       - name: Run tests with nextest
-        run: cargo nextest run --workspace --all-targets --no-fail-fast --locked
+        run: cargo nextest run --workspace --all-targets --all-features --no-fail-fast --locked
 
   interop-dig:
     name: Live dig Interop (ubuntu-latest)

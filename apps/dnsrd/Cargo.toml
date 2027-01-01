@@ -1,12 +1,15 @@
 [package]
 name = "dnsrd"
-description = "Standalone authoritative DNS server daemon for dnsr."
+description = "Standalone authoritative, forwarding, and protective DNS server daemon for dnsr."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories = ["network-programming", "command-line-utilities"]
 
 [[bin]]
 name = "dnsrd"
@@ -15,7 +18,7 @@ doc = false
 
 [dependencies]
 dnsr-axp = { workspace = true }
-dnsr-server = { version = "0.1.0", path = "../../crates/dnsr-server", default-features = false }
+dnsr-server = { workspace = true }
 serde = { workspace = true }
 sonic-rs = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal"] }

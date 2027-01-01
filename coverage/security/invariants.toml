@@ -16,7 +16,7 @@ domain = "S01"
 status = "interoperable"
 owning_crate = "dnsr-proto"
 statement = "Every wire parser and encoder enforces explicit ResourceLimits."
-evidence_note = "dnsr-proto bounds checked with differential wire tests against hickory-proto, EDNS/header-pointer regression tests (crates/dnsr-proto/tests/wave_s3_security.rs), and qdcount/SVCB param validation tests (crates/dnsr-proto/tests/wave_s8_security.rs)."
+evidence_note = "dnsr-proto bounds checked with differential wire tests against hickory-proto, EDNS/header-pointer regression tests (crates/dnsr-proto/tests/wire_bounds_security.rs), and qdcount/SVCB param validation tests (crates/dnsr-proto/tests/header_and_svcb_security.rs)."
 
 [[invariant]]
 id = "INV-003"
@@ -24,7 +24,7 @@ domain = "S03"
 status = "tested"
 owning_crate = "dnsr-dnssec"
 statement = "Validation never silently downgrades Bogus to Insecure or Unvalidated."
-evidence_note = "Typed ValidationStatus, fail-closed unanchored subdomain signer check, revoked DNSKEY rejection, AuthenticatedDnskeySet wrappers, and Zeroizing private/TSIG key material tested in crates/dnsr-dnssec/tests/wave_s1_security.rs, wave_s8_security.rs, and crates/dnsr-recursor/tests/wave_s2_security.rs."
+evidence_note = "Typed ValidationStatus, fail-closed unanchored subdomain signer check, revoked DNSKEY rejection, AuthenticatedDnskeySet wrappers, and Zeroizing private/TSIG key material tested in crates/dnsr-dnssec/tests/dnssec_security.rs, secret_zeroization_security.rs, and crates/dnsr-recursor/tests/recursor_security.rs."
 
 [[invariant]]
 id = "INV-004"
@@ -32,7 +32,7 @@ domain = "S03"
 status = "tested"
 owning_crate = "dnsr-dnssec"
 statement = "RRSIG labels must be at least signer_name label count and owner must be a subdomain of signer_name."
-evidence_note = "Enforced in canonical_rrsig_owner, verify_rrsig, validate_rrset, and validate_rrset_with_keys; wildcard RRSIG label signing verified in crates/dnsr-dnssec/tests/wave_s1_security.rs."
+evidence_note = "Enforced in canonical_rrsig_owner, verify_rrsig, validate_rrset, and validate_rrset_with_keys; wildcard RRSIG label signing verified in crates/dnsr-dnssec/tests/dnssec_security.rs."
 
 [[invariant]]
 id = "INV-005"
@@ -40,7 +40,7 @@ domain = "S05"
 status = "tested"
 owning_crate = "dnsr-recursor"
 statement = "Cryptographic and recursive amplification work is bounded by an inherited ResolutionBudget."
-evidence_note = "ResolutionBudget is shared across descendant NS glue resolutions, CNAME hops, referrals, and DNSSEC verifications; key-tag precompute, NS/glue caps, and glueless cycle guards tested in wave_s1_security.rs and wave_s2_security.rs."
+evidence_note = "ResolutionBudget is shared across descendant NS glue resolutions, CNAME hops, referrals, and DNSSEC verifications; key-tag precompute, NS/glue caps, and glueless cycle guards tested in dnssec_security.rs and recursor_security.rs."
 
 [[invariant]]
 id = "INV-006"
@@ -48,7 +48,7 @@ domain = "S04"
 status = "tested"
 owning_crate = "dnsr-cache"
 statement = "Cache provenance tracks credibility and source kind and refuses fresh lower-credibility overwrites."
-evidence_note = "RecordCredibility and RecordSourceKind on CacheValidationMeta enforced on positive and negative inserts (crates/dnsr-cache/tests/wave_s5_security.rs) with seeded sharding, round-robin eviction, typed CD/DO/ECS CacheKey isolation, and exact large-RDATA accounting (crates/dnsr-cache/tests/wave_s8_security.rs)."
+evidence_note = "RecordCredibility and RecordSourceKind on CacheValidationMeta enforced on positive and negative inserts (crates/dnsr-cache/tests/cache_credibility_security.rs) with seeded sharding, round-robin eviction, typed CD/DO/ECS CacheKey isolation, and exact large-RDATA accounting (crates/dnsr-cache/tests/cache_isolation_security.rs)."
 
 [[invariant]]
 id = "INV-007"
@@ -80,7 +80,7 @@ domain = "S03"
 status = "tested"
 owning_crate = "dnsr-dnssec"
 statement = "NSEC3 policy enforces RFC 9276 defaults and resolution-wide hash budgets without fixed insecure iteration exemptions."
-evidence_note = "RFC 5155/9276 NSEC3 signing and validation with strict max_iterations ceiling and remaining_hashes budget tested in dnsr-dnssec (unit_h6) and dnsr-authoritative (nsec3_e2e)."
+evidence_note = "RFC 5155/9276 NSEC3 signing and validation with strict max_iterations ceiling and remaining_hashes budget tested in dnsr-dnssec (nsec3_and_rollover) and dnsr-authoritative (nsec3_e2e)."
 
 [[invariant]]
 id = "INV-011"
@@ -88,7 +88,7 @@ domain = "S06"
 status = "tested"
 owning_crate = "dnsr-service"
 statement = "Hierarchical isolation separates request, client, network, tenant, zone, upstream, process, and cluster state."
-evidence_note = "CIDR profiles, cache_partition, typed CacheKey isolation, resolver_group, ViewRouter, and fail-closed AccessControl::default() isolate tenants (crates/dnsr-service/tests/wave_s9_security.rs, crates/dnsr-cache/tests/wave_s8_security.rs)."
+evidence_note = "CIDR profiles, cache_partition, typed CacheKey isolation, resolver_group, ViewRouter, and fail-closed AccessControl::default() isolate tenants (crates/dnsr-service/tests/service_defaults_security.rs, crates/dnsr-cache/tests/cache_isolation_security.rs)."
 
 [[invariant]]
 id = "INV-012"
@@ -96,7 +96,7 @@ domain = "S04"
 status = "interoperable"
 owning_crate = "dnsr-recursor"
 statement = "Bailiwick and RFC 9471 glue filtering prevents out-of-bailiwick cache poisoning."
-evidence_note = "extract_glue and recursor answer/authority filtering enforce zone-cut bailiwick (wave_s2_security.rs); RFC 9471 in-domain and sibling glue parity verified live against Knot DNS 3.3.4 and NSD 4.8.0 (reference_interop.rs)."
+evidence_note = "extract_glue and recursor answer/authority filtering enforce zone-cut bailiwick (recursor_security.rs); RFC 9471 in-domain and sibling glue parity verified live against Knot DNS 3.3.4 and NSD 4.8.0 (reference_interop.rs)."
 
 [[invariant]]
 id = "INV-013"
@@ -104,7 +104,7 @@ domain = "S07"
 status = "tested"
 owning_crate = "dnsr-policy"
 statement = "External answers cannot resolve to private, loopback, CGNAT, link-local, or multicast ranges unless allowlisted, including HTTPS/SVCB hints and additionals."
-evidence_note = "RebindingConfig::response_triggers_rebinding_with_additionals covers A/AAAA, additionals, multicast, NAT64, 6to4, Teredo, Class E, deprecated ::/96, and RFC 9460 ipv4hint/ipv6hint with indexed domain/nsdname/cname triggers (crates/dnsr-policy/tests/wave_s5_security.rs, wave_s8_security.rs); recursor enforces default-off private egress and strict QNAME minimisation option (wave_s2_security.rs, wave_s9_security.rs)."
+evidence_note = "RebindingConfig::response_triggers_rebinding_with_additionals covers A/AAAA, additionals, multicast, NAT64, 6to4, Teredo, Class E, deprecated ::/96, and RFC 9460 ipv4hint/ipv6hint with indexed domain/nsdname/cname triggers (crates/dnsr-policy/tests/rebinding_security.rs, policy_indexing_security.rs); recursor enforces default-off private egress and strict QNAME minimisation option (recursor_security.rs, qname_minimisation_security.rs)."
 
 [[invariant]]
 id = "INV-014"
@@ -112,7 +112,7 @@ domain = "S12"
 status = "tested"
 owning_crate = "dnsr-observe"
 statement = "DNS content (TXT, labels, CNAME, EDE text) is always treated as untrusted data across logs, APIs, and operators."
-evidence_note = "Opaque default SubnetPrefix redaction in DecisionLog (crates/dnsr-service/tests/wave_s9_security.rs) and structured formatting across CLI and HTTP."
+evidence_note = "Opaque default SubnetPrefix redaction in DecisionLog (crates/dnsr-service/tests/service_defaults_security.rs) and structured formatting across CLI and HTTP."
 
 [[invariant]]
 id = "INV-015"
@@ -128,7 +128,7 @@ domain = "S02"
 status = "interoperable"
 owning_crate = "dnsr-net"
 statement = "Non-EDNS queries never receive an OPT pseudo-record and RFC 9018 DNS Cookies clamp to client payload size."
-evidence_note = "Enforced in AuthoritativeEngine, DnsPipeline, and CookieEngine RFC 9018 16-byte server cookies backed by audited siphasher SipHash-2-4, Zeroizing secrets, and opt-in BADCOOKIE enforcement (crates/dnsr-net/tests/wave_s8_security.rs)."
+evidence_note = "Enforced in AuthoritativeEngine, DnsPipeline, and CookieEngine RFC 9018 16-byte server cookies backed by audited siphasher SipHash-2-4, Zeroizing secrets, and opt-in BADCOOKIE enforcement (crates/dnsr-net/tests/cookie_security.rs)."
 
 [[invariant]]
 id = "INV-017"
@@ -136,7 +136,7 @@ domain = "S02"
 status = "tested"
 owning_crate = "dnsr-net"
 statement = "Every UDP exchange discards dirty sockets on timeout, error, or transaction ID mismatch."
-evidence_note = "UdpTransport disables idle socket pooling by default to preserve ephemeral source-port entropy and discards dirty sockets on timeout, error, or ID/case mismatch (crates/dnsr-net/tests/wave_s3_security.rs)."
+evidence_note = "UdpTransport disables idle socket pooling by default to preserve ephemeral source-port entropy and discards dirty sockets on timeout, error, or ID/case mismatch (crates/dnsr-net/tests/transport_security.rs)."
 
 [[invariant]]
 id = "INV-018"
@@ -144,7 +144,7 @@ domain = "S09"
 status = "tested"
 owning_crate = "dnsr-server"
 statement = "All operational mutations go through shared domain handlers with secret-free LKG persistence."
-evidence_note = "LkgBundle and write_lkg_bundle_atomic strip admin tokens and all TSIG secrets and write CSPRNG 0o600 temp files (crates/dnsr-server/tests/wave_s6_security.rs); RFC 2136 UPDATE runs bounded off Tokio workers with per-zone AXFR ACLs and RFC 8945 error TSIG frames (wave_s4_security.rs, wave_s9_security.rs)."
+evidence_note = "LkgBundle and write_lkg_bundle_atomic strip admin tokens and all TSIG secrets and write CSPRNG 0o600 temp files (crates/dnsr-server/tests/admin_and_lkg_security.rs); RFC 2136 UPDATE runs bounded off Tokio workers with per-zone AXFR ACLs and RFC 8945 error TSIG frames (authoritative_security.rs, transfer_security.rs)."
 
 [[invariant]]
 id = "INV-019"
@@ -152,7 +152,7 @@ domain = "S09"
 status = "tested"
 owning_crate = "dnsr-server"
 statement = "Control-plane operations require constant-time authentication and bounded diagnostic exposure."
-evidence_note = "Server-side role-bound Bearer tokens prevent X-DNSR-Role escalation, Operator vs Admin minimum_role splits Reload from Rollback, optional native TLS protects admin HTTP, unauthenticated /diagnostics/decisions fails closed, and HTTP smuggling headers are rejected (crates/dnsr-axp/src/contract.rs, apps/dnsrd/src/admin.rs, crates/dnsr-server/tests/wave_s6_security.rs)."
+evidence_note = "Server-side role-bound Bearer tokens prevent X-DNSR-Role escalation, Operator vs Admin minimum_role splits Reload from Rollback, optional native TLS protects admin HTTP, unauthenticated /diagnostics/decisions fails closed, and HTTP smuggling headers are rejected (crates/dnsr-axp/src/contract.rs, apps/dnsrd/src/admin.rs, crates/dnsr-server/tests/admin_and_lkg_security.rs)."
 
 [[invariant]]
 id = "INV-020"
@@ -160,4 +160,4 @@ domain = "S08"
 status = "tested"
 owning_crate = "dnsr-zone"
 statement = "Zone integrity is verifiable via RFC 8976 ZONEMD and published via atomic snapshot swap."
-evidence_note = "RFC 8976 ZONEMD SIMPLE SHA-384 verification checks SOA serial match (crates/dnsr-dnssec/src/zonemd.rs); bounded zone reads/tokenization (crates/dnsr-zone/tests/wave_s4_security.rs) and atomic snapshot swap pass automated tests."
+evidence_note = "RFC 8976 ZONEMD SIMPLE SHA-384 verification checks SOA serial match (crates/dnsr-dnssec/src/zonemd.rs); bounded zone reads/tokenization (crates/dnsr-zone/tests/zone_parser_security.rs) and atomic snapshot swap pass automated tests."

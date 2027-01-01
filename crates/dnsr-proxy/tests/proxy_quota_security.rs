@@ -1,4 +1,4 @@
-//! Regression tests for Wave S-9 proxy security fixes (`PRX-03`, `PRX-04`).
+//! Security regression tests for DNS proxy admission quotas and drain bounds.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 

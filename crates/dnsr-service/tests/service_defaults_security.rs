@@ -1,4 +1,4 @@
-//! Regression tests for Wave S-9 fail-closed service defaults (`SVC-01`).
+//! Security regression tests for fail-closed service admission and redaction defaults.
 
 use dnsr_service::{AccessControl, ClientRedaction, DecisionLog, UnmatchedClientPolicy};
 

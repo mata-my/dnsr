@@ -1,4 +1,4 @@
-//! Regression tests for DNSSEC and TSIG security fixes (`DNSSEC-01`..`04`, `06`..`09`).
+//! Security regression tests for DNSSEC validation, trust chains, and TSIG verification.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 

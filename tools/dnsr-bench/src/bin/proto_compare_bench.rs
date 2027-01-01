@@ -1,4 +1,4 @@
-//! Comparative B01-B03 microbenchmarks evaluating `dnsr-proto` against `hickory-proto 0.24.4`
+//! Comparative B01-B03 microbenchmarks evaluating `dnsr-proto` against `hickory-proto 0.26`
 //! on identical wire and presentation fixtures.
 
 use std::hint::black_box;
@@ -12,7 +12,7 @@ use dnsr_proto::{
     HeaderFlags, MessageBuilder, MessageView, Name, NameRef, Question, RData, RecordClass,
     RecordType, ResourceLimits, ResourceRecord, ResponseCode, Ttl, WireWriter,
 };
-use hickory_proto::op::{Message as HMessage, MessageType, Query};
+use hickory_proto::op::{Message as HMessage, MessageType, OpCode, Query};
 use hickory_proto::rr::rdata::{A, CNAME, MX};
 use hickory_proto::rr::{Name as HName, RData as HRData, Record, RecordType as HRecordType};
 use hickory_proto::serialize::binary::BinDecodable;
@@ -84,13 +84,13 @@ impl Fixtures {
             .map_err(|err| format!("dnsr query decode error: {err}"))?;
         let hq = HMessage::from_vec(&self.query_wire)
             .map_err(|err| format!("hickory query decode error: {err}"))?;
-        if dq.header().id != hq.id()
-            || dq.header().flags.recursion_desired() != hq.recursion_desired()
-            || dq.header().flags.rcode().to_u16() != u16::from(hq.response_code())
-            || dq.questions().count() != hq.queries().len()
-            || dq.answers().count() != hq.answers().len()
-            || dq.authorities().count() != hq.name_servers().len()
-            || dq.additionals().count() != hq.additionals().len()
+        if dq.header().id != hq.id
+            || dq.header().flags.recursion_desired() != hq.recursion_desired
+            || dq.header().flags.rcode().to_u16() != u16::from(hq.response_code)
+            || dq.questions().count() != hq.queries.len()
+            || dq.answers().count() != hq.answers.len()
+            || dq.authorities().count() != hq.authorities.len()
+            || dq.additionals().count() != hq.additionals.len()
         {
             return Err(String::from("query header/section count mismatch"));
         }
@@ -100,12 +100,12 @@ impl Fixtures {
             .map_err(|err| format!("dnsr response decode error: {err}"))?;
         let hr = HMessage::from_vec(&self.response_wire)
             .map_err(|err| format!("hickory response decode error: {err}"))?;
-        if dr.header().id != hr.id()
-            || dr.header().flags.rcode().to_u16() != u16::from(hr.response_code())
-            || dr.questions().count() != hr.queries().len()
-            || dr.answers().count() != hr.answers().len()
-            || dr.authorities().count() != hr.name_servers().len()
-            || dr.additionals().count() != hr.additionals().len()
+        if dr.header().id != hr.id
+            || dr.header().flags.rcode().to_u16() != u16::from(hr.response_code)
+            || dr.questions().count() != hr.queries.len()
+            || dr.answers().count() != hr.answers.len()
+            || dr.authorities().count() != hr.authorities.len()
+            || dr.additionals().count() != hr.additionals.len()
         {
             return Err(String::from("response header/section count mismatch"));
         }
@@ -138,7 +138,7 @@ impl Fixtures {
         let h_from_d = HMessage::from_vec(encode_buf.get(..d_len).unwrap_or(&[]))
             .map_err(|err| format!("hickory decode of dnsr B03 failed: {err}"))?;
         if d_from_h.answers().count() != self.d_answers.len()
-            || h_from_d.answers().len() != self.d_answers.len()
+            || h_from_d.answers.len() != self.d_answers.len()
         {
             return Err(String::from("B03 cross-decode answer count mismatch"));
         }
@@ -224,10 +224,8 @@ impl Fixtures {
         rbuf.truncate(rlen);
 
         // Equivalent hickory-proto response object for B03 encoding comparison.
-        let mut h_response = HMessage::new();
-        h_response.set_id(0x1234);
-        h_response.set_message_type(MessageType::Response);
-        h_response.set_recursion_desired(true);
+        let mut h_response = HMessage::new(0x1234, MessageType::Response, OpCode::Query);
+        h_response.metadata.recursion_desired = true;
         h_response.add_query(Query::query(h_lower.clone(), HRecordType::A));
         h_response.add_answer(Record::from_rdata(
             h_lower.clone(),
@@ -506,7 +504,7 @@ fn run_suite(smoke: bool, iterations: usize, repetitions: usize) -> Result<Compa
     ];
 
     Ok(CompareReport {
-        reference_implementation: "hickory-proto 0.24.4",
+        reference_implementation: "hickory-proto 0.26",
         smoke,
         warmup_iterations,
         repetitions,
@@ -601,13 +599,13 @@ mod tests {
 
         let dq = MessageView::parse(&fx.query_wire, ResourceLimits::DEFAULT).unwrap();
         let hq = HMessage::from_vec(&fx.query_wire).unwrap();
-        assert_eq!(dq.header().id, hq.id());
-        assert_eq!(dq.questions().count(), hq.queries().len());
+        assert_eq!(dq.header().id, hq.id);
+        assert_eq!(dq.questions().count(), hq.queries.len());
 
         let dr = MessageView::parse(&fx.response_wire, ResourceLimits::DEFAULT).unwrap();
         let hr = HMessage::from_vec(&fx.response_wire).unwrap();
-        assert_eq!(dr.header().id, hr.id());
-        assert_eq!(dr.answers().count(), hr.answers().len());
+        assert_eq!(dr.header().id, hr.id);
+        assert_eq!(dr.answers().count(), hr.answers.len());
 
         let h_encoded = fx.h_response.to_vec().unwrap();
         let dr_from_h = MessageView::parse(&h_encoded, ResourceLimits::DEFAULT).unwrap();

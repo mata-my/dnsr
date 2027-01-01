@@ -1,4 +1,4 @@
-//! Regression tests for Wave S-5 proxy security fixes (`PRX-01`, `PRX-02`).
+//! Security regression tests for DNS proxy backend pool isolation and health-check limits.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 

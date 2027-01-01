@@ -1,4 +1,4 @@
-//! Regression tests for Wave S-8 network security fixes (`NET-10`, `NET-11`).
+//! Security regression tests for RFC 9018 DNS Cookies and network boundary limits.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 

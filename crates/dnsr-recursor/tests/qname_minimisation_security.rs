@@ -1,4 +1,4 @@
-//! Regression tests for Wave S-9 recursor strict QNAME minimisation (`REC-08`).
+//! Security regression tests for strict RFC 9156 QNAME minimisation in `dnsr-recursor`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 

@@ -79,10 +79,8 @@ for tool in taskset dig dnsperf python3 named; do
 done
 
 TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT_DIR}/target}"
-if [[ -n "${TMPDIR:-}" ]]; then
+if [[ -n "${TMPDIR:-}" && -d "${TMPDIR}" && -w "${TMPDIR}" ]]; then
     BASE_TMP="${TMPDIR}"
-elif [[ -d /mnt/tmp && -w /mnt/tmp ]]; then
-    BASE_TMP="/mnt/tmp"
 else
     BASE_TMP="/tmp"
 fi

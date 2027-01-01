@@ -41,4 +41,4 @@ dnsr is organized into ten strict acyclic layers (L0 through L9) plus cross-cutt
 | Phase 7 | v0.7 | Implemented (tested) | Protective DNS (`dnsr-policy`, RPZ, views, admission control, privacy-aware decisions) |
 | Phase 8 | v0.8 | Implemented (experimental) | DNSSEC validation and iterative recursive resolver with TCP fallback |
 | Phase 9 | v0.9 | Implemented (tested) | DNS traffic proxy (`dnsr-proxy`), health checks, half-open recovery, routing, draining |
-| Phase 10 | v1.0 | In progress | Preparation AXP contracts; external reference interop (BIND/Knot/NSD/Unbound/dnsdist) pending |
+| Phase 10 | v1.0 | In progress | Preparation AXP contracts; live reference interop verified against BIND 9, Knot DNS, NSD, and Unbound (`dnsdist` pending) |

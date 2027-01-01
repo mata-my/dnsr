@@ -51,7 +51,7 @@ dnsr-resolver = { version = "0.1.0", path = "crates/dnsr-resolver" }
 dnsr-dnssec = { version = "0.1.0", path = "crates/dnsr-dnssec" }
 dnsr-observe = { version = "0.1.0", path = "crates/dnsr-observe" }
 dnsr-service = { version = "0.1.0", path = "crates/dnsr-service" }
-dnsr-server = { version = "0.1.0", path = "crates/dnsr-server" }
+dnsr-server = { version = "0.1.0", path = "crates/dnsr-server", default-features = false }
 dnsr-conformance = { version = "0.1.0", path = "tools/dnsr-conformance" }
 
 # Tooling dependencies (never imported by dnsr-proto)

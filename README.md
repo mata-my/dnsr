@@ -9,15 +9,14 @@ Run a standalone authoritative and protective DNS server, or embed the zero-depe
 [![CI](https://github.com/mata-my/dnsr/actions/workflows/ci.yml/badge.svg)](https://github.com/mata-my/dnsr/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Rust MSRV](https://img.shields.io/badge/MSRV-1.95-orange.svg)](Cargo.toml)
-[![unsafe forbidden](https://img.shields.io/badge/unsafe-forbidden-brightgreen.svg)](Cargo.toml)
 
-[Why dnsr](#why-dnsr) · [Benchmarks](#benchmarks) · [Capabilities](#capabilities) · [Quick start](#quick-start) · [Architecture](#architecture) · [Status](#status)
+[Why dnsr](#why-dnsr) · [Benchmarks](#benchmarks) · [Capabilities](#capabilities) · [Install](#install) · [Quick start](#quick-start) · [Architecture](#architecture) · [Status](#status)
 
 </div>
 
-| **1.10M QPS** | **490,164 QPS** | **Zero `unsafe`** | **0.00% drop reloads** |
+| **1.10M QPS** | **490,164 QPS** | **28.7x less RAM** | **0.00% drop reloads** |
 | :---: | :---: | :---: | :---: |
-| Authoritative TCP on 4 cores · **5.00x** BIND 9 · **6.63x** Knot DNS | Warm-cache forwarding UDP · **1.07x** Unbound at **3.5x** less PSS | `#![forbid(unsafe_code)]` across first-party crates · `no_std` core | Atomic hot reloads and durable dynamic updates under load |
+| Authoritative TCP on 4 cores · **5.00x** BIND 9 · **6.63x** Knot DNS | Warm-cache forwarding UDP · **1.07x** Unbound at **3.5x** less PSS | 20-view authoritative at **7.1 MiB PSS** · **1.35x–4.96x** BIND 9 | Atomic hot reloads and durable dynamic updates under load |
 
 ## Why dnsr
 
@@ -178,6 +177,25 @@ See [benchmarks/README.md](benchmarks/README.md) for methodology.
 | **Protective DNS & filtering** | Client admission control, conditional forwarding, named upstream groups with failover and serve-stale, response-phase RPZ for IP, NSIP, NSDNAME, and CNAME, truncate and mirror actions, hit counters, DNS64 | RFC 6147, 8767, 8914, 9520 |
 | **Abuse & rebinding defense** | Sharded per-subnet rate limiting with TCP slip, per-IP TCP and DoT connection limits, interoperable DNS Cookies, case randomization, selective EDNS Client Subnet, DNS rebinding guard covering private, loopback, transition, and special-use IPv4/IPv6 ranges plus HTTPS and SVCB hints | RFC 7871, 7873, 9018, 9460 |
 | **Operations & privacy** | Zero-drop hot reloads, compare-and-swap, instant rollback, fail-fast listener startup with worker-health `/healthz` and `/readyz`, sharded lock-free cache-line-aligned per-view Prometheus metrics with independent counter and latency histogram toggles, secret-free recovery bundles written with private permissions, zeroized key material, server-side role-bound admin tokens (`DNSR_ADMIN_AUTH_TOKEN`, `DNSR_ADMIN_OPERATOR_TOKEN`, `DNSR_ADMIN_READONLY_TOKEN`), optional native admin HTTPS, fail-closed access and redaction defaults | — |
+
+## Install
+
+Install the standalone server daemon (`dnsrd`) and CLI (`dnsr`) with Cargo, or download pre-built archives and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/mata-my/dnsr/releases):
+
+```bash
+cargo install dnsrd dnsr-cli --locked
+```
+
+Embed the library facade or the zero-dependency `no_std + alloc` wire core in a Rust project:
+
+```toml
+[dependencies]
+# Facade crate with explicit feature flags
+dnsr = { version = "0.1", features = ["proto", "net", "zone", "authoritative"] }
+
+# Or depend directly on the no_std wire core
+dnsr-proto = { version = "0.1", default-features = false }
+```
 
 ## Quick start
 

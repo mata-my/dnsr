@@ -17,7 +17,7 @@ toml = { workspace = true }
 
 [dev-dependencies]
 dnsr-proto = { workspace = true, features = ["std"] }
-hickory-proto = "0.24"
+hickory-proto = "0.26"
 
 [lints]
 workspace = true

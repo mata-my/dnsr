@@ -1,5 +1,5 @@
 //! Differential wire interoperability tests comparing `dnsr-proto` bidirectionally against
-//! `hickory-proto 0.24.4` across names, canonical ordering, compression, headers, EDNS(0),
+//! `hickory-proto 0.26` across names, canonical ordering, compression, headers, EDNS(0),
 //! P0/DNSSEC/P1 RDATA, unknown RFC 3597 payloads, and malformed wire rejection.
 
 #![allow(
@@ -53,8 +53,7 @@ fn name_limits_case_folding_and_rfc4034_ordering() {
 
     let mut q = Query::query(h_max.clone(), HRecordType::A);
     q.set_query_class(DNSClass::IN);
-    let mut hmsg = HMessage::new();
-    hmsg.set_id(0x1010);
+    let mut hmsg = HMessage::new(0x1010, MessageType::Query, OpCode::Query);
     hmsg.add_query(q);
     let h_wire = hmsg.to_vec().unwrap();
     let view = MessageView::parse(&h_wire, ResourceLimits::DEFAULT).unwrap();
@@ -95,10 +94,8 @@ fn name_limits_case_folding_and_rfc4034_ordering() {
 #[test]
 fn compressed_message_bidirectional_round_trip() {
     // 1. hickory-proto encodes compressed multi-record response -> dnsr-proto decodes.
-    let mut hmsg = HMessage::new();
-    hmsg.set_id(0x2020);
-    hmsg.set_message_type(MessageType::Response);
-    hmsg.set_authoritative(true);
+    let mut hmsg = HMessage::new(0x2020, MessageType::Response, OpCode::Query);
+    hmsg.metadata.authoritative = true;
     hmsg.add_query(Query::query(hname("api.sub.example.my."), HRecordType::A));
     hmsg.add_answer(Record::from_rdata(
         hname("api.sub.example.my."),
@@ -177,31 +174,28 @@ fn compressed_message_bidirectional_round_trip() {
     );
     let len = b.finish().unwrap();
     let decoded = HMessage::from_vec(&buf[..len]).unwrap();
-    assert_eq!(decoded.id(), 0x2021);
-    assert_eq!(decoded.answers().len(), 2);
+    assert_eq!(decoded.id, 0x2021);
+    assert_eq!(decoded.answers.len(), 2);
     assert_eq!(
-        decoded.answers()[0].data(),
-        Some(&HRData::A(A(Ipv4Addr::new(192, 0, 2, 2))))
+        &decoded.answers[0].data,
+        &HRData::A(A(Ipv4Addr::new(192, 0, 2, 2)))
     );
     assert_eq!(
-        decoded.answers()[1].data(),
-        Some(&HRData::CNAME(CNAME(hname("api.sub.example.my."))))
+        &decoded.answers[1].data,
+        &HRData::CNAME(CNAME(hname("api.sub.example.my.")))
     );
 }
 
 #[test]
 fn header_flags_and_question_bidirectional_round_trip() {
-    let mut hmsg = HMessage::new();
-    hmsg.set_id(0xBEEF);
-    hmsg.set_message_type(MessageType::Response);
-    hmsg.set_op_code(OpCode::Notify);
-    hmsg.set_authoritative(true);
-    hmsg.set_truncated(true);
-    hmsg.set_recursion_desired(true);
-    hmsg.set_recursion_available(true);
-    hmsg.set_authentic_data(true);
-    hmsg.set_checking_disabled(true);
-    hmsg.set_response_code(HResponseCode::NXDomain);
+    let mut hmsg = HMessage::new(0xBEEF, MessageType::Response, OpCode::Notify);
+    hmsg.metadata.authoritative = true;
+    hmsg.metadata.truncation = true;
+    hmsg.metadata.recursion_desired = true;
+    hmsg.metadata.recursion_available = true;
+    hmsg.metadata.authentic_data = true;
+    hmsg.metadata.checking_disabled = true;
+    hmsg.metadata.response_code = HResponseCode::NXDomain;
     hmsg.add_query(Query::query(hname("flags.example.my."), HRecordType::SOA));
 
     let wire = hmsg.to_vec().unwrap();
@@ -224,9 +218,7 @@ fn header_flags_and_question_bidirectional_round_trip() {
 
 #[test]
 fn p0_rdata_and_unknown_rfc3597_round_trip() {
-    let mut hmsg = HMessage::new();
-    hmsg.set_id(0x3030);
-    hmsg.set_message_type(MessageType::Response);
+    let mut hmsg = HMessage::new(0x3030, MessageType::Response, OpCode::Query);
     hmsg.add_answer(Record::from_rdata(
         hname("a.example.my."),
         60,
@@ -263,7 +255,7 @@ fn p0_rdata_and_unknown_rfc3597_round_trip() {
     hmsg.add_answer(Record::from_rdata(
         hname("txt.example.my."),
         300,
-        HRData::TXT(TXT::new(vec![String::from("hello"), String::from("dnsr")])),
+        HRData::TXT(TXT::try_new([&b"hello"[..], &b"dnsr"[..]].into_iter()).unwrap()),
     ));
     hmsg.add_answer(Record::from_rdata(
         hname("srv.example.my."),
@@ -362,10 +354,8 @@ fn edns_opt_and_badvers_bidirectional_round_trip() {
             EdnsCode::NSID.into(),
             b"mata-ns1".to_vec(),
         ));
-    let mut hmsg = HMessage::new();
-    hmsg.set_id(0x4040);
-    hmsg.set_message_type(MessageType::Response);
-    hmsg.set_response_code(HResponseCode::BADVERS);
+    let mut hmsg = HMessage::new(0x4040, MessageType::Response, OpCode::Query);
+    hmsg.metadata.response_code = HResponseCode::BADVERS;
     hmsg.set_edns(edns);
     let h_wire = hmsg.to_vec().unwrap();
     let view = MessageView::parse(&h_wire, ResourceLimits::DEFAULT).unwrap();
@@ -398,22 +388,26 @@ fn edns_opt_and_badvers_bidirectional_round_trip() {
     b.set_edns(&d_opt).unwrap();
     let len = b.finish().unwrap();
     let decoded = HMessage::from_vec(&buf[..len]).unwrap();
-    let h_opt = decoded.extensions().as_ref().unwrap();
+    let h_opt = decoded.edns.as_ref().unwrap();
     assert_eq!(h_opt.max_payload(), 1232);
-    assert!(h_opt.dnssec_ok());
-    // hickory-proto 0.24.4 formats numeric extended RCODE 16 as BADSIG (same code as BADVERS).
-    assert_eq!(u16::from(decoded.response_code()), 16);
+    assert!(h_opt.flags().dnssec_ok);
+    assert_eq!(u16::from(decoded.response_code), 16);
     let h_opts = h_opt.options().as_ref();
     assert_eq!(h_opts.len(), 2);
     assert_eq!(
-        h_opts.get(&EdnsCode::NSID),
-        Some(&hickory_proto::rr::rdata::opt::EdnsOption::Unknown(
-            EdnsCode::NSID.into(),
-            b"dnsr-ns1".to_vec()
+        h_opts
+            .iter()
+            .find(|(code, _)| *code == EdnsCode::NSID)
+            .map(|(_, opt)| opt),
+        Some(&hickory_proto::rr::rdata::opt::EdnsOption::NSID(
+            hickory_proto::rr::rdata::opt::NSIDPayload::new(b"dnsr-ns1").unwrap()
         ))
     );
     assert_eq!(
-        h_opts.get(&EdnsCode::from(65_001)),
+        h_opts
+            .iter()
+            .find(|(code, _)| *code == EdnsCode::from(65_001))
+            .map(|(_, opt)| opt),
         Some(&hickory_proto::rr::rdata::opt::EdnsOption::Unknown(
             65_001,
             vec![1u8, 2, 3]
@@ -601,7 +595,7 @@ fn dnssec_and_p1_rdata_bidirectional_round_trip() {
     }
     let len = b.finish().unwrap();
     let h_combined = HMessage::from_vec(&buf[..len]).unwrap();
-    assert_eq!(h_combined.answers().len(), records.len());
+    assert_eq!(h_combined.answers.len(), records.len());
 
     // 2. Round-trip each record individually through hickory-proto (avoids hickory-proto 0.24.4
     // compressing RFC-3597-uncompressed target names against prior records in the same message).

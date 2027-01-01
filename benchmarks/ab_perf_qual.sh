@@ -96,18 +96,16 @@ fi
 
 if [[ -n "${TMPDIR:-}" && -d "${TMPDIR}" && -w "${TMPDIR}" ]]; then
     BASE_TMP="${TMPDIR}"
-elif [[ -d /mnt/tmp && -w /mnt/tmp ]]; then
-    BASE_TMP="/mnt/tmp"
 else
     BASE_TMP="/tmp"
 fi
 
 TMP_WORK="${BASE_TMP}/dnsr-ab-work-$$"
-BASE_WT="/mnt/tmp/dnsr-ab-base-$$"
-BASE_TARGET="/mnt/tmp/dnsr-target-ab-base-$$"
-HEAD_WT="/mnt/tmp/dnsr-ab-head-$$"
-HEAD_TARGET="/mnt/tmp/dnsr-target-ab-head-$$"
-HEAD_DEFAULT_TARGET="${CARGO_TARGET_DIR:-/mnt/tmp/dnsr-target}"
+BASE_WT="${BASE_TMP}/dnsr-ab-base-$$"
+BASE_TARGET="${BASE_TMP}/dnsr-target-ab-base-$$"
+HEAD_WT="${BASE_TMP}/dnsr-ab-head-$$"
+HEAD_TARGET="${BASE_TMP}/dnsr-target-ab-head-$$"
+HEAD_DEFAULT_TARGET="${CARGO_TARGET_DIR:-${ROOT_DIR}/target}"
 
 mkdir -p "${TMP_WORK}/raw" "${TMP_WORK}/cfg/zones"
 

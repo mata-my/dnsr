@@ -1,4 +1,4 @@
-//! Regression tests for Wave S-6 server security fixes (`SRV-01`, `SRV-02`, `SRV-04`, `SRV-05`).
+//! Security regression tests for admin authentication, HTTP parsing, and secret-free LKG bundles.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
@@ -23,7 +23,7 @@ impl TempDirGuard {
     fn create() -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(1);
         let path = std::env::temp_dir().join(format!(
-            "dnsr-server-wave-s6-{}-{}",
+            "dnsr-server-sec-{}-{}",
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));

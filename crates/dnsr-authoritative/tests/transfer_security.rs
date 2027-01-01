@@ -1,4 +1,4 @@
-//! Regression tests for Wave S-9 authoritative transfer hardening (`AUTH-05`).
+//! Security regression tests for authoritative zone transfer ACLs and TSIG error handling.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 

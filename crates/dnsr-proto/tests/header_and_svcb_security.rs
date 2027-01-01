@@ -1,4 +1,4 @@
-//! Regression tests for Wave S-8 protocol security fixes (`PROTO-03`, `PROTO-05`, `PROTO-08`).
+//! Security regression tests for `dnsr-proto` header count and SVCB/HTTPS parameter validation.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 

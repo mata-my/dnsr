@@ -1,4 +1,4 @@
-//! Regression tests for Wave S-5 policy security fixes (`POL-01`..`POL-04`).
+//! Security regression tests for DNS rebinding protection and protective policy enforcement.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 

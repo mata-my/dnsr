@@ -1,4 +1,4 @@
-//! Regression tests for Wave S-8 policy indexing (`POL-05`).
+//! Security regression tests for RPZ policy trigger indexing and matching bounds.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 

@@ -1,4 +1,4 @@
-//! Regression tests for Wave S-5 resolver security fixes (`RES-01`..`RES-05`).
+//! Security regression tests for embedded resolver failover, coalescing, and profile isolation.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 

@@ -127,10 +127,8 @@ else
     TARGET_DIR="${ROOT_DIR}/target"
 fi
 
-if [[ -n "${TMPDIR:-}" ]]; then
+if [[ -n "${TMPDIR:-}" && -d "${TMPDIR}" && -w "${TMPDIR}" ]]; then
     BASE_TMP="${TMPDIR}"
-elif [[ -d /mnt/tmp && -w /mnt/tmp ]]; then
-    BASE_TMP="/mnt/tmp"
 else
     BASE_TMP="/tmp"
 fi

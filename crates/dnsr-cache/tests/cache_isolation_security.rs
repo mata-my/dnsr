@@ -1,4 +1,4 @@
-//! Regression tests for Wave S-8 cache security fixes (`CACHE-03`, `CACHE-05`).
+//! Security regression tests for DNS cache key isolation, sharding, and memory accounting.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 

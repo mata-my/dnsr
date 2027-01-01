@@ -1,4 +1,4 @@
-//! Regression tests for `dnsr-net` security fixes (`NET-01`..`NET-07`).
+//! Security regression tests for `dnsr-net` UDP/TCP transport hardening and socket isolation.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 

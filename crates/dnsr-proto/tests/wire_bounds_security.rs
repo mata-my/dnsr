@@ -1,4 +1,4 @@
-//! Regression tests for `dnsr-proto` security fixes (`PROTO-01`, `02`, `04`, `06`, `07`).
+//! Security regression tests for `dnsr-proto` wire parser bounds, EDNS, and compression pointers.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 

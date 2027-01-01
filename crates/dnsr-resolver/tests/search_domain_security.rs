@@ -1,4 +1,4 @@
-//! Regression tests for Wave S-9 resolver search domain caps (`RES-06`).
+//! Security regression tests for resolver search-domain expansion caps.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 

@@ -30,9 +30,14 @@ jobs:
     needs: validate-version
     uses: ./.github/workflows/test.yml
 
+  security:
+    name: Security Audit Gate
+    needs: validate-version
+    uses: ./.github/workflows/security.yml
+
   summary:
     name: Release instructions
-    needs: [validate-version, ci]
+    needs: [validate-version, ci, security]
     runs-on: ubuntu-latest
     steps:
       - name: Write summary

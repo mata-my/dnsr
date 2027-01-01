@@ -1,4 +1,4 @@
-//! Regression tests for Wave S-8 DNSSEC secret zeroization (`DNSSEC-05`).
+//! Security regression tests for DNSSEC and TSIG secret key zeroization.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
