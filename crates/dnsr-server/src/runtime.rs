@@ -21,13 +21,14 @@ use dnsr_service::{AccessControl, ClientProfile, DecisionLog, DnsPipeline, Pipel
 use dnsr_zone::{ZoneDocument, ZoneGeneration, ZoneLimits, format_zone, parse_zone};
 
 use crate::config::{
-    CompilationSource, CompiledZoneState, ResolvedConfig, ResolvedSecondaryZoneConfig,
-    ResolverCacheMap, RollbackSerialPolicy, ValidatedDeployment, ZoneGenMap, ZoneStateMap,
-    build_resolvers_with_cache, compile_candidate, compile_candidate_from_source,
-    compile_deployment, current_epoch_secs, diff_configs, normalize_bundle_key,
+    CompilationSource, CompiledZoneState, DynamicSeedMap, ResolvedConfig,
+    ResolvedSecondaryZoneConfig, ResolverCacheMap, RollbackSerialPolicy, ValidatedDeployment,
+    ZoneGenMap, ZoneOwnership, ZoneStateMap, build_resolvers_with_cache,
+    compile_candidate_for_reload, compile_candidate_from_source, compile_deployment,
+    current_epoch_secs, diff_configs, normalize_bundle_key,
 };
 #[cfg(test)]
-use crate::config::{ReloadSerialPolicy, compile_profiles};
+use crate::config::{ReloadSerialPolicy, compile_candidate, compile_profiles};
 use crate::doh::{BoundDohServer, DohListenerConfig, RunningDohServer};
 use crate::error::ServerError;
 use crate::handlers::{AsyncRuntimeHandler, RuntimeHandler};
@@ -77,6 +78,8 @@ pub struct ServingSnapshot {
     pub(crate) expired_secondary_zones: Arc<ExpiredSecondarySet>,
     /// Active dynamic primary zone snapshots preserved across unrelated reloads.
     pub(crate) dynamic_snapshots: Arc<DynamicSnapshotMap>,
+    /// Last-compiled static seed file contents for `DynamicPrimary` zones.
+    pub(crate) dynamic_seed_contents: Arc<DynamicSeedMap>,
     /// Compiled client profiles retained so secondary updates can rebuild `DnsPipeline`.
     pub(crate) compiled_profiles: Arc<[ClientProfile]>,
     /// Inlined zone file contents captured for self-contained LKG bundle persistence.
@@ -271,6 +274,20 @@ pub(crate) fn persist_lkg_snapshot(
     }
 }
 
+fn collect_dynamic_seed_contents(
+    cfg: &ResolvedConfig,
+    zone_states: &ZoneStateMap,
+) -> DynamicSeedMap {
+    zone_states
+        .iter()
+        .filter(|((view_name, origin, class), _)| {
+            *class == RecordClass::IN
+                && cfg.zone_ownership(view_name, origin) == ZoneOwnership::DynamicPrimary
+        })
+        .map(|(k, v)| (k.clone(), Arc::clone(&v.content)))
+        .collect()
+}
+
 fn overlay_matches_snapshot(
     prev: &ServingSnapshot,
     kept_dynamic: &DynamicSnapshotMap,
@@ -390,6 +407,7 @@ impl DnsRuntime {
 
         let now = current_epoch_secs();
         let empty_caches = BTreeMap::new();
+        let initial_dynamic_seeds = collect_dynamic_seed_contents(&cfg, &candidate.zone_states);
         let compiled_profiles: Arc<[ClientProfile]> = Arc::from(candidate.profiles.as_slice());
         let (
             initial_router,
@@ -470,6 +488,7 @@ impl DnsRuntime {
                 pipeline,
                 resolver_caches: initial_caches,
                 dynamic_snapshots: Arc::new(initial_dynamic),
+                dynamic_seed_contents: Arc::new(initial_dynamic_seeds),
                 compiled_profiles,
                 inlined_zones: Arc::new(initial_inlined_zones),
                 inlined_rpz: Arc::new(candidate.inlined_rpz),
@@ -806,7 +825,24 @@ impl DnsRuntime {
         }
 
         let now = current_epoch_secs();
-        let candidate = match compile_candidate(cfg, Some(&current.zone_states), now) {
+        let active_dynamic_seeds: DynamicSeedMap = current
+            .dynamic_seed_contents
+            .iter()
+            .filter(|((view_name, origin, class), _)| {
+                *class == RecordClass::IN
+                    && cfg.zone_ownership(view_name, origin) == ZoneOwnership::DynamicPrimary
+                    && current
+                        .dynamic_snapshots
+                        .contains_key(&(view_name.clone(), origin.clone()))
+            })
+            .map(|(k, v)| (k.clone(), Arc::clone(v)))
+            .collect();
+        let candidate = match compile_candidate_for_reload(
+            cfg,
+            Some(&current.zone_states),
+            Some(&active_dynamic_seeds),
+            now,
+        ) {
             Ok(res) => res,
             Err(err) => {
                 self.metrics.record_zone_reload(false);
@@ -819,6 +855,7 @@ impl DnsRuntime {
                 return Err(err);
             }
         };
+        let next_dynamic_seeds = collect_dynamic_seed_contents(cfg, &candidate.zone_states);
 
         let (effective_router, effective_gens) = if current.secondary_snapshots.is_empty() {
             (candidate.router, candidate.zone_generations)
@@ -972,6 +1009,7 @@ impl DnsRuntime {
                 pipeline,
                 resolver_caches: next_caches,
                 dynamic_snapshots: Arc::new(next_dynamic),
+                dynamic_seed_contents: Arc::new(next_dynamic_seeds),
                 expired_secondary_zones: Arc::new(next_expired_secondary),
                 compiled_profiles,
                 inlined_zones: Arc::new(effective_inlined),
@@ -1010,6 +1048,7 @@ impl DnsRuntime {
             restored_router,
             restored_gens,
             restored_states,
+            restored_dynamic,
             restored_pipeline,
             restored_caches,
             restored_profiles,
@@ -1017,6 +1056,7 @@ impl DnsRuntime {
         ) = if auto_bump {
             let mut next_states = prev.zone_states.as_ref().clone();
             let mut next_gens = prev.zone_generations.as_ref().clone();
+            let mut next_dynamic = prev.dynamic_snapshots.as_ref().clone();
             let mut next_inlined_zones = prev.inlined_zones.as_ref().clone();
             let mut bumped_any = false;
 
@@ -1067,11 +1107,22 @@ impl DnsRuntime {
                     next_states.insert(
                         key,
                         CompiledZoneState {
-                            content: Arc::<str>::from(bumped_text),
+                            content: Arc::<str>::from(bumped_text.as_str()),
                             generation: bumped_gen,
-                            snapshot: bumped_snap,
+                            snapshot: Arc::clone(&bumped_snap),
                         },
                     );
+                    let dyn_key = (view_cfg.name.clone(), zone_entry.origin.clone());
+                    if zone_entry.class == RecordClass::IN
+                        && (next_dynamic.contains_key(&dyn_key)
+                            || (current.dynamic_snapshots.contains_key(&dyn_key)
+                                && prev
+                                    .config
+                                    .zone_ownership(&view_cfg.name, &zone_entry.origin)
+                                    == ZoneOwnership::DynamicPrimary))
+                    {
+                        next_dynamic.insert(dyn_key, (bumped_snap, bumped_text));
+                    }
                     bumped_any = true;
                 }
             }
@@ -1110,6 +1161,7 @@ impl DnsRuntime {
                     effective_router,
                     Arc::new(effective_gens),
                     Arc::new(next_states),
+                    Arc::new(next_dynamic),
                     pipeline,
                     next_caches,
                     compiled_profiles,
@@ -1149,6 +1201,7 @@ impl DnsRuntime {
                     effective_router,
                     effective_gens,
                     Arc::clone(&prev.zone_states),
+                    Arc::clone(&prev.dynamic_snapshots),
                     pipeline,
                     next_caches,
                     Arc::clone(&prev.compiled_profiles),
@@ -1189,6 +1242,7 @@ impl DnsRuntime {
                 effective_router,
                 effective_gens,
                 Arc::clone(&prev.zone_states),
+                Arc::clone(&prev.dynamic_snapshots),
                 pipeline,
                 next_caches,
                 Arc::clone(&prev.compiled_profiles),
@@ -1199,7 +1253,7 @@ impl DnsRuntime {
             && let Err(err) = sync_dynamic_files_on_rollback(
                 dyn_dir,
                 &current.dynamic_snapshots,
-                &prev.dynamic_snapshots,
+                &restored_dynamic,
             )
         {
             self.publisher.record_reload_error(
@@ -1218,7 +1272,8 @@ impl DnsRuntime {
                 zone_states: restored_states,
                 pipeline: restored_pipeline,
                 resolver_caches: restored_caches,
-                dynamic_snapshots: Arc::clone(&prev.dynamic_snapshots),
+                dynamic_snapshots: restored_dynamic,
+                dynamic_seed_contents: Arc::clone(&prev.dynamic_seed_contents),
                 compiled_profiles: restored_profiles,
                 inlined_zones: restored_inlined_zones,
                 inlined_rpz: Arc::clone(&prev.inlined_rpz),
@@ -1313,6 +1368,7 @@ impl DnsRuntime {
                 pipeline,
                 resolver_caches: next_caches,
                 dynamic_snapshots: Arc::new(kept_dynamic),
+                dynamic_seed_contents: Arc::clone(&prev_dep.dynamic_seed_contents),
                 secondary_snapshots: Arc::new(kept_secondary),
                 expired_secondary_zones: Arc::new(kept_expired),
                 compiled_profiles: Arc::clone(&prev_dep.compiled_profiles),

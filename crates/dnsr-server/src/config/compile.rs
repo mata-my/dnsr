@@ -28,7 +28,7 @@ use dnsr_zone::{
 use super::load::{cidr_covers, effective_profile_networks};
 use super::schema::{
     CONFIG_SCHEMA_VERSION, ForwardingConfig, MAX_UDP_WORKERS, MAX_WORKER_THREADS,
-    ReloadSerialPolicy, ResolvedConfig, TomlDecisionLogMode,
+    ReloadSerialPolicy, ResolvedConfig, TomlDecisionLogMode, ZoneOwnership,
 };
 use crate::error::ServerError;
 
@@ -48,6 +48,9 @@ pub struct CompiledZoneState {
 
 /// Map of compiled zone states keyed by `(view_name, origin, class)`.
 pub type ZoneStateMap = HashMap<(String, Name, RecordClass), CompiledZoneState>;
+
+/// Map of last-compiled static seed file contents for `DynamicPrimary` zones.
+pub(crate) type DynamicSeedMap = BTreeMap<(String, Name, RecordClass), Arc<str>>;
 
 /// Compatibility key governing whether a warm [`DnsCache`] survives a hot reload.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -471,6 +474,7 @@ pub(super) fn compile_candidate_inner(
     cfg: &ResolvedConfig,
     prev_zones: Option<&ZoneStateMap>,
     prev_gens: Option<&ZoneGenMap>,
+    active_dynamic_seeds: Option<&DynamicSeedMap>,
     now_epoch_secs: u64,
     source: CompilationSource<'_>,
 ) -> Result<CandidateParts, ServerError> {
@@ -536,7 +540,13 @@ pub(super) fn compile_candidate_inner(
                     });
                 }
                 let serial = extract_soa_serial(&doc).unwrap_or(Serial::new(0));
+                let untouched_dynamic_seed = cfg.zone_ownership(&view_cfg.name, &zone_entry.origin)
+                    == ZoneOwnership::DynamicPrimary
+                    && active_dynamic_seeds
+                        .and_then(|seeds| seeds.get(&key))
+                        .is_some_and(|prev_seed| prev_seed.as_ref() == content.as_str());
                 if cfg.reload_serial_policy == ReloadSerialPolicy::MonotonicEnforce
+                    && !untouched_dynamic_seed
                     && let Some(prev_entry) = prev_zones.and_then(|map| map.get(&key))
                     && serial.rfc1982_cmp(prev_entry.generation.serial)
                         != Some(std::cmp::Ordering::Greater)
@@ -640,6 +650,33 @@ pub fn compile_deployment(
     ))
 }
 
+/// Validates and compiles a [`CompiledCandidate`] from the filesystem for live config reloads,
+/// skipping `MonotonicEnforce` rejection only for `DynamicPrimary` zones whose static seed file
+/// matches `active_dynamic_seeds` byte-for-byte.
+pub(crate) fn compile_candidate_for_reload(
+    cfg: &ResolvedConfig,
+    prev_zones: Option<&ZoneStateMap>,
+    active_dynamic_seeds: Option<&DynamicSeedMap>,
+    now_epoch_secs: u64,
+) -> Result<CompiledCandidate, ServerError> {
+    let parts = compile_candidate_inner(
+        cfg,
+        prev_zones,
+        None,
+        active_dynamic_seeds,
+        now_epoch_secs,
+        CompilationSource::Filesystem,
+    )?;
+    Ok(CompiledCandidate {
+        router: Arc::new(parts.router),
+        zone_states: parts.zone_states,
+        zone_generations: parts.zone_generations,
+        profiles: parts.profiles,
+        inlined_zones: parts.inlined_zones,
+        inlined_rpz: parts.inlined_rpz,
+    })
+}
+
 /// Validates and compiles a [`CompiledCandidate`] from an explicit [`CompilationSource`].
 pub fn compile_candidate_from_source(
     cfg: &ResolvedConfig,
@@ -647,7 +684,7 @@ pub fn compile_candidate_from_source(
     now_epoch_secs: u64,
     source: CompilationSource<'_>,
 ) -> Result<CompiledCandidate, ServerError> {
-    let parts = compile_candidate_inner(cfg, prev_zones, None, now_epoch_secs, source)?;
+    let parts = compile_candidate_inner(cfg, prev_zones, None, None, now_epoch_secs, source)?;
     Ok(CompiledCandidate {
         router: Arc::new(parts.router),
         zone_states: parts.zone_states,
@@ -693,6 +730,7 @@ pub fn dry_run_validate_with_state(
         cfg,
         prev,
         None,
+        None,
         now_epoch_secs,
         CompilationSource::Filesystem,
     )?;
@@ -714,6 +752,7 @@ pub fn dry_run_validate_with_history(
         cfg,
         None,
         prev,
+        None,
         now_epoch_secs,
         CompilationSource::Filesystem,
     )?;

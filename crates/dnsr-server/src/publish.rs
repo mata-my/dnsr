@@ -11,7 +11,7 @@ use dnsr_net::{TcpTransport, UdpTransport};
 use dnsr_observe::{BoundedEventQueue, EventLevel, MetricsRegistry, OperationalEvent};
 use dnsr_service::{ClientProfile, DnsPipeline};
 
-use crate::config::{ResolvedConfig, ResolverCacheMap, ZoneGenMap, ZoneStateMap};
+use crate::config::{DynamicSeedMap, ResolvedConfig, ResolverCacheMap, ZoneGenMap, ZoneStateMap};
 use crate::runtime::{ServingSnapshot, persist_lkg_snapshot};
 use crate::secondary::{ExpiredSecondarySet, SecondarySnapshotMap};
 use crate::update::DynamicSnapshotMap;
@@ -32,6 +32,7 @@ pub(crate) enum PublicationChange {
         pipeline: Option<Arc<DnsPipeline<UdpTransport, TcpTransport>>>,
         resolver_caches: ResolverCacheMap,
         dynamic_snapshots: Arc<DynamicSnapshotMap>,
+        dynamic_seed_contents: Arc<DynamicSeedMap>,
         expired_secondary_zones: Arc<ExpiredSecondarySet>,
         compiled_profiles: Arc<[ClientProfile]>,
         inlined_zones: Arc<BTreeMap<String, String>>,
@@ -84,6 +85,7 @@ pub(crate) enum PublicationChange {
         pipeline: Option<Arc<DnsPipeline<UdpTransport, TcpTransport>>>,
         resolver_caches: ResolverCacheMap,
         dynamic_snapshots: Arc<DynamicSnapshotMap>,
+        dynamic_seed_contents: Arc<DynamicSeedMap>,
         compiled_profiles: Arc<[ClientProfile]>,
         inlined_zones: Arc<BTreeMap<String, String>>,
         inlined_rpz: Arc<BTreeMap<String, String>>,
@@ -101,6 +103,7 @@ pub(crate) enum PublicationChange {
         pipeline: Option<Arc<DnsPipeline<UdpTransport, TcpTransport>>>,
         resolver_caches: ResolverCacheMap,
         dynamic_snapshots: Arc<DynamicSnapshotMap>,
+        dynamic_seed_contents: Arc<DynamicSeedMap>,
         secondary_snapshots: Arc<SecondarySnapshotMap>,
         expired_secondary_zones: Arc<ExpiredSecondarySet>,
         compiled_profiles: Arc<[ClientProfile]>,
@@ -126,6 +129,7 @@ pub(crate) struct InitialSnapshotParts {
     pub pipeline: Option<Arc<DnsPipeline<UdpTransport, TcpTransport>>>,
     pub resolver_caches: ResolverCacheMap,
     pub dynamic_snapshots: Arc<DynamicSnapshotMap>,
+    pub dynamic_seed_contents: Arc<DynamicSeedMap>,
     pub compiled_profiles: Arc<[ClientProfile]>,
     pub inlined_zones: Arc<BTreeMap<String, String>>,
     pub inlined_rpz: Arc<BTreeMap<String, String>>,
@@ -169,6 +173,7 @@ impl PublicationCoordinator {
             secondary_snapshots: Arc::new(BTreeMap::new()),
             expired_secondary_zones: Arc::new(BTreeSet::new()),
             dynamic_snapshots: parts.dynamic_snapshots,
+            dynamic_seed_contents: parts.dynamic_seed_contents,
             compiled_profiles: parts.compiled_profiles,
             inlined_zones: parts.inlined_zones,
             inlined_rpz: parts.inlined_rpz,
@@ -293,6 +298,7 @@ impl PublicationCoordinator {
                 pipeline,
                 resolver_caches,
                 dynamic_snapshots,
+                dynamic_seed_contents,
                 expired_secondary_zones,
                 compiled_profiles,
                 inlined_zones,
@@ -319,6 +325,7 @@ impl PublicationCoordinator {
                     secondary_snapshots: Arc::clone(&current.secondary_snapshots),
                     expired_secondary_zones,
                     dynamic_snapshots,
+                    dynamic_seed_contents,
                     compiled_profiles,
                     inlined_zones,
                     inlined_rpz,
@@ -352,6 +359,7 @@ impl PublicationCoordinator {
                     secondary_snapshots: Arc::clone(&current.secondary_snapshots),
                     expired_secondary_zones: Arc::clone(&current.expired_secondary_zones),
                     dynamic_snapshots,
+                    dynamic_seed_contents: Arc::clone(&current.dynamic_seed_contents),
                     compiled_profiles: Arc::clone(&current.compiled_profiles),
                     inlined_zones,
                     inlined_rpz: Arc::clone(&current.inlined_rpz),
@@ -392,6 +400,7 @@ impl PublicationCoordinator {
                     secondary_snapshots,
                     expired_secondary_zones,
                     dynamic_snapshots: Arc::clone(&current.dynamic_snapshots),
+                    dynamic_seed_contents: Arc::clone(&current.dynamic_seed_contents),
                     compiled_profiles: Arc::clone(&current.compiled_profiles),
                     inlined_zones: Arc::clone(&current.inlined_zones),
                     inlined_rpz: Arc::clone(&current.inlined_rpz),
@@ -405,6 +414,7 @@ impl PublicationCoordinator {
                 pipeline,
                 resolver_caches,
                 dynamic_snapshots,
+                dynamic_seed_contents,
                 compiled_profiles,
                 inlined_zones,
                 inlined_rpz,
@@ -433,6 +443,7 @@ impl PublicationCoordinator {
                     secondary_snapshots: Arc::clone(&current.secondary_snapshots),
                     expired_secondary_zones: Arc::clone(&current.expired_secondary_zones),
                     dynamic_snapshots,
+                    dynamic_seed_contents,
                     compiled_profiles,
                     inlined_zones,
                     inlined_rpz,
@@ -446,6 +457,7 @@ impl PublicationCoordinator {
                 pipeline,
                 resolver_caches,
                 dynamic_snapshots,
+                dynamic_seed_contents,
                 secondary_snapshots,
                 expired_secondary_zones,
                 compiled_profiles,
@@ -479,6 +491,7 @@ impl PublicationCoordinator {
                     secondary_snapshots,
                     expired_secondary_zones,
                     dynamic_snapshots,
+                    dynamic_seed_contents,
                     compiled_profiles,
                     inlined_zones,
                     inlined_rpz,

@@ -17,7 +17,8 @@ pub use compile::{
     dry_run_validate_with_state, normalize_bundle_key,
 };
 pub(crate) use compile::{
-    ResolverCacheMap, build_resolvers_with_cache, current_epoch_secs, read_bounded_utf8,
+    DynamicSeedMap, ResolverCacheMap, build_resolvers_with_cache, compile_candidate_for_reload,
+    current_epoch_secs, read_bounded_utf8,
 };
 pub use diff::{ConfigDiff, ReloadClass, diff_configs};
 pub(crate) use load::parse_config_str_with_token_override;
