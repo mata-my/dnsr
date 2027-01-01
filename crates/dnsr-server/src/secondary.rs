@@ -1144,6 +1144,7 @@ fn publish_secondary_snapshot(
             Arc::clone(&next_env),
             Arc::clone(&ctx.decision_log),
             &current.resolver_caches,
+            current.view_metrics.clone(),
         )?
     } else {
         (None, current.resolver_caches.clone())
@@ -1160,6 +1161,7 @@ fn publish_secondary_snapshot(
     next_secondary.insert((zone_cfg.view.clone(), zone_cfg.origin.clone()), snap);
     let mut next_expired = current.expired_secondary_zones.as_ref().clone();
     next_expired.remove(&(zone_cfg.view.clone(), zone_cfg.origin.clone()));
+    let view_metrics = current.view_metrics.clone();
 
     let _ = ctx.publisher.apply_change_locked(
         &publish_guard,
@@ -1171,6 +1173,7 @@ fn publish_secondary_snapshot(
             secondary_snapshots: Arc::new(next_secondary),
             expired_secondary_zones: Arc::new(next_expired),
             pipeline,
+            view_metrics,
             resolver_caches: next_caches,
             event_message: format!(
                 "published secondary zone `{}` (serial {serial_num})",
@@ -1205,6 +1208,7 @@ fn withdraw_secondary_snapshot(
             Arc::clone(&next_env),
             Arc::clone(&ctx.decision_log),
             &current.resolver_caches,
+            current.view_metrics.clone(),
         )?
     } else {
         (None, current.resolver_caches.clone())
@@ -1217,6 +1221,7 @@ fn withdraw_secondary_snapshot(
     next_secondary.remove(&(zone_cfg.view.clone(), zone_cfg.origin.clone()));
     let mut next_expired = current.expired_secondary_zones.as_ref().clone();
     next_expired.insert((zone_cfg.view.clone(), zone_cfg.origin.clone()));
+    let view_metrics = current.view_metrics.clone();
 
     let _ = ctx.publisher.apply_change_locked(
         &publish_guard,
@@ -1228,6 +1233,7 @@ fn withdraw_secondary_snapshot(
             secondary_snapshots: Arc::new(next_secondary),
             expired_secondary_zones: Arc::new(next_expired),
             pipeline,
+            view_metrics,
             resolver_caches: next_caches,
             event_message: format!(
                 "withdrew expired secondary zone `{}` (serving SERVFAIL until recovered)",

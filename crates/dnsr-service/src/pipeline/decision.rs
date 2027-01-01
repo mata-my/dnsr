@@ -6,6 +6,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use dnsr_authoritative::{CidrIndex, ViewRouter, ViewSelectContext};
+use dnsr_observe::PolicyOutcome;
 use dnsr_policy::{PolicyAction, PolicyDecision, PolicyQuery, PolicySnapshot};
 use dnsr_proto::{Name, RecordClass, RecordType};
 
@@ -58,6 +59,8 @@ impl PlanResolutionMode {
 /// Complete deterministic resolution plan consumed identically by live dispatch and simulation.
 #[derive(Debug, Clone)]
 pub struct ResolutionPlan<'a> {
+    /// Fixed router slot index of the matched DNS view (`0..views.len()`, `views.len()` for default).
+    pub matched_view_idx: Option<usize>,
     /// Matched DNS view name, if any.
     pub matched_view_name: Option<&'a str>,
     /// Matched [`ClientProfile`] (including `access_control.default_profile` fallback).
@@ -189,8 +192,12 @@ fn is_recursive_permitted(ac: &AccessControl, client_ip: IpAddr) -> bool {
 /// Computes the canonical [`ResolutionPlan`] by selecting the matching view from `inputs.router`.
 #[must_use]
 pub fn plan_resolution_inputs<'a>(inputs: PlanInputs<'a>) -> ResolutionPlan<'a> {
-    let matched_view = inputs.router.select_context(inputs.view_select_ctx);
-    plan_for_selected_view(inputs, matched_view.map(dnsr_authoritative::DnsView::name))
+    let matched = inputs
+        .router
+        .select_context_with_index(inputs.view_select_ctx);
+    let matched_view_idx = matched.map(|(idx, _)| idx);
+    let matched_view_name = matched.map(|(_, view)| view.name());
+    plan_for_selected_view(inputs, matched_view_idx, matched_view_name)
 }
 
 /// Computes the canonical [`ResolutionPlan`] forcing evaluation inside `view_name` (used by
@@ -200,11 +207,27 @@ pub fn plan_resolution_for_forced_view<'a>(
     inputs: PlanInputs<'a>,
     view_name: &'a str,
 ) -> ResolutionPlan<'a> {
-    plan_for_selected_view(inputs, Some(view_name))
+    let matched_view_idx = inputs.router.find_view_index(view_name);
+    plan_for_selected_view(inputs, matched_view_idx, Some(view_name))
+}
+
+pub(super) const fn policy_outcome_from_action(action: &PolicyAction) -> PolicyOutcome {
+    match action {
+        PolicyAction::Allow | PolicyAction::Forward(_) => PolicyOutcome::Allow,
+        PolicyAction::NxDomain
+        | PolicyAction::NoData
+        | PolicyAction::Refuse
+        | PolicyAction::Truncate => PolicyOutcome::Block,
+        PolicyAction::Redirect(_) => PolicyOutcome::Redirect,
+        PolicyAction::Observe | PolicyAction::Mirror(_) | PolicyAction::Tag(_) => {
+            PolicyOutcome::Log
+        }
+    }
 }
 
 fn plan_for_selected_view<'a>(
     inputs: PlanInputs<'a>,
+    matched_view_idx: Option<usize>,
     matched_view_name: Option<&'a str>,
 ) -> ResolutionPlan<'a> {
     let client_ip = inputs.view_select_ctx.client_ip;
@@ -257,6 +280,7 @@ fn plan_for_selected_view<'a>(
         && inputs.access_control.unmatched_client_policy == UnmatchedClientPolicy::Refuse
     {
         return ResolutionPlan {
+            matched_view_idx,
             matched_view_name,
             matched_profile: None,
             profile_label: "unmatched",
@@ -298,6 +322,7 @@ fn plan_for_selected_view<'a>(
             }
             PolicyAction::NxDomain => {
                 return ResolutionPlan {
+                    matched_view_idx,
                     matched_view_name,
                     matched_profile,
                     profile_label,
@@ -315,6 +340,7 @@ fn plan_for_selected_view<'a>(
             }
             PolicyAction::NoData => {
                 return ResolutionPlan {
+                    matched_view_idx,
                     matched_view_name,
                     matched_profile,
                     profile_label,
@@ -332,6 +358,7 @@ fn plan_for_selected_view<'a>(
             }
             PolicyAction::Redirect(_) => {
                 return ResolutionPlan {
+                    matched_view_idx,
                     matched_view_name,
                     matched_profile,
                     profile_label,
@@ -349,6 +376,7 @@ fn plan_for_selected_view<'a>(
             }
             PolicyAction::Refuse => {
                 return ResolutionPlan {
+                    matched_view_idx,
                     matched_view_name,
                     matched_profile,
                     profile_label,
@@ -366,6 +394,7 @@ fn plan_for_selected_view<'a>(
             }
             PolicyAction::Truncate => {
                 return ResolutionPlan {
+                    matched_view_idx,
                     matched_view_name,
                     matched_profile,
                     profile_label,
@@ -414,6 +443,7 @@ fn plan_for_selected_view<'a>(
     if !force_forward && !conditional_overrides_auth && auth_label_count.is_some() {
         if !is_authoritative_permitted(inputs.access_control, client_ip) {
             return ResolutionPlan {
+                matched_view_idx,
                 matched_view_name,
                 matched_profile,
                 profile_label,
@@ -440,6 +470,7 @@ fn plan_for_selected_view<'a>(
             "authoritative_answer"
         };
         return ResolutionPlan {
+            matched_view_idx,
             matched_view_name,
             matched_profile,
             profile_label,
@@ -459,6 +490,7 @@ fn plan_for_selected_view<'a>(
     let view_recursion = matched_view_ctx.and_then(|v| v.recursion);
     if view_recursion == Some(false) {
         return ResolutionPlan {
+            matched_view_idx,
             matched_view_name,
             matched_profile,
             profile_label,
@@ -481,6 +513,7 @@ fn plan_for_selected_view<'a>(
             == UnmatchedClientPolicy::AuthoritativeOnly;
     if unmatched_disallows_forward || !is_recursive_permitted(inputs.access_control, client_ip) {
         return ResolutionPlan {
+            matched_view_idx,
             matched_view_name,
             matched_profile,
             profile_label,
@@ -511,6 +544,7 @@ fn plan_for_selected_view<'a>(
 
     if resolver_group.is_none() && !inputs.has_default_resolver {
         return ResolutionPlan {
+            matched_view_idx,
             matched_view_name,
             matched_profile,
             profile_label,
@@ -533,6 +567,7 @@ fn plan_for_selected_view<'a>(
         PlanResolutionMode::Forward
     };
     ResolutionPlan {
+        matched_view_idx,
         matched_view_name,
         matched_profile,
         profile_label,

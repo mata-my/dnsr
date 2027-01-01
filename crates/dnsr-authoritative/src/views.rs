@@ -451,17 +451,48 @@ impl ViewRouter {
             .or_else(|| self.default_view.as_ref().filter(|dv| dv.name() == name))
     }
 
-    /// Selects the first matching [`DnsView`] for `ctx`, falling back to `default_view`.
+    /// Looks up the fixed router slot index of a named or default [`DnsView`] by exact name.
+    ///
+    /// Named views occupy `0..views.len()` and `default_view` (when present) occupies `views.len()`.
     #[must_use]
-    pub fn select_context(&self, ctx: &ViewSelectContext<'_>) -> Option<&DnsView> {
+    pub fn find_view_index(&self, name: &str) -> Option<usize> {
+        self.views
+            .iter()
+            .position(|v| v.name() == name)
+            .or_else(|| {
+                self.default_view
+                    .as_ref()
+                    .filter(|dv| dv.name() == name)
+                    .map(|_| self.views.len())
+            })
+    }
+
+    /// Selects the first matching [`DnsView`] and its fixed router slot index for `ctx`.
+    ///
+    /// Named views occupy `0..views.len()` and `default_view` (when present) occupies `views.len()`.
+    #[must_use]
+    pub fn select_context_with_index(
+        &self,
+        ctx: &ViewSelectContext<'_>,
+    ) -> Option<(usize, &DnsView)> {
         let matched_idx = self.cidr_index.find_first_match(ctx.client_ip, |rule_idx| {
             self.views
                 .get(rule_idx as usize)
                 .is_some_and(|view| view.view_match.matches_non_client(ctx))
         });
-        matched_idx
-            .and_then(|i| self.views.get(i as usize))
-            .or(self.default_view.as_ref())
+        if let Some(i) = matched_idx {
+            let idx = i as usize;
+            if let Some(view) = self.views.get(idx) {
+                return Some((idx, view));
+            }
+        }
+        self.default_view.as_ref().map(|dv| (self.views.len(), dv))
+    }
+
+    /// Selects the first matching [`DnsView`] for `ctx`, falling back to `default_view`.
+    #[must_use]
+    pub fn select_context(&self, ctx: &ViewSelectContext<'_>) -> Option<&DnsView> {
+        self.select_context_with_index(ctx).map(|(_, view)| view)
     }
 
     /// Returns `true` when any named view uses `destinations`, `tsig_keys`, or

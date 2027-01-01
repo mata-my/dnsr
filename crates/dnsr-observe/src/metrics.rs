@@ -1,6 +1,8 @@
 //! Fixed-cardinality lock-free DNS metrics registry and serializable snapshots.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
 
 use dnsr_proto::{RecordType, ResponseCode};
 use serde::Serialize;
@@ -123,6 +125,247 @@ pub struct MetricsSnapshot {
     pub lkg_persist_success_total: u64,
     /// Failed last-known-good bundle writes.
     pub lkg_persist_failures_total: u64,
+    /// Optional fixed-cardinality per-view metrics snapshots.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub view_metrics: Vec<ViewMetricsSnapshot>,
+}
+
+/// Cache outcome recorded against a per-view metric slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ViewCacheOutcome {
+    /// Fresh response served from cache.
+    Hit,
+    /// Query missed cache and required upstream resolution.
+    Miss,
+    /// Expired response served stale (RFC 8767).
+    Stale,
+}
+
+/// Policy outcome recorded against a per-view metric slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PolicyOutcome {
+    /// Policy permitted resolution or forwarding.
+    Allow,
+    /// Policy blocked, refused, or truncated the query.
+    Block,
+    /// Policy rewrote the answer with synthetic redirect records.
+    Redirect,
+    /// Policy observed, tagged, or mirrored the query without blocking.
+    Log,
+}
+
+/// Immutable point-in-time snapshot of a single [`ViewMetricSlot`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+pub struct ViewMetricsSnapshot {
+    /// Configured view name.
+    pub view: String,
+    /// Total queries routed to this view.
+    pub queries_total: u64,
+    /// Sum of observed query latencies in microseconds.
+    pub latency_sum_us: u64,
+    /// Count of observed latency samples.
+    pub latency_count: u64,
+    /// Fresh cache hits served in this view.
+    pub cache_hits: u64,
+    /// Cache misses forwarded upstream in this view.
+    pub cache_misses: u64,
+    /// Stale cache entries served in this view (RFC 8767).
+    pub cache_stale: u64,
+    /// Queries permitted by policy in this view.
+    pub policy_allow: u64,
+    /// Queries blocked, refused, or truncated by policy in this view.
+    pub policy_block: u64,
+    /// Queries redirected by policy in this view.
+    pub policy_redirect: u64,
+    /// Queries observed, tagged, or mirrored by policy in this view.
+    pub policy_log: u64,
+}
+
+/// Cache-line-aligned per-view metric counters eliminating cross-view false sharing.
+#[repr(align(64))]
+#[derive(Debug)]
+pub struct ViewMetricSlot {
+    queries_total: AtomicU64,
+    latency_sum_us: AtomicU64,
+    latency_count: AtomicU64,
+    cache_hits: AtomicU64,
+    cache_misses: AtomicU64,
+    cache_stale: AtomicU64,
+    policy_allow: AtomicU64,
+    policy_block: AtomicU64,
+    policy_redirect: AtomicU64,
+    policy_log: AtomicU64,
+    name: Box<str>,
+}
+
+impl ViewMetricSlot {
+    /// Creates a zero-initialized metric slot for `name`.
+    #[must_use]
+    pub fn new(name: impl Into<Box<str>>) -> Self {
+        Self {
+            queries_total: AtomicU64::new(0),
+            latency_sum_us: AtomicU64::new(0),
+            latency_count: AtomicU64::new(0),
+            cache_hits: AtomicU64::new(0),
+            cache_misses: AtomicU64::new(0),
+            cache_stale: AtomicU64::new(0),
+            policy_allow: AtomicU64::new(0),
+            policy_block: AtomicU64::new(0),
+            policy_redirect: AtomicU64::new(0),
+            policy_log: AtomicU64::new(0),
+            name: name.into(),
+        }
+    }
+
+    /// Returns the view name owning this slot.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Records one completed query against this view slot using relaxed atomics.
+    pub fn record_query(
+        &self,
+        latency_us: u64,
+        cache: Option<ViewCacheOutcome>,
+        policy: Option<PolicyOutcome>,
+    ) {
+        inc(&self.queries_total);
+        self.latency_sum_us.fetch_add(latency_us, Ordering::Relaxed);
+        inc(&self.latency_count);
+        if let Some(c) = cache {
+            match c {
+                ViewCacheOutcome::Hit => inc(&self.cache_hits),
+                ViewCacheOutcome::Miss => inc(&self.cache_misses),
+                ViewCacheOutcome::Stale => inc(&self.cache_stale),
+            }
+        }
+        if let Some(p) = policy {
+            match p {
+                PolicyOutcome::Allow => inc(&self.policy_allow),
+                PolicyOutcome::Block => inc(&self.policy_block),
+                PolicyOutcome::Redirect => inc(&self.policy_redirect),
+                PolicyOutcome::Log => inc(&self.policy_log),
+            }
+        }
+    }
+
+    /// Captures a point-in-time [`ViewMetricsSnapshot`] of this slot.
+    #[must_use]
+    pub fn snapshot(&self) -> ViewMetricsSnapshot {
+        ViewMetricsSnapshot {
+            view: self.name.to_string(),
+            queries_total: load(&self.queries_total),
+            latency_sum_us: load(&self.latency_sum_us),
+            latency_count: load(&self.latency_count),
+            cache_hits: load(&self.cache_hits),
+            cache_misses: load(&self.cache_misses),
+            cache_stale: load(&self.cache_stale),
+            policy_allow: load(&self.policy_allow),
+            policy_block: load(&self.policy_block),
+            policy_redirect: load(&self.policy_redirect),
+            policy_log: load(&self.policy_log),
+        }
+    }
+}
+
+/// Immutable-index lock-free registry of per-view [`ViewMetricSlot`]s.
+///
+/// Hot-path recording indexes directly by `view_idx: usize` with zero string-map lookups,
+/// zero locks, and zero heap allocations.
+#[derive(Debug, Clone)]
+pub struct ViewMetricsRegistry {
+    slots: Arc<[Arc<ViewMetricSlot>]>,
+}
+
+impl ViewMetricsRegistry {
+    /// Creates a registry with fresh zero-initialized slots for `view_names`.
+    #[must_use]
+    pub fn new<I, S>(view_names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<Box<str>>,
+    {
+        let slots: Vec<Arc<ViewMetricSlot>> = view_names
+            .into_iter()
+            .map(|name| Arc::new(ViewMetricSlot::new(name)))
+            .collect();
+        Self {
+            slots: Arc::from(slots),
+        }
+    }
+
+    /// Creates a registry preserving existing [`ViewMetricSlot`] counters for continuing view
+    /// names from `previous`.
+    ///
+    /// Name matching executes only during reload construction, never on the DNS hot path.
+    #[must_use]
+    pub fn with_preserved_slots<I, S>(view_names: I, previous: Option<&Self>) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let prev_map: HashMap<&str, &Arc<ViewMetricSlot>> = previous
+            .map(|prev| prev.slots.iter().map(|slot| (slot.name(), slot)).collect())
+            .unwrap_or_default();
+        let slots: Vec<Arc<ViewMetricSlot>> = view_names
+            .into_iter()
+            .map(|raw_name| {
+                let name = raw_name.as_ref();
+                if let Some(existing) = prev_map.get(name) {
+                    Arc::clone(existing)
+                } else {
+                    Arc::new(ViewMetricSlot::new(name))
+                }
+            })
+            .collect();
+        Self {
+            slots: Arc::from(slots),
+        }
+    }
+
+    /// Returns the slot slice in fixed view-index order.
+    #[must_use]
+    pub fn slots(&self) -> &[Arc<ViewMetricSlot>] {
+        &self.slots
+    }
+
+    /// Returns the number of tracked views.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Returns `true` when no views are registered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    /// Looks up the fixed index of `view_name` (intended for setup or cold-path callers).
+    #[must_use]
+    pub fn slot_index(&self, view_name: &str) -> Option<usize> {
+        self.slots.iter().position(|slot| slot.name() == view_name)
+    }
+
+    /// Records one completed query directly by `view_idx` with zero locks and zero allocations.
+    pub fn record(
+        &self,
+        view_idx: usize,
+        latency_us: u64,
+        cache: Option<ViewCacheOutcome>,
+        policy: Option<PolicyOutcome>,
+    ) {
+        if let Some(slot) = self.slots.get(view_idx) {
+            slot.record_query(latency_us, cache, policy);
+        }
+    }
+
+    /// Captures immutable point-in-time snapshots for every registered view slot.
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<ViewMetricsSnapshot> {
+        self.slots.iter().map(|slot| slot.snapshot()).collect()
+    }
 }
 
 /// Cache-line-aligned hot-path counter shard preventing false sharing across CPU cores.
@@ -216,6 +459,7 @@ pub struct MetricsRegistry {
     telemetry_dropped_events: AtomicU64,
     lkg_persist_success_total: AtomicU64,
     lkg_persist_failures_total: AtomicU64,
+    view_metrics: RwLock<Option<Arc<ViewMetricsRegistry>>>,
 }
 
 impl Default for MetricsRegistry {
@@ -238,7 +482,27 @@ impl MetricsRegistry {
             telemetry_dropped_events: AtomicU64::new(0),
             lkg_persist_success_total: AtomicU64::new(0),
             lkg_persist_failures_total: AtomicU64::new(0),
+            view_metrics: RwLock::new(None),
         }
+    }
+
+    /// Attaches or replaces the active [`ViewMetricsRegistry`] read only on cold snapshots.
+    pub fn set_view_metrics(&self, registry: Option<Arc<ViewMetricsRegistry>>) {
+        let mut guard = self
+            .view_metrics
+            .write()
+            .unwrap_or_else(|err| err.into_inner());
+        *guard = registry;
+    }
+
+    /// Returns a cloned handle to the currently attached [`ViewMetricsRegistry`], if any.
+    #[must_use]
+    pub fn view_metrics(&self) -> Option<Arc<ViewMetricsRegistry>> {
+        let guard = self
+            .view_metrics
+            .read()
+            .unwrap_or_else(|err| err.into_inner());
+        guard.clone()
     }
 
     /// Records a single completed DNS query observation with zero heap allocations.
@@ -359,6 +623,9 @@ impl MetricsRegistry {
             telemetry_dropped_events: load(&self.telemetry_dropped_events),
             lkg_persist_success_total: load(&self.lkg_persist_success_total),
             lkg_persist_failures_total: load(&self.lkg_persist_failures_total),
+            view_metrics: self
+                .view_metrics()
+                .map_or_else(Vec::new, |vm| vm.snapshot()),
             ..MetricsSnapshot::default()
         };
 
@@ -587,5 +854,58 @@ mod tests {
         assert_eq!(snap.latency_count, expected_queries);
         assert_eq!(snap.latency_sum_us, expected_sum);
         assert_eq!(snap.latency_buckets[0], expected_queries);
+    }
+
+    #[test]
+    fn view_metrics_registry_preserves_continuing_slots_on_reload() {
+        let v1 = ViewMetricsRegistry::new(["alpha", "beta"]);
+        assert_eq!(core::mem::align_of::<ViewMetricSlot>(), 64);
+        v1.record(
+            0,
+            120,
+            Some(ViewCacheOutcome::Miss),
+            Some(PolicyOutcome::Allow),
+        );
+        v1.record(
+            0,
+            30,
+            Some(ViewCacheOutcome::Hit),
+            Some(PolicyOutcome::Block),
+        );
+        v1.record(
+            1,
+            50,
+            Some(ViewCacheOutcome::Stale),
+            Some(PolicyOutcome::Redirect),
+        );
+
+        let v2 = ViewMetricsRegistry::with_preserved_slots(["beta", "gamma"], Some(&v1));
+        assert_eq!(v2.len(), 2);
+        // Continuing view "beta" moved to index 0 and retains its counters.
+        v2.record(0, 10, None, Some(PolicyOutcome::Log));
+        v2.record(
+            1,
+            40,
+            Some(ViewCacheOutcome::Miss),
+            Some(PolicyOutcome::Allow),
+        );
+
+        let snaps = v2.snapshot();
+        assert_eq!(snaps[0].view, "beta");
+        assert_eq!(snaps[0].queries_total, 2);
+        assert_eq!(snaps[0].latency_sum_us, 60);
+        assert_eq!(snaps[0].latency_count, 2);
+        assert_eq!(snaps[0].cache_stale, 1);
+        assert_eq!(snaps[0].policy_redirect, 1);
+        assert_eq!(snaps[0].policy_log, 1);
+
+        assert_eq!(snaps[1].view, "gamma");
+        assert_eq!(snaps[1].queries_total, 1);
+        assert_eq!(snaps[1].cache_misses, 1);
+        assert_eq!(snaps[1].policy_allow, 1);
+
+        let reg = MetricsRegistry::new();
+        reg.set_view_metrics(Some(Arc::new(v2)));
+        assert_eq!(reg.snapshot().view_metrics.len(), 2);
     }
 }

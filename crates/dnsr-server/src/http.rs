@@ -710,6 +710,7 @@ file = "h.zone"
                 zone_generations: Arc::new(cand.zone_generations),
                 zone_states: Arc::new(cand.zone_states),
                 pipeline: None,
+                view_metrics: None,
                 resolver_caches: std::collections::BTreeMap::new(),
                 dynamic_snapshots: Arc::new(std::collections::BTreeMap::new()),
                 dynamic_seed_contents: Arc::new(std::collections::BTreeMap::new()),

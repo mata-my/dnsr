@@ -422,6 +422,7 @@ pub(crate) fn handle_inbound_update(
                 Arc::clone(&next_env),
                 Arc::clone(ctx.decision_log),
                 &current.resolver_caches,
+                current.view_metrics.clone(),
             ) {
                 Ok(res) => res,
                 Err(_) => {
@@ -471,6 +472,7 @@ pub(crate) fn handle_inbound_update(
             (Arc::clone(&updated_snap), zone_text),
         );
 
+        let view_metrics = current.view_metrics.clone();
         let _ = ctx.publisher.apply_change_locked(
             &publish_guard,
             current,
@@ -481,6 +483,7 @@ pub(crate) fn handle_inbound_update(
                 zone_states: Arc::new(next_zone_states),
                 dynamic_snapshots: Arc::new(next_dynamic),
                 pipeline,
+                view_metrics,
                 resolver_caches: next_caches,
                 inlined_zones: Arc::new(next_inlined_zones),
                 event_message: format!(

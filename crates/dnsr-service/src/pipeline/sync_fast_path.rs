@@ -3,10 +3,13 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::time::Instant;
 
 use dnsr_authoritative::{ViewRouter, ViewSelectContext};
 use dnsr_net::{DnsTransport, SyncFastPath};
-use dnsr_observe::{Observer, QueryObservation, TransportKind};
+use dnsr_observe::{
+    Observer, PolicyOutcome, QueryObservation, TransportKind, ViewCacheOutcome, ViewMetricsRegistry,
+};
 use dnsr_policy::{PolicyAction, PolicySnapshot};
 use dnsr_proto::{
     ExtendedDnsErrorCode, HEADER_LEN, HeaderFlags, MAX_NAME_LEN, MessageView, NameRef,
@@ -14,7 +17,7 @@ use dnsr_proto::{
 };
 use dnsr_resolver::EmbeddedResolver;
 
-use super::decision::PlanResolutionMode;
+use super::decision::{PlanResolutionMode, policy_outcome_from_action};
 use super::encode::{
     build_opt_and_reserve, current_epoch_secs, effective_payload_budget, encode_badvers,
     encode_error_only, encode_policy_response, encode_shared_positive_response,
@@ -143,9 +146,38 @@ where
             resolver,
             named_resolvers,
             observer,
+            view_metrics: None,
             decisions,
             max_udp_payload_size: max_udp_payload_size.max(MIN_UDP_PAYLOAD_SIZE),
         }
+    }
+
+    /// Attaches an immutable-index [`ViewMetricsRegistry`] for lock-free per-view metrics.
+    #[must_use]
+    pub fn with_view_metrics(mut self, view_metrics: Option<Arc<ViewMetricsRegistry>>) -> Self {
+        self.view_metrics = view_metrics;
+        self
+    }
+
+    /// Returns a cloned pipeline sharing all immutable state while replacing `view_metrics`.
+    #[must_use]
+    pub fn cloned_with_view_metrics(&self, view_metrics: Option<Arc<ViewMetricsRegistry>>) -> Self {
+        Self {
+            env: Arc::clone(&self.env),
+            ecs: self.ecs.clone(),
+            resolver: self.resolver.clone(),
+            named_resolvers: Arc::clone(&self.named_resolvers),
+            observer: Arc::clone(&self.observer),
+            view_metrics,
+            decisions: Arc::clone(&self.decisions),
+            max_udp_payload_size: self.max_udp_payload_size,
+        }
+    }
+
+    /// Returns the attached [`ViewMetricsRegistry`], if configured.
+    #[must_use]
+    pub const fn view_metrics(&self) -> Option<&Arc<ViewMetricsRegistry>> {
+        self.view_metrics.as_ref()
     }
 
     /// Attaches per-view [`ViewContext`] resolution entries (sorting each view's conditional
@@ -244,6 +276,26 @@ where
         });
     }
 
+    pub(super) fn record_view_metric(
+        &self,
+        view_idx: Option<usize>,
+        started: Option<Instant>,
+        elapsed_us: u64,
+        cache: Option<ViewCacheOutcome>,
+        policy: Option<PolicyOutcome>,
+    ) {
+        if let (Some(vm), Some(idx)) = (self.view_metrics.as_ref(), view_idx) {
+            let latency_us = if elapsed_us > 0 {
+                elapsed_us
+            } else {
+                started.map_or(0, |s| {
+                    u64::try_from(s.elapsed().as_micros()).unwrap_or(u64::MAX)
+                })
+            };
+            vm.record(idx, latency_us, cache, policy);
+        }
+    }
+
     /// Attempts to answer `query_wire` synchronously without spawning a task or allocating
     /// per-query `Vec<ResourceRecord>` buffers on warm positive cache hits.
     pub fn try_handle_sync(
@@ -282,6 +334,7 @@ where
         out_buf: &mut [u8],
     ) -> SyncFastPathMeta {
         let is_tcp = ctx.transport == TransportKind::Tcp;
+        let view_started = self.view_metrics.is_some().then(Instant::now);
         if query_wire.len() < HEADER_LEN {
             return SyncFastPathMeta::Handled(None);
         }
@@ -440,6 +493,21 @@ where
             && self.ecs.is_none()
             && self.env.access_control.unmatched_client_policy != UnmatchedClientPolicy::Refuse
         {
+            let fast_view_idx = self
+                .view_metrics
+                .is_some()
+                .then(|| {
+                    self.env
+                        .router
+                        .select_context_with_index(&ViewSelectContext {
+                            client_ip: ctx.client_ip,
+                            destination_ip: ctx.destination_ip,
+                            tsig_key,
+                            rd: qflags.recursion_desired(),
+                        })
+                        .map(|(idx, _)| idx)
+                })
+                .flatten();
             let auth_label_count = self.env.router.matched_authoritative_zone_label_count_ref(
                 ctx.client_ip,
                 qname_ref,
@@ -495,6 +563,7 @@ where
                             },
                             || String::from("authoritative_answer"),
                         );
+                        self.record_view_metric(fast_view_idx, view_started, 0, None, None);
                         SyncFastPathMeta::Handled(Some(resp))
                     }
                     Ok(None) => SyncFastPathMeta::Handled(None),
@@ -601,6 +670,13 @@ where
                     },
                     || String::from("rebinding_blocked"),
                 );
+                self.record_view_metric(
+                    fast_view_idx,
+                    view_started,
+                    0,
+                    Some(ViewCacheOutcome::Hit),
+                    Some(PolicyOutcome::Block),
+                );
                 return SyncFastPathMeta::Handled(Some(resp));
             }
 
@@ -634,6 +710,13 @@ where
                 },
                 || String::from("cache_hit"),
             );
+            self.record_view_metric(
+                fast_view_idx,
+                view_started,
+                0,
+                Some(ViewCacheOutcome::Hit),
+                None,
+            );
             return SyncFastPathMeta::Handled(Some(resp));
         }
 
@@ -647,6 +730,11 @@ where
             rd: qflags.recursion_desired(),
         };
         let plan = self.plan_resolution(&view_select_ctx, &qname, qtype, qclass);
+        let view_idx = plan.matched_view_idx;
+        let req_policy_outcome = plan
+            .policy_decision
+            .as_ref()
+            .map(|d| policy_outcome_from_action(&d.action));
         let profile_name = plan.profile_label;
         let cache_partition = plan.cache_partition.as_ref();
         let active_policy = plan.active_policy.clone();
@@ -685,6 +773,13 @@ where
                     },
                     || String::from(plan.decision_reason),
                 );
+                self.record_view_metric(
+                    view_idx,
+                    view_started,
+                    0,
+                    None,
+                    Some(PolicyOutcome::Block),
+                );
                 return SyncFastPathMeta::Handled(Some(resp));
             }
             PlanResolutionMode::PolicyRefuse => {
@@ -719,6 +814,13 @@ where
                         served_stale: false,
                     },
                     || String::from(plan.decision_reason),
+                );
+                self.record_view_metric(
+                    view_idx,
+                    view_started,
+                    0,
+                    None,
+                    Some(PolicyOutcome::Block),
                 );
                 return SyncFastPathMeta::Handled(Some(resp));
             }
@@ -755,6 +857,13 @@ where
                     },
                     || String::from(plan.decision_reason),
                 );
+                self.record_view_metric(
+                    view_idx,
+                    view_started,
+                    0,
+                    None,
+                    Some(PolicyOutcome::Block),
+                );
                 return SyncFastPathMeta::Handled(Some(resp));
             }
             PlanResolutionMode::PolicyNoData => {
@@ -789,6 +898,13 @@ where
                         served_stale: false,
                     },
                     || String::from(plan.decision_reason),
+                );
+                self.record_view_metric(
+                    view_idx,
+                    view_started,
+                    0,
+                    None,
+                    Some(PolicyOutcome::Block),
                 );
                 return SyncFastPathMeta::Handled(Some(resp));
             }
@@ -840,6 +956,13 @@ where
                     },
                     || String::from(plan.decision_reason),
                 );
+                self.record_view_metric(
+                    view_idx,
+                    view_started,
+                    0,
+                    None,
+                    Some(PolicyOutcome::Redirect),
+                );
                 return SyncFastPathMeta::Handled(Some(resp));
             }
             PlanResolutionMode::Refused => {
@@ -862,6 +985,7 @@ where
                     },
                     || String::from(plan.decision_reason),
                 );
+                self.record_view_metric(view_idx, view_started, 0, None, None);
                 return SyncFastPathMeta::Handled(Some(resp));
             }
             PlanResolutionMode::Authoritative => {
@@ -896,6 +1020,13 @@ where
                                 served_stale: false,
                             },
                             || String::from(plan.decision_reason),
+                        );
+                        self.record_view_metric(
+                            view_idx,
+                            view_started,
+                            0,
+                            None,
+                            req_policy_outcome,
                         );
                         SyncFastPathMeta::Handled(Some(resp))
                     }
@@ -932,6 +1063,7 @@ where
                         },
                         || String::from("missing_resolver_group"),
                     );
+                    self.record_view_metric(view_idx, view_started, 0, None, req_policy_outcome);
                     return SyncFastPathMeta::Handled(Some(resp));
                 }
             }
@@ -959,6 +1091,7 @@ where
                 },
                 || String::from("no_forwarding_resolver"),
             );
+            self.record_view_metric(view_idx, view_started, 0, None, req_policy_outcome);
             return SyncFastPathMeta::Handled(Some(resp));
         };
 
@@ -1031,6 +1164,13 @@ where
                 },
                 || String::from("rebinding_blocked"),
             );
+            self.record_view_metric(
+                view_idx,
+                view_started,
+                0,
+                Some(ViewCacheOutcome::Hit),
+                Some(PolicyOutcome::Block),
+            );
             return SyncFastPathMeta::Handled(Some(resp));
         }
 
@@ -1074,6 +1214,17 @@ where
                 } else {
                     String::from("cache_hit")
                 }
+            },
+        );
+        self.record_view_metric(
+            view_idx,
+            view_started,
+            0,
+            Some(ViewCacheOutcome::Hit),
+            if is_req_mirror {
+                Some(PolicyOutcome::Log)
+            } else {
+                req_policy_outcome
             },
         );
         SyncFastPathMeta::Handled(Some(resp))

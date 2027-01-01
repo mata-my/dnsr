@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use dnsr_authoritative::ViewRouter;
 use dnsr_net::{TcpTransport, UdpTransport};
-use dnsr_observe::{BoundedEventQueue, EventLevel, MetricsRegistry, OperationalEvent};
+use dnsr_observe::{
+    BoundedEventQueue, EventLevel, MetricsRegistry, OperationalEvent, ViewMetricsRegistry,
+};
 use dnsr_service::{ClientProfile, DnsPipeline, ResolutionEnvironment};
 
 use crate::config::{
@@ -32,6 +34,7 @@ pub(crate) enum PublicationChange {
         zone_generations: Arc<ZoneGenMap>,
         zone_states: Arc<ZoneStateMap>,
         pipeline: Option<Arc<DnsPipeline<UdpTransport, TcpTransport>>>,
+        view_metrics: Option<Arc<ViewMetricsRegistry>>,
         resolver_caches: ResolverCacheMap,
         dynamic_snapshots: Arc<DynamicSnapshotMap>,
         dynamic_seed_contents: Arc<DynamicSeedMap>,
@@ -53,6 +56,7 @@ pub(crate) enum PublicationChange {
         zone_states: Arc<ZoneStateMap>,
         dynamic_snapshots: Arc<DynamicSnapshotMap>,
         pipeline: Option<Arc<DnsPipeline<UdpTransport, TcpTransport>>>,
+        view_metrics: Option<Arc<ViewMetricsRegistry>>,
         resolver_caches: ResolverCacheMap,
         inlined_zones: Arc<BTreeMap<String, String>>,
         event_message: String,
@@ -67,6 +71,7 @@ pub(crate) enum PublicationChange {
         secondary_snapshots: Arc<SecondarySnapshotMap>,
         expired_secondary_zones: Arc<ExpiredSecondarySet>,
         pipeline: Option<Arc<DnsPipeline<UdpTransport, TcpTransport>>>,
+        view_metrics: Option<Arc<ViewMetricsRegistry>>,
         resolver_caches: ResolverCacheMap,
         event_message: String,
     },
@@ -80,6 +85,7 @@ pub(crate) enum PublicationChange {
         secondary_snapshots: Arc<SecondarySnapshotMap>,
         expired_secondary_zones: Arc<ExpiredSecondarySet>,
         pipeline: Option<Arc<DnsPipeline<UdpTransport, TcpTransport>>>,
+        view_metrics: Option<Arc<ViewMetricsRegistry>>,
         resolver_caches: ResolverCacheMap,
         event_message: String,
     },
@@ -91,6 +97,7 @@ pub(crate) enum PublicationChange {
         zone_generations: Arc<ZoneGenMap>,
         zone_states: Arc<ZoneStateMap>,
         pipeline: Option<Arc<DnsPipeline<UdpTransport, TcpTransport>>>,
+        view_metrics: Option<Arc<ViewMetricsRegistry>>,
         resolver_caches: ResolverCacheMap,
         dynamic_snapshots: Arc<DynamicSnapshotMap>,
         dynamic_seed_contents: Arc<DynamicSeedMap>,
@@ -111,6 +118,7 @@ pub(crate) enum PublicationChange {
         zone_generations: Arc<ZoneGenMap>,
         zone_states: Arc<ZoneStateMap>,
         pipeline: Option<Arc<DnsPipeline<UdpTransport, TcpTransport>>>,
+        view_metrics: Option<Arc<ViewMetricsRegistry>>,
         resolver_caches: ResolverCacheMap,
         dynamic_snapshots: Arc<DynamicSnapshotMap>,
         dynamic_seed_contents: Arc<DynamicSeedMap>,
@@ -138,6 +146,7 @@ pub(crate) struct InitialSnapshotParts {
     pub zone_generations: Arc<ZoneGenMap>,
     pub zone_states: Arc<ZoneStateMap>,
     pub pipeline: Option<Arc<DnsPipeline<UdpTransport, TcpTransport>>>,
+    pub view_metrics: Option<Arc<ViewMetricsRegistry>>,
     pub resolver_caches: ResolverCacheMap,
     pub dynamic_snapshots: Arc<DynamicSnapshotMap>,
     pub dynamic_seed_contents: Arc<DynamicSeedMap>,
@@ -182,6 +191,7 @@ impl PublicationCoordinator {
             zone_generations: parts.zone_generations,
             zone_states: parts.zone_states,
             pipeline: parts.pipeline,
+            view_metrics: parts.view_metrics.clone(),
             resolver_caches: parts.resolver_caches,
             secondary_snapshots: Arc::new(BTreeMap::new()),
             expired_secondary_zones: Arc::new(BTreeSet::new()),
@@ -194,6 +204,7 @@ impl PublicationCoordinator {
             inlined_rpz: parts.inlined_rpz,
         });
         let next_content_rev = initial_snapshot.content_revision.saturating_add(1);
+        metrics.set_view_metrics(parts.view_metrics);
         let coordinator = Self {
             publish_lock: Mutex::new(()),
             snapshot: Arc::new(RwLock::new(Arc::clone(&initial_snapshot))),
@@ -311,6 +322,7 @@ impl PublicationCoordinator {
                 zone_generations,
                 zone_states,
                 pipeline,
+                view_metrics,
                 resolver_caches,
                 dynamic_snapshots,
                 dynamic_seed_contents,
@@ -338,6 +350,7 @@ impl PublicationCoordinator {
                     zone_generations,
                     zone_states,
                     pipeline,
+                    view_metrics,
                     resolver_caches,
                     secondary_snapshots: Arc::clone(&current.secondary_snapshots),
                     expired_secondary_zones,
@@ -357,6 +370,7 @@ impl PublicationCoordinator {
                 zone_states,
                 dynamic_snapshots,
                 pipeline,
+                view_metrics,
                 resolver_caches,
                 inlined_zones,
                 event_message: msg,
@@ -375,6 +389,7 @@ impl PublicationCoordinator {
                     zone_generations,
                     zone_states,
                     pipeline,
+                    view_metrics,
                     resolver_caches,
                     secondary_snapshots: Arc::clone(&current.secondary_snapshots),
                     expired_secondary_zones: Arc::clone(&current.expired_secondary_zones),
@@ -394,6 +409,7 @@ impl PublicationCoordinator {
                 secondary_snapshots,
                 expired_secondary_zones,
                 pipeline,
+                view_metrics,
                 resolver_caches,
                 event_message: msg,
             }
@@ -404,6 +420,7 @@ impl PublicationCoordinator {
                 secondary_snapshots,
                 expired_secondary_zones,
                 pipeline,
+                view_metrics,
                 resolver_caches,
                 event_message: msg,
             } => {
@@ -420,6 +437,7 @@ impl PublicationCoordinator {
                     zone_generations,
                     zone_states: Arc::clone(&current.zone_states),
                     pipeline,
+                    view_metrics,
                     resolver_caches,
                     secondary_snapshots,
                     expired_secondary_zones,
@@ -439,6 +457,7 @@ impl PublicationCoordinator {
                 zone_generations,
                 zone_states,
                 pipeline,
+                view_metrics,
                 resolver_caches,
                 dynamic_snapshots,
                 dynamic_seed_contents,
@@ -467,6 +486,7 @@ impl PublicationCoordinator {
                     zone_generations,
                     zone_states,
                     pipeline,
+                    view_metrics,
                     resolver_caches,
                     secondary_snapshots: Arc::clone(&current.secondary_snapshots),
                     expired_secondary_zones: Arc::clone(&current.expired_secondary_zones),
@@ -486,6 +506,7 @@ impl PublicationCoordinator {
                 zone_generations,
                 zone_states,
                 pipeline,
+                view_metrics,
                 resolver_caches,
                 dynamic_snapshots,
                 dynamic_seed_contents,
@@ -519,6 +540,7 @@ impl PublicationCoordinator {
                     zone_generations,
                     zone_states,
                     pipeline,
+                    view_metrics,
                     resolver_caches,
                     secondary_snapshots,
                     expired_secondary_zones,
@@ -551,6 +573,7 @@ impl PublicationCoordinator {
             .lock()
             .unwrap_or_else(|err| err.into_inner()) = Some(current);
 
+        self.metrics.set_view_metrics(next_arc.view_metrics.clone());
         self.metrics
             .set_active_zones(u64::try_from(zone_count).unwrap_or(u64::MAX));
         if record_reload_metric {

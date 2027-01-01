@@ -14,7 +14,7 @@ use dnsr_net::{
 };
 use dnsr_observe::{
     BoundedEventQueue, EventLevel, MetricsRegistry, MetricsSnapshot, NoopObserver,
-    OperationalEvent, render_prometheus,
+    OperationalEvent, ViewMetricsRegistry, render_prometheus,
 };
 use dnsr_proto::{RData, RecordClass, RecordType, ResourceRecord, Serial};
 use dnsr_service::{
@@ -72,6 +72,8 @@ pub struct ServingSnapshot {
     pub zone_states: Arc<ZoneStateMap>,
     /// Strictly immutable L7 async pipeline active when forwarding or profiles are configured.
     pub pipeline: Option<Arc<DnsPipeline<UdpTransport, TcpTransport>>>,
+    /// Immutable-index per-view metric slots aligned with `router.views()` + `router.default_view()`.
+    pub view_metrics: Option<Arc<ViewMetricsRegistry>>,
     /// Snapshot-scoped warm forwarding caches per group, restored automatically on rollback.
     pub(crate) resolver_caches: ResolverCacheMap,
     /// Active replicated secondary zone snapshots preserved across reloads and rollbacks.
@@ -135,12 +137,30 @@ impl ReadinessState {
     }
 }
 
+pub(crate) fn build_view_metrics(
+    router: &ViewRouter,
+    observability_enabled: bool,
+    previous: Option<&ViewMetricsRegistry>,
+) -> Option<Arc<ViewMetricsRegistry>> {
+    observability_enabled.then(|| {
+        Arc::new(ViewMetricsRegistry::with_preserved_slots(
+            router
+                .views()
+                .iter()
+                .chain(router.default_view())
+                .map(dnsr_authoritative::DnsView::name),
+            previous,
+        ))
+    })
+}
+
 #[allow(clippy::type_complexity)]
 pub(crate) fn build_pipeline(
     cfg: &ResolvedConfig,
     env: Arc<ResolutionEnvironment>,
     decisions: Arc<DecisionLog>,
     prev_caches: &ResolverCacheMap,
+    view_metrics: Option<Arc<ViewMetricsRegistry>>,
 ) -> Result<
     (
         Option<Arc<DnsPipeline<UdpTransport, TcpTransport>>>,
@@ -167,7 +187,8 @@ pub(crate) fn build_pipeline(
         // Metrics are recorded in AsyncRuntimeHandler with full end-to-end elapsed latency.
         Arc::new(NoopObserver),
         decisions,
-    );
+    )
+    .with_view_metrics(view_metrics);
     Ok((Some(Arc::new(pipeline)), next_caches))
 }
 
@@ -455,14 +476,17 @@ impl DnsRuntime {
         } else {
             Arc::new(candidate.env.with_router(Arc::clone(&initial_router)))
         };
+        let observability_enabled = cfg.observability.enabled;
+        let initial_view_metrics =
+            build_view_metrics(&initial_env.router, observability_enabled, None);
         let (pipeline, initial_caches) = build_pipeline(
             &cfg,
             Arc::clone(&initial_env),
             Arc::clone(&decision_log),
             &empty_caches,
+            initial_view_metrics.clone(),
         )?;
         let zone_count = initial_gens.len();
-        let observability_enabled = cfg.observability.enabled;
         let admin_http_cfg = cfg.listeners.admin_http;
         let use_async = cfg.uses_async_pipeline();
         metrics.set_active_zones(zone_count as u64);
@@ -505,6 +529,7 @@ impl DnsRuntime {
                 zone_generations: Arc::new(initial_gens),
                 zone_states: Arc::new(initial_states),
                 pipeline,
+                view_metrics: initial_view_metrics,
                 resolver_caches: initial_caches,
                 dynamic_snapshots: Arc::new(initial_dynamic),
                 dynamic_seed_contents: Arc::new(initial_dynamic_seeds),
@@ -950,11 +975,17 @@ impl DnsRuntime {
         } else {
             Arc::new(candidate.env.with_router(Arc::clone(&effective_router)))
         };
+        let next_view_metrics = build_view_metrics(
+            &effective_router,
+            cfg.observability.enabled,
+            current.view_metrics.as_deref(),
+        );
         let (pipeline, next_caches) = match build_pipeline(
             cfg,
             Arc::clone(&effective_env),
             Arc::clone(&self.decision_log),
             &current.resolver_caches,
+            next_view_metrics.clone(),
         ) {
             Ok(p) => p,
             Err(err) => {
@@ -1066,6 +1097,7 @@ impl DnsRuntime {
                 zone_generations: Arc::new(effective_gens),
                 zone_states: Arc::new(effective_states),
                 pipeline,
+                view_metrics: next_view_metrics,
                 resolver_caches: next_caches,
                 dynamic_snapshots: Arc::new(next_dynamic),
                 dynamic_seed_contents: Arc::new(next_dynamic_seeds),
@@ -1112,6 +1144,7 @@ impl DnsRuntime {
             restored_states,
             restored_dynamic,
             restored_pipeline,
+            restored_view_metrics,
             restored_caches,
             restored_profiles,
             restored_inlined_zones,
@@ -1217,11 +1250,17 @@ impl DnsRuntime {
                 } else {
                     Arc::new(candidate.env.with_router(Arc::clone(&effective_router)))
                 };
+                let vm = build_view_metrics(
+                    &effective_router,
+                    prev.config.observability.enabled,
+                    current.view_metrics.as_deref(),
+                );
                 let (pipeline, next_caches) = build_pipeline(
                     &prev.config,
                     Arc::clone(&effective_env),
                     Arc::clone(&self.decision_log),
                     &prev.resolver_caches,
+                    vm.clone(),
                 )?;
                 (
                     effective_router,
@@ -1230,18 +1269,29 @@ impl DnsRuntime {
                     Arc::new(next_states),
                     Arc::new(next_dynamic),
                     pipeline,
+                    vm,
                     next_caches,
                     compiled_profiles,
                     Arc::new(next_inlined_zones),
                 )
             } else {
-                let (effective_router, effective_env, effective_gens, pipeline, next_caches) =
+                let (effective_router, effective_env, effective_gens, pipeline, vm, next_caches) =
                     if current.secondary_snapshots.is_empty() {
+                        let vm = build_view_metrics(
+                            &prev.router,
+                            prev.config.observability.enabled,
+                            current.view_metrics.as_deref(),
+                        );
+                        let p = prev
+                            .pipeline
+                            .as_ref()
+                            .map(|pipe| Arc::new(pipe.cloned_with_view_metrics(vm.clone())));
                         (
                             Arc::clone(&prev.router),
                             Arc::clone(&prev.env),
                             Arc::clone(&prev.zone_generations),
-                            prev.pipeline.clone(),
+                            p,
+                            vm,
                             prev.resolver_caches.clone(),
                         )
                     } else {
@@ -1253,17 +1303,23 @@ impl DnsRuntime {
                         )?;
                         let r = Arc::new(r);
                         let e = Arc::new(prev.env.with_router(Arc::clone(&r)));
+                        let vm = build_view_metrics(
+                            &r,
+                            prev.config.observability.enabled,
+                            current.view_metrics.as_deref(),
+                        );
                         let (p, c) = if prev.pipeline.is_some() {
                             build_pipeline(
                                 &prev.config,
                                 Arc::clone(&e),
                                 Arc::clone(&self.decision_log),
                                 &prev.resolver_caches,
+                                vm.clone(),
                             )?
                         } else {
                             (None, prev.resolver_caches.clone())
                         };
-                        (r, e, Arc::new(g), p, c)
+                        (r, e, Arc::new(g), p, vm, c)
                     };
                 (
                     effective_router,
@@ -1272,19 +1328,30 @@ impl DnsRuntime {
                     Arc::clone(&prev.zone_states),
                     Arc::clone(&prev.dynamic_snapshots),
                     pipeline,
+                    vm,
                     next_caches,
                     Arc::clone(&prev.compiled_profiles),
                     Arc::clone(&prev.inlined_zones),
                 )
             }
         } else {
-            let (effective_router, effective_env, effective_gens, pipeline, next_caches) =
+            let (effective_router, effective_env, effective_gens, pipeline, vm, next_caches) =
                 if current.secondary_snapshots.is_empty() {
+                    let vm = build_view_metrics(
+                        &prev.router,
+                        prev.config.observability.enabled,
+                        current.view_metrics.as_deref(),
+                    );
+                    let p = prev
+                        .pipeline
+                        .as_ref()
+                        .map(|pipe| Arc::new(pipe.cloned_with_view_metrics(vm.clone())));
                     (
                         Arc::clone(&prev.router),
                         Arc::clone(&prev.env),
                         Arc::clone(&prev.zone_generations),
-                        prev.pipeline.clone(),
+                        p,
+                        vm,
                         prev.resolver_caches.clone(),
                     )
                 } else {
@@ -1296,17 +1363,23 @@ impl DnsRuntime {
                     )?;
                     let r = Arc::new(r);
                     let e = Arc::new(prev.env.with_router(Arc::clone(&r)));
+                    let vm = build_view_metrics(
+                        &r,
+                        prev.config.observability.enabled,
+                        current.view_metrics.as_deref(),
+                    );
                     let (p, c) = if prev.pipeline.is_some() {
                         build_pipeline(
                             &prev.config,
                             Arc::clone(&e),
                             Arc::clone(&self.decision_log),
                             &prev.resolver_caches,
+                            vm.clone(),
                         )?
                     } else {
                         (None, prev.resolver_caches.clone())
                     };
-                    (r, e, Arc::new(g), p, c)
+                    (r, e, Arc::new(g), p, vm, c)
                 };
             (
                 effective_router,
@@ -1315,6 +1388,7 @@ impl DnsRuntime {
                 Arc::clone(&prev.zone_states),
                 Arc::clone(&prev.dynamic_snapshots),
                 pipeline,
+                vm,
                 next_caches,
                 Arc::clone(&prev.compiled_profiles),
                 Arc::clone(&prev.inlined_zones),
@@ -1343,6 +1417,7 @@ impl DnsRuntime {
                 zone_generations: restored_gens,
                 zone_states: restored_states,
                 pipeline: restored_pipeline,
+                view_metrics: restored_view_metrics,
                 resolver_caches: restored_caches,
                 dynamic_snapshots: restored_dynamic,
                 dynamic_seed_contents: Arc::clone(&prev.dynamic_seed_contents),
@@ -1423,11 +1498,17 @@ impl DnsRuntime {
         } else {
             Arc::new(prev_dep.env.with_router(Arc::clone(&effective_router)))
         };
+        let restored_view_metrics = build_view_metrics(
+            &effective_router,
+            prev_dep.config.observability.enabled,
+            current.view_metrics.as_deref(),
+        );
         let (pipeline, next_caches) = build_pipeline(
             &prev_dep.config,
             Arc::clone(&effective_env),
             Arc::clone(&self.decision_log),
             &prev_dep.resolver_caches,
+            restored_view_metrics.clone(),
         )?;
 
         let overlay_matches_prev =
@@ -1444,6 +1525,7 @@ impl DnsRuntime {
                 zone_generations: Arc::new(effective_gens),
                 zone_states: Arc::new(dyn_states),
                 pipeline,
+                view_metrics: restored_view_metrics,
                 resolver_caches: next_caches,
                 dynamic_snapshots: Arc::new(kept_dynamic),
                 dynamic_seed_contents: Arc::clone(&prev_dep.dynamic_seed_contents),

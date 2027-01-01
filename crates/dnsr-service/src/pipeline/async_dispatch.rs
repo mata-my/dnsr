@@ -1,17 +1,18 @@
 //! Async query execution and [`AsyncQueryService`] implementation for [`DnsPipeline`].
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use dnsr_authoritative::ViewSelectContext;
 use dnsr_net::DnsTransport;
-use dnsr_observe::TransportKind;
+use dnsr_observe::{PolicyOutcome, TransportKind, ViewCacheOutcome};
 use dnsr_policy::{PolicyAction, PolicyDecision, PolicyResponseContext};
 use dnsr_proto::{
     EncodeError, ExtendedDnsErrorCode, Question, RecordType, ResourceRecord, ResponseCode, Ttl,
 };
 use dnsr_resolver::{EmbeddedResolver, ResolveRequest, ResolveStatus};
 
-use super::decision::PlanResolutionMode;
+use super::decision::{PlanResolutionMode, policy_outcome_from_action};
 use super::encode::{
     build_opt_and_reserve, effective_payload_budget, encode_badvers, encode_error_only,
     encode_policy_response, encode_response_with_sections, encode_truncate_response,
@@ -61,6 +62,7 @@ where
         elapsed_us: u64,
     ) -> Result<Option<ServiceResponse>, EncodeError> {
         let is_tcp = ctx.transport == TransportKind::Tcp;
+        let view_started = (self.view_metrics.is_some() && elapsed_us == 0).then(Instant::now);
         let vq = match ValidatedQuery::parse(query_wire) {
             Ok(Some(v)) => v,
             Ok(None) | Err(QueryValidationError::DropResponsePacket) => return Ok(None),
@@ -141,6 +143,11 @@ where
             rd: vq.rd,
         };
         let plan = self.plan_resolution(&view_select_ctx, &qname, qtype, qclass);
+        let view_idx = plan.matched_view_idx;
+        let req_policy_outcome = plan
+            .policy_decision
+            .as_ref()
+            .map(|d| policy_outcome_from_action(&d.action));
         let profile_name = plan.profile_label;
         let cache_partition = plan.cache_partition.as_ref();
         let active_policy = plan.active_policy.clone();
@@ -177,6 +184,13 @@ where
                     },
                     || String::from(plan.decision_reason),
                 );
+                self.record_view_metric(
+                    view_idx,
+                    view_started,
+                    elapsed_us,
+                    None,
+                    Some(PolicyOutcome::Block),
+                );
                 return Ok(Some(resp));
             }
             PlanResolutionMode::PolicyRefuse => {
@@ -209,6 +223,13 @@ where
                         served_stale: false,
                     },
                     || String::from(plan.decision_reason),
+                );
+                self.record_view_metric(
+                    view_idx,
+                    view_started,
+                    elapsed_us,
+                    None,
+                    Some(PolicyOutcome::Block),
                 );
                 return Ok(Some(resp));
             }
@@ -243,6 +264,13 @@ where
                     },
                     || String::from(plan.decision_reason),
                 );
+                self.record_view_metric(
+                    view_idx,
+                    view_started,
+                    elapsed_us,
+                    None,
+                    Some(PolicyOutcome::Block),
+                );
                 return Ok(Some(resp));
             }
             PlanResolutionMode::PolicyNoData => {
@@ -275,6 +303,13 @@ where
                         served_stale: false,
                     },
                     || String::from(plan.decision_reason),
+                );
+                self.record_view_metric(
+                    view_idx,
+                    view_started,
+                    elapsed_us,
+                    None,
+                    Some(PolicyOutcome::Block),
                 );
                 return Ok(Some(resp));
             }
@@ -324,6 +359,13 @@ where
                     },
                     || String::from(plan.decision_reason),
                 );
+                self.record_view_metric(
+                    view_idx,
+                    view_started,
+                    elapsed_us,
+                    None,
+                    Some(PolicyOutcome::Redirect),
+                );
                 return Ok(Some(resp));
             }
             PlanResolutionMode::Refused => {
@@ -343,6 +385,7 @@ where
                     },
                     || String::from(plan.decision_reason),
                 );
+                self.record_view_metric(view_idx, view_started, elapsed_us, None, None);
                 return Ok(Some(resp));
             }
             PlanResolutionMode::Authoritative => {
@@ -375,6 +418,13 @@ where
                             served_stale: false,
                         },
                         || String::from(plan.decision_reason),
+                    );
+                    self.record_view_metric(
+                        view_idx,
+                        view_started,
+                        elapsed_us,
+                        None,
+                        req_policy_outcome,
                     );
                     return Ok(Some(resp));
                 }
@@ -410,6 +460,13 @@ where
                         },
                         || String::from("missing_resolver_group"),
                     );
+                    self.record_view_metric(
+                        view_idx,
+                        view_started,
+                        elapsed_us,
+                        None,
+                        req_policy_outcome,
+                    );
                     return Ok(Some(resp));
                 }
             }
@@ -433,6 +490,7 @@ where
                 },
                 || String::from("no_forwarding_resolver"),
             );
+            self.record_view_metric(view_idx, view_started, elapsed_us, None, req_policy_outcome);
             return Ok(Some(resp));
         };
 
@@ -464,6 +522,13 @@ where
         };
         match resolver.resolve_request(&req).await {
             Ok(outcome) => {
+                let cache_outcome = if outcome.is_stale {
+                    ViewCacheOutcome::Stale
+                } else if outcome.from_cache {
+                    ViewCacheOutcome::Hit
+                } else {
+                    ViewCacheOutcome::Miss
+                };
                 let rcode = match outcome.status {
                     ResolveStatus::Answer | ResolveStatus::NoData => ResponseCode::NOERROR,
                     ResolveStatus::NxDomain => ResponseCode::NXDOMAIN,
@@ -592,6 +657,7 @@ where
                                 PolicyAction::Truncate => "truncate",
                                 _ => "redirect",
                             };
+                            let resp_policy_outcome = policy_outcome_from_action(&resp_dec.action);
                             self.record_and_observe(
                                 ctx,
                                 elapsed_us,
@@ -605,6 +671,13 @@ where
                                     served_stale: false,
                                 },
                                 || String::from("response_policy"),
+                            );
+                            self.record_view_metric(
+                                view_idx,
+                                view_started,
+                                elapsed_us,
+                                Some(cache_outcome),
+                                Some(resp_policy_outcome),
                             );
                             return Ok(Some(resp));
                         }
@@ -644,6 +717,13 @@ where
                             served_stale: false,
                         },
                         || String::from("rebinding_blocked"),
+                    );
+                    self.record_view_metric(
+                        view_idx,
+                        view_started,
+                        elapsed_us,
+                        Some(cache_outcome),
+                        Some(PolicyOutcome::Block),
                     );
                     return Ok(Some(resp));
                 }
@@ -775,6 +855,17 @@ where
                                     },
                                     || d64_reason,
                                 );
+                                self.record_view_metric(
+                                    view_idx,
+                                    view_started,
+                                    elapsed_us,
+                                    Some(cache_outcome),
+                                    if d64_action == "mirror" {
+                                        Some(PolicyOutcome::Log)
+                                    } else {
+                                        req_policy_outcome
+                                    },
+                                );
                                 return Ok(Some(resp));
                             }
                         }
@@ -840,6 +931,17 @@ where
                     },
                     || final_reason,
                 );
+                self.record_view_metric(
+                    view_idx,
+                    view_started,
+                    elapsed_us,
+                    Some(cache_outcome),
+                    if final_action == "mirror" {
+                        Some(PolicyOutcome::Log)
+                    } else {
+                        req_policy_outcome
+                    },
+                );
                 Ok(Some(resp))
             }
             Err(_) => {
@@ -858,6 +960,13 @@ where
                         served_stale: false,
                     },
                     || String::from("upstream_error"),
+                );
+                self.record_view_metric(
+                    view_idx,
+                    view_started,
+                    elapsed_us,
+                    Some(ViewCacheOutcome::Miss),
+                    req_policy_outcome,
                 );
                 Ok(Some(resp))
             }

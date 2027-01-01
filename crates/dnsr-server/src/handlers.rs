@@ -204,12 +204,16 @@ impl RuntimeHandler {
                 if let Some(len) =
                     maybe_build_expired_secondary_servfail(snap, peer.ip(), query, resp_buf)
                 {
-                    return Ok(Some(dnsr_authoritative::QueryResponseMeta {
-                        len,
-                        rcode: ResponseCode::SERVFAIL,
-                        truncated: false,
-                        qtype: None,
-                    }));
+                    return Ok(Some((
+                        dnsr_authoritative::QueryResponseMeta {
+                            len,
+                            rcode: ResponseCode::SERVFAIL,
+                            truncated: false,
+                            qtype: None,
+                        },
+                        None,
+                        None,
+                    )));
                 }
                 let res = if snap.router.uses_extended_selectors() {
                     let tsig_key = snap
@@ -223,27 +227,49 @@ impl RuntimeHandler {
                         tsig_key: tsig_key.as_ref(),
                         rd: query_rd_flag(query),
                     };
+                    let view_idx = snap
+                        .view_metrics
+                        .is_some()
+                        .then(|| snap.router.select_context_with_index(&vctx).map(|(i, _)| i))
+                        .flatten();
                     snap.router
                         .handle_query_for_context_with_meta(&vctx, query, resp_buf, false)
+                        .map(|opt| opt.map(|m| (m, view_idx)))
                 } else {
+                    let view_idx = snap
+                        .view_metrics
+                        .is_some()
+                        .then(|| {
+                            snap.router
+                                .select_context_with_index(&ViewSelectContext {
+                                    client_ip: peer.ip(),
+                                    destination_ip,
+                                    tsig_key: None,
+                                    rd: query_rd_flag(query),
+                                })
+                                .map(|(i, _)| i)
+                        })
+                        .flatten();
                     snap.router
                         .handle_query_for_with_meta(peer.ip(), query, resp_buf, false)
+                        .map(|opt| opt.map(|m| (m, view_idx)))
                 };
                 match res {
-                    Ok(Some(mut meta)) => {
+                    Ok(Some((mut meta, view_idx))) => {
                         if let Some(ref nsid) = snap.config.identity.nsid {
                             let cap = resp_buf.len();
                             meta.len =
                                 apply_nsid_echo(nsid.as_bytes(), query, resp_buf, meta.len, cap);
                         }
-                        Ok(Some(meta))
+                        Ok(Some((meta, view_idx, snap.view_metrics.clone())))
                     }
-                    other => other,
+                    Ok(None) => Ok(None),
+                    Err(err) => Err(err),
                 }
             },
         );
         match result {
-            Ok(Some(meta)) => {
+            Ok(Some((meta, view_idx, view_metrics))) => {
                 let len = match self.cookies.as_deref() {
                     Some(engine) => {
                         let cap = resp_buf.len();
@@ -262,6 +288,9 @@ impl RuntimeHandler {
                         latency_us,
                         response_bytes: len,
                     });
+                    if let (Some(vm), Some(idx)) = (view_metrics, view_idx) {
+                        vm.record(idx, latency_us, None, None);
+                    }
                 }
                 Some(len)
             }
@@ -305,7 +334,11 @@ impl RuntimeHandler {
         let started = self.observability_enabled.then(Instant::now);
         enum TcpDispatch {
             Axfr(ResponseCode, dnsr_net::TcpFrameStream),
-            Query(Result<Option<dnsr_authoritative::QueryResponseMeta>, dnsr_proto::EncodeError>),
+            Query(
+                Result<Option<dnsr_authoritative::QueryResponseMeta>, dnsr_proto::EncodeError>,
+                Option<usize>,
+                Option<Arc<dnsr_observe::ViewMetricsRegistry>>,
+            ),
         }
         let dispatched = with_current_snapshot(
             self.runtime_id,
@@ -315,12 +348,16 @@ impl RuntimeHandler {
                 if let Some(len) =
                     maybe_build_expired_secondary_servfail(snap, peer.ip(), query, resp_buf)
                 {
-                    return TcpDispatch::Query(Ok(Some(dnsr_authoritative::QueryResponseMeta {
-                        len,
-                        rcode: ResponseCode::SERVFAIL,
-                        truncated: false,
-                        qtype: None,
-                    })));
+                    return TcpDispatch::Query(
+                        Ok(Some(dnsr_authoritative::QueryResponseMeta {
+                            len,
+                            rcode: ResponseCode::SERVFAIL,
+                            truncated: false,
+                            qtype: None,
+                        })),
+                        None,
+                        None,
+                    );
                 }
                 if let Some(axfr) = handle_tcp_axfr_query(
                     &snap.router,
@@ -341,17 +378,38 @@ impl RuntimeHandler {
                         tsig_key: tsig_key.as_ref(),
                         rd: query_rd_flag(query),
                     };
+                    let view_idx = snap
+                        .view_metrics
+                        .is_some()
+                        .then(|| snap.router.select_context_with_index(&vctx).map(|(i, _)| i))
+                        .flatten();
                     TcpDispatch::Query(
                         snap.router
                             .handle_query_for_context_with_meta(&vctx, query, resp_buf, true),
+                        view_idx,
+                        snap.view_metrics.clone(),
                     )
                 } else {
-                    TcpDispatch::Query(snap.router.handle_query_for_with_meta(
-                        peer.ip(),
-                        query,
-                        resp_buf,
-                        true,
-                    ))
+                    let view_idx = snap
+                        .view_metrics
+                        .is_some()
+                        .then(|| {
+                            snap.router
+                                .select_context_with_index(&ViewSelectContext {
+                                    client_ip: peer.ip(),
+                                    destination_ip,
+                                    tsig_key: None,
+                                    rd: query_rd_flag(query),
+                                })
+                                .map(|(i, _)| i)
+                        })
+                        .flatten();
+                    TcpDispatch::Query(
+                        snap.router
+                            .handle_query_for_with_meta(peer.ip(), query, resp_buf, true),
+                        view_idx,
+                        snap.view_metrics.clone(),
+                    )
                 }
             },
         );
@@ -371,7 +429,7 @@ impl RuntimeHandler {
                 }
                 TcpQueryOutcome::Stream(frames)
             }
-            TcpDispatch::Query(Ok(Some(meta))) => {
+            TcpDispatch::Query(Ok(Some(meta)), view_idx, view_metrics) => {
                 if let Some(started) = started {
                     let latency_us =
                         u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -383,11 +441,14 @@ impl RuntimeHandler {
                         latency_us,
                         response_bytes: meta.len,
                     });
+                    if let (Some(vm), Some(idx)) = (view_metrics, view_idx) {
+                        vm.record(idx, latency_us, None, None);
+                    }
                 }
                 TcpQueryOutcome::Single(meta.len)
             }
-            TcpDispatch::Query(Ok(None)) => TcpQueryOutcome::Drop,
-            TcpDispatch::Query(Err(_)) => {
+            TcpDispatch::Query(Ok(None), _, _) => TcpQueryOutcome::Drop,
+            TcpDispatch::Query(Err(_), _, _) => {
                 self.metrics.record_error();
                 TcpQueryOutcome::Drop
             }

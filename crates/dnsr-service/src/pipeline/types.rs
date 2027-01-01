@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use dnsr_authoritative::ViewMatch;
 use dnsr_net::ClientSubnet;
-use dnsr_observe::Observer;
+use dnsr_observe::{Observer, ViewMetricsRegistry};
 use dnsr_policy::{ClientCidr, PolicySnapshot, RebindingConfig};
 use dnsr_proto::{DEFAULT_EDNS_UDP_PAYLOAD_SIZE, Name, NameRef};
 use dnsr_resolver::EmbeddedResolver;
@@ -227,6 +227,7 @@ pub struct DnsPipeline<U, T> {
     pub(super) resolver: Option<Arc<EmbeddedResolver<U, T>>>,
     pub(super) named_resolvers: Arc<HashMap<String, Arc<EmbeddedResolver<U, T>>>>,
     pub(super) observer: Arc<dyn Observer>,
+    pub(super) view_metrics: Option<Arc<ViewMetricsRegistry>>,
     pub(super) decisions: Arc<DecisionLog>,
     pub(super) max_udp_payload_size: u16,
 }

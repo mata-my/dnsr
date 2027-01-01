@@ -220,7 +220,80 @@ pub fn render_prometheus(snapshot: &MetricsSnapshot) -> String {
         snapshot.lkg_persist_failures_total
     );
 
+    if !snapshot.view_metrics.is_empty() {
+        let _ = writeln!(
+            out,
+            "# HELP dnsr_view_queries_total Total DNS queries routed per view."
+        );
+        let _ = writeln!(out, "# TYPE dnsr_view_queries_total counter");
+        for vm in &snapshot.view_metrics {
+            let _ = write!(out, "dnsr_view_queries_total{{view=\"");
+            write_escaped_label(&mut out, &vm.view);
+            let _ = writeln!(out, "\"}} {}", vm.queries_total);
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP dnsr_view_latency_microseconds Per-view query latency summary in microseconds."
+        );
+        let _ = writeln!(out, "# TYPE dnsr_view_latency_microseconds summary");
+        for vm in &snapshot.view_metrics {
+            let _ = write!(out, "dnsr_view_latency_microseconds_sum{{view=\"");
+            write_escaped_label(&mut out, &vm.view);
+            let _ = writeln!(out, "\"}} {}", vm.latency_sum_us);
+            let _ = write!(out, "dnsr_view_latency_microseconds_count{{view=\"");
+            write_escaped_label(&mut out, &vm.view);
+            let _ = writeln!(out, "\"}} {}", vm.latency_count);
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP dnsr_view_cache_outcomes_total Per-view cache outcomes."
+        );
+        let _ = writeln!(out, "# TYPE dnsr_view_cache_outcomes_total counter");
+        for vm in &snapshot.view_metrics {
+            for (outcome, count) in [
+                ("hit", vm.cache_hits),
+                ("miss", vm.cache_misses),
+                ("stale", vm.cache_stale),
+            ] {
+                let _ = write!(out, "dnsr_view_cache_outcomes_total{{view=\"");
+                write_escaped_label(&mut out, &vm.view);
+                let _ = writeln!(out, "\",outcome=\"{outcome}\"}} {count}");
+            }
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP dnsr_view_policy_outcomes_total Per-view policy outcomes."
+        );
+        let _ = writeln!(out, "# TYPE dnsr_view_policy_outcomes_total counter");
+        for vm in &snapshot.view_metrics {
+            for (action, count) in [
+                ("allow", vm.policy_allow),
+                ("block", vm.policy_block),
+                ("redirect", vm.policy_redirect),
+                ("log", vm.policy_log),
+            ] {
+                let _ = write!(out, "dnsr_view_policy_outcomes_total{{view=\"");
+                write_escaped_label(&mut out, &vm.view);
+                let _ = writeln!(out, "\",action=\"{action}\"}} {count}");
+            }
+        }
+    }
+
     out
+}
+
+fn write_escaped_label(out: &mut String, value: &str) {
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            other => out.push(other),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -280,5 +353,68 @@ mod tests {
         assert!(text.contains("dnsr_active_zones 2\n"));
         assert!(text.contains("dnsr_lkg_persist_total{status=\"success\"} 1\n"));
         assert!(text.contains("dnsr_lkg_persist_total{status=\"failure\"} 1\n"));
+    }
+
+    #[test]
+    fn prometheus_output_renders_per_view_series_with_escaped_labels() {
+        use std::sync::Arc;
+
+        use crate::metrics::{PolicyOutcome, ViewCacheOutcome, ViewMetricsRegistry};
+
+        let vm = Arc::new(ViewMetricsRegistry::new(["alpha\"1\\x\ny"]));
+        vm.record(
+            0,
+            150,
+            Some(ViewCacheOutcome::Hit),
+            Some(PolicyOutcome::Allow),
+        );
+        vm.record(
+            0,
+            250,
+            Some(ViewCacheOutcome::Miss),
+            Some(PolicyOutcome::Block),
+        );
+        vm.record(
+            0,
+            100,
+            Some(ViewCacheOutcome::Stale),
+            Some(PolicyOutcome::Redirect),
+        );
+        vm.record(0, 50, None, Some(PolicyOutcome::Log));
+
+        let reg = MetricsRegistry::new();
+        reg.set_view_metrics(Some(vm));
+        let text = render_prometheus(&reg.snapshot());
+        let escaped = "alpha\\\"1\\\\x\\ny";
+        assert!(text.contains(&format!(
+            "dnsr_view_queries_total{{view=\"{escaped}\"}} 4\n"
+        )));
+        assert!(text.contains(&format!(
+            "dnsr_view_latency_microseconds_sum{{view=\"{escaped}\"}} 550\n"
+        )));
+        assert!(text.contains(&format!(
+            "dnsr_view_latency_microseconds_count{{view=\"{escaped}\"}} 4\n"
+        )));
+        assert!(text.contains(&format!(
+            "dnsr_view_cache_outcomes_total{{view=\"{escaped}\",outcome=\"hit\"}} 1\n"
+        )));
+        assert!(text.contains(&format!(
+            "dnsr_view_cache_outcomes_total{{view=\"{escaped}\",outcome=\"miss\"}} 1\n"
+        )));
+        assert!(text.contains(&format!(
+            "dnsr_view_cache_outcomes_total{{view=\"{escaped}\",outcome=\"stale\"}} 1\n"
+        )));
+        assert!(text.contains(&format!(
+            "dnsr_view_policy_outcomes_total{{view=\"{escaped}\",action=\"allow\"}} 1\n"
+        )));
+        assert!(text.contains(&format!(
+            "dnsr_view_policy_outcomes_total{{view=\"{escaped}\",action=\"block\"}} 1\n"
+        )));
+        assert!(text.contains(&format!(
+            "dnsr_view_policy_outcomes_total{{view=\"{escaped}\",action=\"redirect\"}} 1\n"
+        )));
+        assert!(text.contains(&format!(
+            "dnsr_view_policy_outcomes_total{{view=\"{escaped}\",action=\"log\"}} 1\n"
+        )));
     }
 }
