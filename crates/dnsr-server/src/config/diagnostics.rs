@@ -12,6 +12,10 @@ pub enum ViewDiagnosticKind {
     OverlappingClients,
     /// A non-default view defines no selector clauses and can never match.
     EmptyNonDefaultView,
+    /// A view declares `match_destinations` while at least one listener binds a wildcard address
+    /// (`0.0.0.0` or `::`). Linux extracts per-datagram destination IPs via
+    /// `IP_PKTINFO`/`IPV6_RECVPKTINFO`; non-Linux platforms fall back to the socket bind address.
+    WildcardDestinationListener,
 }
 
 /// One static conflict or shadowing diagnostic emitted for a [`ResolvedConfig`].
@@ -86,13 +90,35 @@ fn views_overlap(a: &ResolvedViewConfig, b: &ResolvedViewConfig) -> bool {
     clients_overlap && dests_overlap && tsig_overlap
 }
 
-/// Evaluates ordered non-default views for unreachable shadowing, overlapping selectors, and empty
-/// non-default definitions.
+/// Evaluates ordered non-default views for unreachable shadowing, overlapping selectors, empty
+/// non-default definitions, and wildcard listeners paired with `match_destinations`.
 #[must_use]
 pub fn diagnose_view_conflicts(cfg: &ResolvedConfig) -> Vec<ViewDiagnostic> {
     let non_default: Vec<&ResolvedViewConfig> =
         cfg.views.iter().filter(|v| !v.is_default).collect();
     let mut diagnostics = Vec::new();
+    let has_wildcard_listener = cfg
+        .listeners
+        .udp
+        .iter()
+        .chain(cfg.listeners.tcp.iter())
+        .chain(cfg.listeners.dot.iter())
+        .chain(cfg.listeners.doh.iter().map(|d| &d.listen))
+        .any(|addr| addr.ip().is_unspecified());
+
+    for view in &cfg.views {
+        if has_wildcard_listener && !view.match_destinations.is_empty() {
+            diagnostics.push(ViewDiagnostic {
+                kind: ViewDiagnosticKind::WildcardDestinationListener,
+                view: view.name.clone(),
+                shadowed_by: None,
+                message: format!(
+                    "view `{}` uses `match_destinations` with a wildcard listener (`0.0.0.0`/`::`); Linux uses per-datagram `IP_PKTINFO`/`IPV6_RECVPKTINFO`, while non-Linux platforms fall back to socket bind address (use explicit listener IPs for cross-platform behavior)",
+                    view.name
+                ),
+            });
+        }
+    }
 
     for (idx, view) in non_default.iter().enumerate() {
         if is_empty_selector(view) {

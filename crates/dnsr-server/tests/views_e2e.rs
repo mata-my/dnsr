@@ -642,3 +642,156 @@ cache_partition = "shared-campus"
     rt2.shutdown().await;
     task2.abort();
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn wildcard_udp_listener_matches_per_datagram_destination_ip_sync_and_async() {
+    async fn send_connected_udp(
+        target: SocketAddr,
+        qname: &str,
+        rd: bool,
+    ) -> (ResponseCode, Option<Ipv4Addr>) {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        sock.connect(target).await.unwrap();
+        let mut buf = [0u8; 512];
+        let mut mb = MessageBuilder::new(
+            WireWriter::new(&mut buf, ResourceLimits::DEFAULT),
+            0x7172,
+            HeaderFlags::query(rd),
+            false,
+        )
+        .unwrap();
+        mb.push_question(&Question::new(
+            Name::from_presentation(qname).unwrap(),
+            RecordType::A,
+            RecordClass::IN,
+        ))
+        .unwrap();
+        let qlen = mb.finish().unwrap();
+        sock.send(&buf[..qlen]).await.unwrap();
+        let mut rbuf = [0u8; 2048];
+        let n = tokio::time::timeout(Duration::from_secs(2), sock.recv(&mut rbuf))
+            .await
+            .expect("connected UDP socket timed out waiting for matching source IP reply")
+            .unwrap();
+        let view = MessageView::parse(&rbuf[..n], ResourceLimits::DEFAULT).unwrap();
+        let rcode = view.header().flags.rcode();
+        let ip = view.answers().find_map(|rr| match rr.rdata() {
+            RDataRef::A(ip) => Some(ip),
+            _ => None,
+        });
+        (rcode, ip)
+    }
+
+    let dir = TempDirGuard::new("wildcard-pktinfo");
+    std::fs::write(dir.0.join("v1.zone"), zone_text("dst.example.", "10.1.0.1")).unwrap();
+    std::fs::write(dir.0.join("v2.zone"), zone_text("dst.example.", "10.2.0.2")).unwrap();
+
+    // 1. Sync authoritative mode on a single wildcard 0.0.0.0:0 UDP listener.
+    let toml_sync = r#"
+schema_version = 1
+[listeners]
+udp = ["0.0.0.0:0"]
+tcp = ["127.0.0.1:0"]
+[[views]]
+name = "dst_1"
+match_destinations = ["127.0.0.1/32"]
+[[views.zones]]
+origin = "dst.example."
+file = "v1.zone"
+[[views]]
+name = "dst_2"
+match_destinations = ["127.0.0.2/32"]
+[[views.zones]]
+origin = "dst.example."
+file = "v2.zone"
+"#;
+    let rt_sync = DnsRuntime::start(parse_config_str(toml_sync, &dir.0).unwrap())
+        .await
+        .unwrap();
+    let port_sync = rt_sync.local_udp_addrs()[0].port();
+    let target_1 = SocketAddr::from((Ipv4Addr::new(127, 0, 0, 1), port_sync));
+    let target_2 = SocketAddr::from((Ipv4Addr::new(127, 0, 0, 2), port_sync));
+
+    assert_eq!(
+        send_connected_udp(target_1, "www.dst.example.", false).await,
+        (ResponseCode::NOERROR, Some(Ipv4Addr::new(10, 1, 0, 1)))
+    );
+    assert_eq!(
+        send_connected_udp(target_2, "www.dst.example.", false).await,
+        (ResponseCode::NOERROR, Some(Ipv4Addr::new(10, 2, 0, 2)))
+    );
+    rt_sync.shutdown().await;
+
+    // 2. Async pipeline mode (both sync auth hit AND spawned async upstream forwarding miss).
+    let (up_a, task_a) = spawn_mock_upstream(
+        Ipv4Addr::new(198, 51, 100, 1),
+        Ipv4Addr::new(198, 51, 100, 10),
+    )
+    .await;
+    let (up_b, task_b) = spawn_mock_upstream(
+        Ipv4Addr::new(198, 51, 100, 2),
+        Ipv4Addr::new(198, 51, 100, 20),
+    )
+    .await;
+    let toml_async = format!(
+        r#"
+schema_version = 1
+[listeners]
+udp = ["0.0.0.0:0"]
+tcp = ["127.0.0.1:0"]
+[forwarding]
+upstreams = ["{up_a}"]
+timeout_ms = 500
+[forwarding.groups.pool-a]
+upstreams = ["{up_a}"]
+[forwarding.groups.pool-b]
+upstreams = ["{up_b}"]
+[[views]]
+name = "dst_1"
+match_destinations = ["127.0.0.1/32"]
+[views.resolution]
+recursion = true
+resolver_group = "pool-a"
+[[views.zones]]
+origin = "dst.example."
+file = "v1.zone"
+[[views]]
+name = "dst_2"
+match_destinations = ["127.0.0.2/32"]
+[views.resolution]
+recursion = true
+resolver_group = "pool-b"
+[[views.zones]]
+origin = "dst.example."
+file = "v2.zone"
+"#
+    );
+    let rt_async = DnsRuntime::start(parse_config_str(&toml_async, &dir.0).unwrap())
+        .await
+        .unwrap();
+    let port_async = rt_async.local_udp_addrs()[0].port();
+    let atarget_1 = SocketAddr::from((Ipv4Addr::new(127, 0, 0, 1), port_async));
+    let atarget_2 = SocketAddr::from((Ipv4Addr::new(127, 0, 0, 2), port_async));
+
+    assert_eq!(
+        send_connected_udp(atarget_1, "www.dst.example.", true).await,
+        (ResponseCode::NOERROR, Some(Ipv4Addr::new(10, 1, 0, 1)))
+    );
+    assert_eq!(
+        send_connected_udp(atarget_2, "www.dst.example.", true).await,
+        (ResponseCode::NOERROR, Some(Ipv4Addr::new(10, 2, 0, 2)))
+    );
+    assert_eq!(
+        send_connected_udp(atarget_1, "ext.example.", true).await,
+        (ResponseCode::NOERROR, Some(Ipv4Addr::new(198, 51, 100, 10)))
+    );
+    assert_eq!(
+        send_connected_udp(atarget_2, "ext.example.", true).await,
+        (ResponseCode::NOERROR, Some(Ipv4Addr::new(198, 51, 100, 20)))
+    );
+
+    rt_async.shutdown().await;
+    task_a.abort();
+    task_b.abort();
+}

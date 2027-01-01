@@ -502,6 +502,21 @@ fn configure_udp_socket(sock: &socket2::Socket) -> io::Result<std::net::UdpSocke
     let std_sock: std::net::UdpSocket = sock.try_clone()?.into();
     std_sock.set_nonblocking(false)?;
     std_sock.set_read_timeout(Some(UDP_READ_TIMEOUT))?;
+    #[cfg(target_os = "linux")]
+    if let Ok(local) = std_sock.local_addr()
+        && local.ip().is_unspecified()
+    {
+        use nix::sys::socket::{setsockopt, sockopt};
+        if local.is_ipv4() {
+            setsockopt(&std_sock, sockopt::Ipv4PacketInfo, &true)
+                .map_err(|err| io::Error::from_raw_os_error(err as i32))?;
+        } else {
+            setsockopt(&std_sock, sockopt::Ipv6RecvPacketInfo, &true)
+                .map_err(|err| io::Error::from_raw_os_error(err as i32))?;
+            // Best-effort IPv4 pktinfo for dual-stack IPv4-mapped IPv6 sockets.
+            let _ = setsockopt(&std_sock, sockopt::Ipv4PacketInfo, &true);
+        }
+    }
     Ok(std_sock)
 }
 
@@ -591,6 +606,7 @@ impl Drop for PooledBuf {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 fn send_udp_checked_std(
     socket: &std::net::UdpSocket,
     pkt: &[u8],
@@ -677,6 +693,78 @@ fn build_truncated_slip(query: &[u8], out: &mut [u8]) -> Option<usize> {
     Some(dnsr_proto::HEADER_LEN)
 }
 
+#[cfg(target_os = "linux")]
+fn send_udp_with_pktinfo(
+    socket: &std::net::UdpSocket,
+    pkt: &[u8],
+    peer: SocketAddr,
+    cmsg_owned: &nix::sys::socket::ControlMessageOwned,
+) {
+    use std::io::IoSlice;
+    use std::os::fd::AsRawFd;
+
+    use nix::sys::socket::{
+        ControlMessage, ControlMessageOwned, MsgFlags, SockaddrStorage, sendmsg,
+    };
+
+    let peer_ss = SockaddrStorage::from(peer);
+    let iov = [IoSlice::new(pkt)];
+    let fd = socket.as_raw_fd();
+    match cmsg_owned {
+        ControlMessageOwned::Ipv4PacketInfo(info) => {
+            let cmsgs = [ControlMessage::Ipv4PacketInfo(info)];
+            let _ = sendmsg(fd, &iov, &cmsgs, MsgFlags::empty(), Some(&peer_ss));
+        }
+        ControlMessageOwned::Ipv6PacketInfo(info6) => {
+            let cmsgs = [ControlMessage::Ipv6PacketInfo(info6)];
+            let _ = sendmsg(fd, &iov, &cmsgs, MsgFlags::empty(), Some(&peer_ss));
+        }
+        _ => {
+            let _ = socket.send_to(pkt, peer);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn send_udp_checked_linux(
+    socket: &std::net::UdpSocket,
+    pkt: &[u8],
+    query_pkt: &[u8],
+    peer: SocketAddr,
+    reply_pktinfo: Option<&nix::sys::socket::ControlMessageOwned>,
+    handler: &HandlerKind,
+    rrl: Option<&ResponseRateLimiter>,
+    slip_buf: &mut [u8],
+) {
+    if let Some(limiter) = rrl {
+        match limiter.check(peer.ip()) {
+            RrlDecision::Allow => {}
+            RrlDecision::Drop => {
+                handler.on_drop();
+                return;
+            }
+            RrlDecision::Slip => {
+                if let Some(slip_len) = build_truncated_slip(query_pkt, slip_buf)
+                    && let Some(slip_pkt) = slip_buf.get(..slip_len)
+                {
+                    if let Some(info) = reply_pktinfo {
+                        send_udp_with_pktinfo(socket, slip_pkt, peer, info);
+                    } else {
+                        let _ = socket.send_to(slip_pkt, peer);
+                    }
+                }
+                return;
+            }
+        }
+    }
+    if let Some(info) = reply_pktinfo {
+        send_udp_with_pktinfo(socket, pkt, peer, info);
+    } else {
+        let _ = socket.send_to(pkt, peer);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_async_udp_miss(
     socket: &Arc<std::net::UdpSocket>,
@@ -689,6 +777,7 @@ fn spawn_async_udp_miss(
     rt_handle: &tokio::runtime::Handle,
     peer: SocketAddr,
     dest_ip: std::net::IpAddr,
+    #[cfg(target_os = "linux")] reply_pktinfo: Option<nix::sys::socket::ControlMessageOwned>,
     query_pkt: &[u8],
 ) {
     let Ok(permit) = Arc::clone(in_flight).try_acquire_owned() else {
@@ -715,6 +804,18 @@ fn spawn_async_udp_miss(
             && let Some(resp_pkt) = task_resp_pooled.buf.get(..resp_len)
         {
             let mut task_slip_buf = [0u8; 512];
+            #[cfg(target_os = "linux")]
+            send_udp_checked_linux(
+                &task_sock,
+                resp_pkt,
+                &query_pooled.buf,
+                peer,
+                reply_pktinfo.as_ref(),
+                &task_handler_kind,
+                task_rrl.as_deref(),
+                &mut task_slip_buf,
+            );
+            #[cfg(not(target_os = "linux"))]
             send_udp_checked_std(
                 &task_sock,
                 resp_pkt,
@@ -741,21 +842,23 @@ fn run_udp_worker_thread(
     rt_handle: tokio::runtime::Handle,
 ) {
     use std::io::{IoSlice, IoSliceMut};
-    use std::net::{SocketAddrV4, SocketAddrV6};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
     use std::os::fd::AsRawFd;
 
     use nix::errno::Errno;
     use nix::sys::socket::{
-        ControlMessage, MsgFlags, MultiHeaders, SockaddrStorage, recvmmsg, sendmmsg,
+        ControlMessage, ControlMessageOwned, MsgFlags, MultiHeaders, SockaddrStorage, recvmmsg,
+        sendmmsg,
     };
     use nix::sys::time::TimeSpec;
+
+    const PKTINFO_CMSG_CAPACITY: usize = 64;
 
     let fd = socket.as_raw_fd();
     let local_ip = socket
         .local_addr()
-        .map_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), |a| {
-            a.ip()
-        });
+        .map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |a| a.ip());
+    let is_wildcard = local_ip.is_unspecified();
     let timeout = TimeSpec::from_duration(UDP_READ_TIMEOUT);
     let empty_cmsgs: &[ControlMessage<'_>] = &[];
 
@@ -765,9 +868,12 @@ fn run_udp_worker_thread(
     let mut resp_bufs: Vec<Vec<u8>> = (0..UDP_BATCH_SIZE)
         .map(|_| vec![0u8; udp_buf_bytes])
         .collect();
-    let mut recv_headers = MultiHeaders::<SockaddrStorage>::preallocate(UDP_BATCH_SIZE, None);
+    let recv_cmsg_buf = is_wildcard.then(|| Vec::with_capacity(PKTINFO_CMSG_CAPACITY));
+    let mut recv_headers =
+        MultiHeaders::<SockaddrStorage>::preallocate(UDP_BATCH_SIZE, recv_cmsg_buf);
     let mut send_headers = MultiHeaders::<SockaddrStorage>::preallocate(UDP_BATCH_SIZE, None);
-    let mut received: Vec<(usize, SockaddrStorage)> = Vec::with_capacity(UDP_BATCH_SIZE);
+    let mut received: Vec<(usize, SockaddrStorage, IpAddr, Option<ControlMessageOwned>)> =
+        Vec::with_capacity(UDP_BATCH_SIZE);
     let mut pending: Vec<(usize, usize, SockaddrStorage)> = Vec::with_capacity(UDP_BATCH_SIZE);
     let mut send_addrs: Vec<Option<SockaddrStorage>> = Vec::with_capacity(UDP_BATCH_SIZE);
     let mut slip_buf = [0u8; 512];
@@ -797,14 +903,42 @@ fn run_udp_worker_thread(
                 }
             };
             for msg in results {
-                if let Some(raw_addr) = msg.address {
-                    received.push((msg.bytes, raw_addr));
+                let Some(raw_addr) = msg.address else {
+                    continue;
+                };
+                let mut dst_ip = local_ip;
+                let mut reply_pktinfo: Option<ControlMessageOwned> = None;
+                if is_wildcard && let Ok(cmsgs) = msg.cmsgs() {
+                    for cmsg in cmsgs {
+                        match cmsg {
+                            ControlMessageOwned::Ipv4PacketInfo(mut info) => {
+                                dst_ip =
+                                    IpAddr::V4(Ipv4Addr::from(u32::from_be(info.ipi_addr.s_addr)));
+                                info.ipi_spec_dst = info.ipi_addr;
+                                info.ipi_addr.s_addr = 0;
+                                info.ipi_ifindex = 0;
+                                reply_pktinfo = Some(ControlMessageOwned::Ipv4PacketInfo(info));
+                                break;
+                            }
+                            ControlMessageOwned::Ipv6PacketInfo(info6) => {
+                                dst_ip = IpAddr::V6(Ipv6Addr::from(info6.ipi6_addr.s6_addr));
+                                reply_pktinfo = Some(ControlMessageOwned::Ipv6PacketInfo(info6));
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
                 }
+                received.push((msg.bytes, raw_addr, dst_ip, reply_pktinfo));
             }
         }
 
         let mut out_slot = 0usize;
-        for (recv_idx, &(msg_bytes, raw_addr)) in received.iter().enumerate() {
+        for (recv_idx, (msg_bytes, raw_addr, dst_ip, reply_pktinfo)) in received.iter().enumerate()
+        {
+            let msg_bytes = *msg_bytes;
+            let raw_addr = *raw_addr;
+            let dst_ip = *dst_ip;
             let peer = if let Some(v4) = raw_addr.as_sockaddr_in() {
                 SocketAddr::V4(SocketAddrV4::new(v4.ip(), v4.port()))
             } else if let Some(v6) = raw_addr.as_sockaddr_in6() {
@@ -826,11 +960,11 @@ fn run_udp_worker_thread(
 
             let handled_len = match &handler {
                 HandlerKind::Sync(sync_handler) => {
-                    sync_handler.handle_udp_with_dest(peer, local_ip, query_pkt, resp_buf)
+                    sync_handler.handle_udp_with_dest(peer, dst_ip, query_pkt, resp_buf)
                 }
                 HandlerKind::Async(async_handler) => {
                     match async_handler
-                        .try_handle_udp_sync_with_dest(peer, local_ip, query_pkt, resp_buf)
+                        .try_handle_udp_sync_with_dest(peer, dst_ip, query_pkt, resp_buf)
                     {
                         SyncFastPath::Handled(opt_len) => opt_len,
                         SyncFastPath::NeedsAsync => {
@@ -844,7 +978,8 @@ fn run_udp_worker_thread(
                                 &shutdown_flag,
                                 &rt_handle,
                                 peer,
-                                local_ip,
+                                dst_ip,
+                                reply_pktinfo.clone(),
                                 query_pkt,
                             );
                             None
@@ -880,8 +1015,14 @@ fn run_udp_worker_thread(
             };
 
             if let Some(len) = final_len {
-                pending.push((out_slot, len, raw_addr));
-                out_slot = out_slot.saturating_add(1);
+                if let Some(info) = reply_pktinfo {
+                    if let Some(pkt) = resp_buf.get(..len) {
+                        send_udp_with_pktinfo(&socket, pkt, peer, info);
+                    }
+                } else {
+                    pending.push((out_slot, len, raw_addr));
+                    out_slot = out_slot.saturating_add(1);
+                }
             }
         }
 

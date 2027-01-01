@@ -468,3 +468,38 @@ match_recursive_only = false
         "expected no diagnostics on disjoint views, got: {disjoint_diags:?}"
     );
 }
+
+#[test]
+fn diagnose_view_conflicts_warns_on_wildcard_destination_listener() {
+    use super::diagnostics::{ViewDiagnosticKind, diagnose_view_conflicts};
+
+    let wildcard_toml = r#"
+schema_version = 1
+[listeners]
+udp = ["0.0.0.0:5353"]
+[[views]]
+name = "dst-a"
+match_destinations = ["127.0.0.1/32"]
+"#;
+    let wildcard_cfg = parse_config_str(wildcard_toml, Path::new(".")).unwrap();
+    let wildcard_diags = diagnose_view_conflicts(&wildcard_cfg);
+    assert!(wildcard_diags.iter().any(|d| {
+        d.kind == ViewDiagnosticKind::WildcardDestinationListener && d.view == "dst-a"
+    }));
+
+    let explicit_toml = r#"
+schema_version = 1
+[listeners]
+udp = ["127.0.0.1:5353"]
+[[views]]
+name = "dst-a"
+match_destinations = ["127.0.0.1/32"]
+"#;
+    let explicit_cfg = parse_config_str(explicit_toml, Path::new(".")).unwrap();
+    let explicit_diags = diagnose_view_conflicts(&explicit_cfg);
+    assert!(
+        explicit_diags
+            .iter()
+            .all(|d| d.kind != ViewDiagnosticKind::WildcardDestinationListener)
+    );
+}
