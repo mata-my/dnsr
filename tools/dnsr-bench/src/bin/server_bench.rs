@@ -67,6 +67,7 @@ struct ServerBenchReport {
     authoritative_udp_ephemeral_client: LatencyReport,
     authoritative_tcp_loopback: LatencyReport,
     authoritative_udp_multicore: Vec<MulticoreUdpReport>,
+    multicore_scaling_diagnosis: Vec<MulticoreUdpReport>,
     protective_forwarding_loopback: ProtectiveForwardReport,
     cache_multicore_scaling: Vec<CacheThreadReport>,
     zone_large_scale: Vec<ZoneScaleReport>,
@@ -178,11 +179,14 @@ struct ZoneScaleReport {
 struct MulticoreUdpReport {
     udp_workers: usize,
     clients: usize,
+    client_ips: Vec<String>,
     queries: usize,
     qps: f64,
     min_qps: f64,
     max_qps: f64,
     cpu_secs: Option<f64>,
+    server_cpu_secs: Option<f64>,
+    client_cpu_secs: Option<f64>,
     qps_per_cpu_core: Option<f64>,
     loss_pct: f64,
     p50_us: f64,
@@ -249,6 +253,46 @@ fn read_self_cpu_secs() -> Option<f64> {
         let utime: u64 = fields.get(11)?.parse().ok()?;
         let stime: u64 = fields.get(12)?.parse().ok()?;
         Some(utime.saturating_add(stime) as f64 / CLK_TCK)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Sums CPU time (user + system seconds) across all `dnsr-udp-*` OS worker threads on Linux.
+fn read_self_udp_server_cpu_secs() -> Option<f64> {
+    #[cfg(target_os = "linux")]
+    {
+        const CLK_TCK: f64 = 100.0;
+        let entries = std::fs::read_dir("/proc/self/task").ok()?;
+        let mut total_ticks = 0u64;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(comm) = std::fs::read_to_string(path.join("comm")) else {
+                continue;
+            };
+            if !comm.trim().starts_with("dnsr-udp-") {
+                continue;
+            }
+            let Ok(stat) = std::fs::read_to_string(path.join("stat")) else {
+                continue;
+            };
+            let Some(close) = stat.rfind(')') else {
+                continue;
+            };
+            let fields: Vec<&str> = stat
+                .get(close.saturating_add(1)..)
+                .map(|s| s.split_whitespace().collect())
+                .unwrap_or_default();
+            if let (Some(u), Some(s)) = (
+                fields.get(11).and_then(|v| v.parse::<u64>().ok()),
+                fields.get(12).and_then(|v| v.parse::<u64>().ok()),
+            ) {
+                total_ticks = total_ticks.saturating_add(u).saturating_add(s);
+            }
+        }
+        Some(total_ticks as f64 / CLK_TCK)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -684,16 +728,31 @@ async fn bench_loopback_queries(
     Ok(aggregate_latency_reps(rep_reports))
 }
 
-async fn bench_authoritative_udp_multicore(
-    dir: &TempDirGuard,
-    qname: &Name,
-    smoke: bool,
+struct MulticoreBatchConfig<'a> {
+    dir: &'a TempDirGuard,
+    qname: &'a Name,
+    worker_counts: &'a [usize],
+    clients: usize,
+    client_addrs: &'a [Ipv4Addr],
+    warmup: usize,
+    queries: usize,
     reps: usize,
+}
+
+async fn bench_authoritative_udp_multicore_with_clients(
+    params: MulticoreBatchConfig<'_>,
 ) -> Result<Vec<MulticoreUdpReport>, String> {
-    let worker_counts: &[usize] = if smoke { &[1, 2] } else { &[1, 4, 8] };
-    let clients = if smoke { 4usize } else { 16usize };
-    let warmup = if smoke { 20usize } else { 500usize };
-    let queries = if smoke { 100usize } else { 10_000usize };
+    let MulticoreBatchConfig {
+        dir,
+        qname,
+        worker_counts,
+        clients,
+        client_addrs,
+        warmup,
+        queries,
+        reps,
+    } = params;
+    let client_ips: Vec<String> = client_addrs.iter().map(ToString::to_string).collect();
 
     let mut q_template = vec![0u8; 512];
     let mut builder = MessageBuilder::new(
@@ -746,7 +805,10 @@ async fn bench_authoritative_udp_multicore(
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
         let server_thread = std::thread::spawn(move || {
             let mut builder = tokio::runtime::Builder::new_multi_thread();
-            builder.worker_threads(udp_workers).enable_all();
+            builder
+                .worker_threads(udp_workers)
+                .thread_name("dnsr-mc-srv")
+                .enable_all();
             let server_rt = match builder.build() {
                 Ok(rt) => rt,
                 Err(err) => {
@@ -772,8 +834,10 @@ async fn bench_authoritative_udp_multicore(
             .await
             .map_err(|_| format!("mc server thread exited early ({udp_workers} workers)"))??;
 
+        let addrs: Arc<[Ipv4Addr]> = Arc::from(client_addrs);
         let run_batch = |count: usize, record: bool| {
             let tpl = Arc::clone(&q_template);
+            let addrs = Arc::clone(&addrs);
             async move {
                 let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
                 let mut set = tokio::task::JoinSet::new();
@@ -781,10 +845,14 @@ async fn bench_authoritative_udp_multicore(
                 for cid in 0..clients {
                     let t = Arc::clone(&tpl);
                     let c = Arc::clone(&counter);
+                    let src_ip = addrs
+                        .get(cid % addrs.len().max(1))
+                        .copied()
+                        .unwrap_or(Ipv4Addr::LOCALHOST);
                     set.spawn(async move {
                         let mut ok = 0usize;
                         let mut lats = Vec::new();
-                        let Ok(sock) = UdpSocket::bind("127.0.0.1:0").await else {
+                        let Ok(sock) = UdpSocket::bind(SocketAddr::from((src_ip, 0))).await else {
                             return (ok, lats);
                         };
                         if sock.connect(fixed_addr).await.is_err() {
@@ -839,7 +907,9 @@ async fn bench_authoritative_udp_multicore(
         let mut rep_runs = Vec::with_capacity(reps);
         for _ in 0..reps {
             let cpu_before = read_self_cpu_secs();
+            let srv_before = read_self_udp_server_cpu_secs();
             let (ok_total, mut lats, elapsed) = run_batch(queries, true).await;
+            let srv_after = read_self_udp_server_cpu_secs();
             let cpu_after = read_self_cpu_secs();
             lats.sort_by(f64::total_cmp);
             let secs = elapsed.as_secs_f64();
@@ -849,6 +919,14 @@ async fn bench_authoritative_udp_multicore(
                 0.0
             };
             let (cpu_secs, qps_per_cpu_core) = cpu_delta_and_rate(ok_total, cpu_before, cpu_after);
+            let server_cpu_secs = match (srv_before, srv_after) {
+                (Some(b), Some(a)) if a >= b => Some(a - b),
+                _ => None,
+            };
+            let client_cpu_secs = match (cpu_secs, server_cpu_secs) {
+                (Some(total), Some(srv)) if total >= srv => Some(total - srv),
+                _ => None,
+            };
             let loss_pct = if queries > 0 {
                 (queries.saturating_sub(ok_total) as f64) * 100.0 / (queries as f64)
             } else {
@@ -857,11 +935,14 @@ async fn bench_authoritative_udp_multicore(
             rep_runs.push(MulticoreUdpReport {
                 udp_workers,
                 clients,
+                client_ips: client_ips.clone(),
                 queries,
                 qps,
                 min_qps: qps,
                 max_qps: qps,
                 cpu_secs,
+                server_cpu_secs,
+                client_cpu_secs,
                 qps_per_cpu_core,
                 loss_pct,
                 p50_us: percentile(&lats, 50, 100),
@@ -884,6 +965,57 @@ async fn bench_authoritative_udp_multicore(
         reports.push(chosen);
     }
     Ok(reports)
+}
+
+async fn bench_authoritative_udp_multicore(
+    dir: &TempDirGuard,
+    qname: &Name,
+    smoke: bool,
+    reps: usize,
+) -> Result<Vec<MulticoreUdpReport>, String> {
+    let worker_counts: &[usize] = if smoke { &[1, 2] } else { &[1, 4, 8] };
+    let clients = if smoke { 4usize } else { 16usize };
+    let warmup = if smoke { 20usize } else { 500usize };
+    let queries = if smoke { 100usize } else { 10_000usize };
+    bench_authoritative_udp_multicore_with_clients(MulticoreBatchConfig {
+        dir,
+        qname,
+        worker_counts,
+        clients,
+        client_addrs: &[Ipv4Addr::LOCALHOST],
+        warmup,
+        queries,
+        reps,
+    })
+    .await
+}
+
+async fn bench_multicore_scaling_diagnosis(
+    dir: &TempDirGuard,
+    qname: &Name,
+    smoke: bool,
+    reps: usize,
+) -> Result<Vec<MulticoreUdpReport>, String> {
+    if smoke {
+        return Ok(Vec::new());
+    }
+    let addrs = [
+        Ipv4Addr::new(127, 0, 0, 1),
+        Ipv4Addr::new(127, 0, 0, 2),
+        Ipv4Addr::new(127, 0, 0, 3),
+        Ipv4Addr::new(127, 0, 0, 4),
+    ];
+    bench_authoritative_udp_multicore_with_clients(MulticoreBatchConfig {
+        dir,
+        qname,
+        worker_counts: &[4, 8],
+        clients: 64,
+        client_addrs: &addrs,
+        warmup: 500,
+        queries: 20_000,
+        reps,
+    })
+    .await
 }
 
 fn bench_cache_multicore(smoke: bool, reps: usize) -> Result<Vec<CacheThreadReport>, String> {
@@ -2048,6 +2180,8 @@ file = \"bench.zone\"
 
     let authoritative_udp_multicore =
         bench_authoritative_udp_multicore(&dir, &auth_qname, smoke, reps).await?;
+    let multicore_scaling_diagnosis =
+        bench_multicore_scaling_diagnosis(&dir, &auth_qname, smoke, reps).await?;
 
     let upstream_addr = spawn_mock_upstream().await?;
     let fwd_cfg_text = format!(
@@ -2132,6 +2266,7 @@ file = \"bench.zone\"
         authoritative_udp_ephemeral_client,
         authoritative_tcp_loopback,
         authoritative_udp_multicore,
+        multicore_scaling_diagnosis,
         protective_forwarding_loopback: ProtectiveForwardReport {
             rpz_rules,
             blocked_rpz_hit,

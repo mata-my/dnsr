@@ -56,41 +56,54 @@ Evidence: [coverage/evidence/r4-server-vs-competitors.json](coverage/evidence/r4
 | **dnsrd** | **490,164** | **141,343** | **7.4 MiB** | **#1 · 1.07x Unbound · 3.5x less PSS** |
 | Unbound 1.19.2 | 458,517 | 129,866 | 25.9 MiB | 1.07x slower · 3.5x PSS |
 
-#### 20-view authoritative (vs BIND 9.18.39)
+#### 20-view authoritative (4-way vs BIND 9.18.39)
 
-Equal CPU budget: 4 pinned cores per server (`taskset -c 0-3`, `--workers 4`) · `dnsperf 2.14.0` on cores 4-15 · 3 alternating runs · 0.00% packet loss · 20 views (19 CIDR views + 1 default, client hitting late view 15), 10 shared zones + per-view override zone.
-Evidence: [coverage/evidence/r4-views-vs-bind.json](coverage/evidence/r4-views-vs-bind.json) · Reproduce: [benchmarks/compare_views.sh](benchmarks/compare_views.sh).
+Equal CPU budget: 4 pinned cores per server (taskset -c 0-3, --workers 4) · dnsperf 2.14.0 on cores 4-15 · 3 alternating runs · 0/0 (0.00%) lost queries across all four servers and all three workloads · 20 views (19 CIDR views + 1 default), 10 shared zones + per-view override zone.
+Evidence: [coverage/evidence/r4-views-vs-bind.json](coverage/evidence/r4-views-vs-bind.json) (commit `79d0dac`) · Reproduce: [benchmarks/compare_views.sh](benchmarks/compare_views.sh).
 
-| Workload | Server | Median QPS | QPS / core | Avg Lat (us) | Loaded PSS | Comparison |
-|---|---|---:|---:|---:|---:|---|
-| UDP | **dnsrd** | **436,442** | **149,735** | **211.0** | **8.7 MiB** | **1.66x QPS · 1.75x lower lat · 24.4x less PSS** |
-| UDP | BIND 9.18.39 | 262,217 | 88,472 | 369.0 | 212.0 MiB | 1.66x slower · 24.4x PSS |
-| TCP | **dnsrd** | **587,127** | **160,594** | **51.0** | **10.3 MiB** | **2.74x QPS · 6.12x lower lat · 21.0x less PSS** |
-| TCP | BIND 9.18.39 | 214,343 | 86,897 | 312.0 | 216.6 MiB | 2.74x slower · 21.0x PSS |
+| Workload | Server | Median QPS | QPS / core | Avg Lat (us) | Lost (med/tot) | Loaded PSS | Comparison |
+|---|---|---:|---:|---:|---:|---:|---|
+| UDP (view 15) | **dnsrd (shared)** | **374,012** | **135,897** | **254.0** | 0/0 (0.00%) | **7.1 MiB** | **1.35x in-view · 1.34x dup · 28.7x less PSS** |
+| UDP (view 15) | dnsrd (duplicated) | 428,671 | 135,103 | 214.0 | 0/0 (0.00%) | 12.7 MiB | 1.54x in-view · 16.1x less PSS |
+| UDP (view 15) | BIND 9.18.39 (`in-view`) | 278,063 | 81,120 | 346.0 | 0/0 (0.00%) | 204.1 MiB | 1.35x slower · 28.7x PSS |
+| UDP (view 15) | BIND 9.18.39 (duplicated) | 279,706 | 82,856 | 339.0 | 0/0 (0.00%) | 209.4 MiB | 1.34x slower · 29.5x PSS |
+| TCP (view 15) | **dnsrd (shared)** | **954,915** | **251,032** | **61.0** | 0/0 (0.00%) | **7.9 MiB** | **4.96x in-view · 4.72x dup · 26.3x less PSS** |
+| TCP (view 15) | dnsrd (duplicated) | 795,961 | 218,432 | 61.0 | 0/0 (0.00%) | 13.3 MiB | 4.13x in-view · 15.6x less PSS |
+| TCP (view 15) | BIND 9.18.39 (`in-view`) | 192,537 | 74,649 | 253.0 | 0/0 (0.00%) | 208.0 MiB | 4.96x slower · 26.3x PSS |
+| TCP (view 15) | BIND 9.18.39 (duplicated) | 202,365 | 77,932 | 271.0 | 0/0 (0.00%) | 214.5 MiB | 4.72x slower · 27.2x PSS |
+| UDP (8 views) | **dnsrd (shared)** | **565,317** | **144,883** | **1,392.8** | 0/0 (0.00%) | **8.3 MiB** | **1.75x in-view · 1.63x dup · 25.2x less PSS** |
+| UDP (8 views) | dnsrd (duplicated) | 528,270 | 151,172 | 1,386.3 | 0/0 (0.00%) | 13.6 MiB | 1.64x in-view · 15.4x less PSS |
+| UDP (8 views) | BIND 9.18.39 (`in-view`) | 322,283 | 88,165 | 2,468.7 | 0/0 (0.00%) | 209.1 MiB | 1.75x slower · 25.2x PSS |
+| UDP (8 views) | BIND 9.18.39 (duplicated) | 346,279 | 92,495 | 2,287.2 | 0/0 (0.00%) | 214.8 MiB | 1.63x slower · 25.9x PSS |
+
+Persistent TCP connections default to unlimited queries per connection with idle and per-IP connection bounds, and explicit per-connection caps drain with graceful TCP FIN to prevent mid-pipeline resets.
 
 <details>
 <summary>Full-server scaling, 1M-record zone, and 1M-rule policy baselines</summary>
 
-Evidence: [coverage/evidence/r4-server-baseline.json](coverage/evidence/r4-server-baseline.json) (commit `b1b12af`, 3 repetitions). Reproduce with `cargo run --release -p dnsr-bench --bin server_bench -- --reps 3 --out coverage/evidence/r4-server-baseline.json`.
+Evidence: [coverage/evidence/r4-server-baseline.json](coverage/evidence/r4-server-baseline.json) (commit `79d0dac`, 3 repetitions). Reproduce with `cargo run --release -p dnsr-bench --bin server_bench -- --reps 3 --out coverage/evidence/r4-server-baseline.json`.
 
 | Workload | Median latency | p95 latency | Throughput |
 |---|---:|---:|---:|
-| Authoritative UDP multi-worker (1 / 4 / 8 workers, 16 clients, 10,000 queries) | 73.0 / 33.1 / 32.9 us | 86.2 / 53.5 / 54.1 us | 216,061 / 460,449 / 460,818 QPS |
-| Authoritative UDP loopback (persistent connected socket, 1,000-record zone) | 30.2 us | 31.4 us | 32,736 QPS |
-| Authoritative UDP ephemeral client (default `UdpTransport`, 1,000-record zone) | 50.7 us | 57.1 us | 19,256 QPS |
-| Authoritative TCP loopback (1,000-record zone) | 33.7 us | 40.9 us | 28,562 QPS |
-| Sharded cache hit scaling (1 / 4 / 8 threads) | — | — | 5.13M / 12.13M (2.36x) / 15.67M (3.05x) ops/s |
-| Authoritative zone scale (100,000 records, 698.6 ms compile, 74.5 MiB) | 2,049 ns | — | 487,984 QPS |
-| Authoritative zone scale (1,000,000 records, 8,505.7 ms compile, 689.9 MiB) | 2,509 ns | — | 398,608 QPS |
-| Protective policy evaluation (100,000 rules, 32.8 ms compile) | 147.2 ns | — | 6.79M QPS |
-| Protective policy evaluation (1,000,000 rules, 561.8 ms compile, 175.5 MiB) | 149.4 ns | — | 6.69M QPS |
-| Live protected forwarding UDP (1,000,000 RPZ rules, 2,289.1 ms compile, 0.0% loss) | 52.4 us blocked / 53.3 us cached | 59.2 / 58.9 us | 18,364 / 18,317 QPS |
-| Concurrent dynamic updates under live UDP traffic (24 durable updates, 0.0% loss) | 351.0 us update commit | 401.6 us update commit | 117,274 UDP QPS |
-| Shared zone deduplication (100 shared zones x 100 views, 10,000 bindings, fresh subprocess) | 105.8 ms vs 2,170.7 ms compile (20.5x) | — | 73.1 vs 335.8 MiB PSS (**4.59x** less) |
-| View selection (1 vs 100 views, select / with auth lookup) | 5.8 vs 18.1 ns / 47.3 vs 61.1 ns | — | — |
-| Client CIDR matching (100 / 10,000 / 100,000 CIDRs across 10 views) | 17.5 / 32.6 / 40.6 ns | — | — |
-| Concurrent simulation under live UDP (200 simulations, 0.0% loss) | 1.14 us simulate / 3.15 us effective all-views | 1.18 / 3.23 us | 44,167 UDP QPS |
-| Concurrent large-view simulation (100 views / 10,000 CIDRs, 0.0% loss) | 6.38 us simulate / 129.58 us effective all-views | 6.74 / 137.16 us | 44,035 UDP QPS |
+| Authoritative UDP multi-worker (1 / 4 / 8 workers, 16 clients, 127.0.0.1, 10,000 queries) | 74.1 / 31.8 / 32.7 us | 87.4 / 52.9 / 52.7 us | 213,184 / 476,938 / 464,069 QPS |
+| Authoritative UDP scaling diagnosis (4 / 8 workers, 64 clients, 127.0.0.1..127.0.0.4, 20,000 queries) | 140.9 / 109.0 us | 506.8 / 294.4 us | 314,437 / 493,334 QPS (**1.57x**) |
+| Authoritative UDP loopback (persistent connected socket, 1,000-record zone) | 31.3 us | 32.9 us | 31,536 QPS |
+| Authoritative UDP ephemeral client (default `UdpTransport`, 1,000-record zone) | 53.0 us | 58.8 us | 18,499 QPS |
+| Authoritative TCP loopback (1,000-record zone) | 41.0 us | 43.5 us | 25,899 QPS |
+| Sharded cache hit scaling (1 / 4 / 8 threads) | — | — | 4.96M / 11.57M (2.33x) / 14.64M (2.95x) ops/s |
+| Authoritative zone scale (100,000 records, 735.2 ms compile, 74.5 MiB) | 2,208 ns | — | 452,894 QPS |
+| Authoritative zone scale (1,000,000 records, 8,654.8 ms compile, 689.9 MiB) | 2,576 ns | — | 388,195 QPS |
+| Protective policy evaluation (100,000 rules, 31.7 ms compile) | 156.1 ns | — | 6.41M QPS |
+| Protective policy evaluation (1,000,000 rules, 580.1 ms compile, 175.5 MiB) | 154.7 ns | — | 6.46M QPS |
+| Live protected forwarding UDP (1,000,000 RPZ rules, 2,344.9 ms compile, 0.0% loss) | 53.7 us blocked / 53.6 us cached | 59.3 / 59.0 us | 18,267 / 18,262 QPS |
+| Concurrent dynamic updates under live UDP traffic (24 durable updates, 0.0% loss) | 323.1 us update commit | 348.7 us update commit | 119,753 UDP QPS |
+| Shared zone deduplication (100 shared zones x 100 views, 10,000 bindings, fresh subprocess) | 107.3 ms vs 2,238.9 ms compile (20.9x) | — | 73.1 vs 336.1 MiB PSS (**4.60x** less) |
+| View selection (1 vs 100 views, select / with auth lookup) | 6.0 vs 18.5 ns / 50.8 vs 62.2 ns | — | — |
+| Client CIDR matching (100 / 10,000 / 100,000 CIDRs across 10 views) | 17.3 / 33.3 / 40.7 ns | — | — |
+| Concurrent simulation under live UDP (200 simulations, 0.0% loss) | 1.13 us simulate / 3.18 us effective all-views | 1.60 / 4.56 us | 44,277 UDP QPS |
+| Concurrent large-view simulation (100 views / 10,000 CIDRs, 0.0% loss) | 6.59 us simulate / 145.46 us effective all-views | 6.86 / 154.10 us | 43,127 UDP QPS |
+
+With 64 clients across 127.0.0.1..127.0.0.4, UDP throughput scales from 314,437 QPS at 4 workers (0.13 s server / 0.16 s client CPU) to 493,334 QPS at 8 workers (0.15 s server / 0.17 s client CPU), showing the 16-client 127.0.0.1 plateau reflects client and 4-tuple saturation rather than server lock contention.
 
 Single-core pre-encoded authoritative lookup and wire emit measured 38.8 ns median (25.79M QPS) in the frozen engine benchmark (`cargo run --release -p dnsr-bench --bin auth_bench`).
 
@@ -127,7 +140,7 @@ See [benchmarks/README.md](benchmarks/README.md) for methodology.
 | **Encrypted & fast transport** | `SO_REUSEPORT` multi-worker UDP, pipelined TCP, DoT and DoH listeners with atomic certificate reload | RFC 7766, 7858, 8484, 9715 |
 | **Protective DNS & filtering** | Client admission control, conditional forwarding, named upstream groups with failover and serve-stale, response-phase RPZ for IP, NSIP, NSDNAME, and CNAME, truncate and mirror actions, hit counters, DNS64 | RFC 6147, 8767, 8914, 9520 |
 | **Abuse & rebinding defense** | Sharded per-subnet rate limiting with TCP slip, per-IP TCP and DoT connection limits, interoperable DNS Cookies, case randomization, selective EDNS Client Subnet, DNS rebinding guard covering private, loopback, transition, and special-use IPv4/IPv6 ranges plus HTTPS and SVCB hints | RFC 7871, 7873, 9018, 9460 |
-| **Operations & privacy** | Zero-drop hot reloads, compare-and-swap, instant rollback, secret-free recovery bundles written with private permissions, zeroized key material, server-side role-bound admin tokens (`DNSR_ADMIN_AUTH_TOKEN`, `DNSR_ADMIN_OPERATOR_TOKEN`, `DNSR_ADMIN_READONLY_TOKEN`), optional native admin HTTPS, fail-closed access and redaction defaults | — |
+| **Operations & privacy** | Zero-drop hot reloads, compare-and-swap, instant rollback, fail-fast listener startup with worker-health `/healthz` and `/readyz`, lock-free fixed-cardinality per-view Prometheus metrics, secret-free recovery bundles written with private permissions, zeroized key material, server-side role-bound admin tokens (`DNSR_ADMIN_AUTH_TOKEN`, `DNSR_ADMIN_OPERATOR_TOKEN`, `DNSR_ADMIN_READONLY_TOKEN`), optional native admin HTTPS, fail-closed access and redaction defaults | — |
 
 ## Quick start
 

@@ -598,10 +598,10 @@ async fn handle_dot_conn(
     let mut resp_buf = vec![0u8; u16::MAX as usize];
     let mut frame_buf = vec![0u8; TCP_LEN_PREFIX_BYTES.saturating_add(u16::MAX as usize)];
     let mut handled_queries: usize = 0;
-    let query_cap = max_queries_per_conn.max(1);
+    let query_cap = max_queries_per_conn;
 
     loop {
-        if *shutdown_rx.borrow() || handled_queries >= query_cap {
+        if *shutdown_rx.borrow() || (query_cap > 0 && handled_queries >= query_cap) {
             break;
         }
         let read_prefix = tokio::select! {

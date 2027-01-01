@@ -53,8 +53,10 @@ pub const DEFAULT_MAX_IN_FLIGHT: usize = 1024;
 /// Default maximum concurrent active TCP/DoT connections permitted from one client IP.
 pub const DEFAULT_MAX_CONNECTIONS_PER_IP: usize = 64;
 
-/// Default maximum DNS queries served on a single persistent TCP/DoT connection.
-pub const DEFAULT_MAX_QUERIES_PER_CONNECTION: usize = 100_000;
+/// Default maximum DNS queries served on a single persistent TCP/DoT connection
+/// (`0` = unlimited, bounded by `tcp_idle_timeout`, `max_tcp_connections`, and
+/// `max_connections_per_ip`).
+pub const DEFAULT_MAX_QUERIES_PER_CONNECTION: usize = 0;
 
 /// Minimum and maximum accept-error backoff durations (`EMFILE` spin prevention).
 const ACCEPT_BACKOFF_MIN: Duration = Duration::from_millis(5);
@@ -134,6 +136,7 @@ pub struct ServerListenerConfig {
     /// Maximum concurrent active TCP connections permitted from a single client IP.
     pub max_connections_per_ip: usize,
     /// Maximum DNS queries served on one persistent TCP connection before closing cleanly.
+    /// Maximum DNS queries served on a single persistent TCP connection (`0` = unlimited).
     pub max_queries_per_connection: usize,
     /// Maximum idle duration waiting for the next TCP frame prefix.
     pub tcp_idle_timeout: Duration,
@@ -1640,7 +1643,7 @@ async fn handle_tcp_connection(
     let mut frame_deadline: Option<std::time::Instant> = None;
     let mut eof = false;
     let mut handled_queries: usize = 0;
-    let query_cap = max_queries_per_conn.max(1);
+    let query_cap = max_queries_per_conn;
     let mut write_buf = Vec::with_capacity(TCP_WRITE_BUF_INIT);
     let mut resp_buf = vec![0u8; usize::from(u16::MAX)];
     let mut frame_buf = vec![0u8; usize::from(u16::MAX).saturating_add(TCP_LEN_PREFIX_BYTES)];
@@ -1762,11 +1765,16 @@ async fn handle_tcp_connection(
                     break 'conn;
                 }
             }
+            if query_cap > 0 && handled_queries >= query_cap {
+                break;
+            }
         }
 
-        if handled_queries >= query_cap {
+        if query_cap > 0 && handled_queries >= query_cap {
             let _ =
                 flush_write_buf(&mut stream, &mut write_buf, read_timeout, &mut shutdown_rx).await;
+            let _ = tokio::time::timeout(read_timeout, stream.shutdown()).await;
+            drain_before_close(&mut stream).await;
             break 'conn;
         }
         if !flush_write_buf(&mut stream, &mut write_buf, read_timeout, &mut shutdown_rx).await {
@@ -1868,6 +1876,20 @@ fn append_framed_message(
     write_buf.extend_from_slice(&len_u16.to_be_bytes());
     write_buf.extend_from_slice(payload);
     true
+}
+
+async fn drain_before_close(stream: &mut TcpStream) {
+    const DRAIN_TIMEOUT: Duration = Duration::from_millis(25);
+    const DRAIN_MAX_BYTES: usize = 64 * 1024;
+    let mut sink = [0u8; 2048];
+    let mut drained = 0usize;
+    let deadline = tokio::time::Instant::now() + DRAIN_TIMEOUT;
+    while drained < DRAIN_MAX_BYTES {
+        match tokio::time::timeout_at(deadline, stream.read(&mut sink)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+            Ok(Ok(n)) => drained = drained.saturating_add(n),
+        }
+    }
 }
 
 async fn flush_write_buf(
@@ -2501,6 +2523,50 @@ mod tests {
                 .unwrap();
             assert_eq!(got, expected.as_bytes());
         }
+
+        running.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn tcp_max_queries_per_connection_sends_graceful_fin_without_rst() {
+        let cfg = ServerListenerConfig {
+            tcp_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            tcp_idle_timeout: Duration::from_secs(2),
+            tcp_read_timeout: Duration::from_secs(2),
+            max_queries_per_connection: 2,
+            ..ServerListenerConfig::default()
+        };
+        let running = BoundDnsServer::bind_async(cfg, Arc::new(AsyncEchoHandler))
+            .await
+            .unwrap()
+            .try_spawn()
+            .unwrap();
+        let tcp_addr = running.local_tcp_addrs()[0];
+
+        let mut stream = TcpStream::connect(tcp_addr).await.unwrap();
+        let mut batch = Vec::new();
+        for i in 0..4usize {
+            let payload = format!("cap-{i}");
+            let mut frame = vec![0u8; payload.len() + TCP_LEN_PREFIX_BYTES];
+            let flen = encode_tcp_frame(payload.as_bytes(), &mut frame, &TransportLimits::DEFAULT)
+                .unwrap();
+            batch.extend_from_slice(&frame[..flen]);
+        }
+        stream.write_all(&batch).await.unwrap();
+        stream.flush().await.unwrap();
+
+        for i in 0..2usize {
+            let expected = format!("cap-{i}");
+            let got = tokio::time::timeout(Duration::from_secs(2), recv_frame(&mut stream))
+                .await
+                .unwrap();
+            assert_eq!(got, expected.as_bytes());
+        }
+        let mut trailing = [0u8; 16];
+        let eof = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut trailing))
+            .await
+            .unwrap();
+        assert_eq!(eof.unwrap(), 0, "expected clean TCP EOF without RST");
 
         running.shutdown().await;
     }

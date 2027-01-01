@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Reproducible, equal-CPU 20-view comparative benchmark harness: dnsrd vs BIND 9 (named).
+# Reproducible, equal-CPU 4-way 20-view comparative benchmark harness:
+#   1. dnsrd_shared      (dnsrd with [zone_sets])
+#   2. dnsrd_duplicated  (dnsrd with duplicated per-view zones)
+#   3. named_in_view     (BIND 9 with primary in v0 and `in-view "v0";` in v1..default)
+#   4. named_duplicated  (BIND 9 with duplicated per-view zones)
+#
 # Uses AppArmor-sanctioned /var/cache/bind/dnsr-views-bench-$$ when writable (never modifies AppArmor),
 # with automatic cleanup on EXIT.
 
@@ -16,6 +21,9 @@ UDP_THREADS="${UDP_THREADS:-4}"
 TCP_DURATION="${TCP_DURATION:-5}"
 TCP_CLIENTS="${TCP_CLIENTS:-8}"
 TCP_THREADS="${TCP_THREADS:-2}"
+MC_VIEWS="${MC_VIEWS:-8}"
+MC_CLIENTS_PER_VIEW="${MC_CLIENTS_PER_VIEW:-2}"
+MC_THREADS_PER_VIEW="${MC_THREADS_PER_VIEW:-1}"
 WARMUP_DURATION="${WARMUP_DURATION:-2}"
 SHARED_ZONES="${SHARED_ZONES:-10}"
 RECORDS_PER_SHARED_ZONE="${RECORDS_PER_SHARED_ZONE:-50}"
@@ -91,7 +99,12 @@ else
     BIND_WORK_OWNED=0
 fi
 
-mkdir -p "${TMP_WORK}/raw" "${TMP_WORK}/dnsrd/zones" "${BIND_WORK}/zones"
+mkdir -p "${TMP_WORK}/raw" \
+    "${TMP_WORK}/dnsrd_shared/zones" \
+    "${TMP_WORK}/dnsrd_duplicated/zones" \
+    "${BIND_WORK}/zones"
+
+SERVERS=("dnsrd_shared" "dnsrd_duplicated" "named_in_view" "named_duplicated")
 
 declare -A SERVER_PIDS=()
 declare -A SERVER_LOGS=()
@@ -145,9 +158,13 @@ cleanup() {
     if [[ "${BIND_WORK_OWNED}" -eq 1 ]]; then
         rm -rf "${BIND_WORK}"
     else
-        rm -f "${BIND_WORK}/named.conf" "${BIND_WORK}/named.log" "${BIND_WORK}/named.pid" \
-            "${BIND_WORK}/session.key" "${BIND_WORK}/named_dump.db" "${BIND_WORK}/named.stats" \
-            "${BIND_WORK}/named.memstats"
+        rm -f "${BIND_WORK}/named_in_view.conf" "${BIND_WORK}/named_duplicated.conf" \
+            "${BIND_WORK}/named_in_view.log" "${BIND_WORK}/named_duplicated.log" \
+            "${BIND_WORK}/named_in_view.pid" "${BIND_WORK}/named_duplicated.pid" \
+            "${BIND_WORK}/session_in_view.key" "${BIND_WORK}/session_duplicated.key" \
+            "${BIND_WORK}/named_dump_in_view.db" "${BIND_WORK}/named_dump_duplicated.db" \
+            "${BIND_WORK}/named_in_view.stats" "${BIND_WORK}/named_duplicated.stats" \
+            "${BIND_WORK}/named_in_view.memstats" "${BIND_WORK}/named_duplicated.memstats"
         rm -rf "${BIND_WORK}/zones"
     fi
     rm -rf "${TMP_WORK}"
@@ -287,31 +304,39 @@ VER_DNSRD="$("${DNSRD_BIN}" --version 2>&1 | head -n 1 || echo "dnsrd (unknown)"
 VER_NAMED="$(named -v 2>&1 | head -n 1 || echo "unknown")"
 VER_DNSPERF="$(dpkg-query -W -f='dnsperf ${Version}\n' dnsperf 2>/dev/null | head -n 1 || echo "dnsperf")"
 
-PORT_DNSRD=$((PORT_BASE + 0))
-PORT_NAMED=$((PORT_BASE + 1))
+PORT_DNSRD_SHARED=$((PORT_BASE + 0))
+PORT_DNSRD_DUP=$((PORT_BASE + 1))
+PORT_NAMED_INVIEW=$((PORT_BASE + 2))
+PORT_NAMED_DUP=$((PORT_BASE + 3))
 
-# Generate identical 20-view config (19 CIDR views + 1 default catch-all, 10 shared zones,
-# per-view portal.corp.example override zone). Client 127.0.0.1 matches view v15.
-EXPECTED_IP="192.0.2.$((200 + ACTIVE_VIEW_IDX))"
+# View CIDR mapping:
+#   v0..v7    -> 127.0.0.10/32..127.0.0.17/32 (portal override 192.0.2.210..217)
+#   v15       -> 127.0.0.1/32                  (portal override 192.0.2.225)
+#   remaining -> 10.<v>.0.0/24                 (portal override 192.0.2.<100+v>)
+#   default   -> default = true / any          (portal override 192.0.2.119)
+EXPECTED_IP="192.0.2.225"
 QUERY_FILE="${TMP_WORK}/queries.txt"
-DNSRD_CFG="${TMP_WORK}/dnsrd/dnsrd.toml"
-NAMED_CFG="${BIND_WORK}/named.conf"
+DNSRD_SHARED_CFG="${TMP_WORK}/dnsrd_shared/dnsrd.toml"
+DNSRD_DUP_CFG="${TMP_WORK}/dnsrd_duplicated/dnsrd.toml"
+NAMED_INVIEW_CFG="${BIND_WORK}/named_in_view.conf"
+NAMED_DUP_CFG="${BIND_WORK}/named_duplicated.conf"
 
-python3 - "${TMP_WORK}/dnsrd" "${BIND_WORK}" "${QUERY_FILE}" \
-    "${PORT_DNSRD}" "${PORT_NAMED}" "${WORKERS}" \
-    "${TOTAL_VIEWS}" "${ACTIVE_VIEW_IDX}" "${SHARED_ZONES}" "${RECORDS_PER_SHARED_ZONE}" \
+python3 - "${TMP_WORK}/dnsrd_shared" "${TMP_WORK}/dnsrd_duplicated" "${BIND_WORK}" "${QUERY_FILE}" \
+    "${PORT_DNSRD_SHARED}" "${PORT_DNSRD_DUP}" "${PORT_NAMED_INVIEW}" "${PORT_NAMED_DUP}" "${WORKERS}" \
+    "${TOTAL_VIEWS}" "${ACTIVE_VIEW_IDX}" "${MC_VIEWS}" "${SHARED_ZONES}" "${RECORDS_PER_SHARED_ZONE}" \
     "${EXPECTED_IP}" <<'PY'
 import os, sys
 
 (
-    dnsrd_dir, bind_dir, query_path,
-    port_dnsrd, port_named, workers,
-    total_views, active_idx, shared_zones, recs_per_shared,
+    dnsrd_shared_dir, dnsrd_dup_dir, bind_dir, query_path,
+    port_dnsrd_shared, port_dnsrd_dup, port_named_inview, port_named_dup, workers,
+    total_views, active_idx, mc_views, shared_zones, recs_per_shared,
     expected_ip,
 ) = sys.argv[1:]
 
 total_views = int(total_views)
 active_idx = int(active_idx)
+mc_views = int(mc_views)
 shared_zones = int(shared_zones)
 recs_per_shared = int(recs_per_shared)
 
@@ -329,96 +354,124 @@ def write_zone(path, origin, records):
     with open(path, "w") as f:
         f.write(content)
 
+def view_cidr(v):
+    if v < mc_views:
+        return f"127.0.0.{10 + v}/32"
+    if v == active_idx:
+        return "127.0.0.1/32"
+    return f"10.{v}.0.0/24"
+
+def view_override_ip(v):
+    if v < mc_views:
+        return f"192.0.2.{210 + v}"
+    if v == active_idx:
+        return expected_ip
+    return f"192.0.2.{100 + v}"
+
 queries = []
 for z in range(shared_zones):
     origin = f"common-{z}.example."
     recs = [(f"host-{r}", f"10.50.{z}.{r}") for r in range(recs_per_shared)]
     fname = f"zones/common-{z}.zone"
-    write_zone(os.path.join(dnsrd_dir, fname), origin, recs)
-    write_zone(os.path.join(bind_dir, fname), origin, recs)
+    for d in (dnsrd_shared_dir, dnsrd_dup_dir, bind_dir):
+        write_zone(os.path.join(d, fname), origin, recs)
     for r in range(0, recs_per_shared, 5):
         queries.append(f"host-{r}.{origin} A\n")
 
 for v in range(total_views):
     origin = "portal.corp.example."
-    ip = expected_ip if v == active_idx else f"192.0.2.{100 + v}"
+    ip = view_override_ip(v)
     fname = f"zones/portal-v{v}.zone"
-    write_zone(os.path.join(dnsrd_dir, fname), origin, [("www", ip), ("api", ip)])
-    write_zone(os.path.join(bind_dir, fname), origin, [("www", ip), ("api", ip)])
+    for d in (dnsrd_shared_dir, dnsrd_dup_dir, bind_dir):
+        write_zone(os.path.join(d, fname), origin, [("www", ip), ("api", ip)])
 
 queries.extend(["www.portal.corp.example. A\n"] * 20)
 with open(query_path, "w") as qf:
     qf.writelines(queries)
 
-# dnsrd TOML config with [zone_sets.shared]
-dlines = [
-    "schema_version = 1\n\n",
-    "[listeners]\n",
-    f'udp = ["127.0.0.1:{port_dnsrd}"]\n',
-    f'tcp = ["127.0.0.1:{port_dnsrd}"]\n',
-    f"udp_workers = {workers}\n\n",
-]
-for z in range(shared_zones):
-    dlines.append(
-        f'[[zone_sets.shared]]\norigin = "common-{z}.example."\nfile = "zones/common-{z}.zone"\n\n'
-    )
-for v in range(total_views):
-    if v == total_views - 1:
+def write_dnsrd_cfg(path, port, shared):
+    dlines = [
+        "schema_version = 1\n\n",
+        "[listeners]\n",
+        f'udp = ["127.0.0.1:{port}"]\n',
+        f'tcp = ["127.0.0.1:{port}"]\n',
+        f"udp_workers = {workers}\n\n",
+    ]
+    if shared:
+        for z in range(shared_zones):
+            dlines.append(
+                f'[[zone_sets.shared]]\norigin = "common-{z}.example."\nfile = "zones/common-{z}.zone"\n\n'
+            )
+    for v in range(total_views):
+        if v == total_views - 1:
+            dlines.append('[[views]]\nname = "default"\ndefault = true\n')
+        else:
+            dlines.append(f'[[views]]\nname = "v{v}"\nmatch_clients = ["{view_cidr(v)}"]\n')
+        if shared:
+            dlines.append('zone_sets = ["shared"]\n\n')
+        else:
+            dlines.append("\n")
+            for z in range(shared_zones):
+                dlines.append(
+                    f'[[views.zones]]\norigin = "common-{z}.example."\nfile = "zones/common-{z}.zone"\n\n'
+                )
         dlines.append(
-            f'[[views]]\nname = "default"\ndefault = true\nzone_sets = ["shared"]\n\n'
+            f'[[views.zones]]\norigin = "portal.corp.example."\nfile = "zones/portal-v{v}.zone"\n\n'
         )
-    else:
-        cidr = "127.0.0.1/32" if v == active_idx else f"10.{v}.0.0/24"
-        dlines.append(
-            f'[[views]]\nname = "v{v}"\nmatch_clients = ["{cidr}"]\nzone_sets = ["shared"]\n\n'
-        )
-    dlines.append(
-        f'[[views.zones]]\norigin = "portal.corp.example."\nfile = "zones/portal-v{v}.zone"\n\n'
-    )
-with open(os.path.join(dnsrd_dir, "dnsrd.toml"), "w") as f:
-    f.writelines(dlines)
+    with open(path, "w") as f:
+        f.writelines(dlines)
 
-# BIND 9 named.conf with equivalent 20 views and shared zone files
-nlines = [
-    "options {\n",
-    f'    directory "{bind_dir}";\n',
-    f'    pid-file "{bind_dir}/named.pid";\n',
-    f'    session-keyfile "{bind_dir}/session.key";\n',
-    f'    dump-file "{bind_dir}/named_dump.db";\n',
-    f'    statistics-file "{bind_dir}/named.stats";\n',
-    f'    memstatistics-file "{bind_dir}/named.memstats";\n',
-    f"    listen-on port {port_named} {{ 127.0.0.1; }};\n",
-    "    listen-on-v6 { none; };\n",
-    "    allow-query { any; };\n",
-    "    recursion no;\n",
-    "    minimal-responses yes;\n",
-    "    dnssec-validation no;\n",
-    "    notify no;\n",
-    "    querylog no;\n",
-    "};\n\n",
-    "controls {};\n\n",
-    "logging {\n",
-    "    channel null_ch { null; };\n",
-    "    category default { null_ch; };\n",
-    "    category queries { null_ch; };\n",
-    "};\n\n",
-]
-for v in range(total_views):
-    if v == total_views - 1:
-        nlines.append('view "default" {\n    match-clients { any; };\n')
-    else:
-        cidr = "127.0.0.1/32" if v == active_idx else f"10.{v}.0.0/24"
-        nlines.append(f'view "v{v}" {{\n    match-clients {{ {cidr}; }};\n')
-    for z in range(shared_zones):
+write_dnsrd_cfg(os.path.join(dnsrd_shared_dir, "dnsrd.toml"), port_dnsrd_shared, True)
+write_dnsrd_cfg(os.path.join(dnsrd_dup_dir, "dnsrd.toml"), port_dnsrd_dup, False)
+
+def write_named_cfg(path, tag, port, use_in_view):
+    nlines = [
+        "options {\n",
+        f'    directory "{bind_dir}";\n',
+        f'    pid-file "{bind_dir}/named_{tag}.pid";\n',
+        f'    session-keyfile "{bind_dir}/session_{tag}.key";\n',
+        f'    dump-file "{bind_dir}/named_dump_{tag}.db";\n',
+        f'    statistics-file "{bind_dir}/named_{tag}.stats";\n',
+        f'    memstatistics-file "{bind_dir}/named_{tag}.memstats";\n',
+        f"    listen-on port {port} {{ 127.0.0.1; }};\n",
+        "    listen-on-v6 { none; };\n",
+        "    allow-query { any; };\n",
+        "    recursion no;\n",
+        "    minimal-responses yes;\n",
+        "    dnssec-validation no;\n",
+        "    notify no;\n",
+        "    querylog no;\n",
+        "};\n\n",
+        "controls {};\n\n",
+        "logging {\n",
+        "    channel null_ch { null; };\n",
+        "    category default { null_ch; };\n",
+        "    category queries { null_ch; };\n",
+        "};\n\n",
+    ]
+    for v in range(total_views):
+        if v == total_views - 1:
+            nlines.append('view "default" {\n    match-clients { any; };\n')
+        else:
+            nlines.append(f'view "v{v}" {{\n    match-clients {{ {view_cidr(v)}; }};\n')
+        for z in range(shared_zones):
+            if use_in_view and v > 0:
+                nlines.append(
+                    f'    zone "common-{z}.example." IN {{ in-view "v0"; }};\n'
+                )
+            else:
+                nlines.append(
+                    f'    zone "common-{z}.example." IN {{ type primary; file "{bind_dir}/zones/common-{z}.zone"; }};\n'
+                )
         nlines.append(
-            f'    zone "common-{z}.example." IN {{ type primary; file "{bind_dir}/zones/common-{z}.zone"; }};\n'
+            f'    zone "portal.corp.example." IN {{ type primary; file "{bind_dir}/zones/portal-v{v}.zone"; }};\n'
         )
-    nlines.append(
-        f'    zone "portal.corp.example." IN {{ type primary; file "{bind_dir}/zones/portal-v{v}.zone"; }};\n'
-    )
-    nlines.append("};\n\n")
-with open(os.path.join(bind_dir, "named.conf"), "w") as f:
-    f.writelines(nlines)
+        nlines.append("};\n\n")
+    with open(path, "w") as f:
+        f.writelines(nlines)
+
+write_named_cfg(os.path.join(bind_dir, "named_in_view.conf"), "in_view", port_named_inview, True)
+write_named_cfg(os.path.join(bind_dir, "named_duplicated.conf"), "duplicated", port_named_dup, False)
 PY
 
 wait_preflight() {
@@ -451,25 +504,54 @@ wait_preflight() {
     exit 1
 }
 
-taskset -c "${SERVER_CPUSET}" "${DNSRD_BIN}" --config "${DNSRD_CFG}" --workers "${WORKERS}" \
-    > "${TMP_WORK}/dnsrd.log" 2>&1 &
-SERVER_PIDS["dnsrd"]=$!
-SERVER_LOGS["dnsrd"]="${TMP_WORK}/dnsrd.log"
-SERVER_PORTS["dnsrd"]="${PORT_DNSRD}"
+wait_multiclient_preflight() {
+    local name="$1"
+    local port="$2"
+    local k src_ip expected out
+    for k in $(seq 0 $((MC_VIEWS - 1))); do
+        src_ip="127.0.0.$((10 + k))"
+        expected="192.0.2.$((210 + k))"
+        out="$(dig @127.0.0.1 -b "${src_ip}" -p "${port}" www.portal.corp.example. A +time=1 +tries=2 +noall +comments +answer 2>/dev/null || true)"
+        if ! grep -q "status: NOERROR" <<<"${out}" || ! grep -q "${expected}" <<<"${out}"; then
+            echo "ERROR: ${name} failed multi-client pre-flight from ${src_ip} (expected ${expected}). Last dig:" >&2
+            printf '%s\n' "${out:-<empty>}" >&2
+            cat "${SERVER_LOGS[$name]}" >&2 || true
+            exit 1
+        fi
+    done
+    echo "Multi-client pre-flight OK: ${name} (${MC_VIEWS} views, 127.0.0.10..127.0.0.$((9 + MC_VIEWS)))"
+}
 
-taskset -c "${SERVER_CPUSET}" named -g -n "${WORKERS}" -c "${NAMED_CFG}" \
-    > "${BIND_WORK}/named.log" 2>&1 &
-SERVER_PIDS["named"]=$!
-SERVER_LOGS["named"]="${BIND_WORK}/named.log"
-SERVER_PORTS["named"]="${PORT_NAMED}"
+taskset -c "${SERVER_CPUSET}" "${DNSRD_BIN}" --config "${DNSRD_SHARED_CFG}" --workers "${WORKERS}" \
+    > "${TMP_WORK}/dnsrd_shared.log" 2>&1 &
+SERVER_PIDS["dnsrd_shared"]=$!
+SERVER_LOGS["dnsrd_shared"]="${TMP_WORK}/dnsrd_shared.log"
+SERVER_PORTS["dnsrd_shared"]="${PORT_DNSRD_SHARED}"
 
-wait_preflight "dnsrd" "${PORT_DNSRD}" udp
-wait_preflight "dnsrd" "${PORT_DNSRD}" tcp
-wait_preflight "named" "${PORT_NAMED}" udp
-wait_preflight "named" "${PORT_NAMED}" tcp
+taskset -c "${SERVER_CPUSET}" "${DNSRD_BIN}" --config "${DNSRD_DUP_CFG}" --workers "${WORKERS}" \
+    > "${TMP_WORK}/dnsrd_duplicated.log" 2>&1 &
+SERVER_PIDS["dnsrd_duplicated"]=$!
+SERVER_LOGS["dnsrd_duplicated"]="${TMP_WORK}/dnsrd_duplicated.log"
+SERVER_PORTS["dnsrd_duplicated"]="${PORT_DNSRD_DUP}"
 
-printf '%s\n' "$(tree_pss_kib "${SERVER_PIDS["dnsrd"]}")" > "${TMP_WORK}/raw/idle_pss__dnsrd.txt"
-printf '%s\n' "$(tree_pss_kib "${SERVER_PIDS["named"]}")" > "${TMP_WORK}/raw/idle_pss__named.txt"
+taskset -c "${SERVER_CPUSET}" named -g -n "${WORKERS}" -c "${NAMED_INVIEW_CFG}" \
+    > "${BIND_WORK}/named_in_view.log" 2>&1 &
+SERVER_PIDS["named_in_view"]=$!
+SERVER_LOGS["named_in_view"]="${BIND_WORK}/named_in_view.log"
+SERVER_PORTS["named_in_view"]="${PORT_NAMED_INVIEW}"
+
+taskset -c "${SERVER_CPUSET}" named -g -n "${WORKERS}" -c "${NAMED_DUP_CFG}" \
+    > "${BIND_WORK}/named_duplicated.log" 2>&1 &
+SERVER_PIDS["named_duplicated"]=$!
+SERVER_LOGS["named_duplicated"]="${BIND_WORK}/named_duplicated.log"
+SERVER_PORTS["named_duplicated"]="${PORT_NAMED_DUP}"
+
+for s in "${SERVERS[@]}"; do
+    wait_preflight "${s}" "${SERVER_PORTS[$s]}" udp
+    wait_preflight "${s}" "${SERVER_PORTS[$s]}" tcp
+    wait_multiclient_preflight "${s}" "${SERVER_PORTS[$s]}"
+    printf '%s\n' "$(tree_pss_kib "${SERVER_PIDS[$s]}")" > "${TMP_WORK}/raw/idle_pss__${s}.txt"
+done
 
 run_one_probe() {
     local workload="$1"
@@ -478,6 +560,30 @@ run_one_probe() {
     local proto="$4"
     local phase="$5"
     local out_file="${TMP_WORK}/raw/${workload}__${name}__${phase}.txt"
+    if [[ "${proto}" == "mc_udp" ]]; then
+        local dur="${UDP_DURATION}"
+        if [[ "${phase}" == "warmup" ]]; then
+            dur="${WARMUP_DURATION}"
+        fi
+        local pids=()
+        local k src_ip inst_file
+        for k in $(seq 0 $((MC_VIEWS - 1))); do
+            src_ip="127.0.0.$((10 + k))"
+            inst_file="${TMP_WORK}/raw/${workload}__${name}__${phase}__v${k}.txt"
+            taskset -c "${CLIENT_CPUSET}" dnsperf \
+                -s 127.0.0.1 -a "${src_ip}" -p "${port}" -d "${QUERY_FILE}" \
+                -l "${dur}" -c "${MC_CLIENTS_PER_VIEW}" -T "${MC_THREADS_PER_VIEW}" \
+                > "${inst_file}" 2>&1 &
+            pids+=($!)
+        done
+        local p rc=0
+        for p in "${pids[@]}"; do
+            if ! wait "${p}"; then
+                rc=1
+            fi
+        done
+        return "${rc}"
+    fi
     local args=(-s 127.0.0.1 -p "${port}" -d "${QUERY_FILE}")
     if [[ "${proto}" == "tcp" ]]; then
         args+=(-m tcp)
@@ -501,17 +607,16 @@ run_one_probe() {
 run_workload() {
     local workload="$1"
     local proto="$2"
-    local servers=("dnsrd" "named")
     echo ""
     echo "=== Workload: ${workload} (${proto}, ${TOTAL_VIEWS} views, ${SHARED_ZONES} shared zones, ${WORKERS} workers, ${REPS} alternating reps) ==="
-    local s r idx count=2
-    for s in "${servers[@]}"; do
+    local s r idx count="${#SERVERS[@]}"
+    for s in "${SERVERS[@]}"; do
         echo "  Warming up ${s}..."
         run_one_probe "${workload}" "${s}" "${SERVER_PORTS[$s]}" "${proto}" "warmup"
     done
     for r in $(seq 1 "${REPS}"); do
         for idx in $(seq 0 $((count - 1))); do
-            s="${servers[$(((idx + r - 1) % count))]}"
+            s="${SERVERS[$(((idx + r - 1) % count))]}"
             echo "  Rep ${r}/${REPS}: ${s} (${proto}, 127.0.0.1:${SERVER_PORTS[$s]})"
             local cpu_before cpu_after loaded_pss pss_file sampler_pid med_pss peak_pss
             pss_file="${TMP_WORK}/raw/${workload}__${s}__rep-${r}.pss.samples"
@@ -568,16 +673,18 @@ PY
                 > "${TMP_WORK}/raw/${workload}__${s}__rep-${r}.sys.txt"
         done
     done
-    for s in "${servers[@]}"; do
+    for s in "${SERVERS[@]}"; do
         printf '%s\n' "$(tree_vmhwm_kib "${SERVER_PIDS[$s]}")" > "${TMP_WORK}/raw/${workload}__${s}__rss_kib.txt"
     done
 }
 
 run_workload "multiview_authoritative_udp" "udp"
 run_workload "multiview_authoritative_tcp" "tcp"
+run_workload "multiview_multi_client_udp" "mc_udp"
 
-stop_server "dnsrd"
-stop_server "named"
+for s in "${SERVERS[@]}"; do
+    stop_server "${s}"
+done
 
 COMMIT_SHA="$(git -C "${ROOT_DIR}" rev-parse --short HEAD 2>/dev/null || echo "unknown")"
 CPU_MODEL="$(lscpu 2>/dev/null | awk -F: '/Model name:/ {gsub(/^[ \t]+/, "", $2); print $2; exit}' || echo "unknown")"
@@ -592,11 +699,12 @@ python3 - "${TMP_WORK}/raw" "${OUT_JSON}" \
     "${WORKERS}" "${REPS}" \
     "${UDP_DURATION}" "${UDP_CLIENTS}" "${UDP_THREADS}" \
     "${TCP_DURATION}" "${TCP_CLIENTS}" "${TCP_THREADS}" \
+    "${MC_VIEWS}" "${MC_CLIENTS_PER_VIEW}" "${MC_THREADS_PER_VIEW}" \
     "${WARMUP_DURATION}" "${TOTAL_VIEWS}" "${ACTIVE_VIEW_IDX}" \
     "${SHARED_ZONES}" "${RECORDS_PER_SHARED_ZONE}" \
     "${CPU_MODEL}" "${VCPUS}" "${KERNEL}" "${ARCH}" \
     "${VER_DNSRD}" "${VER_NAMED}" "${VER_DNSPERF}" \
-    "${PORT_DNSRD}" "${PORT_NAMED}" <<'PY'
+    "${PORT_DNSRD_SHARED}" "${PORT_DNSRD_DUP}" "${PORT_NAMED_INVIEW}" "${PORT_NAMED_DUP}" <<'PY'
 import json, os, re, statistics, sys
 
 (
@@ -604,15 +712,29 @@ import json, os, re, statistics, sys
     server_cpuset, client_cpuset, workers, reps,
     udp_dur, udp_clients, udp_threads,
     tcp_dur, tcp_clients, tcp_threads,
+    mc_views, mc_clients_per_view, mc_threads_per_view,
     warmup_dur, total_views, active_idx, shared_zones, recs_per_shared,
     cpu_model, vcpus, kernel, arch,
     ver_dnsrd, ver_named, ver_dnsperf,
-    p_dnsrd, p_named,
+    p_ds, p_dd, p_ni, p_nd,
 ) = sys.argv[1:]
 
 reps = int(reps)
 workers = int(workers)
-versions = {"dnsrd": ver_dnsrd, "named": ver_named, "dnsperf": ver_dnsperf}
+mc_views = int(mc_views)
+versions = {
+    "dnsrd_shared": ver_dnsrd,
+    "dnsrd_duplicated": ver_dnsrd,
+    "named_in_view": ver_named,
+    "named_duplicated": ver_named,
+    "dnsperf": ver_dnsperf,
+}
+server_ports = [
+    ("dnsrd_shared", int(p_ds)),
+    ("dnsrd_duplicated", int(p_dd)),
+    ("named_in_view", int(p_ni)),
+    ("named_duplicated", int(p_nd)),
+]
 
 def parse_dnsperf(text, path):
     def grab(pattern, cast=float):
@@ -639,6 +761,35 @@ def parse_dnsperf(text, path):
         "elapsed_s": elapsed_s,
     }
 
+def parse_multi_client(workload, name, rep):
+    insts = []
+    for k in range(mc_views):
+        p = os.path.join(raw_dir, f"{workload}__{name}__rep-{rep}__v{k}.txt")
+        with open(p) as f:
+            insts.append(parse_dnsperf(f.read(), p))
+    sent = sum(x["sent"] for x in insts)
+    completed = sum(x["completed"] for x in insts)
+    lost = sum(x["lost"] for x in insts)
+    noerror = sum(x["noerror"] for x in insts)
+    elapsed_s = max(x["elapsed_s"] for x in insts)
+    qps = (completed / elapsed_s) if elapsed_s > 0.0 else 0.0
+    avg_lat = (
+        sum(x["avg_latency_us"] * x["completed"] for x in insts) / completed
+        if completed > 0
+        else 0.0
+    )
+    return {
+        "qps": qps,
+        "avg_latency_us": avg_lat,
+        "sent": sent,
+        "completed": completed,
+        "lost": lost,
+        "loss_pct": (lost / sent * 100.0) if sent > 0 else 0.0,
+        "noerror": noerror,
+        "elapsed_s": elapsed_s,
+        "active_views": mc_views,
+    }
+
 def read_opt_int(path):
     if not os.path.exists(path):
         return None
@@ -646,16 +797,19 @@ def read_opt_int(path):
         val = f.read().strip()
     return int(val) if val and val != "null" else None
 
-def collect(workload):
+def collect(workload, multi_client=False):
     rows = []
-    for name, port in [("dnsrd", int(p_dnsrd)), ("named", int(p_named))]:
+    for name, port in server_ports:
         rss = read_opt_int(os.path.join(raw_dir, f"{workload}__{name}__rss_kib.txt")) or 0
         idle_pss = read_opt_int(os.path.join(raw_dir, f"idle_pss__{name}.txt"))
         runs, loaded_vals, med_vals, peak_vals = [], [], [], []
         for r in range(1, reps + 1):
-            p = os.path.join(raw_dir, f"{workload}__{name}__rep-{r}.txt")
-            with open(p) as f:
-                parsed = parse_dnsperf(f.read(), p)
+            if multi_client:
+                parsed = parse_multi_client(workload, name, r)
+            else:
+                p = os.path.join(raw_dir, f"{workload}__{name}__rep-{r}.txt")
+                with open(p) as f:
+                    parsed = parse_dnsperf(f.read(), p)
             parsed["rep"] = r
             sp = os.path.join(raw_dir, f"{workload}__{name}__rep-{r}.sys.txt")
             cpu_secs = loaded_pss = med_pss = peak_pss = qps_core = None
@@ -689,6 +843,7 @@ def collect(workload):
         eff_vals = [x["qps_per_cpu_core"] for x in runs if x["qps_per_cpu_core"] is not None]
         med_lat = statistics.median(x["avg_latency_us"] for x in runs)
         post_pss = int(round(statistics.median(loaded_vals))) if loaded_vals else None
+        total_lost = sum(x["lost"] for x in runs)
         rows.append({
             "server": name,
             "version": versions.get(name),
@@ -702,6 +857,7 @@ def collect(workload):
             "median_avg_latency_us": med_lat,
             "median_completed": int(round(statistics.median(x["completed"] for x in runs))),
             "median_lost": int(round(statistics.median(x["lost"] for x in runs))),
+            "total_lost": total_lost,
             "median_loss_pct": statistics.median(x["loss_pct"] for x in runs),
             "median_noerror": int(round(statistics.median(x["noerror"] for x in runs))),
             "idle_pss_kib": idle_pss,
@@ -736,6 +892,9 @@ payload = {
         "repetitions": reps,
         "total_views": int(total_views),
         "active_view_idx": int(active_idx),
+        "multi_client_active_views": mc_views,
+        "multi_client_clients_per_view": int(mc_clients_per_view),
+        "multi_client_threads_per_view": int(mc_threads_per_view),
         "shared_zones": int(shared_zones),
         "records_per_shared_zone": int(recs_per_shared),
         "udp_duration_s": int(udp_dur),
@@ -756,6 +915,7 @@ payload = {
     "workloads": {
         "multiview_authoritative_udp": collect("multiview_authoritative_udp"),
         "multiview_authoritative_tcp": collect("multiview_authoritative_tcp"),
+        "multiview_multi_client_udp": collect("multiview_multi_client_udp", multi_client=True),
     },
 }
 
@@ -771,18 +931,20 @@ def fmt_mib(kib):
 
 print(f"\nResults written to {out_json} (commit {commit_sha}, {total_views} views, {shared_zones} shared zones)")
 for title, key in [
-    ("Multi-View Authoritative UDP (20 views)", "multiview_authoritative_udp"),
-    ("Multi-View Authoritative TCP (20 views)", "multiview_authoritative_tcp"),
+    ("Multi-View Authoritative UDP (20 views, single late view)", "multiview_authoritative_udp"),
+    ("Multi-View Authoritative TCP (20 views, single late view)", "multiview_authoritative_tcp"),
+    (f"Multi-View Multi-Client UDP (20 views, {mc_views} active views)", "multiview_multi_client_udp"),
 ]:
     print(f"\n### {title}\n")
-    print("| Server | Median QPS | Min–Max QPS | Avg Lat (us) | Loss (%) | Idle/Loaded PSS (MiB) | Peak RSS (MiB) | QPS/Core |")
-    print("|---|---:|---:|---:|---:|---:|---:|---:|")
+    print("| Server | Median QPS | Min–Max QPS | Avg Lat (us) | Lost (med/tot) | Loss (%) | Idle/Loaded PSS (MiB) | Peak RSS (MiB) | QPS/Core |")
+    print("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
     for row in payload["workloads"][key]:
         eff = f"{row['qps_per_cpu_core']:,.0f}" if row["qps_per_cpu_core"] is not None else "n/a"
         print(
             f"| {row['server']} | {row['median_qps']:,.0f} | "
             f"{row['min_qps']:,.0f}–{row['max_qps']:,.0f} | "
-            f"{row['avg_latency_us']:.1f} | {row['median_loss_pct']:.2f}% | "
+            f"{row['avg_latency_us']:.1f} | {row['median_lost']}/{row['total_lost']} | "
+            f"{row['median_loss_pct']:.2f}% | "
             f"{fmt_mib(row['idle_pss_kib'])}/{fmt_mib(row['loaded_pss_kib'])} | "
             f"{fmt_mib(row['peak_rss_kib'])} | {eff} |"
         )
