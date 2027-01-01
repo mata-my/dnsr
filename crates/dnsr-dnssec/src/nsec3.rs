@@ -367,7 +367,12 @@ pub fn validate_nsec3_denial(
                     "NSEC3 owner bitmap asserts queried type or CNAME exists",
                 ));
             }
-            // Opt-out unsigned delegation NoData (RFC 5155 section 8.6): closest encloser + opt-out next closer.
+            // Opt-out unsigned delegation NoData (RFC 5155 section 8.6) applies ONLY to DS queries.
+            if qtype != RecordType::DS {
+                return Err(ValidationStatus::Bogus(
+                    "NSEC3 opt-out NODATA proof is only valid for DS queries",
+                ));
+            }
             let Some((_ce, next_closer)) =
                 find_nsec3_closest_encloser(zone, qname, &params, &verified, remaining_hashes)?
             else {

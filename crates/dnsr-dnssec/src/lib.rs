@@ -42,10 +42,13 @@ pub use trust::{
     DigestType, DnssecAlgorithm, TrustAnchor, TrustAnchorStore, compute_ds_digest, compute_key_tag,
     verify_ds_matches_dnskey,
 };
-pub use tsig::{TsigAlgorithm, TsigKey, VerifiedTsig, sign_message, verify_message};
+pub use tsig::{
+    DEFAULT_MAX_TSIG_FUDGE, TsigAlgorithm, TsigKey, VerifiedTsig, sign_message, verify_message,
+    verify_message_with_max_fudge,
+};
 pub use validate::{
     MAX_SIG_VERIFICATIONS_PER_RRSET, ValidationStatus, build_rrsig_signed_data, validate_rrset,
-    verify_rrsig,
+    validate_rrset_with_expiration, verify_rrsig,
 };
 pub use zonemd::{
     ZONEMD_HASH_SHA384, ZONEMD_SCHEME_SIMPLE, ZONEMD_SHA384_LEN, build_zonemd_sha384_rdata,

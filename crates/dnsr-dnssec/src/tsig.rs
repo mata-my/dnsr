@@ -277,7 +277,11 @@ pub fn sign_message(
     Ok((total_len, mac))
 }
 
-/// Verifies a TSIG-signed DNS wire message per RFC 8945 sections 3.4.3 and 5.2.
+/// Default maximum accepted RFC 8945 TSIG clock-skew fudge window in seconds.
+pub const DEFAULT_MAX_TSIG_FUDGE: u16 = 300;
+
+/// Verifies a TSIG-signed DNS wire message per RFC 8945 sections 3.4.3 and 5.2, capping the
+/// accepted clock-skew fudge window at [`DEFAULT_MAX_TSIG_FUDGE`].
 ///
 /// Checks `BADKEY` and `BADTRUNC`, performs constant-time MAC verification (`BADSIG`) **before**
 /// checking the caller-supplied clock window (`BADTIME`), and never reads system time internally.
@@ -286,6 +290,24 @@ pub fn verify_message(
     key: &TsigKey,
     now_epoch_secs: u64,
     request_mac: Option<&[u8]>,
+) -> Result<VerifiedTsig, TsigError> {
+    verify_message_with_max_fudge(
+        msg_with_tsig,
+        key,
+        now_epoch_secs,
+        request_mac,
+        DEFAULT_MAX_TSIG_FUDGE,
+    )
+}
+
+/// Verifies a TSIG-signed DNS wire message while capping the effective fudge window at
+/// `tsig.fudge().min(max_fudge)` so callers cannot widen the replay window via oversized fudge.
+pub fn verify_message_with_max_fudge(
+    msg_with_tsig: &[u8],
+    key: &TsigKey,
+    now_epoch_secs: u64,
+    request_mac: Option<&[u8]>,
+    max_fudge: u16,
 ) -> Result<VerifiedTsig, TsigError> {
     if msg_with_tsig.len() < HEADER_LEN {
         return Err(TsigError::Protocol(DecodeError::UnexpectedEof));
@@ -390,7 +412,8 @@ pub fn verify_message(
         return Err(TsigError::BadSig);
     }
 
-    if now_epoch_secs.abs_diff(tsig.time_signed()) > u64::from(tsig.fudge()) {
+    let effective_fudge = tsig.fudge().min(max_fudge);
+    if now_epoch_secs.abs_diff(tsig.time_signed()) > u64::from(effective_fudge) {
         return Err(TsigError::BadTime);
     }
 

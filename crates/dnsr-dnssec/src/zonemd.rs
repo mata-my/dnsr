@@ -139,10 +139,23 @@ pub fn verify_zonemd_sha384(
     records: &[ResourceRecord],
     origin: &Name,
 ) -> Result<bool, DnssecError> {
+    let apex_soa_serial = records.iter().find_map(|rr| {
+        if rr.name == *origin
+            && let RData::SOA(ref soa) = rr.rdata
+        {
+            Some(soa.serial.to_u32())
+        } else {
+            None
+        }
+    });
+    let Some(expected_serial) = apex_soa_serial else {
+        return Ok(false);
+    };
     let mut candidates: Vec<&[u8]> = Vec::new();
     for rr in records {
         if rr.name == *origin
-            && let Some((_serial, scheme, hash_alg, digest)) = parse_zonemd_rdata(&rr.rdata)
+            && let Some((serial, scheme, hash_alg, digest)) = parse_zonemd_rdata(&rr.rdata)
+            && serial == expected_serial
             && scheme == ZONEMD_SCHEME_SIMPLE
             && hash_alg == ZONEMD_HASH_SHA384
             && digest.len() == ZONEMD_SHA384_LEN
@@ -261,7 +274,24 @@ mod tests {
         ctx.update(&encode_rr(&b_rr));
         assert_eq!(digest, ctx.finish().as_ref());
 
-        // Apex RRSIG(ZONEMD) must be excluded from digest calculation.
+        // Apex RRSIG(ZONEMD) must be excluded from digest calculation; include matching apex SOA
+        // (`serial = 1`) per RFC 8976 §3.4.
+        let soa_rr = ResourceRecord::new(
+            origin.clone(),
+            RecordClass::IN,
+            Ttl::from_wire(300),
+            RData::SOA(Soa {
+                mname: Name::from_presentation("ns1.example.org.").unwrap(),
+                rname: Name::from_presentation("hostmaster.example.org.").unwrap(),
+                serial: dnsr_proto::Serial::new(1),
+                refresh: 3600,
+                retry: 600,
+                expire: 86_400,
+                minimum: 300,
+            }),
+        );
+        let digest_with_soa =
+            compute_zonemd_sha384(&[soa_rr.clone(), b_rr.clone(), za_rr.clone()], &origin).unwrap();
         let rrsig_zonemd = ResourceRecord::new(
             origin.clone(),
             RecordClass::IN,
@@ -279,6 +309,7 @@ mod tests {
             }),
         );
         let with_rrsig = vec![
+            soa_rr,
             b_rr,
             za_rr,
             rrsig_zonemd,
@@ -286,7 +317,7 @@ mod tests {
                 origin.clone(),
                 RecordClass::IN,
                 Ttl::from_wire(300),
-                build_zonemd_sha384_rdata(1, &digest),
+                build_zonemd_sha384_rdata(1, &digest_with_soa),
             ),
         ];
         assert!(verify_zonemd_sha384(&with_rrsig, &origin).unwrap());

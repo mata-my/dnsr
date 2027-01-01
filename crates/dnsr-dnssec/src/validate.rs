@@ -11,6 +11,7 @@ use ring::signature::{
 };
 
 use crate::error::DnssecError;
+use crate::lifecycle::DNSKEY_FLAG_REVOKE;
 use crate::trust::{
     DnssecAlgorithm, TrustAnchorStore, canonical_lowercase_wire, compute_key_tag,
     verify_ds_matches_dnskey,
@@ -151,6 +152,21 @@ fn canonical_rrsig_owner(
     Ok(out)
 }
 
+fn sig_window_valid(rrsig: &Rrsig, now_epoch_secs: u32) -> bool {
+    let now = Serial::new(now_epoch_secs);
+    let inception = Serial::new(rrsig.signature_inception);
+    let expiration = Serial::new(rrsig.signature_expiration);
+    let after_inception = matches!(
+        inception.rfc1982_cmp(now),
+        Some(Ordering::Less | Ordering::Equal)
+    );
+    let before_expiration = matches!(
+        now.rfc1982_cmp(expiration),
+        Some(Ordering::Less | Ordering::Equal)
+    );
+    after_inception && before_expiration
+}
+
 /// Verifies a single `RRSIG` against `dnskey` at caller-supplied `now_epoch_secs` (deterministic).
 #[must_use]
 pub fn verify_rrsig(
@@ -176,6 +192,9 @@ pub fn verify_rrsig(
     if !dnskey.is_zone_key() {
         return ValidationStatus::Bogus("DNSKEY zone key bit is not set");
     }
+    if (dnskey.flags & DNSKEY_FLAG_REVOKE) != 0 {
+        return ValidationStatus::Bogus("DNSKEY is revoked");
+    }
     if dnskey.algorithm != rrsig.algorithm {
         return ValidationStatus::Bogus("DNSKEY algorithm does not match RRSIG");
     }
@@ -195,18 +214,7 @@ pub fn verify_rrsig(
         return ValidationStatus::Indeterminate("unsupported DNSSEC algorithm");
     }
 
-    let now = Serial::new(now_epoch_secs);
-    let inception = Serial::new(rrsig.signature_inception);
-    let expiration = Serial::new(rrsig.signature_expiration);
-    let after_inception = matches!(
-        inception.rfc1982_cmp(now),
-        Some(Ordering::Less | Ordering::Equal)
-    );
-    let before_expiration = matches!(
-        now.rfc1982_cmp(expiration),
-        Some(Ordering::Less | Ordering::Equal)
-    );
-    if !after_inception || !before_expiration {
+    if !sig_window_valid(rrsig, now_epoch_secs) {
         return ValidationStatus::Bogus("signature outside validity window");
     }
 
@@ -348,7 +356,8 @@ fn parse_rsa_dnskey(key: &[u8]) -> Result<(&[u8], &[u8]), DnssecError> {
 /// Validates an RRset against `rrsigs`, `dnskeys`, and `trust_anchors` at `now_epoch_secs`.
 ///
 /// Distinguishes `Secure`, `Insecure`, `Bogus`, and `Indeterminate` without silently
-/// downgrading `Bogus` responses.
+/// downgrading `Bogus` responses. Fail-closed: an anchored owner whose signer lacks an exact-zone
+/// trust anchor cannot validate as `Secure`.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn validate_rrset(
@@ -361,32 +370,73 @@ pub fn validate_rrset(
     trust_anchors: &TrustAnchorStore,
     now_epoch_secs: u32,
 ) -> ValidationStatus {
+    validate_rrset_with_expiration(
+        owner,
+        class,
+        rtype,
+        rdatas,
+        rrsigs,
+        dnskeys,
+        trust_anchors,
+        now_epoch_secs,
+    )
+    .0
+}
+
+/// Same as [`validate_rrset`], also returning the winning signature's expiration epoch seconds on
+/// [`ValidationStatus::Secure`] so callers never re-verify signatures to derive cache TTL bounds.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn validate_rrset_with_expiration(
+    owner: &Name,
+    class: RecordClass,
+    rtype: RecordType,
+    rdatas: &[RData],
+    rrsigs: &[Rrsig],
+    dnskeys: &[Dnskey],
+    trust_anchors: &TrustAnchorStore,
+    now_epoch_secs: u32,
+) -> (ValidationStatus, Option<u32>) {
     let anchored = trust_anchors.has_anchor_covering(owner);
     if rrsigs.is_empty() {
         return if anchored {
-            ValidationStatus::Bogus("missing RRSIG under covering trust anchor")
+            (
+                ValidationStatus::Bogus("missing RRSIG under covering trust anchor"),
+                None,
+            )
         } else {
-            ValidationStatus::Insecure
+            (ValidationStatus::Insecure, None)
         };
     }
     if rdatas.is_empty() {
-        return ValidationStatus::Bogus("empty RRset cannot be validated");
+        return (
+            ValidationStatus::Bogus("empty RRset cannot be validated"),
+            None,
+        );
     }
 
-    let matching_sigs: Vec<&Rrsig> = rrsigs.iter().filter(|s| s.type_covered == rtype).collect();
-    if matching_sigs.is_empty() {
-        return if anchored {
-            ValidationStatus::Bogus("no RRSIG covers requested RRset type")
-        } else {
-            ValidationStatus::Insecure
-        };
-    }
+    // Precompute key tags and usable (non-revoked, proto 3, zone-key) DNSKEYs once before loops.
+    let usable_keys: Vec<(u16, &Dnskey)> = dnskeys
+        .iter()
+        .filter(|dk| {
+            dk.is_dnssec_protocol() && dk.is_zone_key() && (dk.flags & DNSKEY_FLAG_REVOKE) == 0
+        })
+        .map(|dk| (compute_key_tag(dk), dk))
+        .collect();
 
+    let mut saw_matching_type = false;
     let mut saw_bogus: Option<&'static str> = None;
     let mut saw_indeterminate: Option<&'static str> = None;
     let mut verifications: usize = 0;
 
-    for rrsig in matching_sigs {
+    for rrsig in rrsigs.iter().filter(|s| s.type_covered == rtype) {
+        saw_matching_type = true;
+        if verifications >= MAX_SIG_VERIFICATIONS_PER_RRSET {
+            return (
+                ValidationStatus::Bogus("RRSIG verification budget exceeded"),
+                None,
+            );
+        }
         if !owner
             .as_name_ref()
             .is_subdomain_of(rrsig.signer_name.as_name_ref())
@@ -400,16 +450,11 @@ pub fn validate_rrset(
         }
 
         let zone_anchors = trust_anchors.for_zone(&rrsig.signer_name);
-        if !zone_anchors.is_empty() {
-            let anchor_matches_any_key = zone_anchors.iter().any(|anchor| {
-                dnskeys
-                    .iter()
-                    .any(|dk| verify_ds_matches_dnskey(&rrsig.signer_name, &anchor.ds, dk))
-            });
-            if !anchor_matches_any_key {
-                saw_bogus = Some("DNSKEY set does not match trust anchor DS");
-                continue;
-            }
+        // Fail closed: an owner covered by an ancestor anchor cannot be authenticated using
+        // unanchored DNSKEYs directly; callers must validate the DS chain via `proof` first.
+        if anchored && zone_anchors.is_empty() {
+            saw_bogus = Some("no exact-zone trust anchor for anchored signer");
+            continue;
         }
 
         let algo = DnssecAlgorithm::from_u8(rrsig.algorithm);
@@ -425,31 +470,68 @@ pub fn validate_rrset(
             continue;
         }
 
-        let candidate_keys: Vec<&Dnskey> = dnskeys
-            .iter()
-            .filter(|dk| dk.algorithm == rrsig.algorithm && compute_key_tag(dk) == rrsig.key_tag)
-            .collect();
-        if candidate_keys.is_empty() {
-            saw_bogus = Some("no matching DNSKEY for RRSIG key tag");
+        if !sig_window_valid(rrsig, now_epoch_secs) {
+            saw_bogus = Some("signature outside validity window");
             continue;
         }
 
-        for dnskey in candidate_keys {
-            if !zone_anchors.is_empty() && rtype == RecordType::DNSKEY {
-                let is_anchored_signer = zone_anchors
+        if !zone_anchors.is_empty() {
+            let anchor_matches_any_key = zone_anchors.iter().any(|anchor| {
+                usable_keys
                     .iter()
-                    .any(|anchor| verify_ds_matches_dnskey(&rrsig.signer_name, &anchor.ds, dnskey));
-                if !is_anchored_signer {
-                    saw_bogus = Some("DNSKEY RRset signature key does not match trust anchor DS");
-                    continue;
-                }
+                    .any(|(_, dk)| verify_ds_matches_dnskey(&rrsig.signer_name, &anchor.ds, dk))
+            });
+            if !anchor_matches_any_key {
+                saw_bogus = Some("DNSKEY set does not match trust anchor DS");
+                continue;
             }
+        }
+
+        // Filter candidate keys BEFORE allocating or constructing canonical signed data.
+        let candidate_keys: Vec<&Dnskey> = usable_keys
+            .iter()
+            .filter_map(|(tag, dk)| {
+                if dk.algorithm != rrsig.algorithm || *tag != rrsig.key_tag {
+                    return None;
+                }
+                if !zone_anchors.is_empty() && rtype == RecordType::DNSKEY {
+                    let is_anchored_signer = zone_anchors
+                        .iter()
+                        .any(|anchor| verify_ds_matches_dnskey(&rrsig.signer_name, &anchor.ds, dk));
+                    if !is_anchored_signer {
+                        saw_bogus =
+                            Some("DNSKEY RRset signature key does not match trust anchor DS");
+                        return None;
+                    }
+                }
+                Some(*dk)
+            })
+            .collect();
+        if candidate_keys.is_empty() {
+            if saw_bogus.is_none() {
+                saw_bogus = Some("no matching DNSKEY for RRSIG key tag");
+            }
+            continue;
+        }
+
+        // Build canonical signed input ONCE per RRSIG across all matching candidate keys.
+        let Ok(signed_data) = build_rrsig_signed_data(rrsig, owner, class, rdatas) else {
+            saw_bogus = Some("failed to construct canonical signing input");
+            continue;
+        };
+
+        for dnskey in candidate_keys {
             if verifications >= MAX_SIG_VERIFICATIONS_PER_RRSET {
-                return ValidationStatus::Bogus("RRSIG verification budget exceeded");
+                return (
+                    ValidationStatus::Bogus("RRSIG verification budget exceeded"),
+                    None,
+                );
             }
             verifications = verifications.saturating_add(1);
-            match verify_rrsig(rrsig, dnskey, owner, class, rdatas, now_epoch_secs) {
-                ValidationStatus::Secure => return ValidationStatus::Secure,
+            match verify_raw_signature(algo, &dnskey.public_key, &signed_data, &rrsig.signature) {
+                ValidationStatus::Secure => {
+                    return (ValidationStatus::Secure, Some(rrsig.signature_expiration));
+                }
                 ValidationStatus::Bogus(reason) => saw_bogus = Some(reason),
                 ValidationStatus::Indeterminate(reason) => saw_indeterminate = Some(reason),
                 ValidationStatus::Insecure | ValidationStatus::Unvalidated => {}
@@ -457,12 +539,26 @@ pub fn validate_rrset(
         }
     }
 
+    if !saw_matching_type {
+        return if anchored {
+            (
+                ValidationStatus::Bogus("no RRSIG covers requested RRset type"),
+                None,
+            )
+        } else {
+            (ValidationStatus::Insecure, None)
+        };
+    }
+
     if let Some(reason) = saw_bogus {
-        ValidationStatus::Bogus(reason)
+        (ValidationStatus::Bogus(reason), None)
     } else if let Some(reason) = saw_indeterminate {
-        ValidationStatus::Indeterminate(reason)
+        (ValidationStatus::Indeterminate(reason), None)
     } else {
-        ValidationStatus::Bogus("no DNSKEY validated the RRSIG")
+        (
+            ValidationStatus::Bogus("no DNSKEY validated the RRSIG"),
+            None,
+        )
     }
 }
 

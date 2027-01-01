@@ -82,9 +82,15 @@ pub fn decode_base64_strict(input: &str) -> Result<Vec<u8>, DnssecError> {
         let v0 = decode_val(c0)?;
         let v1 = decode_val(c1)?;
         if c2 == b'=' && c3 == b'=' && is_last {
+            if (v1 & 0x0F) != 0 {
+                return Err(DnssecError::InvalidDnskey("non-zero base64 padding bits"));
+            }
             out.push((v0 << 2) | (v1 >> 4));
         } else if c3 == b'=' && is_last {
             let v2 = decode_val(c2)?;
+            if (v2 & 0x03) != 0 {
+                return Err(DnssecError::InvalidDnskey("non-zero base64 padding bits"));
+            }
             out.push((v0 << 2) | (v1 >> 4));
             out.push((v1 << 4) | (v2 >> 2));
         } else if c2 != b'=' && c3 != b'=' {
@@ -284,10 +290,20 @@ impl ZoneSigner {
         inception: u32,
         expiration: u32,
     ) -> Result<Rrsig, DnssecError> {
+        let is_wildcard = owner
+            .as_name_ref()
+            .labels()
+            .next()
+            .is_some_and(|l| l.as_bytes() == b"*");
+        let label_count = if is_wildcard {
+            owner.label_count().saturating_sub(1)
+        } else {
+            owner.label_count()
+        };
         let mut rrsig = Rrsig {
             type_covered: rtype,
             algorithm: key.dnskey().algorithm,
-            labels: u8::try_from(owner.label_count())
+            labels: u8::try_from(label_count)
                 .map_err(|_| DnssecError::InvalidRrsig("owner label count exceeds u8"))?,
             original_ttl,
             signature_expiration: expiration,

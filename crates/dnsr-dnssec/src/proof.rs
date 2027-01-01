@@ -148,6 +148,10 @@ pub fn authenticate_dnskey_set(
         ));
     }
 
+    let anchored_tagged: Vec<(u16, &Dnskey)> = anchored_keys
+        .iter()
+        .map(|dk| (compute_key_tag(dk), *dk))
+        .collect();
     let full_rdatas: Vec<RData> = dnskeys.iter().cloned().map(RData::DNSKEY).collect();
     let supported_algs = provider.supported_algorithms();
     let mut saw_bogus: Option<&'static str> = None;
@@ -174,16 +178,23 @@ pub fn authenticate_dnskey_set(
             saw_bogus = Some("signature outside validity window");
             continue;
         }
+        let matching_keys: Vec<&Dnskey> = anchored_tagged
+            .iter()
+            .filter_map(|(tag, dk)| {
+                (dk.algorithm == sig.algorithm && *tag == sig.key_tag).then_some(*dk)
+            })
+            .collect();
+        if matching_keys.is_empty() {
+            saw_bogus = Some("no anchored DNSKEY matches RRSIG key tag");
+            continue;
+        }
         let Ok(signed_data) = build_rrsig_signed_data(sig, zone, RecordClass::IN, &full_rdatas)
         else {
             saw_bogus = Some("failed to construct canonical DNSKEY signing input");
             continue;
         };
 
-        for dk in &anchored_keys {
-            if dk.algorithm != sig.algorithm || compute_key_tag(dk) != sig.key_tag {
-                continue;
-            }
+        for dk in matching_keys {
             if verifications >= MAX_SIG_VERIFICATIONS_PER_RRSET {
                 return Err(ValidationStatus::Bogus(
                     "RRSIG verification budget exceeded",
@@ -304,6 +315,11 @@ pub fn validate_rrset_with_keys(
         ));
     }
 
+    let tagged_keys: Vec<(u16, &Dnskey)> = keys
+        .keys()
+        .iter()
+        .map(|dk| (compute_key_tag(dk), dk))
+        .collect();
     let supported_algs = provider.supported_algorithms();
     let mut saw_bogus: Option<&'static str> = None;
     let mut saw_indeterminate: Option<&'static str> = None;
@@ -336,15 +352,22 @@ pub fn validate_rrset_with_keys(
             saw_bogus = Some("signature outside validity window");
             continue;
         }
+        let matching_keys: Vec<&Dnskey> = tagged_keys
+            .iter()
+            .filter_map(|(tag, dk)| {
+                (dk.algorithm == sig.algorithm && *tag == sig.key_tag).then_some(*dk)
+            })
+            .collect();
+        if matching_keys.is_empty() {
+            saw_bogus = Some("no matching DNSKEY for RRSIG key tag");
+            continue;
+        }
         let Ok(signed_data) = build_rrsig_signed_data(sig, owner, class, rdatas) else {
             saw_bogus = Some("failed to construct canonical signing input");
             continue;
         };
 
-        for dk in keys.keys() {
-            if dk.algorithm != sig.algorithm || compute_key_tag(dk) != sig.key_tag {
-                continue;
-            }
+        for dk in matching_keys {
             if verifications >= MAX_SIG_VERIFICATIONS_PER_RRSET {
                 return Err(ValidationStatus::Bogus(
                     "RRSIG verification budget exceeded",
