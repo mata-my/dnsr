@@ -187,6 +187,7 @@ fn classify_directive(
     let view_selector_ok = owner_view.is_none_or(|v| {
         !v.has_untranslatable_client
             && !v.has_mixed_or_tsig_selector
+            && v.match_destination_keys.is_empty()
             && ctx.selector_equivalence_verified
     });
 

@@ -18,8 +18,8 @@ pub use migration::{
     ClassificationBreakdown, ClassifiedDirective, DirectiveCategory, DirectiveScope,
 };
 pub use report::{
-    BindAuditOptions, BindAuditReport, MigrationCompleteness, MigrationItem, audit_bind_bundle,
-    audit_named_conf_text, format_bind_audit_human,
+    BindAuditOptions, BindAuditReport, MigrationAssuranceLevel, MigrationCompleteness,
+    MigrationItem, audit_bind_bundle, audit_named_conf_text, format_bind_audit_human,
 };
 pub use semantic::{
     BindKeySummary, BindViewSummary, BindZoneSummary, NamespaceMatrix, SharedZoneCandidate,

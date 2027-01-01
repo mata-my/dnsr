@@ -180,6 +180,8 @@ pub struct BindViewSummary {
     pub clients: Vec<String>,
     /// Expanded destination selector entries (named ACLs expanded recursively).
     pub destinations: Vec<String>,
+    /// TSIG key names referenced inside `match-destinations` (unsupported in `dnsr`).
+    pub match_destination_keys: Vec<String>,
     /// TSIG key names referenced inside `match-clients`.
     pub tsig_keys: Vec<String>,
     /// Optional `match-recursive-only` flag.
@@ -778,19 +780,32 @@ pub(crate) fn extract_semantic_model(
                         detail,
                     });
                 }
-                if !destinations.is_empty() && !ignored_dest_keys.is_empty() {
-                    has_mixed_or_tsig_selector = true;
+                if !ignored_dest_keys.is_empty() {
                     has_untranslatable_client = true;
                     let detail = format!(
-                        "view `{name}` `match-destinations` mixes IP/CIDR and TSIG key entries; dnsr does not support TSIG keys inside `match_destinations`"
+                        "view `{name}` `match-destinations` references TSIG key(s) {:?}; dnsr does not support TSIG keys inside `match_destinations`",
+                        ignored_dest_keys
                     );
                     diagnostics.push(format!("{dests_loc}: {detail}"));
                     unresolved.push(UnresolvedDependency {
-                        kind: String::from("selector_or_and_mismatch"),
+                        kind: String::from("destination_tsig_unsupported"),
                         target: name.clone(),
                         location: Some(dests_loc.clone()),
                         detail,
                     });
+                    if !destinations.is_empty() {
+                        has_mixed_or_tsig_selector = true;
+                        let mix_detail = format!(
+                            "view `{name}` `match-destinations` mixes IP/CIDR and TSIG key entries; BIND evaluates entries as OR"
+                        );
+                        diagnostics.push(format!("{dests_loc}: {mix_detail}"));
+                        unresolved.push(UnresolvedDependency {
+                            kind: String::from("selector_or_and_mismatch"),
+                            target: name.clone(),
+                            location: Some(dests_loc.clone()),
+                            detail: mix_detail,
+                        });
+                    }
                 }
 
                 raw_directives.push(RawDirective {
@@ -815,6 +830,7 @@ pub(crate) fn extract_semantic_model(
                     name,
                     clients,
                     destinations,
+                    match_destination_keys: ignored_dest_keys,
                     tsig_keys,
                     match_recursive_only,
                     recursion,

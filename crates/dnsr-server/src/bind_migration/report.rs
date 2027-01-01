@@ -18,6 +18,20 @@ use super::semantic::{
     BindKeySummary, BindViewSummary, BindZoneSummary, SharedZoneCandidate, extract_semantic_model,
 };
 
+/// Explicit four-level assurance grade assigned to a [`BindAuditReport`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MigrationAssuranceLevel {
+    /// Configuration parsed, but starter TOML failed namespace-matrix verification.
+    Parsed,
+    /// Valid starter TOML emitted with verified namespace matrix, but review or selector diffs remain.
+    Translated,
+    /// Namespace matrix, exact structural selector equivalence, and targeted boundary probes all passed.
+    ProbeVerified,
+    /// Reserved for external live differential verification against BIND 9.
+    DifferentiallyVerified,
+}
+
 /// Options controlling read-only BIND configuration bundle auditing.
 #[derive(Debug, Clone, Default)]
 pub struct BindAuditOptions<'a> {
@@ -59,6 +73,8 @@ pub struct MigrationCompleteness {
     pub zone_set_count: usize,
     /// `true` when emitted starter TOML matches the original BIND view-zone matrix exactly.
     pub namespace_matrix_verified: bool,
+    /// `true` when exact `O(V + CIDRs)` structural selector equivalence passed.
+    pub structural_equivalence_verified: bool,
     /// `true` when BIND and emitted `dnsrd.toml` select identical views across all probes.
     pub selector_equivalence_verified: bool,
     /// Total deterministic selector probes evaluated.
@@ -90,6 +106,8 @@ pub struct BindAuditReport {
     pub diagnostics: Vec<String>,
     /// Directive keywords requiring manual intervention, unsupported, or unrecognized.
     pub unsupported_directives: Vec<String>,
+    /// Four-level migration assurance grade derived strictly from verified checks.
+    pub assurance_level: MigrationAssuranceLevel,
     /// Structured migration completeness report with `file:line` provenance.
     pub completeness: MigrationCompleteness,
     /// Comment-annotated starter `dnsrd.toml` skeleton derived from the parsed inventory.
@@ -156,6 +174,14 @@ fn build_report(
         || !emitted.selector_equivalence.selector_equivalence_verified
         || !model.unresolved.is_empty()
         || breakdown.has_review_items();
+    let assurance_level = if !emitted.namespace_matrix_verified {
+        MigrationAssuranceLevel::Parsed
+    } else if emitted.selector_equivalence.selector_equivalence_verified && !requires_manual_review
+    {
+        MigrationAssuranceLevel::ProbeVerified
+    } else {
+        MigrationAssuranceLevel::Translated
+    };
 
     BindAuditReport {
         schema_version: 1,
@@ -167,6 +193,7 @@ fn build_report(
         shared_zones: model.shared_zones,
         diagnostics,
         unsupported_directives,
+        assurance_level,
         completeness: MigrationCompleteness {
             included_files,
             supported_items,
@@ -177,6 +204,9 @@ fn build_report(
             completeness_pct,
             zone_set_count: emitted.zone_set_count,
             namespace_matrix_verified: emitted.namespace_matrix_verified,
+            structural_equivalence_verified: emitted
+                .selector_equivalence
+                .structural_equivalence_verified,
             selector_equivalence_verified: emitted
                 .selector_equivalence
                 .selector_equivalence_verified,
@@ -251,8 +281,10 @@ pub fn format_bind_audit_human(report: &BindAuditReport) -> String {
     );
     let _ = writeln!(
         out,
-        "  Namespace matrix verified: {}  Selector equivalence verified: {} ({} probes, {} diffs)  Requires manual review: {}",
+        "  Assurance level: {:?}  Namespace matrix verified: {}  Structural: {}  Selector equivalence verified: {} ({} probes, {} diffs)  Requires manual review: {}",
+        report.assurance_level,
         report.completeness.namespace_matrix_verified,
+        report.completeness.structural_equivalence_verified,
         report.completeness.selector_equivalence_verified,
         report.completeness.selector_probes_evaluated,
         report.completeness.selector_diffs.len(),

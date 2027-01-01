@@ -10,8 +10,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use dnsr_server::{
-    BindAuditOptions, DirectiveCategory, DirectiveScope, SourceLocation, audit_bind_bundle,
-    audit_named_conf_text, parse_config_str,
+    BindAuditOptions, DirectiveCategory, DirectiveScope, MigrationAssuranceLevel, SourceLocation,
+    audit_bind_bundle, audit_named_conf_text, parse_config_str,
 };
 
 struct TempDirGuard(PathBuf);
@@ -612,33 +612,24 @@ fn selector_probe_budget_truncation_fails_closed() {
     use std::fmt::Write as _;
 
     let mut conf = String::new();
-    for i in 0..30usize {
+    // 1,350 pure-CIDR views with destination selector => >= 3 probes/view => 4,050+ > MAX_PROBES (4,000).
+    for i in 0..1_350usize {
+        let a = (i / 256) % 256;
+        let b = i % 256;
         let _ = writeln!(
             conf,
-            "key \"k{i}.\" {{ algorithm hmac-sha256; secret \"TEST_TRUNC_SECRET_{i}\"; }};"
-        );
-    }
-    // 35 distinct client CIDRs + 1 sentinel = 36; 30 keys + None = 31; rd in {false, true} => 2,232 > 2,000.
-    for i in 0..35usize {
-        let _ = writeln!(
-            conf,
-            "view \"net{i}\" {{ match-clients {{ 10.{i}.0.0/24; }}; zone \"z{i}.example.\" IN {{ type primary; file \"z{i}.zone\"; }}; }};"
-        );
-    }
-    for i in 0..30usize {
-        let _ = writeln!(
-            conf,
-            "view \"sig{i}\" {{ match-clients {{ key \"k{i}.\"; }}; zone \"s{i}.example.\" IN {{ type primary; file \"s{i}.zone\"; }}; }};"
+            "view \"net{i}\" {{ match-clients {{ 10.{a}.{b}.0/24; }}; match-destinations {{ 127.0.0.1/32; }}; zone \"z{i}.example.\" IN {{ type primary; file \"z{i}.zone\"; }}; }};"
         );
     }
 
     let report = audit_named_conf_text("named.conf", &conf).unwrap();
     assert!(report.completeness.namespace_matrix_verified);
-    assert_eq!(report.completeness.selector_probes_evaluated, 2_000);
+    assert_eq!(report.completeness.selector_probes_evaluated, 4_000);
     assert!(
         !report.completeness.selector_equivalence_verified,
         "truncated selector verification must fail closed"
     );
+    assert_eq!(report.assurance_level, MigrationAssuranceLevel::Translated);
     assert!(report.completeness.requires_manual_review);
     assert!(
         report
@@ -646,5 +637,142 @@ fn selector_probe_budget_truncation_fails_closed() {
             .selector_diffs
             .iter()
             .any(|d| d.reason.contains("probe budget exceeded"))
+    );
+}
+
+#[test]
+fn tsig_only_match_destinations_fails_selector_equivalence_and_requires_review() {
+    let conf = r#"
+key "ops." {
+    algorithm hmac-sha256;
+    secret "DEST_TSIG_ONLY_SECRET_REDACTED";
+};
+view "dest_tsig" {
+    match-destinations { key "ops."; };
+    zone "d.example." IN { type primary; file "d.zone"; };
+};
+view "public" {
+    match-clients { any; };
+    zone "p.example." IN { type primary; file "p.zone"; };
+};
+"#;
+    let report = audit_named_conf_text("named.conf", conf).unwrap();
+    assert!(report.completeness.namespace_matrix_verified);
+    assert!(!report.completeness.structural_equivalence_verified);
+    assert!(!report.completeness.selector_equivalence_verified);
+    assert!(report.completeness.requires_manual_review);
+    assert_eq!(report.assurance_level, MigrationAssuranceLevel::Translated);
+    assert!(
+        report
+            .completeness
+            .unresolved_dependencies
+            .iter()
+            .any(|d| d.kind == "destination_tsig_unsupported" && d.target == "dest_tsig")
+    );
+    let view = report.views.iter().find(|v| v.name == "dest_tsig").unwrap();
+    assert_eq!(view.match_destination_keys, vec!["ops."]);
+    assert!(report.starter_toml.contains("# WARNING:"));
+    assert!(
+        !report
+            .starter_toml
+            .contains("DEST_TSIG_ONLY_SECRET_REDACTED")
+    );
+}
+
+#[test]
+fn mixed_match_destinations_flags_both_destination_tsig_and_or_and_mismatch() {
+    let conf = r#"
+key "ops." {
+    algorithm hmac-sha256;
+    secret "DEST_MIXED_SECRET_REDACTED";
+};
+view "dest_mix" {
+    match-destinations { 127.0.0.1/32; key "ops."; };
+    zone "dm.example." IN { type primary; file "dm.zone"; };
+};
+"#;
+    let report = audit_named_conf_text("named.conf", conf).unwrap();
+    assert!(report.completeness.namespace_matrix_verified);
+    assert!(!report.completeness.selector_equivalence_verified);
+    assert!(report.completeness.requires_manual_review);
+    assert!(
+        report
+            .completeness
+            .unresolved_dependencies
+            .iter()
+            .any(|d| d.kind == "destination_tsig_unsupported" && d.target == "dest_mix")
+    );
+    assert!(
+        report
+            .completeness
+            .unresolved_dependencies
+            .iter()
+            .any(|d| d.kind == "selector_or_and_mismatch" && d.target == "dest_mix")
+    );
+}
+
+#[test]
+fn hundred_view_enterprise_bind_config_reaches_probe_verified_without_truncation() {
+    use std::fmt::Write as _;
+
+    let mut conf = String::new();
+    for i in 0..99usize {
+        let _ = writeln!(
+            conf,
+            "view \"v{i}\" {{ match-clients {{ 10.{i}.0.0/16; }}; zone \"shared.example.\" IN {{ type primary; file \"shared.zone\"; }}; zone \"v{i}.example.\" IN {{ type primary; file \"v{i}.zone\"; }}; }};"
+        );
+    }
+    conf.push_str(
+        "view \"default\" { match-clients { any; }; zone \"shared.example.\" IN { type primary; file \"shared.zone\"; }; };\n",
+    );
+
+    let report = audit_named_conf_text("named.conf", &conf).unwrap();
+    assert_eq!(report.views.len(), 100);
+    assert!(report.completeness.namespace_matrix_verified);
+    assert!(report.completeness.structural_equivalence_verified);
+    assert!(
+        report.completeness.selector_equivalence_verified,
+        "unexpected selector diffs: {:?}",
+        report.completeness.selector_diffs
+    );
+    assert!(report.completeness.selector_diffs.is_empty());
+    assert!(report.completeness.selector_probes_evaluated < 4_000);
+    assert!(!report.completeness.requires_manual_review);
+    assert_eq!(
+        report.assurance_level,
+        MigrationAssuranceLevel::ProbeVerified
+    );
+}
+
+#[test]
+fn assurance_level_distinguishes_translated_and_probe_verified() {
+    let clean = r#"
+view "corp" {
+    match-clients { 10.1.0.0/16; };
+    zone "corp.example." IN { type primary; file "corp.zone"; };
+};
+"#;
+    let clean_report = audit_named_conf_text("named.conf", clean).unwrap();
+    assert_eq!(
+        clean_report.assurance_level,
+        MigrationAssuranceLevel::ProbeVerified
+    );
+
+    let needs_review = r#"
+options {
+    listen-on { 127.0.0.1; };
+};
+view "corp" {
+    match-clients { 10.1.0.0/16; };
+    zone "corp.example." IN { type primary; file "corp.zone"; };
+};
+"#;
+    let rev_report = audit_named_conf_text("named.conf", needs_review).unwrap();
+    assert!(rev_report.completeness.namespace_matrix_verified);
+    assert!(rev_report.completeness.selector_equivalence_verified);
+    assert!(rev_report.completeness.requires_manual_review);
+    assert_eq!(
+        rev_report.assurance_level,
+        MigrationAssuranceLevel::Translated
     );
 }
