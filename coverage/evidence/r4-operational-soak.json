@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "kind": "operational_qualification",
+  "commit": "1702636",
+  "timestamp_utc": "2027-01-01T12:50:11Z",
+  "reproduction_command": "cargo run --release --locked -p dnsr-bench --bin soak_qual",
+  "host": {
+    "cpu_model": "AMD EPYC 9V45 96-Core Processor",
+    "vcpus": 16,
+    "kernel": "Linux 7.0.0-1020-azure",
+    "arch": "x86_64"
+  },
+  "reload_rollback_1000_cycles": {
+    "reloads": 500,
+    "rollbacks": 500,
+    "transitions": 1000,
+    "elapsed_secs": 0.041518934,
+    "queries_sent": 1844,
+    "queries_succeeded": 1844,
+    "queries_failed": 0,
+    "fd_start": 16,
+    "fd_mid": 16,
+    "fd_end": 16,
+    "threads_start": 18,
+    "threads_mid": 18,
+    "threads_end": 18,
+    "pss_kib_start": 6062,
+    "pss_kib_mid": 6498,
+    "pss_kib_end": 6582,
+    "vmrss_kib_start": 8572,
+    "vmrss_kib_end": 9092
+  },
+  "active_views_100": {
+    "views": 100,
+    "queries_sent": 20000,
+    "queries_succeeded": 20000,
+    "queries_failed": 0,
+    "mismatches": 0,
+    "p50_us": 808.963,
+    "p95_us": 1629.544,
+    "p99_us": 2534.658,
+    "qps": 103495.64242723343,
+    "loaded_pss_kib": 7930,
+    "vmrss_kib": 10564,
+    "prometheus_views_populated": 100
+  },
+  "repeated_lkg_restarts": {
+    "cycles": 5,
+    "cycles_passed": 5,
+    "exit_codes_zero": 5,
+    "answers_identical": true,
+    "policy_enforced_all": true,
+    "errors": []
+  }
+}
