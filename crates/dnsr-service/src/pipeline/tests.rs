@@ -1788,3 +1788,192 @@ async fn mirror_action_preserves_response_and_logs_mirror_on_request_and_respons
 
     task.abort();
 }
+
+#[test]
+fn cached_wire_template_matches_full_encoder_byte_for_byte() {
+    use dnsr_cache::{
+        CacheConfig, CacheKey, CacheValidationMeta, CachedValidation, DnsCache, ManualClock,
+    };
+
+    let clock = Arc::new(ManualClock::new(10_000));
+    let cache = DnsCache::new(CacheConfig::default(), clock.clone());
+    let qname = Name::from_presentation("www.example.org.").unwrap();
+    let mixed_qname = Name::from_presentation("WwW.ExAmPlE.oRg.").unwrap();
+    let key = CacheKey::new("default", qname.clone(), RecordType::A, RecordClass::IN);
+    let answers = vec![
+        ResourceRecord::new(
+            qname.clone(),
+            RecordClass::IN,
+            Ttl::from_wire(300),
+            RData::A(Ipv4Addr::new(192, 0, 2, 10)),
+        ),
+        ResourceRecord::new(
+            qname.clone(),
+            RecordClass::IN,
+            Ttl::from_wire(180),
+            RData::A(Ipv4Addr::new(192, 0, 2, 11)),
+        ),
+    ];
+    let authority = vec![ResourceRecord::new(
+        Name::from_presentation("example.org.").unwrap(),
+        RecordClass::IN,
+        Ttl::from_wire(120),
+        RData::NS(Name::from_presentation("ns1.example.org.").unwrap()),
+    )];
+    let additionals = vec![ResourceRecord::new(
+        Name::from_presentation("ns1.example.org.").unwrap(),
+        RecordClass::IN,
+        Ttl::from_wire(60),
+        RData::A(Ipv4Addr::new(192, 0, 2, 1)),
+    )];
+
+    assert!(cache.insert_positive_with_sections(
+        key,
+        answers,
+        authority,
+        additionals,
+        None,
+        CacheValidationMeta {
+            status: CachedValidation::Secure,
+            ..CacheValidationMeta::default()
+        },
+    ));
+
+    let opt = OptRecord::new(1232);
+    let mut fast_buf = [0u8; 4096];
+    let mut full_buf = [0u8; 4096];
+
+    // 1. Fresh (elapsed = 20s < min_ttl = 60s): template hit matches full encoder byte-for-byte
+    //    across lowercase/mixed-case 0x20, RD/CD, EDNS (ARCOUNT incremented past additional!),
+    //    Secure (AD=1) vs Insecure (AD=0), and small-UDP truncation fallback.
+    clock.advance_secs(20);
+    let hit = cache
+        .lookup_positive_shared(
+            "default",
+            qname.as_name_ref(),
+            RecordType::A,
+            RecordClass::IN,
+        )
+        .unwrap();
+    assert!(hit.wire_template.is_some());
+    assert_eq!(hit.wire_template.as_deref().unwrap().min_ttl, 60);
+
+    let mut full_hit = hit.clone();
+    full_hit.wire_template = None;
+
+    for (name_ref, qflags, opt_ref, budget, secure) in [
+        (
+            qname.as_name_ref(),
+            HeaderFlags::query(true),
+            None,
+            512,
+            true,
+        ),
+        (
+            mixed_qname.as_name_ref(),
+            HeaderFlags::query(false),
+            Some(&opt),
+            1232,
+            true,
+        ),
+        (
+            mixed_qname.as_name_ref(),
+            {
+                let mut f = HeaderFlags::query(true);
+                f.set_checking_disabled(true);
+                f
+            },
+            Some(&opt),
+            1232,
+            false,
+        ),
+        // Small UDP budget forcing truncation fallback.
+        (
+            qname.as_name_ref(),
+            HeaderFlags::query(true),
+            None,
+            40,
+            true,
+        ),
+    ] {
+        let mut h_fast = hit.clone();
+        let mut h_full = full_hit.clone();
+        if !secure {
+            h_fast.validation.status = CachedValidation::Insecure;
+            h_full.validation.status = CachedValidation::Insecure;
+        }
+        let rf = super::encode::encode_shared_positive_response(
+            &mut fast_buf,
+            budget,
+            0xBEEF,
+            qflags,
+            name_ref,
+            RecordType::A,
+            RecordClass::IN,
+            &h_fast,
+            opt_ref,
+            11,
+        )
+        .unwrap();
+        let ru = super::encode::encode_shared_positive_response(
+            &mut full_buf,
+            budget,
+            0xBEEF,
+            qflags,
+            name_ref,
+            RecordType::A,
+            RecordClass::IN,
+            &h_full,
+            opt_ref,
+            11,
+        )
+        .unwrap();
+        assert_eq!(rf.bytes_written, ru.bytes_written);
+        assert_eq!(rf.truncated, ru.truncated);
+        assert_eq!(&fast_buf[..rf.bytes_written], &full_buf[..ru.bytes_written]);
+    }
+
+    // 2. After short-TTL additional expires (elapsed = 65s >= min_ttl = 60s): falls back cleanly
+    //    and drops the expired additional record while preserving exact wire parity.
+    clock.advance_secs(45);
+    let hit_after = cache
+        .lookup_positive_shared(
+            "default",
+            qname.as_name_ref(),
+            RecordType::A,
+            RecordClass::IN,
+        )
+        .unwrap();
+    let mut full_after = hit_after.clone();
+    full_after.wire_template = None;
+    let rf = super::encode::encode_shared_positive_response(
+        &mut fast_buf,
+        1232,
+        0xCAFE,
+        HeaderFlags::query(true),
+        qname.as_name_ref(),
+        RecordType::A,
+        RecordClass::IN,
+        &hit_after,
+        Some(&opt),
+        11,
+    )
+    .unwrap();
+    let ru = super::encode::encode_shared_positive_response(
+        &mut full_buf,
+        1232,
+        0xCAFE,
+        HeaderFlags::query(true),
+        qname.as_name_ref(),
+        RecordType::A,
+        RecordClass::IN,
+        &full_after,
+        Some(&opt),
+        11,
+    )
+    .unwrap();
+    assert_eq!(rf.bytes_written, ru.bytes_written);
+    assert_eq!(&fast_buf[..rf.bytes_written], &full_buf[..ru.bytes_written]);
+    let view = MessageView::parse(&fast_buf[..rf.bytes_written], ResourceLimits::DEFAULT).unwrap();
+    assert_eq!(view.additionals().count(), 0);
+}

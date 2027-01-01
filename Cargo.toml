@@ -55,6 +55,7 @@ dnsr-server = { version = "0.1.0", path = "crates/dnsr-server" }
 dnsr-conformance = { version = "0.1.0", path = "tools/dnsr-conformance" }
 
 # Tooling dependencies (never imported by dnsr-proto)
+ahash = "0.8"
 getrandom = "0.4"
 hmac = "0.12"
 rcgen = "0.14"

@@ -5,14 +5,15 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use dnsr_proto::{
-    MAX_NAME_LEN, Name, NameRef, RData, RecordClass, RecordType, ResourceLimits, ResourceRecord,
-    Ttl, WireWriter,
+    HEADER_LEN, HeaderFlags, MAX_NAME_LEN, MessageBuilder, Name, NameRef, RData, RecordClass,
+    RecordType, ResourceLimits, ResourceRecord, ResponseCode, Ttl, WireWriter,
 };
 
 use super::entry::{
-    CacheKey, CacheLookup, CacheValidationMeta, FailureHit, FailureKind, FailureValue, NegativeHit,
-    NegativeKind, NegativeValue, PositiveHit, PositiveValue, SharedPositiveHit,
-    canonical_key_partition, canonical_key_qname, encode_canonical_key, lowercase_wire_into_slice,
+    CacheKey, CacheLookup, CacheValidationMeta, CachedWireTemplate, FailureHit, FailureKind,
+    FailureValue, NegativeHit, NegativeKind, NegativeValue, PositiveHit, PositiveValue,
+    SharedPositiveHit, canonical_key_partition, canonical_key_qname, encode_canonical_key,
+    lowercase_wire_into_slice,
 };
 use super::shard::{CacheInner, CacheShard, LruEntry, ShardOccupancy, hash_shard_index, shard_cap};
 use crate::clock::CacheClock;
@@ -168,9 +169,12 @@ impl DnsCache {
 
         let authority = normalize_supporting_records(authority, supporting_cap, false);
         let additionals = normalize_supporting_records(additionals, supporting_cap, true);
-
+        let wire_template =
+            build_cached_wire_template(&key, &records, &authority, &additionals, effective_ttl)
+                .map(Arc::new);
         let approx_bytes =
-            estimate_positive_sections_bytes(&key, &records, &authority, &additionals);
+            estimate_positive_sections_bytes(&key, &records, &authority, &additionals)
+                .saturating_add(estimate_wire_template_bytes(wire_template.as_deref()));
         if self.config.max_memory_bytes > 0 && approx_bytes > self.config.max_memory_bytes {
             return false;
         }
@@ -181,6 +185,7 @@ impl DnsCache {
             records: Arc::from(records),
             authority: Arc::from(authority),
             additionals: Arc::from(additionals),
+            wire_template,
             inserted_at_ms: now_ms,
             original_ttl: Ttl::from_wire(effective_ttl),
             original_ttl_ms,
@@ -454,6 +459,7 @@ impl DnsCache {
         let records = Arc::clone(&val.records);
         let authority = Arc::clone(&val.authority);
         let additionals = Arc::clone(&val.additionals);
+        let wire_template = val.wire_template.clone();
         let elapsed_secs =
             u32::try_from(now_ms.saturating_sub(val.inserted_at_ms) / 1_000).unwrap_or(u32::MAX);
         let remaining_ttl = ms_to_ttl_floor(remaining_ms);
@@ -464,6 +470,7 @@ impl DnsCache {
             records,
             authority,
             additionals,
+            wire_template,
             elapsed_secs,
             remaining_ttl,
             validation,
@@ -975,9 +982,24 @@ pub(super) fn estimate_positive_sections_bytes(
     total
 }
 
+fn estimate_wire_template_bytes(tmpl: Option<&CachedWireTemplate>) -> usize {
+    tmpl.map_or(0, |t| {
+        size_of::<CachedWireTemplate>()
+            .saturating_add(t.bytes.len())
+            .saturating_add(t.ttl_patches.len().saturating_mul(size_of::<(u16, u32)>()))
+    })
+}
+
 #[cfg(test)]
 pub(super) fn estimate_positive_bytes(key: &CacheKey, records: &[ResourceRecord]) -> usize {
+    let min_ttl = records
+        .iter()
+        .map(|r| r.ttl.as_seconds())
+        .min()
+        .unwrap_or(0);
+    let tmpl = build_cached_wire_template(key, records, &[], &[], min_ttl);
     estimate_positive_sections_bytes(key, records, &[], &[])
+        .saturating_add(estimate_wire_template_bytes(tmpl.as_ref()))
 }
 
 pub(super) fn estimate_negative_bytes(key: &CacheKey, soa: Option<&ResourceRecord>) -> usize {
@@ -989,4 +1011,182 @@ pub(super) fn estimate_negative_bytes(key: &CacheKey, soa: Option<&ResourceRecor
 
 pub(super) fn estimate_failure_bytes(key: &CacheKey) -> usize {
     size_of::<LruEntry<FailureValue>>().saturating_add(estimate_key_bytes(key))
+}
+
+const MAX_CACHED_WIRE_TEMPLATE_BYTES: usize = 4096;
+
+/// Builds a pre-encoded wire template for a positive cache entry when all sections encode cleanly
+/// with strictly positive TTLs, recording every RR's exact 4-byte TTL offset for in-place patching.
+fn build_cached_wire_template(
+    key: &CacheKey,
+    records: &[ResourceRecord],
+    authority: &[ResourceRecord],
+    additionals: &[ResourceRecord],
+    effective_ttl: u32,
+) -> Option<CachedWireTemplate> {
+    if records.is_empty() || effective_ttl == 0 {
+        return None;
+    }
+    let answer_count = u16::try_from(records.len()).ok()?;
+    let mut lower_buf = [0u8; MAX_NAME_LEN];
+    let qname_len_usize = lowercase_wire_into_slice(key.qname.as_name_ref(), &mut lower_buf);
+    let qname_len = u16::try_from(qname_len_usize).ok()?;
+    let lower_slice = lower_buf.get(..qname_len_usize)?;
+    let lower_qname = NameRef::from_wire_uncompressed(lower_slice).ok()?;
+
+    let mut min_ttl = u32::MAX;
+    let total_rrs = records
+        .len()
+        .checked_add(authority.len())?
+        .checked_add(additionals.len())?;
+    let mut expected_ttls = Vec::with_capacity(total_rrs);
+
+    for rr in records {
+        let orig = rr.ttl.as_seconds().min(effective_ttl);
+        if orig == 0 {
+            return None;
+        }
+        min_ttl = min_ttl.min(orig);
+        expected_ttls.push(orig);
+    }
+    for rr in authority.iter().chain(additionals.iter()) {
+        let orig = rr.ttl.as_seconds();
+        if orig == 0 {
+            return None;
+        }
+        min_ttl = min_ttl.min(orig);
+        expected_ttls.push(orig);
+    }
+    if min_ttl == 0 || min_ttl == u32::MAX {
+        return None;
+    }
+
+    let mut flags = HeaderFlags::response_from(HeaderFlags::query(false), ResponseCode::NOERROR);
+    flags.set_authoritative(false);
+    flags.set_recursion_available(true);
+    flags.set_authentic_data(false);
+
+    let mut buf = [0u8; MAX_CACHED_WIRE_TEMPLATE_BYTES];
+    let encoded_len = {
+        let mut builder = MessageBuilder::new(
+            WireWriter::new(&mut buf, ResourceLimits::DEFAULT),
+            0,
+            flags,
+            true,
+        )
+        .ok()?;
+        builder
+            .push_question_ref(lower_qname, key.qtype, key.qclass)
+            .ok()?;
+        for (idx, rr) in records.iter().enumerate() {
+            let orig = *expected_ttls.get(idx)?;
+            if !builder
+                .try_push_answer_ref(
+                    rr.name.as_name_ref(),
+                    rr.rclass,
+                    Ttl::from_wire(orig),
+                    &rr.rdata,
+                )
+                .ok()?
+            {
+                return None;
+            }
+        }
+        let mut cursor = records.len();
+        for rr in authority {
+            let orig = *expected_ttls.get(cursor)?;
+            cursor = cursor.checked_add(1)?;
+            if !builder
+                .try_push_authority_ref(
+                    rr.name.as_name_ref(),
+                    rr.rclass,
+                    Ttl::from_wire(orig),
+                    &rr.rdata,
+                )
+                .ok()?
+            {
+                return None;
+            }
+        }
+        for rr in additionals {
+            let orig = *expected_ttls.get(cursor)?;
+            cursor = cursor.checked_add(1)?;
+            if !builder
+                .try_push_additional_ref(
+                    rr.name.as_name_ref(),
+                    rr.rclass,
+                    Ttl::from_wire(orig),
+                    &rr.rdata,
+                )
+                .ok()?
+            {
+                return None;
+            }
+        }
+        builder.finish().ok()?
+    };
+
+    let wire = buf.get(..encoded_len)?;
+    let ttl_patches = extract_rr_ttl_offsets(wire, qname_len_usize, &expected_ttls)?;
+    Some(CachedWireTemplate {
+        bytes: Box::from(wire),
+        ttl_patches: ttl_patches.into_boxed_slice(),
+        min_ttl,
+        qname_len,
+        answer_count,
+    })
+}
+
+/// Walks the encoded wire body once to record and cross-check every RR's 4-byte TTL offset.
+fn extract_rr_ttl_offsets(
+    wire: &[u8],
+    qname_len: usize,
+    expected_ttls: &[u32],
+) -> Option<Vec<(u16, u32)>> {
+    let mut pos = HEADER_LEN.checked_add(qname_len)?.checked_add(4)?;
+    let mut patches = Vec::with_capacity(expected_ttls.len());
+    for &expected in expected_ttls {
+        // Skip encoded RR owner name (uncompressed labels or compression pointer).
+        loop {
+            let tag = *wire.get(pos)?;
+            if tag == 0 {
+                pos = pos.checked_add(1)?;
+                break;
+            }
+            if (tag & 0xC0) == 0xC0 {
+                pos = pos.checked_add(2)?;
+                break;
+            }
+            if tag >= 64 {
+                return None;
+            }
+            pos = pos.checked_add(1)?.checked_add(usize::from(tag))?;
+        }
+        // Skip TYPE (2) and CLASS (2) to reach TTL (4).
+        let ttl_off = pos.checked_add(4)?;
+        let ttl_end = ttl_off.checked_add(4)?;
+        let ttl_bytes = wire.get(ttl_off..ttl_end)?;
+        let actual = u32::from_be_bytes([
+            *ttl_bytes.first()?,
+            *ttl_bytes.get(1)?,
+            *ttl_bytes.get(2)?,
+            *ttl_bytes.get(3)?,
+        ]);
+        if actual != expected {
+            return None;
+        }
+        patches.push((u16::try_from(ttl_off).ok()?, expected));
+
+        let rdlen_end = ttl_end.checked_add(2)?;
+        let rdlen_bytes = wire.get(ttl_end..rdlen_end)?;
+        let rdlen = usize::from(u16::from_be_bytes([
+            *rdlen_bytes.first()?,
+            *rdlen_bytes.get(1)?,
+        ]));
+        pos = rdlen_end.checked_add(rdlen)?;
+    }
+    if pos != wire.len() {
+        return None;
+    }
+    Some(patches)
 }

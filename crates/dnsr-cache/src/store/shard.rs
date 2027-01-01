@@ -1,10 +1,12 @@
 //! Bounded per-shard LRU storage and occupancy tracking.
 
+use std::collections::BTreeMap;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
+
+use ahash::AHashMap;
 
 use super::entry::{FailureValue, NegativeValue, PositiveValue};
 use crate::stats::CacheStats;
@@ -16,7 +18,7 @@ pub(super) struct LruEntry<V> {
 }
 
 pub(super) struct LruStore<V> {
-    pub(super) map: HashMap<Box<[u8]>, LruEntry<V>>,
+    pub(super) map: AHashMap<Box<[u8]>, LruEntry<V>>,
     pub(super) order: BTreeMap<u64, Box<[u8]>>,
     pub(super) approx_bytes: usize,
 }
@@ -24,7 +26,7 @@ pub(super) struct LruStore<V> {
 impl<V> Default for LruStore<V> {
     fn default() -> Self {
         Self {
-            map: HashMap::new(),
+            map: AHashMap::new(),
             order: BTreeMap::new(),
             approx_bytes: 0,
         }

@@ -9,6 +9,7 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+ahash = { workspace = true }
 dnsr-proto = { workspace = true, features = ["std"] }
 
 [lints]

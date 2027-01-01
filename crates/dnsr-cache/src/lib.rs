@@ -10,7 +10,7 @@ pub use clock::{CacheClock, ManualClock, MonotonicSystemClock};
 pub use config::CacheConfig;
 pub use stats::{CacheStats, CacheStatsSnapshot, StoreStatsSnapshot};
 pub use store::{
-    CacheKey, CacheLookup, CacheValidationMeta, CachedValidation, DnsCache, FailureHit,
-    FailureKind, NegativeHit, NegativeKind, PositiveHit, RecordCredibility, RecordSourceKind,
-    SharedPositiveHit,
+    CacheKey, CacheLookup, CacheValidationMeta, CachedValidation, CachedWireTemplate, DnsCache,
+    FailureHit, FailureKind, NegativeHit, NegativeKind, PositiveHit, RecordCredibility,
+    RecordSourceKind, SharedPositiveHit,
 };

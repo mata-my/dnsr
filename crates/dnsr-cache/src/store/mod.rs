@@ -14,6 +14,7 @@ mod tests;
 
 pub use cache::DnsCache;
 pub use entry::{
-    CacheKey, CacheLookup, CacheValidationMeta, CachedValidation, FailureHit, FailureKind,
-    NegativeHit, NegativeKind, PositiveHit, RecordCredibility, RecordSourceKind, SharedPositiveHit,
+    CacheKey, CacheLookup, CacheValidationMeta, CachedValidation, CachedWireTemplate, FailureHit,
+    FailureKind, NegativeHit, NegativeKind, PositiveHit, RecordCredibility, RecordSourceKind,
+    SharedPositiveHit,
 };

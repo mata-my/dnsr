@@ -13,6 +13,91 @@ use super::types::{
 };
 use crate::service::ServiceResponse;
 
+#[allow(clippy::too_many_arguments)]
+fn try_encode_cached_wire_template(
+    out_buf: &mut [u8],
+    max_msg: usize,
+    id: u16,
+    qflags: HeaderFlags,
+    qname_ref: NameRef<'_>,
+    tmpl: &dnsr_resolver::CachedWireTemplate,
+    elapsed_secs: u32,
+    rem_cap: u32,
+    authentic_data: bool,
+    opt: Option<&OptRecord>,
+) -> Option<ServiceResponse> {
+    let qname_wire = qname_ref.as_wire();
+    let qname_len = usize::from(tmpl.qname_len);
+    if qname_wire.len() != qname_len {
+        return None;
+    }
+    let opt_extra = if opt.is_some() {
+        BASE_OPT_WIRE_LEN
+    } else {
+        0usize
+    };
+    let tmpl_len = tmpl.bytes.len();
+    let total_len = tmpl_len.checked_add(opt_extra)?;
+    if total_len > max_msg || tmpl_len < HEADER_LEN {
+        return None;
+    }
+
+    let dst = out_buf.get_mut(..tmpl_len)?;
+    dst.copy_from_slice(&tmpl.bytes);
+
+    // Patch QID and flags (QR=1, AA=0, RD/CD echoed, RA=1, AD=authentic_data, RCODE=0).
+    let [id_hi, id_lo] = id.to_be_bytes();
+    *dst.first_mut()? = id_hi;
+    *dst.get_mut(1)? = id_lo;
+    let mut flags = HeaderFlags::response_from(qflags, ResponseCode::NOERROR);
+    flags.set_authoritative(false);
+    flags.set_recursion_available(true);
+    flags.set_authentic_data(authentic_data);
+    let [f0, f1] = flags.to_u16().to_be_bytes();
+    *dst.get_mut(2)? = f0;
+    *dst.get_mut(3)? = f1;
+
+    // Preserve incoming 0x20 question casing when any label contains uppercase ASCII.
+    if qname_wire.iter().any(u8::is_ascii_uppercase) {
+        let qname_end = HEADER_LEN.checked_add(qname_len)?;
+        dst.get_mut(HEADER_LEN..qname_end)?
+            .copy_from_slice(qname_wire);
+    }
+
+    // Patch every encoded RR TTL in place (answer RRs capped to rem_cap).
+    let answer_count = usize::from(tmpl.answer_count);
+    for (idx, &(off_u16, orig_ttl)) in tmpl.ttl_patches.iter().enumerate() {
+        let off = usize::from(off_u16);
+        let end = off.checked_add(4)?;
+        let rem = if idx < answer_count {
+            orig_ttl.saturating_sub(elapsed_secs).min(rem_cap)
+        } else {
+            orig_ttl.saturating_sub(elapsed_secs)
+        };
+        dst.get_mut(off..end)?.copy_from_slice(&rem.to_be_bytes());
+    }
+
+    if let Some(opt_rec) = opt {
+        let ar_slice = dst.get_mut(10..12)?;
+        let next_ar = u16::from_be_bytes([*ar_slice.first()?, *ar_slice.get(1)?]).checked_add(1)?;
+        ar_slice.copy_from_slice(&next_ar.to_be_bytes());
+
+        let [u_hi, u_lo] = opt_rec.udp_payload_size().to_be_bytes();
+        out_buf.get_mut(tmpl_len..total_len)?.copy_from_slice(&[
+            0x00, 0x00, 0x29, u_hi, u_lo, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ]);
+    }
+
+    let qtype_off = HEADER_LEN.checked_add(qname_len)?;
+    let qtype = RecordType::from_u16(read_u16_be_sync(out_buf, qtype_off)?);
+    Some(ServiceResponse {
+        bytes_written: total_len,
+        rcode: ResponseCode::NOERROR,
+        truncated: false,
+        qtype: Some(qtype),
+    })
+}
+
 pub(super) fn read_u16_be_sync(buf: &[u8], offset: usize) -> Option<u16> {
     let hi = *buf.get(offset)?;
     let lo = *buf.get(offset.checked_add(1)?)?;
@@ -34,19 +119,40 @@ pub(super) fn encode_shared_positive_response(
 ) -> Result<ServiceResponse, EncodeError> {
     let available = out_buf.len();
     let max_msg = budget.min(available);
+    let authentic_data = hit.validation.status == dnsr_resolver::CachedValidation::Secure;
+    let elapsed_secs = hit.elapsed_secs;
+    let rem_cap = hit.remaining_ttl.as_seconds();
+
+    // Fast path: serve pre-encoded cache wire template when no answer, authority, or additional
+    // record has expired (`elapsed_secs < tmpl.min_ttl`) and no EDNS options / DO bit are present.
+    if let Some(ref tmpl) = hit.wire_template
+        && elapsed_secs < tmpl.min_ttl
+        && opt.is_none_or(|o| !o.dnssec_ok() && o.options().is_empty())
+        && let Some(resp) = try_encode_cached_wire_template(
+            out_buf,
+            max_msg,
+            id,
+            qflags,
+            qname_ref,
+            tmpl,
+            elapsed_secs,
+            rem_cap,
+            authentic_data,
+            opt,
+        )
+    {
+        return Ok(resp);
+    }
+
     let body_cap = if opt.is_some() {
         max_msg.saturating_sub(opt_reserve)
     } else {
         max_msg
     };
-    let authentic_data = hit.validation.status == dnsr_resolver::CachedValidation::Secure;
     let mut flags = HeaderFlags::response_from(qflags, ResponseCode::NOERROR);
     flags.set_authoritative(false);
     flags.set_recursion_available(true);
     flags.set_authentic_data(authentic_data);
-
-    let elapsed_secs = hit.elapsed_secs;
-    let rem_cap = hit.remaining_ttl.as_seconds();
 
     let (body_len, truncated) = {
         let body_slice = out_buf

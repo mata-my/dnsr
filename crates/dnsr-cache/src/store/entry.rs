@@ -141,6 +141,24 @@ pub struct PositiveHit {
     pub validation: CacheValidationMeta,
 }
 
+/// Pre-encoded warm-cache wire response with exact 4-byte TTL patch offsets.
+///
+/// Safe to serve when `elapsed_secs < min_ttl` (no answer, authority, or additional record has
+/// expired). Header defaults to `QR=1, AA=0, RD=0, RA=1, AD=0, RCODE=0`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedWireTemplate {
+    /// Complete wire response (`[header(12)][lowercased question][answer+authority+additional]`).
+    pub bytes: Box<[u8]>,
+    /// `(byte_offset, original_ttl_secs)` for every encoded RR, ordered answer -> authority -> additional.
+    pub ttl_patches: Box<[(u16, u32)]>,
+    /// Minimum original TTL across all encoded answer, authority, and additional records.
+    pub min_ttl: u32,
+    /// Uncompressed wire byte length of the lowercased question owner name.
+    pub qname_len: u16,
+    /// Number of answer records at the start of `ttl_patches` (capped by `remaining_ttl`).
+    pub answer_count: u16,
+}
+
 /// Shared zero-allocation positive RRset hit returned by [`DnsCache::lookup_positive_shared`](super::DnsCache::lookup_positive_shared).
 ///
 /// Callers decrement answer and supporting record TTLs using `elapsed_secs` and clamp answers
@@ -153,6 +171,8 @@ pub struct SharedPositiveHit {
     pub authority: Arc<[ResourceRecord]>,
     /// Cached non-`OPT` additional section records (original insertion TTLs; zero-TTL stripped).
     pub additionals: Arc<[ResourceRecord]>,
+    /// Optional pre-encoded wire response template usable while `elapsed_secs < tmpl.min_ttl`.
+    pub wire_template: Option<Arc<CachedWireTemplate>>,
     /// Whole seconds elapsed since insertion.
     pub elapsed_secs: u32,
     /// Remaining entry lifetime cap.
@@ -205,6 +225,7 @@ pub(super) struct PositiveValue {
     pub(super) records: Arc<[ResourceRecord]>,
     pub(super) authority: Arc<[ResourceRecord]>,
     pub(super) additionals: Arc<[ResourceRecord]>,
+    pub(super) wire_template: Option<Arc<CachedWireTemplate>>,
     pub(super) inserted_at_ms: u64,
     pub(super) original_ttl: Ttl,
     pub(super) original_ttl_ms: u64,
