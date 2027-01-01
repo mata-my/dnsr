@@ -57,6 +57,9 @@ impl Drop for TempDirGuard {
 
 #[derive(Debug, Serialize)]
 struct ServerBenchReport {
+    schema_version: u32,
+    kind: &'static str,
+    commit: String,
     smoke: bool,
     reps: usize,
     reproduction_command: &'static str,
@@ -2109,7 +2112,19 @@ file = \"bench.zone\"
         Some(bench_multi_view_scale(&dir).await?)
     };
 
+    let commit = std::process::Command::new("git")
+        .args(["rev-parse", "--short", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| String::from("unknown"));
+
     Ok(ServerBenchReport {
+        schema_version: 1,
+        kind: "server_baseline_benchmark",
+        commit,
         smoke,
         reps,
         reproduction_command: "cargo run --release -p dnsr-bench --bin server_bench",
@@ -2138,6 +2153,7 @@ enum CliMode {
         policy_rules: usize,
         reps: usize,
         multi_view_only: bool,
+        out_path: Option<PathBuf>,
     },
     MeasureZoneMemory {
         mode: String,
@@ -2151,6 +2167,7 @@ fn parse_cli() -> Result<CliMode, String> {
     let mut multi_view_only = false;
     let mut policy_rules: Option<usize> = None;
     let mut reps: usize = 3;
+    let mut out_path: Option<PathBuf> = None;
     let mut mem_mode: Option<String> = None;
     let mut mem_zones: usize = 100;
     let mut mem_views: usize = 100;
@@ -2159,6 +2176,12 @@ fn parse_cli() -> Result<CliMode, String> {
         match arg.as_str() {
             "--smoke" => smoke = true,
             "--multi-view-only" => multi_view_only = true,
+            "--out" | "--output" | "-o" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| String::from("missing value for `--out`"))?;
+                out_path = Some(PathBuf::from(raw));
+            }
             "--policy-rules" => {
                 let raw = iter
                     .next()
@@ -2226,7 +2249,27 @@ fn parse_cli() -> Result<CliMode, String> {
         policy_rules: policy_rules.unwrap_or(default_rules),
         reps,
         multi_view_only,
+        out_path,
     })
+}
+
+fn emit_json(json: &str, out_path: Option<&PathBuf>) -> ExitCode {
+    if let Some(path) = out_path {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(err) = std::fs::create_dir_all(parent)
+        {
+            eprintln!("error: failed to create parent directory: {err}");
+            return ExitCode::FAILURE;
+        }
+        if let Err(err) = std::fs::write(path, format!("{json}\n")) {
+            eprintln!("error: failed to write `{}`: {err}", path.display());
+            return ExitCode::FAILURE;
+        }
+    } else {
+        println!("{json}");
+    }
+    ExitCode::SUCCESS
 }
 
 #[tokio::main]
@@ -2259,6 +2302,7 @@ async fn main() -> ExitCode {
         }
         CliMode::Run {
             multi_view_only: true,
+            out_path,
             ..
         } => {
             let dir = match TempDirGuard::create() {
@@ -2270,10 +2314,7 @@ async fn main() -> ExitCode {
             };
             match bench_multi_view_scale(&dir).await {
                 Ok(report) => match sonic_rs::to_string_pretty(&report) {
-                    Ok(json) => {
-                        println!("{json}");
-                        ExitCode::SUCCESS
-                    }
+                    Ok(json) => emit_json(&json, out_path.as_ref()),
                     Err(err) => {
                         eprintln!("error: failed to serialize multi-view report: {err}");
                         ExitCode::FAILURE
@@ -2290,12 +2331,10 @@ async fn main() -> ExitCode {
             policy_rules,
             reps,
             multi_view_only: false,
+            out_path,
         } => match run_bench(smoke, policy_rules, reps).await {
             Ok(report) => match sonic_rs::to_string_pretty(&report) {
-                Ok(json) => {
-                    println!("{json}");
-                    ExitCode::SUCCESS
-                }
+                Ok(json) => emit_json(&json, out_path.as_ref()),
                 Err(err) => {
                     eprintln!("error: failed to serialize report: {err}");
                     ExitCode::FAILURE
