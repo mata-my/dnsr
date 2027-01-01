@@ -5,13 +5,45 @@ use std::sync::Arc;
 
 use dnsr_axp::{
     AdminCommand, AdminError, AdminHandler, AdminPayload, AdminRequest, AdminResponse, AdminRole,
-    AuthorizedDispatcher, CapabilityInventory, RedactedDiagnostics,
+    AdminSimulationSummary, AdminViewComparisonRow, AuthorizedDispatcher, CapabilityInventory,
+    RedactedDiagnostics,
 };
 use dnsr_server::{
-    AdminCommandCallback, DnsRuntime, ReadinessState, dry_run_validate,
+    AdminCommandCallback, DnsRuntime, ReadinessState, SimulationRequest, dry_run_validate,
     load_config_with_token_override,
 };
 use serde::Deserialize;
+
+/// Optional simulation parameters supplied with `command: "simulate"` or `"compare_views"`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdminSimulateParams {
+    #[serde(default = "default_sim_client")]
+    client_ip: std::net::IpAddr,
+    #[serde(default)]
+    destination_ip: Option<std::net::IpAddr>,
+    qname: String,
+    #[serde(default = "default_sim_qtype")]
+    qtype: String,
+    #[serde(default = "default_sim_transport")]
+    transport: String,
+    #[serde(default)]
+    rd: bool,
+    #[serde(default)]
+    tsig_key: Option<String>,
+}
+
+const fn default_sim_client() -> std::net::IpAddr {
+    std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+}
+
+fn default_sim_qtype() -> String {
+    String::from("A")
+}
+
+fn default_sim_transport() -> String {
+    String::from("udp")
+}
 
 /// JSON request payload accepted by `POST /admin/v1/command`.
 #[derive(Debug, Deserialize)]
@@ -22,6 +54,8 @@ struct AdminHttpRequestBody {
     dry_run: bool,
     #[serde(default)]
     expected_revision: Option<u64>,
+    #[serde(default)]
+    simulate: Option<AdminSimulateParams>,
 }
 
 /// Parses optional `X-DNSR-Role` header; defaults fail-closed to [`AdminRole::ReadOnly`].
@@ -66,7 +100,8 @@ pub fn build_admin_http_callback(
             return (500, json_error("runtime shutting down"));
         };
         let backend = RuntimeAdminBackend::new(&rt, config_path.clone(), env_auth_token.clone())
-            .with_expected_revision(req_body.expected_revision);
+            .with_expected_revision(req_body.expected_revision)
+            .with_simulate_params(req_body.simulate);
         let dispatcher = AuthorizedDispatcher::new(backend);
         match dispatcher.dispatch(&AdminRequest::new(req_body.command, role, req_body.dry_run)) {
             Ok(resp) => match sonic_rs::to_string(&resp) {
@@ -107,6 +142,7 @@ pub struct RuntimeAdminBackend<'a> {
     config_path: PathBuf,
     env_auth_token: Option<String>,
     expected_revision: Option<u64>,
+    simulate_params: Option<AdminSimulateParams>,
 }
 
 impl<'a> RuntimeAdminBackend<'a> {
@@ -122,6 +158,7 @@ impl<'a> RuntimeAdminBackend<'a> {
             config_path,
             env_auth_token,
             expected_revision: None,
+            simulate_params: None,
         }
     }
 
@@ -129,6 +166,11 @@ impl<'a> RuntimeAdminBackend<'a> {
     #[must_use]
     pub const fn with_expected_revision(mut self, expected_revision: Option<u64>) -> Self {
         self.expected_revision = expected_revision;
+        self
+    }
+
+    fn with_simulate_params(mut self, params: Option<AdminSimulateParams>) -> Self {
+        self.simulate_params = params;
         self
     }
 }
@@ -215,6 +257,72 @@ impl AdminHandler for RuntimeAdminBackend<'_> {
                         content_revision: snap.content_revision,
                     }
                 }
+            }
+            AdminCommand::Simulate => {
+                let params = self
+                    .simulate_params
+                    .as_ref()
+                    .ok_or(AdminError::InvalidRequest(
+                        "command `simulate` requires `simulate` parameters object",
+                    ))?;
+                let req = SimulationRequest::from_strings(
+                    params.client_ip,
+                    params.destination_ip,
+                    &params.qname,
+                    &params.qtype,
+                    params.transport.clone(),
+                    params.rd,
+                    params.tsig_key.as_deref(),
+                )
+                .map_err(AdminError::ExecutionFailed)?;
+                let res = self.runtime.simulate_query(&req);
+                AdminPayload::Simulate(AdminSimulationSummary {
+                    matched_view: res.matched_view,
+                    matched_profile: res.matched_profile,
+                    applied_policy_sets: res.applied_policy_sets,
+                    selected_zone: res.selected_zone,
+                    resolution_mode: res.resolution_mode,
+                    rcode: res.rcode,
+                    answers: res.answers,
+                    min_ttl: res.min_ttl,
+                    cache_partition: res.cache_partition,
+                    resolver_group: res.resolver_group,
+                    config_revision: res.config_revision,
+                    publication_revision: res.publication_revision,
+                    trace: res.trace,
+                })
+            }
+            AdminCommand::CompareViews => {
+                let params = self
+                    .simulate_params
+                    .as_ref()
+                    .ok_or(AdminError::InvalidRequest(
+                        "command `compare_views` requires `simulate` parameters object",
+                    ))?;
+                let req = SimulationRequest::from_strings(
+                    params.client_ip,
+                    params.destination_ip,
+                    &params.qname,
+                    &params.qtype,
+                    params.transport.clone(),
+                    params.rd,
+                    params.tsig_key.as_deref(),
+                )
+                .map_err(AdminError::ExecutionFailed)?;
+                let rows = self
+                    .runtime
+                    .compare_all_views(&req.qname, req.qtype, req.rd)
+                    .into_iter()
+                    .map(|r| AdminViewComparisonRow {
+                        view_name: r.view_name,
+                        matched_zone: r.matched_zone,
+                        resolution_mode: r.resolution_mode,
+                        rcode: r.rcode,
+                        answers: r.answers,
+                        applied_policy_sets: r.applied_policy_sets,
+                    })
+                    .collect();
+                AdminPayload::CompareViews(rows)
             }
         };
         Ok(AdminResponse::ok(request.command, request.dry_run, payload))
@@ -637,6 +745,41 @@ mod tests {
         assert_eq!(code, 200, "body={body}");
         assert_eq!(runtime.publication_revision(), initial_rev + 2);
         assert_eq!(runtime.content_revision(), initial_content);
+
+        // ReadOnly caller succeeds on both `simulate` and `compare_views` commands.
+        let (code, body) = send_http_post(
+            http_addr,
+            Some("Bearer test-secret-token"),
+            Some("read_only"),
+            r#"{"command":"simulate","simulate":{"client_ip":"127.0.0.1","qname":"www.example.my.","qtype":"A"}}"#,
+        )
+        .await;
+        assert_eq!(code, 200, "body={body}");
+        let sim_json: sonic_rs::Value = sonic_rs::from_str(&body).unwrap();
+        assert_eq!(
+            sim_json
+                .get("payload")
+                .and_then(|v| v.get("data"))
+                .and_then(|v| v.get("rcode"))
+                .and_then(|v| v.as_str()),
+            Some("NOERROR")
+        );
+
+        let (code, body) = send_http_post(
+            http_addr,
+            Some("Bearer test-secret-token"),
+            Some("read_only"),
+            r#"{"command":"compare_views","simulate":{"qname":"www.example.my.","qtype":"A"}}"#,
+        )
+        .await;
+        assert_eq!(code, 200, "body={body}");
+        let cmp_json: sonic_rs::Value = sonic_rs::from_str(&body).unwrap();
+        let cmp_rows = cmp_json
+            .get("payload")
+            .and_then(|v| v.get("data"))
+            .and_then(|v| v.as_array())
+            .unwrap();
+        assert_eq!(cmp_rows.len(), 1);
 
         runtime.set_admin_command_handler(None);
         Arc::try_unwrap(runtime).ok().unwrap().shutdown().await;

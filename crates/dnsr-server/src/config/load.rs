@@ -16,8 +16,9 @@ use super::schema::{
     CONFIG_SCHEMA_VERSION, MAX_CONFIG_FILE_BYTES, MAX_UDP_WORKERS, MAX_WORKER_THREADS,
     ReloadSerialPolicy, ResolvedAccessControl, ResolvedConfig, ResolvedPolicySetConfig,
     ResolvedProfileConfig, ResolvedSecondaryZoneConfig, ResolvedSecurityConfig,
-    ResolvedUpdateAclConfig, ResolvedViewConfig, ResolvedZoneEntry, RollbackSerialPolicy,
-    SerialPolicy, ServerFileConfig, TomlDecisionLogMode, TomlUnmatchedClientPolicy,
+    ResolvedTsigKeyConfig, ResolvedUpdateAclConfig, ResolvedViewConfig, ResolvedZoneEntry,
+    RollbackSerialPolicy, SerialPolicy, ServerFileConfig, TomlDecisionLogMode,
+    TomlUnmatchedClientPolicy,
 };
 use crate::error::ServerError;
 
@@ -950,6 +951,40 @@ pub(super) fn resolve_config(
         });
     }
 
+    let mut seen_tsig_keys: BTreeSet<Name> = BTreeSet::new();
+    let mut tsig_keys: Vec<ResolvedTsigKeyConfig> = Vec::with_capacity(raw.tsig_keys.len());
+    for tk in raw.tsig_keys {
+        let name = Name::from_presentation(&tk.name).map_err(|err| {
+            ServerError::ConfigValidation(format!("tsig_keys invalid name `{}`: {err}", tk.name))
+        })?;
+        if !seen_tsig_keys.insert(name.clone()) {
+            return Err(ServerError::ConfigValidation(format!(
+                "duplicate tsig_keys entry `{name}`"
+            )));
+        }
+        let alg_norm = tk
+            .algorithm
+            .trim()
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if !matches!(
+            alg_norm.as_str(),
+            "hmac-sha256" | "hmac-sha384" | "hmac-sha512"
+        ) {
+            return Err(ServerError::ConfigValidation(format!(
+                "tsig_keys `{name}` unsupported algorithm `{alg_norm}`"
+            )));
+        }
+        dnsr_zone::decode_base64(&tk.secret_b64).map_err(|err| {
+            ServerError::ConfigValidation(format!("tsig_keys `{name}` invalid secret_b64: {err}"))
+        })?;
+        tsig_keys.push(ResolvedTsigKeyConfig {
+            name,
+            algorithm: alg_norm,
+            secret_b64: tk.secret_b64,
+        });
+    }
+
     let dns64 = match raw.dns64 {
         Some(d) => {
             let prefix_raw = d.prefix.trim();
@@ -1044,6 +1079,7 @@ pub(super) fn resolve_config(
         identity: raw.identity,
         secondary_zones,
         update_acls,
+        tsig_keys,
         dns64,
     })
 }

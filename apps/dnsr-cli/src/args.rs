@@ -18,6 +18,7 @@ Usage:
   dnsr query <NAME> @<ADDR> [OPTIONS]
   dnsr resolve <NAME> --server <ADDR> [OPTIONS]
   dnsr policy <check|explain> ...
+  dnsr simulate --config <FILE> --client <IP> --qname <NAME> [OPTIONS]
   dnsr zone <check|inspect|format|diff> ...
 
 Options:
@@ -32,6 +33,24 @@ Options:
   --timeout <DUR>           Per-attempt timeout, e.g. 500ms or 5s (default: 5s)
   --json                    Emit versioned JSON output (schema_version: 1)
   -h, --help                Show this help text";
+
+/// Usage text printed for `dnsr simulate --help`.
+pub const SIMULATE_USAGE_TEXT: &str = "\
+Usage:
+  dnsr simulate --config <FILE> --client <IP> [--dest <IP>] --qname <NAME> [OPTIONS]
+
+Options:
+  --config <FILE>      Path to dnsrd TOML configuration file (required)
+  --client <IP>        Client source IP address (required unless --compare-views)
+  --dest <IP>          Optional local listener destination IP address
+  --qname <NAME>       Query domain name (required)
+  --qtype <QTYPE>      Record type mnemonic or TYPE<N> (default: A)
+  --transport <NAME>   udp, tcp, dot, or doh (default: udp)
+  --rd                 Set Recursion Desired (RD=1)
+  --tsig-key <NAME>    Authenticated TSIG key name for view matching
+  --compare-views      Compare resolution across every configured view side-by-side
+  --json               Emit JSON output (sonic-rs)
+  -h, --help           Show this help text";
 
 /// Usage text printed for `dnsr zone --help`.
 pub const ZONE_USAGE_TEXT: &str = "\
@@ -85,6 +104,8 @@ pub enum CliCommand {
     PolicyHelp,
     /// Print `resolve` subcommand help text.
     ResolveHelp,
+    /// Print `simulate` subcommand help text.
+    SimulateHelp,
     /// Print `zone` subcommand help text.
     ZoneHelp,
     /// Print version information.
@@ -98,8 +119,35 @@ pub enum CliCommand {
     Policy(PolicyCommand),
     /// Execute a cached/failover DNS resolution via `EmbeddedResolver`.
     Resolve(ResolveArgs),
+    /// Execute a deterministic offline query simulation or cross-view comparison.
+    Simulate(SimulateArgs),
     /// Execute a zone master file subcommand.
     Zone(ZoneCommand),
+}
+
+/// Validated arguments for `dnsr simulate`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SimulateArgs {
+    /// Path to the `dnsrd` TOML configuration file.
+    pub config: PathBuf,
+    /// Client source IP address.
+    pub client_ip: IpAddr,
+    /// Optional local listener destination IP address.
+    pub destination_ip: Option<IpAddr>,
+    /// Query domain name.
+    pub qname: Name,
+    /// Query record type.
+    pub qtype: RecordType,
+    /// Transport label (`udp`, `tcp`, `dot`, or `doh`).
+    pub transport: String,
+    /// Recursion Desired (`RD`) flag.
+    pub rd: bool,
+    /// Optional TSIG key name.
+    pub tsig_key: Option<Name>,
+    /// Compare resolution across all configured views side-by-side.
+    pub compare_views: bool,
+    /// Emit JSON output when `true`.
+    pub json: bool,
 }
 
 /// Subcommands under `dnsr policy`.
@@ -235,7 +283,7 @@ where
     let mut iter = args.into_iter();
     let Some(first) = iter.next() else {
         return Err(String::from(
-            "missing command (expected `query`, `resolve`, `policy`, `zone`, or `version`)",
+            "missing command (expected `query`, `resolve`, `policy`, `simulate`, `zone`, or `version`)",
         ));
     };
 
@@ -245,11 +293,114 @@ where
         "query" => parse_query_args(iter),
         "policy" => parse_policy_args(iter),
         "resolve" => parse_resolve_args(iter),
+        "simulate" => parse_simulate_args(iter),
         "zone" => parse_zone_args(iter),
         other => Err(format!(
-            "unknown command `{other}` (expected `query`, `resolve`, `policy`, `zone`, or `version`)"
+            "unknown command `{other}` (expected `query`, `resolve`, `policy`, `simulate`, `zone`, or `version`)"
         )),
     }
+}
+
+fn parse_simulate_args<I>(mut iter: I) -> Result<CliCommand, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut config: Option<PathBuf> = None;
+    let mut client_ip: Option<IpAddr> = None;
+    let mut destination_ip: Option<IpAddr> = None;
+    let mut qname: Option<Name> = None;
+    let mut qtype = RecordType::A;
+    let mut transport = String::from("udp");
+    let mut rd = false;
+    let mut tsig_key: Option<Name> = None;
+    let mut compare_views = false;
+    let mut json = false;
+
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(CliCommand::SimulateHelp),
+            "--config" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| String::from("--config requires a file path"))?;
+                config = Some(PathBuf::from(val));
+            }
+            "--client" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| String::from("--client requires an IP address"))?;
+                client_ip = Some(
+                    val.parse()
+                        .map_err(|err| format!("invalid --client IP `{val}`: {err}"))?,
+                );
+            }
+            "--dest" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| String::from("--dest requires an IP address"))?;
+                destination_ip = Some(
+                    val.parse()
+                        .map_err(|err| format!("invalid --dest IP `{val}`: {err}"))?,
+                );
+            }
+            "--qname" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| String::from("--qname requires a domain name"))?;
+                qname = Some(
+                    Name::from_presentation(&val)
+                        .map_err(|err| format!("invalid --qname `{val}`: {err}"))?,
+                );
+            }
+            "--qtype" | "--type" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| String::from("--qtype requires a record type"))?;
+                qtype = dnsr::zone::parse_record_type(&val)
+                    .map_err(|err| format!("invalid --qtype `{val}`: {err}"))?;
+            }
+            "--transport" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| String::from("--transport requires a value"))?;
+                transport = val.to_ascii_lowercase();
+            }
+            "--rd" => rd = true,
+            "--tsig-key" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| String::from("--tsig-key requires a domain name"))?;
+                tsig_key = Some(
+                    Name::from_presentation(&val)
+                        .map_err(|err| format!("invalid --tsig-key `{val}`: {err}"))?,
+                );
+            }
+            "--compare-views" => compare_views = true,
+            "--json" => json = true,
+            other => return Err(format!("unknown simulate option `{other}`")),
+        }
+    }
+
+    let config = config.ok_or_else(|| String::from("simulate requires --config <FILE>"))?;
+    let qname = qname.ok_or_else(|| String::from("simulate requires --qname <NAME>"))?;
+    let client_ip = match client_ip {
+        Some(ip) => ip,
+        None if compare_views => IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        None => return Err(String::from("simulate requires --client <IP>")),
+    };
+
+    Ok(CliCommand::Simulate(SimulateArgs {
+        config,
+        client_ip,
+        destination_ip,
+        qname,
+        qtype,
+        transport,
+        rd,
+        tsig_key,
+        compare_views,
+        json,
+    }))
 }
 
 fn parse_policy_args<I>(mut iter: I) -> Result<CliCommand, String>

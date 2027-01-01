@@ -276,6 +276,7 @@ name = "dnsr-cli"
 version = "0.1.0"
 dependencies = [
  "dnsr",
+ "dnsr-server",
  "serde",
  "sonic-rs",
  "tokio",

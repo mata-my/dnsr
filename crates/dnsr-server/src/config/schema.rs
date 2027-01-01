@@ -210,9 +210,60 @@ pub struct ServerFileConfig {
     /// Optional RFC 2136 dynamic update ACL rules authenticated via TSIG.
     #[serde(default)]
     pub update_acls: Vec<UpdateAclConfig>,
+    /// Shared TSIG keys used to cryptographically verify `match_tsig_keys` view selectors.
+    #[serde(default)]
+    pub tsig_keys: Vec<TsigKeyConfig>,
     /// Optional RFC 6147 DNS64 synthesis configuration (`[dns64]`).
     #[serde(default)]
     pub dns64: Option<TomlDns64Config>,
+}
+
+fn default_tsig_algorithm() -> String {
+    String::from("hmac-sha256")
+}
+
+/// Shared TSIG key entry (`[[tsig_keys]]`) used to verify `match_tsig_keys` view selectors.
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TsigKeyConfig {
+    /// TSIG key owner name.
+    pub name: String,
+    /// TSIG HMAC algorithm (`hmac-sha256`, `hmac-sha384`, or `hmac-sha512`).
+    #[serde(default = "default_tsig_algorithm")]
+    pub algorithm: String,
+    /// Base64-encoded shared secret (redacted in `Debug`).
+    pub secret_b64: String,
+}
+
+impl std::fmt::Debug for TsigKeyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TsigKeyConfig")
+            .field("name", &self.name)
+            .field("algorithm", &self.algorithm)
+            .field("secret_b64", &"[redacted]")
+            .finish()
+    }
+}
+
+/// Validated shared TSIG key entry with parsed DNS key name and normalized algorithm.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ResolvedTsigKeyConfig {
+    /// Parsed TSIG key owner name.
+    pub name: Name,
+    /// Normalized HMAC algorithm (`hmac-sha256`, `hmac-sha384`, or `hmac-sha512`).
+    pub algorithm: String,
+    /// Base64-encoded shared secret (redacted in `Debug`).
+    pub secret_b64: String,
+}
+
+impl std::fmt::Debug for ResolvedTsigKeyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedTsigKeyConfig")
+            .field("name", &self.name)
+            .field("algorithm", &self.algorithm)
+            .field("secret_b64", &"[redacted]")
+            .finish()
+    }
 }
 
 /// Optional TOML configuration for RFC 6147 DNS64 `AAAA` synthesis (`[dns64]`).
@@ -1091,6 +1142,8 @@ pub struct ResolvedConfig {
     pub secondary_zones: Vec<ResolvedSecondaryZoneConfig>,
     /// Validated RFC 2136 dynamic update ACL rules.
     pub update_acls: Vec<ResolvedUpdateAclConfig>,
+    /// Validated shared TSIG keys used for `match_tsig_keys` verification.
+    pub tsig_keys: Vec<ResolvedTsigKeyConfig>,
     /// Optional validated RFC 6147 DNS64 synthesis configuration.
     pub dns64: Option<Dns64Config>,
 }
@@ -1341,6 +1394,15 @@ impl ResolvedConfig {
                         owner,
                         allowed_types: a.allowed_types.iter().map(ToString::to_string).collect(),
                     }
+                })
+                .collect(),
+            tsig_keys: self
+                .tsig_keys
+                .iter()
+                .map(|k| TsigKeyConfig {
+                    name: k.name.to_string(),
+                    algorithm: k.algorithm.clone(),
+                    secret_b64: k.secret_b64.clone(),
                 })
                 .collect(),
             dns64: self.dns64.as_ref().map(|d| TomlDns64Config {

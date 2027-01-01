@@ -202,6 +202,11 @@ blocked_domains = ["malware.example."]
 [policy_sets.student-block]
 blocked_domains = ["social.example."]
 
+[[tsig_keys]]
+name = "staff-view."
+algorithm = "hmac-sha256"
+secret_b64 = "c3RhZmYtdmlldy1zZWNyZXQtMTIzNDU="
+
 [[views]]
 name = "staff"
 match_tsig_keys = ["staff-view."]
@@ -276,6 +281,23 @@ file = "portal-public.zone"
         (ResponseCode::NOERROR, Some(Ipv4Addr::new(203, 0, 113, 10)))
     );
 
+    // 1b. Spoofed / wrong-secret `staff-view.` TSIG record MUST fail HMAC verification and NEVER
+    // enter the `staff` view (falls through to `students` on RD=1 and `public` on RD=0).
+    let wrong_key = TsigKey::new(
+        Name::from_presentation("staff-view.").unwrap(),
+        TsigAlgorithm::HmacSha256,
+        b"wrong-secret-key-999999".to_vec(),
+    )
+    .unwrap();
+    assert_eq!(
+        send_query(udp, "portal.corp.example.", true, Some((&wrong_key, now))).await,
+        (ResponseCode::NOERROR, Some(Ipv4Addr::new(10, 10, 1, 20)))
+    );
+    assert_eq!(
+        send_query(udp, "portal.corp.example.", false, Some((&wrong_key, now))).await,
+        (ResponseCode::NOERROR, Some(Ipv4Addr::new(203, 0, 113, 10)))
+    );
+
     // 2. Shared zone from `[zone_sets.common]` answers identically across all 3 views.
     for (rd, tsig) in [(true, None), (true, Some((&staff_key, now))), (false, None)] {
         assert_eq!(
@@ -311,6 +333,65 @@ file = "portal-public.zone"
         send_query(udp, "ext.example.", false, None).await,
         (ResponseCode::REFUSED, None)
     );
+
+    // 5. Deterministic simulator & compare_all_views match live runtime behaviour.
+    let sim_students = runtime.simulate_query(&dnsr_server::SimulationRequest {
+        client_ip: "127.0.0.1".parse().unwrap(),
+        destination_ip: None,
+        qname: Name::from_presentation("portal.corp.example.").unwrap(),
+        qtype: RecordType::A,
+        transport: String::from("udp"),
+        rd: true,
+        tsig_key: None,
+    });
+    assert_eq!(sim_students.matched_view.as_deref(), Some("students"));
+    assert_eq!(sim_students.resolution_mode, "authoritative");
+    assert_eq!(sim_students.rcode, "NOERROR");
+    assert_eq!(sim_students.answers, vec![String::from("10.10.1.20")]);
+    assert_eq!(
+        sim_students.applied_policy_sets,
+        vec![String::from("baseline"), String::from("student-block")]
+    );
+    assert!(!sim_students.trace.is_empty());
+
+    let sim_blocked = runtime.simulate_query(&dnsr_server::SimulationRequest {
+        client_ip: "127.0.0.1".parse().unwrap(),
+        destination_ip: None,
+        qname: Name::from_presentation("social.example.").unwrap(),
+        qtype: RecordType::A,
+        transport: String::from("udp"),
+        rd: true,
+        tsig_key: None,
+    });
+    assert_eq!(sim_blocked.resolution_mode, "policy_block");
+    assert_eq!(sim_blocked.rcode, "NXDOMAIN");
+
+    let sim_staff_fwd = runtime.simulate_query(&dnsr_server::SimulationRequest {
+        client_ip: "127.0.0.1".parse().unwrap(),
+        destination_ip: None,
+        qname: Name::from_presentation("social.example.").unwrap(),
+        qtype: RecordType::A,
+        transport: String::from("udp"),
+        rd: true,
+        tsig_key: Some(Name::from_presentation("staff-view.").unwrap()),
+    });
+    assert_eq!(sim_staff_fwd.matched_view.as_deref(), Some("staff"));
+    assert_eq!(sim_staff_fwd.resolution_mode, "forward");
+    assert_eq!(sim_staff_fwd.resolver_group.as_deref(), Some("upstream-b"));
+    assert_eq!(sim_staff_fwd.cache_partition.as_deref(), Some("staff"));
+
+    let rows = runtime.compare_all_views(
+        &Name::from_presentation("social.example.").unwrap(),
+        RecordType::A,
+        true,
+    );
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].view_name, "staff");
+    assert_eq!(rows[0].resolution_mode, "forward");
+    assert_eq!(rows[1].view_name, "students");
+    assert_eq!(rows[1].resolution_mode, "policy_block");
+    assert_eq!(rows[2].view_name, "public");
+    assert_eq!(rows[2].resolution_mode, "refused");
 
     runtime.shutdown().await;
     task_a.abort();

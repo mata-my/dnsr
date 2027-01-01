@@ -40,6 +40,10 @@ pub enum AdminCommand {
     Reload,
     /// Restore the previously active configuration and zone generation (mutating operation).
     Rollback,
+    /// Deterministically simulate a DNS query purely in memory (non-mutating).
+    Simulate,
+    /// Compare how every configured view resolves a query side-by-side (non-mutating).
+    CompareViews,
 }
 
 impl AdminCommand {
@@ -60,8 +64,58 @@ impl AdminCommand {
             Self::Diagnostics => "diagnostics",
             Self::Reload => "reload",
             Self::Rollback => "rollback",
+            Self::Simulate => "simulate",
+            Self::CompareViews => "compare_views",
         }
     }
+}
+
+/// Serializable summary of one deterministic query simulation returned over AXP.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct AdminSimulationSummary {
+    /// Matched DNS view name, if any.
+    pub matched_view: Option<String>,
+    /// Matched client profile name, if any.
+    pub matched_profile: Option<String>,
+    /// Ordered policy sets applied to the matched view.
+    pub applied_policy_sets: Vec<String>,
+    /// Most specific authoritative zone covering the query name, if any.
+    pub selected_zone: Option<String>,
+    /// Resolution mode (`authoritative`, `forward`, `policy_block`, `refused`, etc.).
+    pub resolution_mode: String,
+    /// Resulting DNS response code (or `FORWARD`).
+    pub rcode: String,
+    /// Formatted answer summaries.
+    pub answers: Vec<String>,
+    /// Minimum answer TTL in seconds, if any.
+    pub min_ttl: Option<u32>,
+    /// Effective cache partition key, if forwarding.
+    pub cache_partition: Option<String>,
+    /// Effective upstream resolver group, if forwarding.
+    pub resolver_group: Option<String>,
+    /// Evaluated config deployment revision.
+    pub config_revision: u64,
+    /// Evaluated publication revision.
+    pub publication_revision: u64,
+    /// Ordered deterministic decision trace steps.
+    pub trace: Vec<String>,
+}
+
+/// Serializable row returned by [`AdminCommand::CompareViews`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct AdminViewComparisonRow {
+    /// View name evaluated.
+    pub view_name: String,
+    /// Most specific authoritative zone covering the query name, if any.
+    pub matched_zone: Option<String>,
+    /// Resolution mode taken by this view.
+    pub resolution_mode: String,
+    /// Resulting DNS response code (or `FORWARD`).
+    pub rcode: String,
+    /// Formatted answer summaries.
+    pub answers: Vec<String>,
+    /// Ordered policy sets configured on this view.
+    pub applied_policy_sets: Vec<String>,
 }
 
 /// Caller request submitted to [`AdminHandler`] / [`AuthorizedDispatcher`].
@@ -115,6 +169,10 @@ pub enum AdminPayload {
         /// Restored content revision after rollback (or current on `dry_run`).
         content_revision: u64,
     },
+    /// Deterministic single-query simulation summary.
+    Simulate(AdminSimulationSummary),
+    /// Side-by-side multi-view comparison rows.
+    CompareViews(Vec<AdminViewComparisonRow>),
 }
 
 /// Versioned envelope returned for every completed administrative request.
@@ -224,6 +282,22 @@ mod tests {
                     revision: if request.dry_run { 1 } else { 2 },
                     content_revision: 1,
                 },
+                AdminCommand::Simulate => AdminPayload::Simulate(AdminSimulationSummary {
+                    matched_view: Some(String::from("default")),
+                    matched_profile: None,
+                    applied_policy_sets: Vec::new(),
+                    selected_zone: None,
+                    resolution_mode: String::from("authoritative"),
+                    rcode: String::from("NOERROR"),
+                    answers: Vec::new(),
+                    min_ttl: None,
+                    cache_partition: None,
+                    resolver_group: None,
+                    config_revision: 1,
+                    publication_revision: 1,
+                    trace: Vec::new(),
+                }),
+                AdminCommand::CompareViews => AdminPayload::CompareViews(Vec::new()),
             };
             Ok(AdminResponse::ok(request.command, request.dry_run, payload))
         }
@@ -258,6 +332,8 @@ mod tests {
             AdminCommand::Readiness,
             AdminCommand::Metrics,
             AdminCommand::Diagnostics,
+            AdminCommand::Simulate,
+            AdminCommand::CompareViews,
         ] {
             let resp = dispatcher
                 .dispatch(&AdminRequest::new(cmd, AdminRole::ReadOnly, false))
@@ -272,7 +348,7 @@ mod tests {
                 Some(cmd.as_str())
             );
         }
-        assert_eq!(calls.load(Ordering::SeqCst), 5);
+        assert_eq!(calls.load(Ordering::SeqCst), 7);
 
         // Operator dry-run and Admin apply both succeed.
         let dry = dispatcher
@@ -318,6 +394,6 @@ mod tests {
                 content_revision: 1
             }
         );
-        assert_eq!(calls.load(Ordering::SeqCst), 8);
+        assert_eq!(calls.load(Ordering::SeqCst), 10);
     }
 }

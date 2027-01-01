@@ -13,6 +13,7 @@ mod publish;
 pub mod recovery;
 pub mod runtime;
 pub mod secondary;
+pub mod simulate;
 mod update;
 
 pub use config::{
@@ -49,4 +50,8 @@ pub use secondary::{
     SecondaryContext, SecondaryExpirationState, SecondaryRuntimeHandle, SecondaryZoneMeta,
     handle_inbound_notify, parse_tsig_key, sanitized_zone_filename, spawn_secondary_scheduler,
     zone_file_path, zone_meta_path,
+};
+pub use simulate::{
+    SimulationRequest, SimulationResult, ViewComparisonRow, compare_all_views_for_deployment,
+    simulate_query_for_deployment,
 };

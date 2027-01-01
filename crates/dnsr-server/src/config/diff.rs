@@ -46,6 +46,8 @@ pub struct ConfigDiff {
     pub secondary_zones_changed: bool,
     /// `true` when `update_acls` changed (hot-reloadable).
     pub update_acls_changed: bool,
+    /// `true` when shared `tsig_keys` changed (hot-reloadable).
+    pub tsig_keys_changed: bool,
     /// `true` when `dns64` changed (hot-reloadable).
     pub dns64_changed: bool,
     /// `true` when shared `zone_sets` changed (hot-reloadable).
@@ -83,6 +85,7 @@ impl ConfigDiff {
             && !self.identity_changed
             && !self.secondary_zones_changed
             && !self.update_acls_changed
+            && !self.tsig_keys_changed
             && !self.dns64_changed
             && !self.zone_sets_changed
             && !self.policy_sets_changed
@@ -141,6 +144,7 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
         identity: old_identity,
         secondary_zones: old_secondary_zones,
         update_acls: old_update_acls,
+        tsig_keys: old_tsig_keys,
         dns64: old_dns64,
     } = old;
     let ResolvedConfig {
@@ -162,6 +166,7 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
         identity: new_identity,
         secondary_zones: new_secondary_zones,
         update_acls: new_update_acls,
+        tsig_keys: new_tsig_keys,
         dns64: new_dns64,
     } = new;
 
@@ -277,6 +282,7 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
         restart_required_fields.push("secondary_zones");
     }
     let update_acls_changed = old_update_acls != new_update_acls;
+    let tsig_keys_changed = old_tsig_keys != new_tsig_keys;
     let dns64_changed = old_dns64 != new_dns64;
     let zone_sets_changed = old_zone_sets != new_zone_sets;
     let policy_sets_changed = old_policy_sets != new_policy_sets;
@@ -398,6 +404,7 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
         identity_changed,
         secondary_zones_changed,
         update_acls_changed,
+        tsig_keys_changed,
         dns64_changed,
         zone_sets_changed,
         policy_sets_changed,

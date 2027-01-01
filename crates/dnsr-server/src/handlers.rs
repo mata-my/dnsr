@@ -7,6 +7,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use dnsr_authoritative::{AxfrServePolicy, ViewSelectContext, handle_tcp_axfr_query};
+use dnsr_dnssec::{TsigAlgorithm, TsigKey, verify_message};
 use dnsr_net::{
     AsyncDnsServerHandler, CookieEngine, DnsServerHandler, ServerHandlerFuture, SyncFastPath,
     TcpQueryOutcome, apply_cookie_echo, apply_nsid_echo,
@@ -15,7 +16,7 @@ use dnsr_observe::{MetricsRegistry, QueryObservation, TransportKind};
 use dnsr_proto::{MessageView, Name, RecordType, ResourceLimits, ResponseCode};
 use dnsr_service::{DecisionLog, QueryContext, SyncFastPathMeta};
 
-use crate::config::{ResolvedSecondaryZoneConfig, current_epoch_secs};
+use crate::config::{ResolvedSecondaryZoneConfig, ResolvedTsigKeyConfig, current_epoch_secs};
 use crate::publish::PublicationCoordinator;
 use crate::runtime::ServingSnapshot;
 use crate::secondary::{handle_inbound_notify, maybe_build_expired_secondary_servfail};
@@ -81,15 +82,45 @@ pub(crate) struct RuntimeHandler {
     pub(crate) notify_tx: Option<tokio::sync::mpsc::Sender<dnsr_proto::Name>>,
 }
 
-fn extract_tsig_key_name(query: &[u8]) -> Option<Name> {
+fn parse_tsig_algorithm(alg: &str) -> Option<TsigAlgorithm> {
+    match alg
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "hmac-sha256" => Some(TsigAlgorithm::HmacSha256),
+        "hmac-sha384" => Some(TsigAlgorithm::HmacSha384),
+        "hmac-sha512" => Some(TsigAlgorithm::HmacSha512),
+        _ => None,
+    }
+}
+
+/// Extracts and cryptographically verifies the TSIG key name from `query` against
+/// `configured_keys`. Returns `None` on missing key config or HMAC verification error (fail-closed).
+fn extract_verified_tsig_key_name(
+    query: &[u8],
+    configured_keys: &[ResolvedTsigKeyConfig],
+) -> Option<Name> {
+    if configured_keys.is_empty() {
+        return None;
+    }
     let arcount = u16::from_be_bytes([*query.get(10)?, *query.get(11)?]);
     if arcount == 0 {
         return None;
     }
     let view = MessageView::parse(query, ResourceLimits::DEFAULT).ok()?;
-    view.additionals()
-        .find(|rr| rr.rtype() == RecordType::TSIG)
-        .map(|rr| rr.name().to_owned_name())
+    let claimed = view
+        .additionals()
+        .find(|rr| rr.rtype() == RecordType::TSIG)?
+        .name()
+        .to_owned_name();
+    let cfg_key = configured_keys.iter().find(|k| k.name == claimed)?;
+    let alg = parse_tsig_algorithm(&cfg_key.algorithm)?;
+    let secret = dnsr_zone::decode_base64(&cfg_key.secret_b64).ok()?;
+    let tsig_key = TsigKey::new(cfg_key.name.clone(), alg, secret).ok()?;
+    verify_message(query, &tsig_key, current_epoch_secs(), None).ok()?;
+    Some(claimed)
 }
 
 fn query_rd_flag(query: &[u8]) -> bool {
@@ -184,7 +215,7 @@ impl RuntimeHandler {
                     let tsig_key = snap
                         .router
                         .uses_tsig_selectors()
-                        .then(|| extract_tsig_key_name(query))
+                        .then(|| extract_verified_tsig_key_name(query, &snap.config.tsig_keys))
                         .flatten();
                     let vctx = ViewSelectContext {
                         client_ip: peer.ip(),
@@ -302,7 +333,7 @@ impl RuntimeHandler {
                     let tsig_key = snap
                         .router
                         .uses_tsig_selectors()
-                        .then(|| extract_tsig_key_name(query))
+                        .then(|| extract_verified_tsig_key_name(query, &snap.config.tsig_keys))
                         .flatten();
                     let vctx = ViewSelectContext {
                         client_ip: peer.ip(),
@@ -517,7 +548,7 @@ impl AsyncRuntimeHandler {
                     let tsig_key = snap
                         .router
                         .uses_tsig_selectors()
-                        .then(|| extract_tsig_key_name(query))
+                        .then(|| extract_verified_tsig_key_name(query, &snap.config.tsig_keys))
                         .flatten();
                     match pipeline.try_handle_sync_with_context(
                         &ctx,
@@ -643,7 +674,7 @@ impl AsyncRuntimeHandler {
                 let tsig_key = snap
                     .router
                     .uses_tsig_selectors()
-                    .then(|| extract_tsig_key_name(query))
+                    .then(|| extract_verified_tsig_key_name(query, &snap.config.tsig_keys))
                     .flatten();
                 match pipeline
                     .handle_async_with_tsig(&ctx, tsig_key.as_ref(), query, resp_buf, 0)
@@ -799,7 +830,7 @@ impl AsyncRuntimeHandler {
                 let tsig_key = snap
                     .router
                     .uses_tsig_selectors()
-                    .then(|| extract_tsig_key_name(query))
+                    .then(|| extract_verified_tsig_key_name(query, &snap.config.tsig_keys))
                     .flatten();
                 match pipeline
                     .handle_async_with_tsig(&ctx, tsig_key.as_ref(), query, resp_buf, 0)

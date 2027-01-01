@@ -11,7 +11,7 @@ pub mod inventory;
 
 pub use contract::{
     ADMIN_SCHEMA_VERSION, AdminCommand, AdminHandler, AdminPayload, AdminRequest, AdminResponse,
-    AdminRole, AuthorizedDispatcher,
+    AdminRole, AdminSimulationSummary, AdminViewComparisonRow, AuthorizedDispatcher,
 };
 pub use diagnostics::{RedactedDiagnostics, RedactedEvent, redact_sensitive_text};
 pub use error::AdminError;

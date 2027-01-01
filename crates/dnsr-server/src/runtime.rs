@@ -1506,6 +1506,35 @@ impl DnsRuntime {
         self.publisher.has_previous_deployment()
     }
 
+    /// Deterministically simulates `req` purely in memory against the active snapshot without
+    /// network I/O.
+    #[must_use]
+    pub fn simulate_query(
+        &self,
+        req: &crate::simulate::SimulationRequest,
+    ) -> crate::simulate::SimulationResult {
+        let snap = self.active_snapshot();
+        crate::simulate::simulate_query_for_state(
+            &snap.config,
+            &snap.router,
+            snap.config_revision,
+            snap.publication_revision,
+            req,
+        )
+    }
+
+    /// Compares how every configured view in the active snapshot resolves `(qname, qtype, rd)`.
+    #[must_use]
+    pub fn compare_all_views(
+        &self,
+        qname: &dnsr_proto::Name,
+        qtype: dnsr_proto::RecordType,
+        rd: bool,
+    ) -> Vec<crate::simulate::ViewComparisonRow> {
+        let snap = self.active_snapshot();
+        crate::simulate::compare_all_views_for_state(&snap.config, &snap.router, qname, qtype, rd)
+    }
+
     /// Returns the actual bound DNS-over-TLS socket addresses (empty when DoT is disabled).
     #[must_use]
     pub fn local_dot_addrs(&self) -> &[SocketAddr] {

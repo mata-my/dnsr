@@ -141,11 +141,9 @@ impl AuthoritativeEngine {
         }
     }
 
-    pub(crate) fn find_zone_label_count(
-        &self,
-        qname: NameRef<'_>,
-        class: RecordClass,
-    ) -> Option<usize> {
+    /// Returns the label count of the most specific authoritative zone covering `(qname, class)`.
+    #[must_use]
+    pub fn find_zone_label_count(&self, qname: NameRef<'_>, class: RecordClass) -> Option<usize> {
         self.find_zone_borrowed(qname, class)
             .map(|snap| snap.origin().label_count())
     }
