@@ -90,12 +90,33 @@ impl RedactedDiagnostics {
     }
 }
 
-/// Replaces values assigned to sensitive keys (`secret=...`, `token=...`, `key=...`, `password=...`)
-/// with `[REDACTED]`.
+/// Replaces values assigned to sensitive keys (`secret`, `token`, `key`, `password`,
+/// `authorization`, `cookie`, and `*_secret*`/`*_token*`/`*_key*`), `Bearer <token>` pairs, and
+/// spaced JSON key/value strings (`"secret" : "..."`) with `[REDACTED]`.
 #[must_use]
 pub fn redact_sensitive_text(input: &str) -> String {
-    let mut out = Vec::new();
-    for segment in input.split_whitespace() {
+    let segments: Vec<&str> = input.split_whitespace().collect();
+    let mut out = Vec::with_capacity(segments.len());
+    let mut i = 0usize;
+
+    while let Some(&segment) = segments.get(i) {
+        let seg_lower = segment.to_ascii_lowercase();
+        let seg_trim_key = segment
+            .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .to_ascii_lowercase();
+
+        // Redact `Bearer <token>` pairs (case-insensitive).
+        if seg_lower == "bearer"
+            && let Some(&next) = segments.get(i + 1)
+        {
+            let trailing = trailing_delims(next);
+            out.push(segment.to_owned());
+            out.push(format!("[REDACTED]{trailing}"));
+            i += 2;
+            continue;
+        }
+
+        // Redact inline `key=val` or `key:val` assignments (including `*_secret*`, `*_token*`, `*_key*`).
         let split = segment
             .split_once('=')
             .map(|(l, r)| (l, '=', r))
@@ -104,22 +125,77 @@ pub fn redact_sensitive_text(input: &str) -> String {
             let key_clean = lhs
                 .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_')
                 .to_ascii_lowercase();
-            if !rhs.is_empty() && SENSITIVE_KEYS.iter().any(|&k| key_clean == k) {
-                let trailing = rhs
-                    .chars()
-                    .rev()
-                    .take_while(|c| matches!(c, ',' | ';' | ')'))
-                    .collect::<String>()
-                    .chars()
-                    .rev()
-                    .collect::<String>();
-                out.push(format!("{lhs}{sep}[REDACTED]{trailing}"));
-                continue;
+            if is_sensitive_key(&key_clean) {
+                if !rhs.is_empty() {
+                    let trailing = trailing_delims(rhs);
+                    out.push(format!("{lhs}{sep}[REDACTED]{trailing}"));
+                    i += 1;
+                    continue;
+                }
+                // Handle JSON `"secret": "value"` where whitespace follows `:`.
+                if let Some(&next) = segments.get(i + 1) {
+                    let trailing = trailing_delims(next);
+                    let quoted = next.starts_with('"')
+                        && next.trim_end_matches([',', ';', ')', '}']).ends_with('"');
+                    out.push(segment.to_owned());
+                    if quoted {
+                        out.push(format!("\"[REDACTED]\"{trailing}"));
+                    } else {
+                        out.push(format!("[REDACTED]{trailing}"));
+                    }
+                    i += 2;
+                    continue;
+                }
             }
         }
+
+        // Handle spaced JSON `"secret" : "value"` or `secret : value`.
+        if is_sensitive_key(&seg_trim_key)
+            && let Some(&colon) = segments.get(i + 1)
+            && (colon == ":" || colon == "=")
+            && let Some(&val) = segments.get(i + 2)
+        {
+            let trailing = trailing_delims(val);
+            let quoted =
+                val.starts_with('"') && val.trim_end_matches([',', ';', ')', '}']).ends_with('"');
+            out.push(segment.to_owned());
+            out.push(colon.to_owned());
+            if quoted {
+                out.push(format!("\"[REDACTED]\"{trailing}"));
+            } else {
+                out.push(format!("[REDACTED]{trailing}"));
+            }
+            i += 3;
+            continue;
+        }
+
         out.push(segment.to_owned());
+        i += 1;
     }
     out.join(" ")
+}
+
+fn is_sensitive_key(key_lower: &str) -> bool {
+    if key_lower.is_empty() {
+        return false;
+    }
+    SENSITIVE_KEYS.contains(&key_lower)
+        || key_lower.contains("_secret")
+        || key_lower.contains("_token")
+        || key_lower.contains("_key")
+        || key_lower.ends_with("secret")
+        || key_lower.ends_with("token")
+        || key_lower.ends_with("password")
+}
+
+fn trailing_delims(rhs: &str) -> String {
+    rhs.chars()
+        .rev()
+        .take_while(|c| matches!(c, ',' | ';' | ')' | '}'))
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect()
 }
 
 #[cfg(test)]
@@ -167,5 +243,20 @@ mod tests {
         assert!(!msg.contains("supersecret123"));
         assert!(!msg.contains("abc999"));
         assert!(!msg.contains("deadbeef"));
+    }
+
+    #[test]
+    fn axp_02_redacts_bearer_suffixed_keys_and_spaced_json_secrets() {
+        let raw = "Authorization: Bearer my-live-jwt-123, tsig_secret_b64=c2VjcmV0Cg== \
+                   api_token=tok-xyz {\"secret\" : \"json-secret\", \"token\": \"json-tok\"}";
+        let redacted = redact_sensitive_text(raw);
+        assert!(!redacted.contains("my-live-jwt-123"), "got: {redacted}");
+        assert!(!redacted.contains("c2VjcmV0Cg=="), "got: {redacted}");
+        assert!(!redacted.contains("tok-xyz"), "got: {redacted}");
+        assert!(!redacted.contains("json-secret"), "got: {redacted}");
+        assert!(!redacted.contains("json-tok"), "got: {redacted}");
+        assert!(redacted.contains("Bearer [REDACTED],"));
+        assert!(redacted.contains("tsig_secret_b64=[REDACTED]"));
+        assert!(redacted.contains("api_token=[REDACTED]"));
     }
 }

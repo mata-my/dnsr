@@ -155,13 +155,20 @@ async fn run_daemon(
         dep.set_lkg_state_path(Some(lkg.clone()));
         dep
     } else {
-        let cfg = match load_config_with_token_override(&config_path, env_auth_token.as_deref()) {
+        let mut cfg = match load_config_with_token_override(&config_path, env_auth_token.as_deref())
+        {
             Ok(c) => c,
             Err(err) => {
                 eprintln!("error: {err}");
                 return ExitCode::from(EXIT_RUNTIME_ERROR);
             }
         };
+        if let Some(op_tok) = env_non_empty("DNSR_ADMIN_OPERATOR_TOKEN") {
+            cfg.observability.admin_operator_token = Some(op_tok);
+        }
+        if let Some(ro_tok) = env_non_empty("DNSR_ADMIN_READONLY_TOKEN") {
+            cfg.observability.admin_readonly_token = Some(ro_tok);
+        }
         if let Some(ref cfg_lkg) = cfg.lkg_state_path {
             match load_and_compile_with_lkg_fallback(
                 &config_path,

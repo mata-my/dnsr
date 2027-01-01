@@ -616,6 +616,8 @@ mod tests {
              [observability]\n\
              enabled = true\n\
              diagnostics_enabled = true\n\
+             admin_operator_token = \"test-operator-token\"\n\
+             admin_readonly_token = \"test-readonly-token\"\n\
              [[views]]\n\
              name = \"default\"\n\
              default = true\n\
@@ -667,7 +669,32 @@ mod tests {
         .await;
         assert_eq!(code, 400);
 
-        // ReadOnly (and omitted role header defaulting to ReadOnly) are denied on mutating commands.
+        // ReadOnly token cannot escalate via X-DNSR-Role: admin/operator, and is denied mutations.
+        let (code, _) = send_http_post(
+            http_addr,
+            Some("Bearer test-readonly-token"),
+            Some("admin"),
+            r#"{"command":"status"}"#,
+        )
+        .await;
+        assert_eq!(code, 403);
+        let (code, _) = send_http_post(
+            http_addr,
+            Some("Bearer test-operator-token"),
+            Some("admin"),
+            r#"{"command":"status"}"#,
+        )
+        .await;
+        assert_eq!(code, 403);
+        let (code, _) = send_http_post(
+            http_addr,
+            Some("Bearer test-readonly-token"),
+            None,
+            r#"{"command":"reload"}"#,
+        )
+        .await;
+        assert_eq!(code, 403);
+        // Admin token attenuated downward to read_only is also denied mutating commands.
         let (code, _) = send_http_post(
             http_addr,
             Some("Bearer test-secret-token"),
@@ -678,8 +705,8 @@ mod tests {
         assert_eq!(code, 403);
         let (code, _) = send_http_post(
             http_addr,
-            Some("Bearer test-secret-token"),
-            None,
+            Some("Bearer test-readonly-token"),
+            Some("read_only"),
             r#"{"command":"rollback"}"#,
         )
         .await;
@@ -688,8 +715,8 @@ mod tests {
         // ReadOnly status and redacted diagnostics succeed with 200.
         let (code, body) = send_http_post(
             http_addr,
-            Some("Bearer test-secret-token"),
-            Some("read_only"),
+            Some("Bearer test-readonly-token"),
+            None,
             r#"{"command":"status"}"#,
         )
         .await;
@@ -737,8 +764,8 @@ mod tests {
         let reload_body = format!(r#"{{"command":"reload","expected_revision":{initial_rev}}}"#);
         let (code, body) = send_http_post(
             http_addr,
-            Some("Bearer test-secret-token"),
-            Some("operator"),
+            Some("Bearer test-operator-token"),
+            None,
             &reload_body,
         )
         .await;
@@ -746,7 +773,7 @@ mod tests {
         assert_eq!(runtime.publication_revision(), initial_rev + 1);
         assert_eq!(runtime.content_revision(), initial_content + 1);
 
-        // Operator rollback restores prior content revision under a new monotonic publication rev.
+        // Admin token (or downward-attenuated operator) rollback restores prior content revision.
         let (code, body) = send_http_post(
             http_addr,
             Some("Bearer test-secret-token"),

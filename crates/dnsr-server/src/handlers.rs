@@ -503,16 +503,11 @@ impl AsyncRuntimeHandler {
         {
             return SyncFastPath::Handled(Some(len));
         }
-        if let Some(len) = handle_inbound_update(
-            &UpdateContext {
-                publisher: &self.publisher,
-                decision_log: &self.decision_log,
-            },
-            peer.ip(),
-            query,
-            resp_buf,
-        ) {
-            return SyncFastPath::Handled(Some(len));
+        if query
+            .get(2)
+            .is_some_and(|&b| ((b >> 3) & 0x0f) == dnsr_proto::OperationCode::UPDATE.to_u8())
+        {
+            return SyncFastPath::NeedsAsync;
         }
         let started = self.observability_enabled.then(Instant::now);
         let outcome = with_current_snapshot(
@@ -641,6 +636,38 @@ impl AsyncRuntimeHandler {
         resp_buf: &'a mut [u8],
     ) -> Option<usize> {
         {
+            if query
+                .get(2)
+                .is_some_and(|&b| ((b >> 3) & 0x0f) == dnsr_proto::OperationCode::UPDATE.to_u8())
+            {
+                let publisher = Arc::clone(&self.publisher);
+                let decision_log = Arc::clone(&self.decision_log);
+                let peer_ip = peer.ip();
+                let query_vec = query.to_vec();
+                let out_cap = resp_buf.len();
+                let res = tokio::task::spawn_blocking(move || {
+                    let mut local_buf = vec![0u8; out_cap];
+                    let len = handle_inbound_update(
+                        &UpdateContext {
+                            publisher: &publisher,
+                            decision_log: &decision_log,
+                        },
+                        peer_ip,
+                        &query_vec,
+                        &mut local_buf,
+                    )?;
+                    local_buf.truncate(len);
+                    Some(local_buf)
+                })
+                .await;
+                if let Ok(Some(bytes)) = res
+                    && let Some(dst) = resp_buf.get_mut(..bytes.len())
+                {
+                    dst.copy_from_slice(&bytes);
+                    return Some(bytes.len());
+                }
+                return None;
+            }
             let snap = self.current_snapshot();
             let started = self.observability_enabled.then(Instant::now);
             if let Some(len) =
@@ -768,16 +795,41 @@ impl AsyncRuntimeHandler {
             {
                 return TcpQueryOutcome::Single(len);
             }
-            if let Some(len) = handle_inbound_update(
-                &UpdateContext {
-                    publisher: &self.publisher,
-                    decision_log: &self.decision_log,
-                },
-                peer.ip(),
-                query,
-                resp_buf,
-            ) {
-                return TcpQueryOutcome::Single(len);
+            if query
+                .get(2)
+                .is_some_and(|&b| ((b >> 3) & 0x0f) == dnsr_proto::OperationCode::UPDATE.to_u8())
+            {
+                let publisher = Arc::clone(&self.publisher);
+                let decision_log = Arc::clone(&self.decision_log);
+                let peer_ip = peer.ip();
+                let query_vec = query.to_vec();
+                let out_cap = resp_buf.len();
+                let res = tokio::task::spawn_blocking(move || {
+                    let mut local_buf = vec![0u8; out_cap];
+                    let len = handle_inbound_update(
+                        &UpdateContext {
+                            publisher: &publisher,
+                            decision_log: &decision_log,
+                        },
+                        peer_ip,
+                        &query_vec,
+                        &mut local_buf,
+                    )?;
+                    local_buf.truncate(len);
+                    Some(local_buf)
+                })
+                .await;
+                return match res {
+                    Ok(Some(bytes)) => {
+                        if let Some(dst) = resp_buf.get_mut(..bytes.len()) {
+                            dst.copy_from_slice(&bytes);
+                            TcpQueryOutcome::Single(bytes.len())
+                        } else {
+                            TcpQueryOutcome::Drop
+                        }
+                    }
+                    _ => TcpQueryOutcome::Drop,
+                };
             }
             let snap = self.current_snapshot();
             let started = self.observability_enabled.then(Instant::now);

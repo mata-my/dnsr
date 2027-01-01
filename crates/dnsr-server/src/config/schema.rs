@@ -999,10 +999,23 @@ pub struct ObservabilityConfig {
     /// Replaces queried domain names with `"[redacted]"` when `true`.
     #[serde(default)]
     pub redact_qname: bool,
-    /// Optional Bearer authentication token protecting `/metrics` and `/diagnostics/decisions`.
+    /// Optional Bearer authentication token bound to role `admin` protecting `/metrics`,
+    /// `/diagnostics/decisions`, and `POST /admin/v1/command`.
     /// Required whenever `listeners.admin_http` binds a non-loopback address.
     #[serde(default)]
     pub admin_auth_token: Option<String>,
+    /// Optional Bearer authentication token bound to role `operator` (reload/rollback, never admin).
+    #[serde(default)]
+    pub admin_operator_token: Option<String>,
+    /// Optional Bearer authentication token bound to role `read_only` (read-only commands only).
+    #[serde(default)]
+    pub admin_readonly_token: Option<String>,
+    /// Optional PEM certificate chain enabling native TLS on `listeners.admin_http`.
+    #[serde(default)]
+    pub admin_tls_cert_pem: Option<PathBuf>,
+    /// Optional PEM private key enabling native TLS on `listeners.admin_http`.
+    #[serde(default)]
+    pub admin_tls_key_pem: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for ObservabilityConfig {
@@ -1019,6 +1032,16 @@ impl std::fmt::Debug for ObservabilityConfig {
                 "admin_auth_token",
                 &self.admin_auth_token.as_ref().map(|_| "[redacted]"),
             )
+            .field(
+                "admin_operator_token",
+                &self.admin_operator_token.as_ref().map(|_| "[redacted]"),
+            )
+            .field(
+                "admin_readonly_token",
+                &self.admin_readonly_token.as_ref().map(|_| "[redacted]"),
+            )
+            .field("admin_tls_cert_pem", &self.admin_tls_cert_pem)
+            .field("admin_tls_key_pem", &self.admin_tls_key_pem)
             .finish()
     }
 }
@@ -1063,6 +1086,10 @@ impl Default for ObservabilityConfig {
             client_redaction: TomlClientRedaction::SubnetPrefix,
             redact_qname: false,
             admin_auth_token: None,
+            admin_operator_token: None,
+            admin_readonly_token: None,
+            admin_tls_cert_pem: None,
+            admin_tls_key_pem: None,
         }
     }
 }

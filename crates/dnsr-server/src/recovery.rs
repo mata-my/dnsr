@@ -1,16 +1,17 @@
 //! Self-contained, secret-free last-known-good ([`LkgBundle`]) persistence and recovery.
 
 use std::collections::BTreeMap;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
 use crate::config::{
-    CompilationSource, CompiledCandidate, ResolvedConfig, ValidatedDeployment, compile_candidate,
-    compile_candidate_from_source, load_config_with_token_override,
+    CompilationSource, CompiledCandidate, ResolvedConfig, ServerFileConfig, ValidatedDeployment,
+    compile_candidate, compile_candidate_from_source, load_config_with_token_override,
     parse_config_str_with_token_override, read_bounded_utf8,
 };
 use crate::error::ServerError;
@@ -20,8 +21,6 @@ pub const LKG_BUNDLE_SCHEMA_VERSION: u32 = 1;
 
 /// Maximum accepted serialized [`LkgBundle`] file size in bytes (128 MiB).
 pub const MAX_LKG_BUNDLE_BYTES: usize = 128 * 1024 * 1024;
-
-static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Self-contained last-known-good serving bundle embedding config, zone files, and RPZ files
 /// with secrets (`observability.admin_auth_token`) stripped before serialization.
@@ -76,6 +75,9 @@ impl LkgBundle {
     ) -> Result<Self, ServerError> {
         let mut sanitized = cfg.clone();
         sanitized.observability.admin_auth_token = None;
+        sanitized.observability.admin_operator_token = None;
+        sanitized.observability.admin_readonly_token = None;
+        sanitized.tsig_keys.clear();
         for sz in &mut sanitized.secondary_zones {
             sz.tsig_secret_b64 = None;
         }
@@ -113,8 +115,9 @@ pub fn write_lkg_bundle_atomic(path: &Path, bundle: &LkgBundle) -> Result<(), Se
     write_lkg_bundle_atomic_with_limit(path, bundle, MAX_LKG_BUNDLE_BYTES)
 }
 
-/// Writes `body` to `path` atomically using a sibling temp file, `sync_all`, rename, and Unix
-/// parent-directory `sync_all`. Removes the temporary file on error.
+/// Writes `body` to `path` atomically using a CSPRNG-suffixed `create_new` sibling temp file
+/// (`0o600` on Unix), `sync_all`, rename, and Unix parent-directory `sync_all`. Removes the
+/// temporary file on error.
 pub(crate) fn write_text_atomic_durable(path: &Path, body: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -125,10 +128,27 @@ pub(crate) fn write_text_atomic_durable(path: &Path, body: &str) -> std::io::Res
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("dnsrd-state.tmp");
-    let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+    let mut rand_bytes = [0u8; 16];
+    getrandom::fill(&mut rand_bytes).map_err(|err| {
+        std::io::Error::other(format!("failed to generate random temp suffix: {err}"))
+    })?;
+    let mut hex_suffix = String::with_capacity(32);
+    for b in rand_bytes {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        if let Some(&hi) = HEX.get(usize::from(b >> 4)) {
+            hex_suffix.push(char::from(hi));
+        }
+        if let Some(&lo) = HEX.get(usize::from(b & 0x0f)) {
+            hex_suffix.push(char::from(lo));
+        }
+    }
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{hex_suffix}"));
     let write_res = (|| -> Result<(), std::io::Error> {
-        let mut file = File::create(&tmp_path)?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut file = opts.open(&tmp_path)?;
         file.write_all(body.as_bytes())?;
         file.sync_all()?;
         drop(file);
@@ -150,17 +170,40 @@ pub(crate) fn write_text_atomic_durable(path: &Path, body: &str) -> std::io::Res
     Ok(())
 }
 
-/// Atomically persists `bundle` to `path` while enforcing symmetric `max_bytes` size limits and
-/// pre-rename readability verification.
+/// Strips all bearer tokens and TSIG secrets from an embedded TOML configuration string before
+/// persisting an [`LkgBundle`] to disk.
+fn sanitize_bundle_config_toml(config_toml: &str) -> Result<String, ServerError> {
+    let mut file_cfg: ServerFileConfig = toml::from_str(config_toml)
+        .map_err(|err| ServerError::ConfigParse(format!("invalid LKG config TOML: {err}")))?;
+    file_cfg.observability.admin_auth_token = None;
+    file_cfg.observability.admin_operator_token = None;
+    file_cfg.observability.admin_readonly_token = None;
+    file_cfg.tsig_keys.clear();
+    for sz in &mut file_cfg.secondary_zones {
+        sz.tsig_secret_b64 = None;
+    }
+    for acl in &mut file_cfg.update_acls {
+        acl.tsig_secret_b64 = None;
+    }
+    toml::to_string_pretty(&file_cfg).map_err(|err| {
+        ServerError::ConfigValidation(format!("failed to serialize sanitized LKG config: {err}"))
+    })
+}
+
+/// Atomically persists `bundle` to `path` while stripping any secrets, enforcing symmetric
+/// `max_bytes` size limits, and performing pre-rename readability verification.
 ///
 /// Rejects oversized or unreadable bundles before modifying `path`, preserving any previous valid
-/// recovery bundle intact. On Unix, fsyncs the parent directory after rename for crash durability.
+/// recovery bundle intact. On Unix, creates the temp file with mode `0o600` and fsyncs the parent
+/// directory after rename for crash durability.
 pub fn write_lkg_bundle_atomic_with_limit(
     path: &Path,
     bundle: &LkgBundle,
     max_bytes: usize,
 ) -> Result<(), ServerError> {
-    let body = toml::to_string_pretty(bundle).map_err(|err| {
+    let mut sanitized = bundle.clone();
+    sanitized.config_toml = sanitize_bundle_config_toml(&sanitized.config_toml)?;
+    let body = toml::to_string_pretty(&sanitized).map_err(|err| {
         ServerError::ConfigValidation(format!("failed to serialize LKG bundle: {err}"))
     })?;
     if body.len() > max_bytes {

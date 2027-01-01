@@ -56,6 +56,7 @@ pub struct SecondaryZoneMeta {
 const DEFAULT_AXFR_TIMEOUT: Duration = Duration::from_secs(10);
 const POLL_TICK: Duration = Duration::from_millis(200);
 const NOTIFY_CHANNEL_CAP: usize = 64;
+const MIN_NOTIFY_INTERVAL_SECS: u64 = 5;
 
 /// Handle to the running secondary scheduler task and inbound `NOTIFY` wakeup channel.
 #[derive(Debug)]
@@ -311,6 +312,7 @@ struct TrackedSecondary {
     tsig_missing_secret: bool,
     last_refresh_secs: Option<u64>,
     last_attempt_secs: Option<u64>,
+    last_notify_wakeup_secs: Option<u64>,
     last_snapshot: Option<Arc<ZoneSnapshot>>,
     soa_retry: u32,
     expiration_state: SecondaryExpirationState,
@@ -385,6 +387,7 @@ pub fn spawn_secondary_scheduler(
             tsig_missing_secret,
             last_refresh_secs: None,
             last_attempt_secs: None,
+            last_notify_wakeup_secs: None,
             last_snapshot: None,
             soa_retry: 1,
             expiration_state: SecondaryExpirationState::Active,
@@ -528,10 +531,23 @@ pub fn spawn_secondary_scheduler(
                 }
                 maybe_origin = notify_rx.recv() => {
                     if let Some(origin) = maybe_origin {
+                        let now_notify = current_epoch_secs();
                         for entry in &mut tracked {
                             if entry.cfg.origin == origin {
-                                entry.state.on_notify();
-                                entry.last_attempt_secs = None;
+                                let min_interval = entry
+                                    .cfg
+                                    .refresh_override_secs
+                                    .map_or(MIN_NOTIFY_INTERVAL_SECS, |r| {
+                                        u64::from(r).min(MIN_NOTIFY_INTERVAL_SECS)
+                                    });
+                                let throttled = entry.last_notify_wakeup_secs.is_some_and(|prev| {
+                                    now_notify.saturating_sub(prev) < min_interval
+                                });
+                                if !throttled {
+                                    entry.last_notify_wakeup_secs = Some(now_notify);
+                                    entry.state.on_notify();
+                                    entry.last_attempt_secs = None;
+                                }
                             }
                         }
                     }
@@ -1447,6 +1463,7 @@ ns1 IN A 127.0.0.1\n";
             tsig_missing_secret: false,
             last_refresh_secs: Some(100),
             last_attempt_secs: Some(100),
+            last_notify_wakeup_secs: None,
             last_snapshot: Some(snap),
             soa_retry: 15,
             expiration_state: SecondaryExpirationState::Active,

@@ -293,6 +293,21 @@ fn load_doh_cert(cfg: &ResolvedConfig) -> Result<Option<TlsServerCertConfig>, Se
     }))
 }
 
+fn load_admin_http_cert(cfg: &ResolvedConfig) -> Result<Option<TlsServerCertConfig>, ServerError> {
+    let (Some(cert_path), Some(key_path)) = (
+        &cfg.observability.admin_tls_cert_pem,
+        &cfg.observability.admin_tls_key_pem,
+    ) else {
+        return Ok(None);
+    };
+    let cert_chain_pem = std::fs::read(cert_path)?;
+    let private_key_pem = std::fs::read(key_path)?;
+    Ok(Some(TlsServerCertConfig {
+        cert_chain_pem,
+        private_key_pem,
+    }))
+}
+
 pub(crate) fn persist_lkg_snapshot(
     metrics: &MetricsRegistry,
     events: &BoundedEventQueue,
@@ -454,6 +469,17 @@ impl DnsRuntime {
             .admin_auth_token
             .as_deref()
             .map(Arc::<str>::from);
+        let admin_operator_token = cfg
+            .observability
+            .admin_operator_token
+            .as_deref()
+            .map(Arc::<str>::from);
+        let admin_readonly_token = cfg
+            .observability
+            .admin_readonly_token
+            .as_deref()
+            .map(Arc::<str>::from);
+        let admin_tls_cert = load_admin_http_cert(&cfg)?;
         let runtime_epoch_id: Arc<str> = Arc::from(next_runtime_epoch_id());
 
         let now = current_epoch_secs();
@@ -740,11 +766,14 @@ impl DnsRuntime {
                 decisions: Arc::clone(&decision_log),
                 diagnostics_enabled,
                 admin_auth_token,
+                admin_operator_token,
+                admin_readonly_token,
                 admin_command_handler: Arc::clone(&admin_command_handler),
                 runtime_epoch_id: Arc::clone(&runtime_epoch_id),
                 recovered_from_lkg,
             };
-            match RunningAdminHttp::bind_and_spawn(addr, http_state).await {
+            match RunningAdminHttp::bind_and_spawn(addr, http_state, admin_tls_cert.as_ref()).await
+            {
                 Ok(handle) => Some(handle),
                 Err(err) => {
                     if let Some(doh) = doh_server {
@@ -1022,6 +1051,25 @@ impl DnsRuntime {
             None
         };
 
+        let prepared_admin_http = if let Some(ref http) = self.admin_http
+            && let Some(cert) = load_admin_http_cert(cfg)?
+        {
+            match http.prepare_cert(&cert) {
+                Ok(p) => Some(p),
+                Err(err) => {
+                    self.publisher.record_reload_error(
+                        now,
+                        format!("admin HTTP certificate reload rejected: {err}"),
+                    );
+                    return Err(ServerError::ConfigValidation(format!(
+                        "admin HTTP certificate reload failed: {err}"
+                    )));
+                }
+            }
+        } else {
+            None
+        };
+
         // Flush deferred durable dynamic writes ONLY after pipeline and TLS prepare succeed.
         for (path, content) in pending_dyn_writes {
             if let Err(err) = write_text_atomic_durable(&path, &content) {
@@ -1041,6 +1089,11 @@ impl DnsRuntime {
             && let Some(p) = prepared_doh
         {
             doh.commit_prepared(p);
+        }
+        if let Some(ref http) = self.admin_http
+            && let Some(p) = prepared_admin_http
+        {
+            http.commit_prepared(p);
         }
 
         let next_expired_secondary: ExpiredSecondarySet = current

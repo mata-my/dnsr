@@ -387,9 +387,10 @@ pub(super) fn encode_truncate_response(
             if include_opt {
                 let mut opt = OptRecord::new(server_max_udp);
                 if include_ede && let Some(code) = ede_code {
+                    let clamped = clamp_utf8_prefix(reason, MAX_EDE_TEXT_BYTES);
                     opt.push_option(EdnsOption::ExtendedDnsError(ExtendedDnsError::new(
                         code,
-                        reason.as_bytes().to_vec().into_boxed_slice(),
+                        clamped.as_bytes().to_vec().into_boxed_slice(),
                     )));
                 }
                 builder.set_edns(&opt)?;

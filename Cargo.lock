@@ -392,6 +392,7 @@ dependencies = [
  "dnsr-resolver",
  "dnsr-service",
  "dnsr-zone",
+ "getrandom 0.4.4",
  "rcgen",
  "serde",
  "thiserror 2.0.27",

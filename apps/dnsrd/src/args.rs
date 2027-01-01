@@ -22,7 +22,9 @@ Options:
 Environment:
   DNSR_LKG_PATH          Default last-known-good bundle path when --lkg-path is omitted
   DNSR_WORKERS           Default Tokio worker thread count when --workers is omitted
-  DNSR_ADMIN_AUTH_TOKEN  Bearer token injected for admin HTTP endpoints (never saved in LKG)
+  DNSR_ADMIN_AUTH_TOKEN      Bearer token bound to role `admin` (never saved in LKG)
+  DNSR_ADMIN_OPERATOR_TOKEN  Bearer token bound to role `operator` (never saved in LKG)
+  DNSR_ADMIN_READONLY_TOKEN  Bearer token bound to role `read_only` (never saved in LKG)
 
 Exit codes:
   0  Success (or valid config under --check/--dry-run)

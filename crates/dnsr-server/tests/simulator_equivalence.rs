@@ -582,9 +582,11 @@ recursion = false
         send_udp_query(udp2_1, "tracker.ads.example.", true, None).await,
         (ResponseCode::NXDOMAIN, vec![])
     );
+    // SRV-01: LKG strips `tsig_keys` secrets, so after secret-free LKG recovery the
+    // TSIG-gated `ops` view fails closed and falls back to the unauthenticated `default` view.
     assert_eq!(
         send_udp_query(udp2_1, "www.override.example.", true, Some((&ops_key, now))).await,
-        (ResponseCode::NOERROR, vec![Ipv4Addr::new(10, 99, 0, 11)])
+        (ResponseCode::NOERROR, vec![Ipv4Addr::new(10, 10, 0, 11)])
     );
 
     rt2.shutdown().await;

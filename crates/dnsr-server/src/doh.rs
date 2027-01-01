@@ -437,6 +437,17 @@ fn extract_header<'a>(headers: &'a str, target: &str) -> Option<&'a str> {
     None
 }
 
+fn count_header(headers: &str, target: &str) -> usize {
+    headers
+        .lines()
+        .skip(1)
+        .filter(|line| {
+            line.split_once(':')
+                .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case(target))
+        })
+        .count()
+}
+
 fn is_dns_message_content_type(raw: &str) -> bool {
     let media = raw.split_once(';').map_or(raw, |(m, _)| m).trim();
     media.eq_ignore_ascii_case(DOH_MEDIA_TYPE)
@@ -583,6 +594,16 @@ async fn handle_doh_stream<S: AsyncRead + AsyncWrite + Unpin>(
                     "400 Bad Request",
                     "",
                     "chunked transfer encoding not supported\n",
+                )
+                .await;
+                return;
+            }
+            if count_header(head_str, "content-length") > 1 {
+                write_error_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "",
+                    "duplicate Content-Length header\n",
                 )
                 .await;
                 return;

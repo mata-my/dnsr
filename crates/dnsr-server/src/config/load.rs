@@ -648,6 +648,21 @@ pub(super) fn resolve_config(
             "observability.decision_sample_rate must be greater than zero when decision_log_mode = \"sampled\"",
         )));
     }
+    if raw.observability.admin_tls_cert_pem.is_some()
+        != raw.observability.admin_tls_key_pem.is_some()
+    {
+        return Err(ServerError::ConfigValidation(String::from(
+            "observability.admin_tls_cert_pem and observability.admin_tls_key_pem must both be configured together",
+        )));
+    }
+    if let Some(p) = raw.observability.admin_tls_cert_pem.take() {
+        raw.observability.admin_tls_cert_pem =
+            Some(if p.is_absolute() { p } else { base_dir.join(p) });
+    }
+    if let Some(p) = raw.observability.admin_tls_key_pem.take() {
+        raw.observability.admin_tls_key_pem =
+            Some(if p.is_absolute() { p } else { base_dir.join(p) });
+    }
     if let Some(admin_addr) = raw.listeners.admin_http
         && !admin_addr.ip().is_loopback()
         && raw

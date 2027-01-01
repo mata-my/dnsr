@@ -210,6 +210,10 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
         client_redaction: old_client_redaction,
         redact_qname: old_redact_qname,
         admin_auth_token: old_auth_token,
+        admin_operator_token: old_operator_token,
+        admin_readonly_token: old_readonly_token,
+        admin_tls_cert_pem: old_admin_tls_cert,
+        admin_tls_key_pem: old_admin_tls_key,
     } = old_observability;
     let ObservabilityConfig {
         enabled: new_obs_enabled,
@@ -220,6 +224,10 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
         client_redaction: new_client_redaction,
         redact_qname: new_redact_qname,
         admin_auth_token: new_auth_token,
+        admin_operator_token: new_operator_token,
+        admin_readonly_token: new_readonly_token,
+        admin_tls_cert_pem: new_admin_tls_cert,
+        admin_tls_key_pem: new_admin_tls_key,
     } = new_observability;
 
     let mut restart_required_fields = Vec::new();
@@ -350,6 +358,16 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
     if auth_token_changed {
         restart_required_fields.push("observability.admin_auth_token");
     }
+    let operator_token_changed = old_operator_token != new_operator_token;
+    if operator_token_changed {
+        restart_required_fields.push("observability.admin_operator_token");
+    }
+    let readonly_token_changed = old_readonly_token != new_readonly_token;
+    if readonly_token_changed {
+        restart_required_fields.push("observability.admin_readonly_token");
+    }
+    let admin_tls_changed =
+        old_admin_tls_cert != new_admin_tls_cert || old_admin_tls_key != new_admin_tls_key;
     let observability_changed = obs_enabled_changed
         || obs_cap_changed
         || diag_changed
@@ -357,7 +375,10 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
         || dec_sample_changed
         || redaction_changed
         || redact_qname_changed
-        || auth_token_changed;
+        || auth_token_changed
+        || operator_token_changed
+        || readonly_token_changed
+        || admin_tls_changed;
 
     let mut views_added = Vec::new();
     let mut views_removed = Vec::new();

@@ -7,10 +7,11 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use dnsr_net::{PreparedTlsConfig, ReloadableTlsAcceptor, TlsError, TlsServerCertConfig};
 use dnsr_observe::{MetricsRegistry, render_prometheus};
 use dnsr_service::DecisionLog;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
@@ -37,30 +38,73 @@ pub(crate) struct AdminHttpState {
     pub decisions: Arc<DecisionLog>,
     pub diagnostics_enabled: bool,
     pub admin_auth_token: Option<Arc<str>>,
+    pub admin_operator_token: Option<Arc<str>>,
+    pub admin_readonly_token: Option<Arc<str>>,
     pub admin_command_handler: Arc<RwLock<Option<AdminCommandCallback>>>,
     pub runtime_epoch_id: Arc<str>,
     pub recovered_from_lkg: bool,
 }
 
-/// Control handle for the spawned operational HTTP/1.1 endpoint task.
+impl AdminHttpState {
+    fn has_any_token(&self) -> bool {
+        self.admin_auth_token.is_some()
+            || self.admin_operator_token.is_some()
+            || self.admin_readonly_token.is_some()
+    }
+}
+
+/// Control handle for the spawned operational HTTP/1.1 (or HTTPS) endpoint task.
 pub(crate) struct RunningAdminHttp {
     local_addr: SocketAddr,
+    tls: Option<ReloadableTlsAcceptor>,
     shutdown_tx: watch::Sender<bool>,
     task: JoinHandle<()>,
 }
 
 impl RunningAdminHttp {
-    /// Binds `addr` and spawns the bounded HTTP/1.1 accept loop.
-    pub async fn bind_and_spawn(addr: SocketAddr, state: AdminHttpState) -> io::Result<Self> {
+    /// Binds `addr` and spawns the bounded HTTP/1.1 (or HTTPS when `tls_cert` is `Some`) accept loop.
+    pub async fn bind_and_spawn(
+        addr: SocketAddr,
+        state: AdminHttpState,
+        tls_cert: Option<&TlsServerCertConfig>,
+    ) -> io::Result<Self> {
+        let tls = match tls_cert {
+            Some(cert) => Some(
+                ReloadableTlsAcceptor::new(cert)
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?,
+            ),
+            None => None,
+        };
         let listener = TcpListener::bind(addr).await?;
         let local_addr = listener.local_addr()?;
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let task = tokio::spawn(run_accept_loop(listener, state, shutdown_rx));
+        let task = tokio::spawn(run_accept_loop(listener, tls.clone(), state, shutdown_rx));
         Ok(Self {
             local_addr,
+            tls,
             shutdown_tx,
             task,
         })
+    }
+
+    /// Validates `new_cert` and prepares a [`PreparedTlsConfig`] without mutating this listener.
+    pub fn prepare_cert(
+        &self,
+        new_cert: &TlsServerCertConfig,
+    ) -> Result<PreparedTlsConfig, TlsError> {
+        if self.tls.is_none() {
+            return Err(TlsError::InvalidCertificate(String::from(
+                "admin HTTP listener is running without TLS",
+            )));
+        }
+        ReloadableTlsAcceptor::prepare_cert(new_cert)
+    }
+
+    /// Infallibly installs a previously prepared [`PreparedTlsConfig`] when TLS is enabled.
+    pub fn commit_prepared(&self, prepared: PreparedTlsConfig) {
+        if let Some(ref tls) = self.tls {
+            tls.commit_prepared(prepared);
+        }
     }
 
     /// Returns the bound local HTTP socket address.
@@ -78,6 +122,7 @@ impl RunningAdminHttp {
 
 async fn run_accept_loop(
     listener: TcpListener,
+    tls: Option<ReloadableTlsAcceptor>,
     state: AdminHttpState,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
@@ -108,19 +153,31 @@ async fn run_accept_loop(
             drop(stream);
             continue;
         };
-        tasks.spawn(handle_connection(
-            stream,
-            state.clone(),
-            shutdown_rx.clone(),
-            permit,
-        ));
+        let tls_conn = tls.clone();
+        let state_conn = state.clone();
+        let shutdown_conn = shutdown_rx.clone();
+        tasks.spawn(async move {
+            match tls_conn {
+                Some(acceptor) => {
+                    let Ok(Ok(tls_stream)) =
+                        tokio::time::timeout(HTTP_READ_TIMEOUT, acceptor.accept(stream)).await
+                    else {
+                        return;
+                    };
+                    handle_connection(tls_stream, state_conn, shutdown_conn, permit).await;
+                }
+                None => {
+                    handle_connection(stream, state_conn, shutdown_conn, permit).await;
+                }
+            }
+        });
     }
 
     while tasks.join_next().await.is_some() {}
 }
 
-async fn handle_connection(
-    mut stream: TcpStream,
+async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
     state: AdminHttpState,
     mut shutdown_rx: watch::Receiver<bool>,
     _permit: OwnedSemaphorePermit,
@@ -146,7 +203,21 @@ async fn handle_connection(
     let auth_header = extract_header_value(&header_str, "authorization");
 
     let (status, content_type, extra_header, body) =
-        if method == "POST" && path == "/admin/v1/command" {
+        if extract_header_value(&header_str, "transfer-encoding").is_some() {
+            (
+                "501 Not Implemented",
+                "application/json",
+                "",
+                String::from("{\"ok\":false,\"error\":\"Transfer-Encoding is not supported\"}\n"),
+            )
+        } else if count_header_values(&header_str, "content-length") > 1 {
+            (
+                "400 Bad Request",
+                "application/json",
+                "",
+                String::from("{\"ok\":false,\"error\":\"duplicate Content-Length header\"}\n"),
+            )
+        } else if method == "POST" && path == "/admin/v1/command" {
             handle_admin_command_post(
                 &mut stream,
                 &mut shutdown_rx,
@@ -167,13 +238,14 @@ async fn handle_connection(
     let _ = tokio::time::timeout(HTTP_READ_TIMEOUT, async {
         stream.write_all(response_head.as_bytes()).await?;
         stream.write_all(body.as_bytes()).await?;
-        stream.flush().await
+        stream.flush().await?;
+        stream.shutdown().await
     })
     .await;
 }
 
-async fn read_http_headers(
-    stream: &mut TcpStream,
+async fn read_http_headers<S: AsyncRead + Unpin>(
+    stream: &mut S,
     shutdown_rx: &mut watch::Receiver<bool>,
     deadline: tokio::time::Instant,
 ) -> Option<(Vec<u8>, Vec<u8>)> {
@@ -213,8 +285,8 @@ async fn read_http_headers(
     }
 }
 
-async fn read_exact_body(
-    stream: &mut TcpStream,
+async fn read_exact_body<S: AsyncRead + Unpin>(
+    stream: &mut S,
     shutdown_rx: &mut watch::Receiver<bool>,
     deadline: tokio::time::Instant,
     mut body: Vec<u8>,
@@ -258,8 +330,8 @@ const fn http_status_line(code: u16) -> &'static str {
     }
 }
 
-async fn handle_admin_command_post(
-    stream: &mut TcpStream,
+async fn handle_admin_command_post<S: AsyncRead + Unpin>(
+    stream: &mut S,
     shutdown_rx: &mut watch::Receiver<bool>,
     deadline: tokio::time::Instant,
     header_str: &str,
@@ -268,24 +340,49 @@ async fn handle_admin_command_post(
     state: &AdminHttpState,
 ) -> (&'static str, &'static str, &'static str, String) {
     // Fail-closed: never expose mutating admin commands without a configured Bearer token.
-    if state.admin_auth_token.is_none() {
+    if !state.has_any_token() {
         return (
             "403 Forbidden",
             "application/json",
             "",
             String::from(
-                "{\"ok\":false,\"error\":\"admin command endpoint requires DNSR_ADMIN_AUTH_TOKEN\"}\n",
+                "{\"ok\":false,\"error\":\"admin command endpoint requires a configured admin Bearer token\"}\n",
             ),
         );
     }
-    if !is_authorized(auth_header, state.admin_auth_token.as_deref()) {
+    let Some((granted_role, granted_rank)) = resolve_bearer_role(auth_header, state) else {
         return (
             "401 Unauthorized",
             "application/json",
             "WWW-Authenticate: Bearer\r\n",
             String::from("{\"ok\":false,\"error\":\"unauthorized\"}\n"),
         );
-    }
+    };
+
+    let effective_role = match extract_header_value(header_str, "x-dnsr-role") {
+        None => granted_role,
+        Some(raw_role) => match parse_role_rank(raw_role) {
+            Some((req_role, req_rank)) if req_rank <= granted_rank => req_role,
+            Some(_) => {
+                return (
+                    "403 Forbidden",
+                    "application/json",
+                    "",
+                    String::from(
+                        "{\"ok\":false,\"error\":\"requested role exceeds token-bound role\"}\n",
+                    ),
+                );
+            }
+            None => {
+                return (
+                    "400 Bad Request",
+                    "application/json",
+                    "",
+                    String::from("{\"ok\":false,\"error\":\"invalid X-DNSR-Role header\"}\n"),
+                );
+            }
+        },
+    };
 
     let Some(cl_raw) = extract_header_value(header_str, "content-length") else {
         return (
@@ -339,8 +436,7 @@ async fn handle_admin_command_post(
         );
     };
 
-    let role_header = extract_header_value(header_str, "x-dnsr-role");
-    let (status_code, resp_body) = callback(role_header, &body_bytes);
+    let (status_code, resp_body) = callback(Some(effective_role), &body_bytes);
     (
         http_status_line(status_code),
         "application/json",
@@ -361,6 +457,26 @@ fn extract_header_value<'a>(headers: &'a str, target_name: &str) -> Option<&'a s
     None
 }
 
+fn count_header_values(headers: &str, target_name: &str) -> usize {
+    headers
+        .lines()
+        .skip(1)
+        .filter(|line| {
+            line.split_once(':')
+                .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case(target_name))
+        })
+        .count()
+}
+
+fn parse_role_rank(raw: &str) -> Option<(&'static str, u8)> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "read_only" => Some(("read_only", 1)),
+        "operator" => Some(("operator", 2)),
+        "admin" => Some(("admin", 3)),
+        _ => None,
+    }
+}
+
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     let mut diff = a.len() ^ b.len();
     let max_len = a.len().max(b.len());
@@ -372,20 +488,34 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn is_authorized(auth_header: Option<&str>, expected_token: Option<&str>) -> bool {
-    let Some(expected) = expected_token else {
-        return true;
-    };
-    let Some(header) = auth_header else {
-        return false;
-    };
-    let Some((scheme, token)) = header.split_once(' ') else {
-        return false;
-    };
+fn resolve_bearer_role(
+    auth_header: Option<&str>,
+    state: &AdminHttpState,
+) -> Option<(&'static str, u8)> {
+    let header = auth_header?;
+    let (scheme, token) = header.split_once(' ')?;
     if !scheme.eq_ignore_ascii_case("bearer") {
-        return false;
+        return None;
     }
-    ct_eq(token.trim().as_bytes(), expected.as_bytes())
+    let candidate = token.trim().as_bytes();
+    let mut matched: Option<(&'static str, u8)> = None;
+    // Compare against all configured role tokens without early exit.
+    if let Some(ref tok) = state.admin_readonly_token
+        && ct_eq(candidate, tok.as_bytes())
+    {
+        matched = Some(("read_only", 1));
+    }
+    if let Some(ref tok) = state.admin_operator_token
+        && ct_eq(candidate, tok.as_bytes())
+    {
+        matched = Some(("operator", 2));
+    }
+    if let Some(ref tok) = state.admin_auth_token
+        && ct_eq(candidate, tok.as_bytes())
+    {
+        matched = Some(("admin", 3));
+    }
+    matched
 }
 
 fn route_request(
@@ -405,7 +535,7 @@ fn route_request(
 
     match path {
         "/metrics" => {
-            if !is_authorized(auth_header, state.admin_auth_token.as_deref()) {
+            if state.has_any_token() && resolve_bearer_role(auth_header, state).is_none() {
                 return (
                     "401 Unauthorized",
                     "text/plain; charset=utf-8",
@@ -470,7 +600,15 @@ fn route_request(
             )
         }
         "/diagnostics/decisions" => {
-            if !is_authorized(auth_header, state.admin_auth_token.as_deref()) {
+            if !state.has_any_token() {
+                return (
+                    "403 Forbidden",
+                    "text/plain; charset=utf-8",
+                    "",
+                    String::from("diagnostics endpoint requires configured admin Bearer token\n"),
+                );
+            }
+            if resolve_bearer_role(auth_header, state).is_none() {
                 return (
                     "401 Unauthorized",
                     "text/plain; charset=utf-8",
