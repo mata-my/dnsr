@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dnsr_authoritative::{
-    AuthoritativeConfig, AuthoritativeEngine, ChaosIdentity, DnsView, ViewRouter,
+    AuthoritativeConfig, AuthoritativeEngine, ChaosIdentity, DnsView, ViewMatch, ViewRouter,
 };
 use dnsr_cache::{DnsCache, MonotonicSystemClock};
 use dnsr_net::{TcpTransport, UdpTransport};
@@ -28,7 +28,8 @@ use dnsr_zone::{
 use super::load::{cidr_covers, effective_profile_networks};
 use super::schema::{
     CONFIG_SCHEMA_VERSION, ForwardingConfig, MAX_UDP_WORKERS, MAX_WORKER_THREADS,
-    ReloadSerialPolicy, ResolvedConfig, TomlDecisionLogMode, ZoneOwnership,
+    ReloadSerialPolicy, ResolvedConfig, ResolvedViewConfig, ResolvedZoneEntry, TomlDecisionLogMode,
+    ZoneOwnership,
 };
 use crate::error::ServerError;
 
@@ -51,6 +52,10 @@ pub type ZoneStateMap = HashMap<(String, Name, RecordClass), CompiledZoneState>;
 
 /// Map of last-compiled static seed file contents for `DynamicPrimary` zones.
 pub(crate) type DynamicSeedMap = BTreeMap<(String, Name, RecordClass), Arc<str>>;
+
+type CompiledZoneTuple = (Arc<ZoneSnapshot>, ZoneGeneration, Arc<str>);
+type SharedZoneCache = BTreeMap<(String, Name, RecordClass), CompiledZoneTuple>;
+type CompiledPolicySetOutput = (Option<Arc<PolicySnapshot>>, BTreeMap<String, String>);
 
 /// Compatibility key governing whether a warm [`DnsCache`] survives a hot reload.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -486,96 +491,164 @@ pub(super) fn compile_candidate_inner(
     let mut next_states: ZoneStateMap = HashMap::new();
     let mut next_gens: ZoneGenMap = HashMap::new();
     let mut inlined_zones: BTreeMap<String, String> = BTreeMap::new();
+    // Shared zone cache keyed by (bundle_key, origin, class) so each `[zone_sets]` file is
+    // parsed, validated, and compiled ONCE and shared across every referencing view via Arc.
+    let mut shared_zone_cache: SharedZoneCache = BTreeMap::new();
+
+    let load_zone = |zone_entry: &ResolvedZoneEntry,
+                     view_name: &str,
+                     prev_zones: Option<&ZoneStateMap>,
+                     prev_gens: Option<&ZoneGenMap>,
+                     inlined: &mut BTreeMap<String, String>|
+     -> Result<CompiledZoneTuple, ServerError> {
+        let override_key = normalize_bundle_key(&zone_entry.file);
+        let content = match source {
+            CompilationSource::Filesystem => {
+                read_bounded_utf8(&zone_entry.file, limits.max_file_bytes).map_err(|message| {
+                    ServerError::ZoneLoad {
+                        path: zone_entry.file.clone(),
+                        message,
+                    }
+                })?
+            }
+            CompilationSource::Embedded { zones, .. } => zones
+                .get(&override_key)
+                .cloned()
+                .ok_or_else(|| ServerError::ZoneLoad {
+                    path: zone_entry.file.clone(),
+                    message: format!("missing embedded zone content for key `{override_key}`"),
+                })?,
+        };
+        let key = (
+            view_name.to_owned(),
+            zone_entry.origin.clone(),
+            zone_entry.class,
+        );
+        let (snapshot, generation, stored_content) = if let Some(prev_entry) =
+            prev_zones.and_then(|map| map.get(&key))
+            && prev_entry.content.as_ref() == content.as_str()
+        {
+            (
+                Arc::clone(&prev_entry.snapshot),
+                prev_entry.generation,
+                Arc::clone(&prev_entry.content),
+            )
+        } else {
+            let doc = parse_zone(&content, &zone_entry.origin, zone_entry.class, limits).map_err(
+                |err| ServerError::ZoneLoad {
+                    path: zone_entry.file.clone(),
+                    message: err.to_string(),
+                },
+            )?;
+            let validation = validate_zone(&doc, limits);
+            if !validation.is_valid() {
+                let first_msg = validation
+                    .errors()
+                    .next()
+                    .map_or("validation failed", |d| d.message.as_str());
+                return Err(ServerError::ZoneLoad {
+                    path: zone_entry.file.clone(),
+                    message: format!("invalid zone: {first_msg}"),
+                });
+            }
+            let serial = extract_soa_serial(&doc).unwrap_or(Serial::new(0));
+            let untouched_dynamic_seed = cfg.zone_ownership(view_name, &zone_entry.origin)
+                == ZoneOwnership::DynamicPrimary
+                && active_dynamic_seeds
+                    .and_then(|seeds| seeds.get(&key))
+                    .is_some_and(|prev_seed| prev_seed.as_ref() == content.as_str());
+            if cfg.reload_serial_policy == ReloadSerialPolicy::MonotonicEnforce
+                && !untouched_dynamic_seed
+                && let Some(prev_entry) = prev_zones.and_then(|map| map.get(&key))
+                && serial.rfc1982_cmp(prev_entry.generation.serial)
+                    != Some(std::cmp::Ordering::Greater)
+            {
+                return Err(ServerError::ConfigValidation(format!(
+                    "view `{view_name}` zone `{}` SOA serial {} is not strictly greater than previous serial {} (RFC 1982)",
+                    zone_entry.origin,
+                    serial.to_u32(),
+                    prev_entry.generation.serial.to_u32(),
+                )));
+            }
+            let next_id = prev_zones
+                .and_then(|map| map.get(&key))
+                .map(|entry| entry.generation.id.saturating_add(1))
+                .or_else(|| {
+                    prev_gens
+                        .and_then(|map| map.get(&key))
+                        .map(|g| g.id.saturating_add(1))
+                })
+                .unwrap_or(1);
+            let generation = ZoneGeneration::new(next_id, serial, now_epoch_secs);
+            let snapshot = compile_snapshot(&doc, generation, limits).map_err(|err| {
+                ServerError::ZoneLoad {
+                    path: zone_entry.file.clone(),
+                    message: err.to_string(),
+                }
+            })?;
+            (snapshot, generation, Arc::<str>::from(content))
+        };
+        inlined.insert(override_key, stored_content.as_ref().to_owned());
+        Ok((snapshot, generation, stored_content))
+    };
 
     for view_cfg in &cfg.views {
+        // Merge shared `zone_sets` entries in order, then let view-local `zones` override same
+        // `(origin, class)`.
+        let mut effective_zones: BTreeMap<(Name, RecordClass), (&ResolvedZoneEntry, bool)> =
+            BTreeMap::new();
+        for set_name in &view_cfg.zone_sets {
+            let entries = cfg.zone_sets.get(set_name).ok_or_else(|| {
+                ServerError::ConfigValidation(format!(
+                    "view `{}` references unknown zone_set `{set_name}`",
+                    view_cfg.name
+                ))
+            })?;
+            for entry in entries {
+                effective_zones.insert((entry.origin.clone(), entry.class), (entry, true));
+            }
+        }
+        for entry in &view_cfg.zones {
+            effective_zones.insert((entry.origin.clone(), entry.class), (entry, false));
+        }
+
         let catalog = ZoneCatalog::new();
-        for zone_entry in &view_cfg.zones {
-            let override_key = normalize_bundle_key(&zone_entry.file);
-            let content = match source {
-                CompilationSource::Filesystem => {
-                    read_bounded_utf8(&zone_entry.file, limits.max_file_bytes).map_err(
-                        |message| ServerError::ZoneLoad {
-                            path: zone_entry.file.clone(),
-                            message,
-                        },
-                    )?
-                }
-                CompilationSource::Embedded { zones, .. } => zones
-                    .get(&override_key)
-                    .cloned()
-                    .ok_or_else(|| ServerError::ZoneLoad {
-                        path: zone_entry.file.clone(),
-                        message: format!("missing embedded zone content for key `{override_key}`"),
-                    })?,
-            };
+        for (zone_entry, from_shared_set) in effective_zones.into_values() {
             let key = (
                 view_cfg.name.clone(),
                 zone_entry.origin.clone(),
                 zone_entry.class,
             );
-            let (snapshot, generation, stored_content) = if let Some(prev_entry) =
-                prev_zones.and_then(|map| map.get(&key))
-                && prev_entry.content.as_ref() == content.as_str()
-            {
-                (
-                    Arc::clone(&prev_entry.snapshot),
-                    prev_entry.generation,
-                    Arc::clone(&prev_entry.content),
-                )
+            let (snapshot, generation, stored_content) = if from_shared_set {
+                let cache_key = (
+                    normalize_bundle_key(&zone_entry.file),
+                    zone_entry.origin.clone(),
+                    zone_entry.class,
+                );
+                if let Some((snap, zone_gen, content)) = shared_zone_cache.get(&cache_key) {
+                    (Arc::clone(snap), *zone_gen, Arc::clone(content))
+                } else {
+                    let compiled = load_zone(
+                        zone_entry,
+                        &view_cfg.name,
+                        prev_zones,
+                        prev_gens,
+                        &mut inlined_zones,
+                    )?;
+                    shared_zone_cache.insert(
+                        cache_key,
+                        (Arc::clone(&compiled.0), compiled.1, Arc::clone(&compiled.2)),
+                    );
+                    compiled
+                }
             } else {
-                let doc = parse_zone(&content, &zone_entry.origin, zone_entry.class, limits)
-                    .map_err(|err| ServerError::ZoneLoad {
-                        path: zone_entry.file.clone(),
-                        message: err.to_string(),
-                    })?;
-                let validation = validate_zone(&doc, limits);
-                if !validation.is_valid() {
-                    let first_msg = validation
-                        .errors()
-                        .next()
-                        .map_or("validation failed", |d| d.message.as_str());
-                    return Err(ServerError::ZoneLoad {
-                        path: zone_entry.file.clone(),
-                        message: format!("invalid zone: {first_msg}"),
-                    });
-                }
-                let serial = extract_soa_serial(&doc).unwrap_or(Serial::new(0));
-                let untouched_dynamic_seed = cfg.zone_ownership(&view_cfg.name, &zone_entry.origin)
-                    == ZoneOwnership::DynamicPrimary
-                    && active_dynamic_seeds
-                        .and_then(|seeds| seeds.get(&key))
-                        .is_some_and(|prev_seed| prev_seed.as_ref() == content.as_str());
-                if cfg.reload_serial_policy == ReloadSerialPolicy::MonotonicEnforce
-                    && !untouched_dynamic_seed
-                    && let Some(prev_entry) = prev_zones.and_then(|map| map.get(&key))
-                    && serial.rfc1982_cmp(prev_entry.generation.serial)
-                        != Some(std::cmp::Ordering::Greater)
-                {
-                    return Err(ServerError::ConfigValidation(format!(
-                        "view `{}` zone `{}` SOA serial {} is not strictly greater than previous serial {} (RFC 1982)",
-                        view_cfg.name,
-                        zone_entry.origin,
-                        serial.to_u32(),
-                        prev_entry.generation.serial.to_u32(),
-                    )));
-                }
-                let next_id = prev_zones
-                    .and_then(|map| map.get(&key))
-                    .map(|entry| entry.generation.id.saturating_add(1))
-                    .or_else(|| {
-                        prev_gens
-                            .and_then(|map| map.get(&key))
-                            .map(|g| g.id.saturating_add(1))
-                    })
-                    .unwrap_or(1);
-                let generation = ZoneGeneration::new(next_id, serial, now_epoch_secs);
-                let snapshot = compile_snapshot(&doc, generation, limits).map_err(|err| {
-                    ServerError::ZoneLoad {
-                        path: zone_entry.file.clone(),
-                        message: err.to_string(),
-                    }
-                })?;
-                (snapshot, generation, Arc::<str>::from(content))
+                load_zone(
+                    zone_entry,
+                    &view_cfg.name,
+                    prev_zones,
+                    prev_gens,
+                    &mut inlined_zones,
+                )?
             };
             catalog
                 .insert_or_publish(Arc::clone(&snapshot))
@@ -583,7 +656,6 @@ pub(super) fn compile_candidate_inner(
                     path: zone_entry.file.clone(),
                     message: err.to_string(),
                 })?;
-            inlined_zones.insert(override_key, stored_content.as_ref().to_owned());
             next_gens.insert(key.clone(), generation);
             next_states.insert(
                 key,
@@ -600,9 +672,14 @@ pub(super) fn compile_candidate_inner(
                 version: cfg.identity.chaos_version.clone(),
                 hostname: cfg.identity.chaos_hostname.clone(),
             });
-        let dns_view = DnsView::new(
+        let dns_view = DnsView::with_match(
             view_cfg.name.clone(),
-            view_cfg.match_clients.clone(),
+            ViewMatch {
+                clients: view_cfg.match_clients.clone(),
+                destinations: view_cfg.match_destinations.clone(),
+                tsig_keys: view_cfg.match_tsig_keys.clone(),
+                match_recursive_only: view_cfg.match_recursive_only,
+            },
             engine,
         );
         if view_cfg.is_default {
@@ -612,7 +689,15 @@ pub(super) fn compile_candidate_inner(
         }
     }
 
-    let (profiles, inlined_rpz) = compile_profiles_with_source(cfg, 1, source)?;
+    let (profiles, mut inlined_rpz) = compile_profiles_with_source(cfg, 1, source)?;
+    // Ensure policy_sets RPZ files are also validated and captured in inlined_rpz for LKG bundles.
+    for view_cfg in &cfg.views {
+        if !view_cfg.policy_sets.is_empty() {
+            let (_snap, view_inlined) =
+                compile_view_policy_sets_with_source(cfg, view_cfg, 1, source)?;
+            inlined_rpz.extend(view_inlined);
+        }
+    }
     Ok(CandidateParts {
         router: ViewRouter::new(named_views, default_view),
         zone_states: next_states,
@@ -768,6 +853,111 @@ pub(crate) fn compile_profiles(
 ) -> Result<Vec<ClientProfile>, ServerError> {
     compile_profiles_with_source(cfg, generation, CompilationSource::Filesystem)
         .map(|(profiles, _)| profiles)
+}
+
+/// Compiles the ordered composable `[policy_sets]` referenced by `view` into a single
+/// [`PolicySnapshot`] (later sets carry higher priority so they override earlier sets).
+pub fn compile_view_policy_sets(
+    cfg: &ResolvedConfig,
+    view: &ResolvedViewConfig,
+    generation: u64,
+) -> Result<Option<Arc<PolicySnapshot>>, ServerError> {
+    compile_view_policy_sets_with_source(cfg, view, generation, CompilationSource::Filesystem)
+        .map(|(snap, _)| snap)
+}
+
+pub(super) fn compile_view_policy_sets_with_source(
+    cfg: &ResolvedConfig,
+    view: &ResolvedViewConfig,
+    generation: u64,
+    source: CompilationSource<'_>,
+) -> Result<CompiledPolicySetOutput, ServerError> {
+    let mut rules: Vec<PolicyRule> = Vec::new();
+    let mut inlined_rpz: BTreeMap<String, String> = BTreeMap::new();
+    let rpz_origin = Name::from_presentation("rpz.local.")
+        .map_err(|err| ServerError::ConfigValidation(err.to_string()))?;
+
+    for (set_idx, set_name) in view.policy_sets.iter().enumerate() {
+        let ps = cfg.policy_sets.get(set_name).ok_or_else(|| {
+            ServerError::ConfigValidation(format!(
+                "view `{}` references unknown policy_set `{set_name}`",
+                view.name
+            ))
+        })?;
+        // Later policy sets receive higher priority so they cleanly override earlier sets.
+        let priority = u32::try_from(set_idx)
+            .unwrap_or(u32::MAX / 20)
+            .saturating_mul(10)
+            .saturating_add(100);
+        for rpz_path in &ps.rpz_files {
+            let override_key = normalize_bundle_key(rpz_path);
+            let text = match source {
+                CompilationSource::Filesystem => {
+                    read_bounded_utf8(rpz_path, DEFAULT_RPZ_MAX_FILE_BYTES).map_err(|message| {
+                        ServerError::ZoneLoad {
+                            path: rpz_path.clone(),
+                            message,
+                        }
+                    })?
+                }
+                CompilationSource::Embedded { rpz, .. } => rpz
+                    .get(&override_key)
+                    .cloned()
+                    .ok_or_else(|| ServerError::ZoneLoad {
+                        path: rpz_path.clone(),
+                        message: format!("missing embedded RPZ content for key `{override_key}`"),
+                    })?,
+            };
+            let rpz_snap =
+                parse_rpz(&text, &rpz_origin, generation, RpzLimits::DEFAULT).map_err(|err| {
+                    ServerError::ZoneLoad {
+                        path: rpz_path.clone(),
+                        message: format!("invalid RPZ file: {err}"),
+                    }
+                })?;
+            inlined_rpz.insert(override_key, text);
+            for mut r in rpz_snap.rules().iter().cloned() {
+                r.priority = priority;
+                r.tags.push(set_name.clone());
+                rules.push(r);
+            }
+        }
+        for (idx, domain) in ps.blocked_domains.iter().enumerate() {
+            rules.push(PolicyRule {
+                id: format!("{set_name}-block-{:04}", idx.saturating_add(1)),
+                priority,
+                is_exception: false,
+                domain: Some(DomainMatch::Suffix(domain.clone())),
+                client_cidr: None,
+                qtype: None,
+                response_trigger: None,
+                action: PolicyAction::NxDomain,
+                ede: Some(ExtendedDnsErrorCode::BLOCKED),
+                tags: vec![set_name.clone(), String::from("policy-set-block")],
+            });
+        }
+        for (idx, domain) in ps.allowed_domains.iter().enumerate() {
+            rules.push(PolicyRule {
+                id: format!("{set_name}-allow-{:04}", idx.saturating_add(1)),
+                priority,
+                is_exception: true,
+                domain: Some(DomainMatch::Suffix(domain.clone())),
+                client_cidr: None,
+                qtype: None,
+                response_trigger: None,
+                action: PolicyAction::Allow,
+                ede: None,
+                tags: vec![set_name.clone(), String::from("policy-set-allow")],
+            });
+        }
+    }
+
+    let snap = if rules.is_empty() {
+        None
+    } else {
+        Some(PolicySnapshot::compile(generation, rules))
+    };
+    Ok((snap, inlined_rpz))
 }
 
 pub(super) fn compile_profiles_with_source(

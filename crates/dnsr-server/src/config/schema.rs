@@ -165,6 +165,12 @@ pub struct ServerFileConfig {
     /// Ordered list of isolated DNS views.
     #[serde(default)]
     pub views: Vec<ViewConfig>,
+    /// Reusable shared zone sets compiled once and shared across referencing views via `Arc`.
+    #[serde(default)]
+    pub zone_sets: BTreeMap<String, Vec<ZoneEntry>>,
+    /// Reusable composable policy sets referenced in order by views.
+    #[serde(default)]
+    pub policy_sets: BTreeMap<String, PolicySetConfig>,
     /// Optional observability configuration (disabled by default).
     #[serde(default)]
     pub observability: ObservabilityConfig,
@@ -823,6 +829,32 @@ pub struct ResolvedProfileConfig {
     pub resolver_profile: Option<String>,
 }
 
+/// Reusable composable policy set declared under `[policy_sets.<name>]`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PolicySetConfig {
+    /// RPZ master file paths included in this policy set.
+    #[serde(default)]
+    pub rpz_files: Vec<PathBuf>,
+    /// Blocked domain suffixes (`NXDOMAIN` + `EDE Blocked`).
+    #[serde(default)]
+    pub blocked_domains: Vec<String>,
+    /// Allowlisted exception domain suffixes overriding blocks at equal priority.
+    #[serde(default)]
+    pub allowed_domains: Vec<String>,
+}
+
+/// Validated reusable policy set with resolved RPZ paths and parsed domain names.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResolvedPolicySetConfig {
+    /// Resolved RPZ master file paths.
+    pub rpz_files: Vec<PathBuf>,
+    /// Validated blocked domain names (suffix match).
+    pub blocked_domains: Vec<Name>,
+    /// Validated allowlisted exception domain names (suffix match).
+    pub allowed_domains: Vec<Name>,
+}
+
 /// One DNS view declaration in the TOML configuration.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -832,9 +864,24 @@ pub struct ViewConfig {
     /// Client CIDR prefixes selecting this view.
     #[serde(default)]
     pub match_clients: Vec<String>,
+    /// Local listener destination CIDR prefixes selecting this view.
+    #[serde(default)]
+    pub match_destinations: Vec<String>,
+    /// Authenticated TSIG key names selecting this view.
+    #[serde(default)]
+    pub match_tsig_keys: Vec<String>,
+    /// When `true`, only queries with `RD = 1` match this view.
+    #[serde(default)]
+    pub match_recursive_only: bool,
     /// Marks this view as the fallback default view (at most one allowed).
     #[serde(default)]
     pub default: bool,
+    /// Referenced shared `[zone_sets.<name>]` collections (view-local `zones` override same origin).
+    #[serde(default)]
+    pub zone_sets: Vec<String>,
+    /// Ordered composable `[policy_sets.<name>]` collections applied to this view.
+    #[serde(default)]
+    pub policy_sets: Vec<String>,
     /// Authoritative zones served by this view.
     #[serde(default)]
     pub zones: Vec<ZoneEntry>,
@@ -964,9 +1011,19 @@ pub struct ResolvedViewConfig {
     pub name: String,
     /// Validated client CIDR prefixes.
     pub match_clients: Vec<IpNet>,
+    /// Validated listener destination CIDR prefixes.
+    pub match_destinations: Vec<IpNet>,
+    /// Validated TSIG key names.
+    pub match_tsig_keys: Vec<Name>,
+    /// When `true`, only queries with `RD = 1` match this view.
+    pub match_recursive_only: bool,
     /// `true` when this view serves unmatched clients.
     pub is_default: bool,
-    /// Validated authoritative zone entries.
+    /// Referenced shared `[zone_sets.<name>]` names.
+    pub zone_sets: Vec<String>,
+    /// Ordered composable `[policy_sets.<name>]` names.
+    pub policy_sets: Vec<String>,
+    /// Validated authoritative zone entries (override same-origin entries from `zone_sets`).
     pub zones: Vec<ResolvedZoneEntry>,
 }
 
@@ -979,6 +1036,10 @@ pub struct ResolvedConfig {
     pub listeners: ListenersConfig,
     /// Validated ordered views.
     pub views: Vec<ResolvedViewConfig>,
+    /// Validated shared zone sets keyed by set name.
+    pub zone_sets: BTreeMap<String, Vec<ResolvedZoneEntry>>,
+    /// Validated composable policy sets keyed by set name.
+    pub policy_sets: BTreeMap<String, ResolvedPolicySetConfig>,
     /// Validated observability configuration.
     pub observability: ObservabilityConfig,
     /// Optional upstream forwarding resolver configuration.
@@ -1065,7 +1126,16 @@ impl ResolvedConfig {
             .map(|v| ViewConfig {
                 name: v.name.clone(),
                 match_clients: v.match_clients.iter().map(ToString::to_string).collect(),
+                match_destinations: v
+                    .match_destinations
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
+                match_tsig_keys: v.match_tsig_keys.iter().map(ToString::to_string).collect(),
+                match_recursive_only: v.match_recursive_only,
                 default: v.is_default,
+                zone_sets: v.zone_sets.clone(),
+                policy_sets: v.policy_sets.clone(),
                 zones: v
                     .zones
                     .iter()
@@ -1075,6 +1145,43 @@ impl ResolvedConfig {
                         class: Some(z.class.to_string()),
                     })
                     .collect(),
+            })
+            .collect();
+        let zone_sets = self
+            .zone_sets
+            .iter()
+            .map(|(k, entries)| {
+                let raw_entries = entries
+                    .iter()
+                    .map(|z| ZoneEntry {
+                        origin: z.origin.to_string(),
+                        file: z.file.clone(),
+                        class: Some(z.class.to_string()),
+                    })
+                    .collect();
+                (k.clone(), raw_entries)
+            })
+            .collect();
+        let policy_sets = self
+            .policy_sets
+            .iter()
+            .map(|(k, ps)| {
+                (
+                    k.clone(),
+                    PolicySetConfig {
+                        rpz_files: ps.rpz_files.clone(),
+                        blocked_domains: ps
+                            .blocked_domains
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect(),
+                        allowed_domains: ps
+                            .allowed_domains
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect(),
+                    },
+                )
             })
             .collect();
         let profiles = self
@@ -1102,6 +1209,8 @@ impl ResolvedConfig {
             schema_version: self.schema_version,
             listeners: self.listeners.clone(),
             views,
+            zone_sets,
+            policy_sets,
             observability: self.observability.clone(),
             forwarding: self.forwarding.clone(),
             profiles,

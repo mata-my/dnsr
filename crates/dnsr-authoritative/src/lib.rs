@@ -33,4 +33,4 @@ pub use transfer::{
 pub use update::{
     UpdateAcl, UpdateOutcome, UpdateOwnerScope, apply_rfc2136_update, build_update_message,
 };
-pub use views::{DnsView, IpNet, IpNetError, ViewRouter};
+pub use views::{DnsView, IpNet, IpNetError, ViewMatch, ViewRouter, ViewSelectContext};

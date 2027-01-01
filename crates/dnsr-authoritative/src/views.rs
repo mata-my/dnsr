@@ -92,6 +92,34 @@ impl IpNet {
         })
     }
 
+    /// Returns `true` when `self` completely subsumes `inner` within the same address family.
+    #[must_use]
+    pub const fn covers(&self, inner: &Self) -> bool {
+        match (*self, *inner) {
+            (
+                Self::V4 { prefix: out_p, .. },
+                Self::V4 {
+                    addr: in_addr,
+                    prefix: in_p,
+                },
+            ) => out_p <= in_p && self.contains(IpAddr::V4(in_addr)),
+            (
+                Self::V6 { prefix: out_p, .. },
+                Self::V6 {
+                    addr: in_addr,
+                    prefix: in_p,
+                },
+            ) => out_p <= in_p && self.contains(IpAddr::V6(in_addr)),
+            _ => false,
+        }
+    }
+
+    /// Returns `true` when two prefixes share at least one IP address.
+    #[must_use]
+    pub const fn overlaps(&self, other: &Self) -> bool {
+        self.covers(other) || other.covers(self)
+    }
+
     /// Returns `true` when `ip` matches this prefix within the exact same address family.
     ///
     /// IPv4-mapped IPv6 addresses are never implicitly matched against IPv4 prefixes.
@@ -162,25 +190,115 @@ impl FromStr for IpNet {
     }
 }
 
-/// Named DNS view pairing client CIDR selectors with an isolated [`AuthoritativeEngine`].
+/// Query attributes evaluated against [`ViewMatch`] selectors during view selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewSelectContext<'a> {
+    /// Client source IP address.
+    pub client_ip: IpAddr,
+    /// Local listener destination IP address, when known.
+    pub destination_ip: Option<IpAddr>,
+    /// Verified TSIG key name, when present.
+    pub tsig_key: Option<&'a Name>,
+    /// Recursion Desired (`RD`) flag from the DNS query header.
+    pub rd: bool,
+}
+
+/// Multi-attribute selector evaluated against an inbound query's [`ViewSelectContext`].
+///
+/// Every non-empty clause is ANDed together. An empty [`ViewMatch`] (no clients, destinations,
+/// TSIG keys, and `match_recursive_only == false`) never matches as a named view.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ViewMatch {
+    /// Client source CIDR prefixes (`match-clients`). Empty matches any client when another clause is set.
+    pub clients: Vec<IpNet>,
+    /// Listener destination CIDR prefixes (`match-destinations`). Empty matches any destination.
+    pub destinations: Vec<IpNet>,
+    /// Authenticated TSIG key names (`match-clients { key ...; }`). Empty matches any key or unsigned.
+    pub tsig_keys: Vec<Name>,
+    /// When `true`, matches only queries with `RD = 1`.
+    pub match_recursive_only: bool,
+}
+
+impl ViewMatch {
+    /// Constructs a legacy client-CIDR-only selector.
+    #[must_use]
+    pub const fn from_clients(clients: Vec<IpNet>) -> Self {
+        Self {
+            clients,
+            destinations: Vec::new(),
+            tsig_keys: Vec::new(),
+            match_recursive_only: false,
+        }
+    }
+
+    /// Returns `true` when no match clauses are configured.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.clients.is_empty()
+            && self.destinations.is_empty()
+            && self.tsig_keys.is_empty()
+            && !self.match_recursive_only
+    }
+
+    /// Returns `true` when `ctx` satisfies every non-empty selector clause.
+    #[must_use]
+    pub fn matches(&self, ctx: &ViewSelectContext<'_>) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        if !self.clients.is_empty() && !self.clients.iter().any(|net| net.contains(ctx.client_ip)) {
+            return false;
+        }
+        if !self.destinations.is_empty()
+            && !ctx
+                .destination_ip
+                .is_some_and(|dst| self.destinations.iter().any(|net| net.contains(dst)))
+        {
+            return false;
+        }
+        if !self.tsig_keys.is_empty()
+            && !ctx
+                .tsig_key
+                .is_some_and(|key| self.tsig_keys.iter().any(|allowed| allowed == key))
+        {
+            return false;
+        }
+        if self.match_recursive_only && !ctx.rd {
+            return false;
+        }
+        true
+    }
+}
+
+/// Named DNS view pairing [`ViewMatch`] selectors with an isolated [`AuthoritativeEngine`].
 #[derive(Debug, Clone)]
 pub struct DnsView {
     name: String,
-    match_clients: Vec<IpNet>,
+    view_match: ViewMatch,
     engine: AuthoritativeEngine,
 }
 
 impl DnsView {
-    /// Creates a new `DnsView` with its own isolated [`AuthoritativeEngine`].
+    /// Creates a new `DnsView` with client CIDR selectors and its own [`AuthoritativeEngine`].
     #[must_use]
     pub fn new(
         name: impl Into<String>,
         match_clients: Vec<IpNet>,
         engine: AuthoritativeEngine,
     ) -> Self {
+        Self::with_match(name, ViewMatch::from_clients(match_clients), engine)
+    }
+
+    /// Creates a new `DnsView` with full multi-attribute [`ViewMatch`] selectors.
+    #[must_use]
+    pub fn with_match(
+        name: impl Into<String>,
+        view_match: ViewMatch,
+        engine: AuthoritativeEngine,
+    ) -> Self {
         Self {
             name: name.into(),
-            match_clients,
+            view_match,
             engine,
         }
     }
@@ -191,10 +309,16 @@ impl DnsView {
         &self.name
     }
 
+    /// Returns the full [`ViewMatch`] selector configured on this view.
+    #[must_use]
+    pub const fn view_match(&self) -> &ViewMatch {
+        &self.view_match
+    }
+
     /// Returns the client CIDR prefixes matched by this view.
     #[must_use]
     pub fn match_clients(&self) -> &[IpNet] {
-        &self.match_clients
+        &self.view_match.clients
     }
 
     /// Returns the view's isolated [`AuthoritativeEngine`].
@@ -208,15 +332,26 @@ impl DnsView {
     pub fn freeze(&self) -> Self {
         Self {
             name: self.name.clone(),
-            match_clients: self.match_clients.clone(),
+            view_match: self.view_match.clone(),
             engine: self.engine.freeze(),
         }
     }
 
-    /// Returns `true` when `client_ip` matches any CIDR prefix in this view.
+    /// Returns `true` when `client_ip` matches using client-only defaults (`dest=None, tsig=None, rd=false`).
     #[must_use]
     pub fn matches(&self, client_ip: IpAddr) -> bool {
-        self.match_clients.iter().any(|net| net.contains(client_ip))
+        self.matches_context(&ViewSelectContext {
+            client_ip,
+            destination_ip: None,
+            tsig_key: None,
+            rd: false,
+        })
+    }
+
+    /// Returns `true` when `ctx` satisfies all configured selector clauses on this view.
+    #[must_use]
+    pub fn matches_context(&self, ctx: &ViewSelectContext<'_>) -> bool {
+        self.view_match.matches(ctx)
     }
 }
 
@@ -270,13 +405,33 @@ impl ViewRouter {
         }
     }
 
+    /// Looks up a configured named or default [`DnsView`] by exact name.
+    #[must_use]
+    pub fn find_view(&self, name: &str) -> Option<&DnsView> {
+        self.views
+            .iter()
+            .find(|v| v.name() == name)
+            .or_else(|| self.default_view.as_ref().filter(|dv| dv.name() == name))
+    }
+
+    /// Selects the first matching [`DnsView`] for `ctx`, falling back to `default_view`.
+    #[must_use]
+    pub fn select_context(&self, ctx: &ViewSelectContext<'_>) -> Option<&DnsView> {
+        self.views
+            .iter()
+            .find(|view| view.matches_context(ctx))
+            .or(self.default_view.as_ref())
+    }
+
     /// Selects the first matching [`DnsView`] for `client_ip`, or `default_view` if none match.
     #[must_use]
     pub fn select(&self, client_ip: IpAddr) -> Option<&DnsView> {
-        self.views
-            .iter()
-            .find(|view| view.matches(client_ip))
-            .or(self.default_view.as_ref())
+        self.select_context(&ViewSelectContext {
+            client_ip,
+            destination_ip: None,
+            tsig_key: None,
+            rd: false,
+        })
     }
 
     /// Returns `true` when the view selected for `client_ip` owns an authoritative zone covering
@@ -577,5 +732,93 @@ mod tests {
             v_bv.header().extended_rcode(opt.extended_rcode()),
             ResponseCode::BADVERS
         );
+    }
+
+    #[test]
+    fn view_select_context_ands_clients_destinations_tsig_and_rd() {
+        let eng_tsig = make_engine_with_zones(&[]);
+        let eng_dest = make_engine_with_zones(&[]);
+        let eng_rd = make_engine_with_zones(&[]);
+        let eng_default = make_engine_with_zones(&[]);
+
+        let key_ops = Name::from_presentation("ops-key.").unwrap();
+        let key_ops_upper = Name::from_presentation("OPS-KEY.").unwrap();
+        let key_other = Name::from_presentation("other-key.").unwrap();
+
+        let router = ViewRouter::new(
+            vec![
+                DnsView::with_match(
+                    "ops-tsig",
+                    ViewMatch {
+                        clients: vec!["10.0.0.0/8".parse().unwrap()],
+                        destinations: vec!["192.0.2.53/32".parse().unwrap()],
+                        tsig_keys: vec![key_ops],
+                        match_recursive_only: true,
+                    },
+                    eng_tsig,
+                ),
+                DnsView::with_match(
+                    "dest-only",
+                    ViewMatch {
+                        clients: Vec::new(),
+                        destinations: vec!["198.51.100.53/32".parse().unwrap()],
+                        tsig_keys: Vec::new(),
+                        match_recursive_only: false,
+                    },
+                    eng_dest,
+                ),
+                DnsView::with_match(
+                    "recursive-only",
+                    ViewMatch {
+                        clients: vec!["10.0.0.0/8".parse().unwrap()],
+                        destinations: Vec::new(),
+                        tsig_keys: Vec::new(),
+                        match_recursive_only: true,
+                    },
+                    eng_rd,
+                ),
+            ],
+            Some(DnsView::new("fallback", Vec::new(), eng_default)),
+        );
+
+        let full_hit = ViewSelectContext {
+            client_ip: "10.1.2.3".parse().unwrap(),
+            destination_ip: Some("192.0.2.53".parse().unwrap()),
+            tsig_key: Some(&key_ops_upper),
+            rd: true,
+        };
+        assert_eq!(router.select_context(&full_hit).unwrap().name(), "ops-tsig");
+
+        // Wrong TSIG key misses ops-tsig and matches recursive-only (RD=1).
+        let wrong_key = ViewSelectContext {
+            tsig_key: Some(&key_other),
+            ..full_hit
+        };
+        assert_eq!(
+            router.select_context(&wrong_key).unwrap().name(),
+            "recursive-only"
+        );
+
+        // RD=0 misses both ops-tsig and recursive-only, falls back to default.
+        let non_rec = ViewSelectContext {
+            rd: false,
+            ..full_hit
+        };
+        assert_eq!(router.select_context(&non_rec).unwrap().name(), "fallback");
+
+        // Destination-only view matches any client IP hitting 198.51.100.53.
+        let dest_hit = ViewSelectContext {
+            client_ip: "203.0.113.9".parse().unwrap(),
+            destination_ip: Some("198.51.100.53".parse().unwrap()),
+            tsig_key: None,
+            rd: false,
+        };
+        assert_eq!(
+            router.select_context(&dest_hit).unwrap().name(),
+            "dest-only"
+        );
+        assert!(router.find_view("dest-only").is_some());
+        assert!(router.find_view("fallback").is_some());
+        assert!(router.find_view("missing").is_none());
     }
 }

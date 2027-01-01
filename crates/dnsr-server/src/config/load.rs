@@ -1,6 +1,6 @@
 //! Configuration loading, parsing, validation, and atomic LKG persistence.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
@@ -14,10 +14,10 @@ use dnsr_zone::parse_record_class;
 use super::compile::read_bounded_utf8;
 use super::schema::{
     CONFIG_SCHEMA_VERSION, MAX_CONFIG_FILE_BYTES, MAX_UDP_WORKERS, MAX_WORKER_THREADS,
-    ReloadSerialPolicy, ResolvedAccessControl, ResolvedConfig, ResolvedProfileConfig,
-    ResolvedSecondaryZoneConfig, ResolvedSecurityConfig, ResolvedUpdateAclConfig,
-    ResolvedViewConfig, ResolvedZoneEntry, RollbackSerialPolicy, SerialPolicy, ServerFileConfig,
-    TomlDecisionLogMode, TomlUnmatchedClientPolicy,
+    ReloadSerialPolicy, ResolvedAccessControl, ResolvedConfig, ResolvedPolicySetConfig,
+    ResolvedProfileConfig, ResolvedSecondaryZoneConfig, ResolvedSecurityConfig,
+    ResolvedUpdateAclConfig, ResolvedViewConfig, ResolvedZoneEntry, RollbackSerialPolicy,
+    SerialPolicy, ServerFileConfig, TomlDecisionLogMode, TomlUnmatchedClientPolicy,
 };
 use crate::error::ServerError;
 
@@ -190,6 +190,84 @@ pub(super) fn resolve_config(
         }
     }
 
+    let mut resolved_zone_sets: BTreeMap<String, Vec<ResolvedZoneEntry>> = BTreeMap::new();
+    for (set_name, entries) in raw.zone_sets {
+        if set_name.trim().is_empty() {
+            return Err(ServerError::ConfigValidation(String::from(
+                "zone_sets key must not be empty",
+            )));
+        }
+        let mut resolved_entries = Vec::with_capacity(entries.len());
+        for z in entries {
+            let origin = Name::from_presentation(&z.origin).map_err(|err| {
+                ServerError::ConfigValidation(format!(
+                    "zone_sets.{set_name} has invalid zone origin `{}`: {err}",
+                    z.origin
+                ))
+            })?;
+            let class = match z.class {
+                Some(ref raw_class) => parse_record_class(raw_class).map_err(|msg| {
+                    ServerError::ConfigValidation(format!(
+                        "zone_sets.{set_name} zone `{}` has invalid class: {msg}",
+                        z.origin
+                    ))
+                })?,
+                None => RecordClass::IN,
+            };
+            let file = if z.file.is_absolute() {
+                z.file
+            } else {
+                base_dir.join(z.file)
+            };
+            resolved_entries.push(ResolvedZoneEntry {
+                origin,
+                file,
+                class,
+            });
+        }
+        resolved_zone_sets.insert(set_name, resolved_entries);
+    }
+
+    let mut resolved_policy_sets: BTreeMap<String, ResolvedPolicySetConfig> = BTreeMap::new();
+    for (set_name, ps) in raw.policy_sets {
+        if set_name.trim().is_empty() {
+            return Err(ServerError::ConfigValidation(String::from(
+                "policy_sets key must not be empty",
+            )));
+        }
+        let rpz_files = ps
+            .rpz_files
+            .into_iter()
+            .map(|p| if p.is_absolute() { p } else { base_dir.join(p) })
+            .collect();
+        let mut blocked_domains = Vec::with_capacity(ps.blocked_domains.len());
+        for raw_domain in ps.blocked_domains {
+            let parsed = Name::from_presentation(&raw_domain).map_err(|err| {
+                ServerError::ConfigValidation(format!(
+                    "policy_sets.{set_name} has invalid blocked_domains entry `{raw_domain}`: {err}"
+                ))
+            })?;
+            blocked_domains.push(parsed);
+        }
+        let mut allowed_domains = Vec::with_capacity(ps.allowed_domains.len());
+        for raw_domain in ps.allowed_domains {
+            let parsed = Name::from_presentation(&raw_domain).map_err(|err| {
+                ServerError::ConfigValidation(format!(
+                    "policy_sets.{set_name} has invalid allowed_domains entry `{raw_domain}`: {err}"
+                ))
+            })?;
+            allowed_domains.push(parsed);
+        }
+        resolved_policy_sets.insert(
+            set_name,
+            ResolvedPolicySetConfig {
+                rpz_files,
+                blocked_domains,
+                allowed_domains,
+            },
+        );
+    }
+
     let mut seen_views: BTreeSet<String> = BTreeSet::new();
     let mut default_count: usize = 0;
     let mut resolved_views: Vec<ResolvedViewConfig> = Vec::with_capacity(raw.views.len());
@@ -226,6 +304,45 @@ pub(super) fn resolve_config(
             match_clients.push(parsed);
         }
 
+        let mut match_destinations = Vec::with_capacity(view.match_destinations.len());
+        for raw_cidr in view.match_destinations {
+            let parsed: IpNet = raw_cidr.parse().map_err(|err| {
+                ServerError::ConfigValidation(format!(
+                    "view `{}` has invalid match_destinations CIDR `{raw_cidr}`: {err}",
+                    view.name
+                ))
+            })?;
+            match_destinations.push(parsed);
+        }
+
+        let mut match_tsig_keys = Vec::with_capacity(view.match_tsig_keys.len());
+        for raw_key in view.match_tsig_keys {
+            let parsed = Name::from_presentation(&raw_key).map_err(|err| {
+                ServerError::ConfigValidation(format!(
+                    "view `{}` has invalid match_tsig_keys name `{raw_key}`: {err}",
+                    view.name
+                ))
+            })?;
+            match_tsig_keys.push(parsed);
+        }
+
+        for zs in &view.zone_sets {
+            if !resolved_zone_sets.contains_key(zs) {
+                return Err(ServerError::ConfigValidation(format!(
+                    "view `{}` references unknown zone_set `{zs}`",
+                    view.name
+                )));
+            }
+        }
+        for ps in &view.policy_sets {
+            if !resolved_policy_sets.contains_key(ps) {
+                return Err(ServerError::ConfigValidation(format!(
+                    "view `{}` references unknown policy_set `{ps}`",
+                    view.name
+                )));
+            }
+        }
+
         let mut zones = Vec::with_capacity(view.zones.len());
         for z in view.zones {
             let origin = Name::from_presentation(&z.origin).map_err(|err| {
@@ -258,7 +375,12 @@ pub(super) fn resolve_config(
         resolved_views.push(ResolvedViewConfig {
             name: view.name,
             match_clients,
+            match_destinations,
+            match_tsig_keys,
+            match_recursive_only: view.match_recursive_only,
             is_default: view.default,
+            zone_sets: view.zone_sets,
+            policy_sets: view.policy_sets,
             zones,
         });
     }
@@ -859,6 +981,8 @@ pub(super) fn resolve_config(
         schema_version: raw.schema_version,
         listeners: raw.listeners,
         views: resolved_views,
+        zone_sets: resolved_zone_sets,
+        policy_sets: resolved_policy_sets,
         observability: raw.observability,
         forwarding: raw.forwarding,
         profiles: resolved_profiles,

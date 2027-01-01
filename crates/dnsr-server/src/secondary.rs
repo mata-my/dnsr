@@ -1042,9 +1042,9 @@ pub(crate) fn apply_one_secondary_snapshot(
                     hostname: cfg.identity.chaos_hostname.clone(),
                 });
             updated_any = true;
-            named_views.push(DnsView::new(
+            named_views.push(DnsView::with_match(
                 view.name().to_owned(),
-                view.match_clients().to_vec(),
+                view.view_match().clone(),
                 engine,
             ));
         } else {
@@ -1064,9 +1064,9 @@ pub(crate) fn apply_one_secondary_snapshot(
                             hostname: cfg.identity.chaos_hostname.clone(),
                         });
                 updated_any = true;
-                Some(DnsView::new(
+                Some(DnsView::with_match(
                     dv.name().to_owned(),
-                    dv.match_clients().to_vec(),
+                    dv.view_match().clone(),
                     engine,
                 ))
             } else {
@@ -1238,9 +1238,9 @@ fn remove_one_secondary_snapshot(
                     hostname: cfg.identity.chaos_hostname.clone(),
                 });
             updated_any = true;
-            named_views.push(DnsView::new(
+            named_views.push(DnsView::with_match(
                 view.name().to_owned(),
-                view.match_clients().to_vec(),
+                view.view_match().clone(),
                 engine,
             ));
         } else {
@@ -1257,9 +1257,9 @@ fn remove_one_secondary_snapshot(
                             version: cfg.identity.chaos_version.clone(),
                             hostname: cfg.identity.chaos_hostname.clone(),
                         });
-                Some(DnsView::new(
+                Some(DnsView::with_match(
                     dv.name().to_owned(),
-                    dv.match_clients().to_vec(),
+                    dv.view_match().clone(),
                     engine,
                 ))
             } else {

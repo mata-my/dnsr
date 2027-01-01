@@ -48,6 +48,10 @@ pub struct ConfigDiff {
     pub update_acls_changed: bool,
     /// `true` when `dns64` changed (hot-reloadable).
     pub dns64_changed: bool,
+    /// `true` when shared `zone_sets` changed (hot-reloadable).
+    pub zone_sets_changed: bool,
+    /// `true` when composable `policy_sets` changed (hot-reloadable).
+    pub policy_sets_changed: bool,
     /// Exact field names requiring a full restart before taking effect.
     pub restart_required_fields: Vec<&'static str>,
     /// View names added in the new configuration.
@@ -80,6 +84,8 @@ impl ConfigDiff {
             && !self.secondary_zones_changed
             && !self.update_acls_changed
             && !self.dns64_changed
+            && !self.zone_sets_changed
+            && !self.policy_sets_changed
             && self.restart_required_fields.is_empty()
             && self.views_added.is_empty()
             && self.views_removed.is_empty()
@@ -120,6 +126,8 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
         schema_version: old_schema_version,
         listeners: old_listeners,
         views: old_views,
+        zone_sets: old_zone_sets,
+        policy_sets: old_policy_sets,
         observability: old_observability,
         forwarding: old_forwarding,
         profiles: old_profiles,
@@ -139,6 +147,8 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
         schema_version: new_schema_version,
         listeners: new_listeners,
         views: new_views,
+        zone_sets: new_zone_sets,
+        policy_sets: new_policy_sets,
         observability: new_observability,
         forwarding: new_forwarding,
         profiles: new_profiles,
@@ -268,6 +278,8 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
     }
     let update_acls_changed = old_update_acls != new_update_acls;
     let dns64_changed = old_dns64 != new_dns64;
+    let zone_sets_changed = old_zone_sets != new_zone_sets;
+    let policy_sets_changed = old_policy_sets != new_policy_sets;
 
     let max_in_flight_changed = old_max_in_flight != new_max_in_flight;
     if max_in_flight_changed {
@@ -387,6 +399,8 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
         secondary_zones_changed,
         update_acls_changed,
         dns64_changed,
+        zone_sets_changed,
+        policy_sets_changed,
         restart_required_fields,
         views_added,
         views_removed,
