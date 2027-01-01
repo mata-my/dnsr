@@ -12,8 +12,8 @@ pub mod prometheus;
 pub use events::{BoundedEventQueue, EventLevel, OperationalEvent};
 pub use metrics::{
     LATENCY_BUCKET_BOUNDS_US, LATENCY_BUCKET_COUNT, MetricsRegistry, MetricsSnapshot,
-    PolicyOutcome, QtypeCounts, RcodeCounts, ViewCacheOutcome, ViewMetricSlot, ViewMetricsRegistry,
-    ViewMetricsSnapshot,
+    PolicyOutcome, QtypeCounts, RcodeCounts, VIEW_LATENCY_BUCKET_BOUNDS_US, ViewCacheOutcome,
+    ViewMetricSlot, ViewMetricsRegistry, ViewMetricsSnapshot,
 };
 pub use observer::{MetricsObserver, NoopObserver, Observer, QueryObservation, TransportKind};
 pub use prometheus::render_prometheus;

@@ -580,14 +580,22 @@ file = "resilience.example.zone"
                 > 0,
             "missing dnsr_view_queries_total for {view}"
         );
+        let lat_count = prom_value(
+            &metrics_body,
+            &format!("dnsr_view_latency_microseconds_count{{view=\"{view}\"}}"),
+        )
+        .unwrap_or(0);
         assert!(
+            lat_count > 0,
+            "missing dnsr_view_latency_microseconds_count for {view}"
+        );
+        assert_eq!(
             prom_value(
                 &metrics_body,
-                &format!("dnsr_view_latency_microseconds_count{{view=\"{view}\"}}")
-            )
-            .unwrap_or(0)
-                > 0,
-            "missing dnsr_view_latency_microseconds_count for {view}"
+                &format!("dnsr_view_latency_microseconds_bucket{{view=\"{view}\",le=\"+Inf\"}}")
+            ),
+            Some(lat_count),
+            "histogram +Inf bucket must equal _count for {view}"
         );
         assert!(
             prom_value(
@@ -806,6 +814,13 @@ file = "resilience.example.zone"
         prom_value(
             &body,
             "dnsr_view_latency_microseconds_count{view=\"view_beta\"}"
+        ),
+        Some(3)
+    );
+    assert_eq!(
+        prom_value(
+            &body,
+            "dnsr_view_latency_microseconds_bucket{view=\"view_beta\",le=\"+Inf\"}"
         ),
         Some(3)
     );

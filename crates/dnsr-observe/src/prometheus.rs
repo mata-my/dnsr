@@ -2,7 +2,7 @@
 
 use std::fmt::Write;
 
-use crate::metrics::{LATENCY_BUCKET_BOUNDS_US, MetricsSnapshot};
+use crate::metrics::{LATENCY_BUCKET_BOUNDS_US, MetricsSnapshot, VIEW_LATENCY_BUCKET_BOUNDS_US};
 
 /// Renders `snapshot` in Prometheus text exposition format (`version=0.0.4`).
 ///
@@ -234,16 +234,30 @@ pub fn render_prometheus(snapshot: &MetricsSnapshot) -> String {
 
         let _ = writeln!(
             out,
-            "# HELP dnsr_view_latency_microseconds Per-view query latency summary in microseconds."
+            "# HELP dnsr_view_latency_microseconds Per-view query latency histogram in microseconds."
         );
-        let _ = writeln!(out, "# TYPE dnsr_view_latency_microseconds summary");
+        let _ = writeln!(out, "# TYPE dnsr_view_latency_microseconds histogram");
         for vm in &snapshot.view_metrics {
+            for (idx, &bound) in VIEW_LATENCY_BUCKET_BOUNDS_US.iter().enumerate() {
+                let val = vm.latency_buckets_cumulative.get(idx).copied().unwrap_or(0);
+                let _ = write!(out, "dnsr_view_latency_microseconds_bucket{{view=\"");
+                write_escaped_label(&mut out, &vm.view);
+                let _ = writeln!(out, "\",le=\"{bound}\"}} {val}");
+            }
+            let inf = vm
+                .latency_buckets_cumulative
+                .get(VIEW_LATENCY_BUCKET_BOUNDS_US.len())
+                .copied()
+                .unwrap_or(0);
+            let _ = write!(out, "dnsr_view_latency_microseconds_bucket{{view=\"");
+            write_escaped_label(&mut out, &vm.view);
+            let _ = writeln!(out, "\",le=\"+Inf\"}} {inf}");
             let _ = write!(out, "dnsr_view_latency_microseconds_sum{{view=\"");
             write_escaped_label(&mut out, &vm.view);
             let _ = writeln!(out, "\"}} {}", vm.latency_sum_us);
             let _ = write!(out, "dnsr_view_latency_microseconds_count{{view=\"");
             write_escaped_label(&mut out, &vm.view);
-            let _ = writeln!(out, "\"}} {}", vm.latency_count);
+            let _ = writeln!(out, "\"}} {inf}");
         }
 
         let _ = writeln!(
@@ -388,6 +402,18 @@ mod tests {
         let escaped = "alpha\\\"1\\\\x\\ny";
         assert!(text.contains(&format!(
             "dnsr_view_queries_total{{view=\"{escaped}\"}} 4\n"
+        )));
+        assert!(text.contains(&format!(
+            "dnsr_view_latency_microseconds_bucket{{view=\"{escaped}\",le=\"50\"}} 1\n"
+        )));
+        assert!(text.contains(&format!(
+            "dnsr_view_latency_microseconds_bucket{{view=\"{escaped}\",le=\"100\"}} 2\n"
+        )));
+        assert!(text.contains(&format!(
+            "dnsr_view_latency_microseconds_bucket{{view=\"{escaped}\",le=\"250\"}} 4\n"
+        )));
+        assert!(text.contains(&format!(
+            "dnsr_view_latency_microseconds_bucket{{view=\"{escaped}\",le=\"+Inf\"}} 4\n"
         )));
         assert!(text.contains(&format!(
             "dnsr_view_latency_microseconds_sum{{view=\"{escaped}\"}} 550\n"
