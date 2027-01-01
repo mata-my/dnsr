@@ -51,3 +51,5 @@ jobs:
           sudo chown "$(id -u):$(id -g)" "$BIND_WORKDIR" "$UNBOUND_WORKDIR"
           BIND_WORKDIR="$BIND_WORKDIR" UNBOUND_WORKDIR="$UNBOUND_WORKDIR" \
             cargo nextest run -p dnsr-server --test reference_interop --run-ignored all --locked
+          BIND_WORKDIR="$BIND_WORKDIR" \
+            cargo nextest run -p dnsr-server --test bind_views_interop --run-ignored all --locked

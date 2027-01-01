@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "kind": "live_wire_interop",
+  "reference_implementation": "BIND 9.18.39 (/usr/sbin/named)",
+  "commit": "58c51b4",
+  "rustc": "1.100.0 (0ef1bc386 2026-11-09)",
+  "command": "cargo nextest run -p dnsr-server --test bind_views_interop --run-ignored all --locked",
+  "outcome": "pass",
+  "obligations": [
+    "DNSR-TRANS-001",
+    "DNSR-ZONE-001",
+    "DNSR-ZONE-002",
+    "DNSR-DNSSEC-002"
+  ],
+  "tests": [
+    "interop_bind_views_match_dnsr_across_tsig_destination_rd_and_default",
+    "interop_bind_views_policy_and_override_parity"
+  ]
+}
