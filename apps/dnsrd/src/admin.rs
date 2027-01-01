@@ -40,7 +40,7 @@ fn parse_role_header(raw: Option<&str>) -> Result<AdminRole, String> {
 }
 
 fn json_error(message: &str) -> String {
-    serde_json::json!({ "ok": false, "error": message }).to_string()
+    sonic_rs::json!({ "ok": false, "error": message }).to_string()
 }
 
 /// Builds the authenticated callback wired into `POST /admin/v1/command`.
@@ -58,7 +58,7 @@ pub fn build_admin_http_callback(
             Ok(r) => r,
             Err(msg) => return (400, json_error(&msg)),
         };
-        let req_body: AdminHttpRequestBody = match serde_json::from_slice(body) {
+        let req_body: AdminHttpRequestBody = match sonic_rs::from_slice(body) {
             Ok(parsed) => parsed,
             Err(err) => return (400, json_error(&format!("invalid JSON body: {err}"))),
         };
@@ -69,7 +69,7 @@ pub fn build_admin_http_callback(
             .with_expected_revision(req_body.expected_revision);
         let dispatcher = AuthorizedDispatcher::new(backend);
         match dispatcher.dispatch(&AdminRequest::new(req_body.command, role, req_body.dry_run)) {
-            Ok(resp) => match serde_json::to_string(&resp) {
+            Ok(resp) => match sonic_rs::to_string(&resp) {
                 Ok(json) => (200, json),
                 Err(err) => (
                     500,
@@ -574,15 +574,11 @@ mod tests {
         )
         .await;
         assert_eq!(code, 200);
-        let status_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        use sonic_rs::{JsonContainerTrait, JsonValueTrait};
+        let status_json: sonic_rs::Value = sonic_rs::from_str(&body).unwrap();
+        assert_eq!(status_json.get("ok").and_then(|v| v.as_bool()), Some(true));
         assert_eq!(
-            status_json.get("ok").and_then(serde_json::Value::as_bool),
-            Some(true)
-        );
-        assert_eq!(
-            status_json
-                .get("command")
-                .and_then(serde_json::Value::as_str),
+            status_json.get("command").and_then(|v| v.as_str()),
             Some("status")
         );
 
@@ -594,19 +590,19 @@ mod tests {
         )
         .await;
         assert_eq!(code, 200);
-        let diag_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let diag_json: sonic_rs::Value = sonic_rs::from_str(&body).unwrap();
         let events = diag_json
             .get("payload")
             .and_then(|v| v.get("data"))
             .and_then(|v| v.get("recent_events"))
-            .and_then(serde_json::Value::as_array)
+            .and_then(|v| v.as_array())
             .unwrap();
         assert!(!events.is_empty());
-        assert!(events.iter().all(|e| {
-            e.get("untrusted_dns_content")
-                .and_then(serde_json::Value::as_bool)
-                == Some(true)
-        }));
+        assert!(
+            events.iter().all(|e| {
+                e.get("untrusted_dns_content").and_then(|v| v.as_bool()) == Some(true)
+            })
+        );
 
         // Operator live reload with matching CAS expected_revision advances revision.
         dir.write(

@@ -264,9 +264,13 @@ mod tests {
                 .unwrap();
             assert_eq!(resp.schema_version, 1);
             assert!(resp.ok);
-            let json = serde_json::to_value(&resp).unwrap();
-            assert_eq!(json["schema_version"], 1);
-            assert_eq!(json["command"], cmd.as_str());
+            use sonic_rs::JsonValueTrait;
+            let json = sonic_rs::to_value(&resp).unwrap();
+            assert_eq!(json.get("schema_version").and_then(|v| v.as_u64()), Some(1));
+            assert_eq!(
+                json.get("command").and_then(|v| v.as_str()),
+                Some(cmd.as_str())
+            );
         }
         assert_eq!(calls.load(Ordering::SeqCst), 5);
 

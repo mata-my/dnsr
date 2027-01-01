@@ -530,9 +530,15 @@ mod tests {
         assert_eq!(snap.active_zones, 3);
         assert_eq!(snap.telemetry_dropped_events, 1);
 
-        let json: serde_json::Value = serde_json::to_value(&snap).unwrap();
-        assert_eq!(json["queries_total"], 4);
-        assert_eq!(json["rcodes"]["badvers"], 1);
+        use sonic_rs::JsonValueTrait;
+        let json: sonic_rs::Value = sonic_rs::to_value(&snap).unwrap();
+        assert_eq!(json.get("queries_total").and_then(|v| v.as_u64()), Some(4));
+        assert_eq!(
+            json.get("rcodes")
+                .and_then(|v| v.get("badvers"))
+                .and_then(|v| v.as_u64()),
+            Some(1)
+        );
     }
 
     #[test]

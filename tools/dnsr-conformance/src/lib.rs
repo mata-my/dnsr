@@ -401,7 +401,8 @@ pub fn validate_evidence(
                     continue;
                 }
             };
-            let value: serde_json::Value = match serde_json::from_str(&raw) {
+            use sonic_rs::{JsonContainerTrait, JsonValueTrait};
+            let value: sonic_rs::Value = match sonic_rs::from_str(&raw) {
                 Ok(v) => v,
                 Err(err) => {
                     errors.push(format!(
@@ -411,22 +412,18 @@ pub fn validate_evidence(
                     continue;
                 }
             };
-            let Some(obj) = value.as_object() else {
+            if !value.is_object() {
                 errors.push(format!("evidence '{ev}' must be a JSON object"));
                 continue;
-            };
+            }
 
-            if obj
-                .get("schema_version")
-                .and_then(serde_json::Value::as_u64)
-                != Some(1)
-            {
+            if value.get("schema_version").and_then(|v| v.as_u64()) != Some(1) {
                 errors.push(format!("evidence '{ev}' must set schema_version = 1"));
             }
             for field in ["kind", "reference_implementation", "commit", "command"] {
-                let valid = obj
+                let valid = value
                     .get(field)
-                    .and_then(serde_json::Value::as_str)
+                    .and_then(|v| v.as_str())
                     .is_some_and(|s| !s.trim().is_empty());
                 if !valid {
                     errors.push(format!(
@@ -434,19 +431,19 @@ pub fn validate_evidence(
                     ));
                 }
             }
-            if obj.get("outcome").and_then(serde_json::Value::as_str) != Some("pass") {
+            if value.get("outcome").and_then(|v| v.as_str()) != Some("pass") {
                 errors.push(format!("evidence '{ev}' must set outcome = \"pass\""));
             }
-            let has_tests = obj
+            let has_tests = value
                 .get("tests")
-                .and_then(serde_json::Value::as_array)
+                .and_then(|v| v.as_array())
                 .is_some_and(|arr| !arr.is_empty());
             if !has_tests {
                 errors.push(format!("evidence '{ev}' requires non-empty 'tests' array"));
             }
-            let lists_obligation = obj
+            let lists_obligation = value
                 .get("obligations")
-                .and_then(serde_json::Value::as_array)
+                .and_then(|v| v.as_array())
                 .is_some_and(|arr| arr.iter().any(|item| item.as_str() == Some(ob.id.as_str())));
             if !lists_obligation {
                 errors.push(format!(

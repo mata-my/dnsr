@@ -64,7 +64,7 @@ Enforced automatically by `cargo xtask check-deps` against [docs/architecture/de
 
 | Crate | Allowed internal dependencies | Forbidden external prefixes / notes |
 |---|---|---|
-| `dnsr-proto` | None | `tokio`, `async-std`, `smol`, `futures`, `reqwest`, `hyper`, `axum`, `quinn`, `rustls`, `serde_json`, `axp-`, `sqlx` |
+| `dnsr-proto` | None | `tokio`, `async-std`, `smol`, `futures`, `reqwest`, `hyper`, `axum`, `quinn`, `rustls`, `axp-`, `sqlx` |
 | `dnsr-net` | `dnsr-proto` | `axp-`, `sqlx` |
 | `dnsr-zone` | `dnsr-proto` | `tokio`, `async-std`, `reqwest`, `axp-`, `sqlx` |
 | `dnsr-dnssec` | `dnsr-proto` | `axp-`, `sqlx` |
@@ -86,6 +86,13 @@ Enforced automatically by `cargo xtask check-deps` against [docs/architecture/de
 | `dnsr-xtask` | `dnsr-conformance` | None |
 
 Dependency cycles are prohibited.
+
+## Serialization standards
+
+- **DNS packet hot paths:** raw wire bytes and pre-encoded wire templates (zero serde or allocation).
+- **Zero-copy binary persistence:** `rkyv`.
+- **JSON:** `sonic-rs` (`serde_json` is banned globally across all workspace crates and enforced by `cargo xtask check-deps`).
+- **MessagePack:** `zerompk` (`rmp-serde` and `rmpv` are banned globally across all workspace crates and enforced by `cargo xtask check-deps`).
 
 ## Rust engineering rules
 

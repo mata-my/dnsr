@@ -54,6 +54,8 @@ struct DepKindInfo {
     kind: Option<String>,
 }
 
+const GLOBAL_FORBIDDEN_EXTERNAL_DEPS: &[&str] = &["serde_json", "rmp-serde", "rmpv"];
+
 struct CratePolicy {
     allowed_internal: &'static [&'static str],
     forbidden_external_prefixes: &'static [&'static str],
@@ -73,7 +75,6 @@ fn policy_for(crate_name: &str) -> Option<CratePolicy> {
                 "axum",
                 "quinn",
                 "rustls",
-                "serde_json",
                 "axp-",
                 "sqlx",
             ],
@@ -298,6 +299,17 @@ fn validate_metadata(metadata: &CargoMetadata) -> Result<usize, String> {
             continue;
         };
 
+        // 0. Enforce workspace-wide banned external crates across all dependency kinds (including dev).
+        for dep in &pkg.dependencies {
+            if GLOBAL_FORBIDDEN_EXTERNAL_DEPS.contains(&dep.name.as_str()) {
+                let kind_label = dep.kind.as_deref().unwrap_or("normal");
+                violations.push(format!(
+                    "banned external dependency ({kind_label}): '{}' -> '{}'",
+                    pkg.name, dep.name
+                ));
+            }
+        }
+
         let mut seen_checked: HashSet<(&str, bool)> = HashSet::new();
         // 1. Check all declared normal/build dependencies (including inactive optional/feature-gated deps).
         for dep in &pkg.dependencies {
@@ -318,6 +330,13 @@ fn validate_metadata(metadata: &CargoMetadata) -> Result<usize, String> {
                 }
                 continue;
             }
+            if GLOBAL_FORBIDDEN_EXTERNAL_DEPS.contains(&dep_name) {
+                violations.push(format!(
+                    "banned transitive external dependency: '{}' -> '{}'",
+                    pkg.name, dep_name
+                ));
+            }
+
             for prefix in policy.forbidden_external_prefixes {
                 if dep_name.starts_with(prefix) {
                     violations.push(format!(
@@ -344,6 +363,13 @@ fn validate_metadata(metadata: &CargoMetadata) -> Result<usize, String> {
                     ));
                 }
                 continue;
+            }
+
+            if GLOBAL_FORBIDDEN_EXTERNAL_DEPS.contains(&dep_name) {
+                violations.push(format!(
+                    "banned transitive external dependency: '{}' -> '{}'",
+                    pkg.name, dep_name
+                ));
             }
 
             for prefix in policy.forbidden_external_prefixes {
@@ -381,7 +407,7 @@ pub fn check_workspace_dependencies(repo_root: &Path) -> Result<usize, String> {
         return Err(format!("`cargo metadata` exited with failure:\n{stderr}"));
     }
 
-    let metadata: CargoMetadata = serde_json::from_slice(&output.stdout)
+    let metadata: CargoMetadata = sonic_rs::from_slice(&output.stdout)
         .map_err(|err| format!("failed to parse `cargo metadata` JSON: {err}"))?;
 
     validate_metadata(&metadata)

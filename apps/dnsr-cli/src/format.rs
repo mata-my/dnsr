@@ -85,7 +85,7 @@ pub fn format_version_human() -> String {
 
 /// Formats `dnsr version --json` output.
 pub fn format_version_json() -> Result<String, String> {
-    serde_json::to_string_pretty(&VersionJson {
+    sonic_rs::to_string_pretty(&VersionJson {
         schema_version: JSON_SCHEMA_VERSION,
         name: "dnsr",
         version: env!("CARGO_PKG_VERSION"),
@@ -238,7 +238,7 @@ pub fn format_query_json(
         }),
     };
 
-    serde_json::to_string_pretty(&report)
+    sonic_rs::to_string_pretty(&report)
         .map_err(|err| format!("failed to serialize query JSON: {err}"))
 }
 
@@ -549,14 +549,28 @@ mod tests {
             ResourceLimits::DEFAULT,
         )
         .unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
-        assert_eq!(parsed["schema_version"], 1);
-        assert_eq!(parsed["extended_rcode"], "NOERROR");
-        assert_eq!(parsed["protocol"], "TCP");
-        assert_eq!(parsed["answers"].as_array().unwrap().len(), 2);
+        use sonic_rs::{JsonContainerTrait, JsonValueTrait};
+        let parsed: sonic_rs::Value = sonic_rs::from_str(&json_str).unwrap();
+        assert_eq!(
+            parsed.get("schema_version").and_then(|v| v.as_u64()),
+            Some(1)
+        );
+        assert_eq!(
+            parsed.get("extended_rcode").and_then(|v| v.as_str()),
+            Some("NOERROR")
+        );
+        assert_eq!(parsed.get("protocol").and_then(|v| v.as_str()), Some("TCP"));
+        assert_eq!(
+            parsed
+                .get("answers")
+                .and_then(|v| v.as_array())
+                .unwrap()
+                .len(),
+            2
+        );
 
-        let ver: serde_json::Value = serde_json::from_str(&format_version_json().unwrap()).unwrap();
-        assert_eq!(ver["schema_version"], 1);
-        assert_eq!(ver["name"], "dnsr");
+        let ver: sonic_rs::Value = sonic_rs::from_str(&format_version_json().unwrap()).unwrap();
+        assert_eq!(ver.get("schema_version").and_then(|v| v.as_u64()), Some(1));
+        assert_eq!(ver.get("name").and_then(|v| v.as_str()), Some("dnsr"));
     }
 }

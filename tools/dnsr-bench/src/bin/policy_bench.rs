@@ -166,7 +166,7 @@ fn main() -> ExitCode {
         }
     }
 
-    match serde_json::to_string_pretty(&PolicyBenchReport { smoke, tiers }) {
+    match sonic_rs::to_string_pretty(&PolicyBenchReport { smoke, tiers }) {
         Ok(json) => {
             println!("{json}");
             ExitCode::SUCCESS

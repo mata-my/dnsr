@@ -167,7 +167,7 @@ fn format_resolve_json(outcome: &ResolveOutcome) -> Result<String, String> {
         records: outcome.records.iter().map(record_to_json).collect(),
         authority: outcome.authority.iter().map(record_to_json).collect(),
     };
-    serde_json::to_string_pretty(&report)
+    sonic_rs::to_string_pretty(&report)
         .map_err(|err| format!("failed to serialize resolve JSON: {err}"))
 }
 
@@ -272,11 +272,29 @@ mod tests {
         };
         let ok = execute_resolve(&ok_args).await.unwrap();
         assert_eq!(ok.exit_code, EXIT_OK);
-        let parsed: serde_json::Value = serde_json::from_str(&ok.output).unwrap();
-        assert_eq!(parsed["schema_version"], 1);
-        assert_eq!(parsed["status"], "Answer");
-        assert_eq!(parsed["records"][0]["rdata"], "192.0.2.55");
-        assert_eq!(parsed["from_cache"], false);
+        use sonic_rs::{JsonContainerTrait, JsonValueTrait};
+        let parsed: sonic_rs::Value = sonic_rs::from_str(&ok.output).unwrap();
+        assert_eq!(
+            parsed.get("schema_version").and_then(|v| v.as_u64()),
+            Some(1)
+        );
+        assert_eq!(
+            parsed.get("status").and_then(|v| v.as_str()),
+            Some("Answer")
+        );
+        assert_eq!(
+            parsed
+                .get("records")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|v| v.get("rdata"))
+                .and_then(|v| v.as_str()),
+            Some("192.0.2.55")
+        );
+        assert_eq!(
+            parsed.get("from_cache").and_then(|v| v.as_bool()),
+            Some(false)
+        );
 
         let CliCommand::Resolve(nx_args) = parse_args(
             [

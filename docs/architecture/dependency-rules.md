@@ -61,7 +61,7 @@ Matches `tools/dnsr-xtask/src/deps.rs`:
 
 | Crate | Allowed internal dependencies | Forbidden external prefixes / notes |
 |---|---|---|
-| `dnsr-proto` | None | `tokio`, `async-std`, `smol`, `futures`, `reqwest`, `hyper`, `axum`, `quinn`, `rustls`, `serde_json`, `axp-`, `sqlx` |
+| `dnsr-proto` | None | `tokio`, `async-std`, `smol`, `futures`, `reqwest`, `hyper`, `axum`, `quinn`, `rustls`, `axp-`, `sqlx` |
 | `dnsr-net` | `dnsr-proto` | `axp-`, `sqlx`; provides shared `dnsr_net::server` UDP/TCP loops used by `dnsr-authoritative` (`server` feature) and `dnsr-server` |
 | `dnsr-zone` | `dnsr-proto` | `tokio`, `async-std`, `reqwest`, `axp-`, `sqlx` |
 | `dnsr-dnssec` | `dnsr-proto` | `axp-`, `sqlx` |
@@ -86,5 +86,6 @@ Matches `tools/dnsr-xtask/src/deps.rs`:
 ## Rules for changes
 
 - Dependency cycles are prohibited.
+- Workspace-wide banned crates enforced by `deps.rs`: `serde_json` (use `sonic-rs`), `rmp-serde`, and `rmpv` (use `zerompk`). Use raw wire bytes on DNS hot paths and `rkyv` for zero-copy binary persistence.
 - Engine dependencies inside `dnsr-service` must remain feature-gated.
 - Adding a new crate requires updating both this document and `tools/dnsr-xtask/src/deps.rs` in the same pull request.

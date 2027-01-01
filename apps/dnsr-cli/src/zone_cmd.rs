@@ -201,7 +201,7 @@ fn run_check(args: &ZoneFileArgs, limits: ZoneLimits) -> Result<ZoneOutcome, Str
                 })
                 .collect(),
         };
-        serde_json::to_string_pretty(&payload)
+        sonic_rs::to_string_pretty(&payload)
             .map_err(|err| format!("failed to serialize check report: {err}"))?
     } else {
         let mut lines = Vec::new();
@@ -276,7 +276,7 @@ fn run_inspect(args: &ZoneFileArgs, limits: ZoneLimits) -> Result<ZoneOutcome, S
             errors,
             warnings,
         };
-        serde_json::to_string_pretty(&payload)
+        sonic_rs::to_string_pretty(&payload)
             .map_err(|err| format!("failed to serialize inspect report: {err}"))?
     } else {
         format!(
@@ -366,7 +366,7 @@ fn run_diff(args: &ZoneDiffArgs, limits: ZoneLimits) -> Result<ZoneOutcome, Stri
             modified_count: diff.modified_count(),
             changes,
         };
-        serde_json::to_string_pretty(&payload)
+        sonic_rs::to_string_pretty(&payload)
             .map_err(|err| format!("failed to serialize diff report: {err}"))?
     } else {
         let mut lines = Vec::new();
@@ -482,9 +482,16 @@ added IN A 192.0.2.3
         }))
         .unwrap();
         assert_eq!(check_ok.exit_code, EXIT_OK);
-        let check_json: serde_json::Value = serde_json::from_str(&check_ok.output).unwrap();
-        assert_eq!(check_json["schema_version"], SCHEMA_VERSION);
-        assert_eq!(check_json["valid"], true);
+        use sonic_rs::JsonValueTrait;
+        let check_json: sonic_rs::Value = sonic_rs::from_str(&check_ok.output).unwrap();
+        assert_eq!(
+            check_json.get("schema_version").and_then(|v| v.as_u64()),
+            Some(u64::from(SCHEMA_VERSION))
+        );
+        assert_eq!(
+            check_json.get("valid").and_then(|v| v.as_bool()),
+            Some(true)
+        );
 
         let check_bad = execute_zone(&ZoneCommand::Check(ZoneFileArgs {
             file: f_bad.path().to_path_buf(),
@@ -503,12 +510,26 @@ added IN A 192.0.2.3
         }))
         .unwrap();
         assert_eq!(inspect.exit_code, EXIT_OK);
-        let inspect_json: serde_json::Value = serde_json::from_str(&inspect.output).unwrap();
-        assert_eq!(inspect_json["schema_version"], SCHEMA_VERSION);
-        assert_eq!(inspect_json["serial"], 1);
-        assert_eq!(inspect_json["delegation_count"], 1);
-        assert_eq!(inspect_json["ent_count"], 2);
-        assert_eq!(inspect_json["wildcard_count"], 1);
+        let inspect_json: sonic_rs::Value = sonic_rs::from_str(&inspect.output).unwrap();
+        assert_eq!(
+            inspect_json.get("schema_version").and_then(|v| v.as_u64()),
+            Some(u64::from(SCHEMA_VERSION))
+        );
+        assert_eq!(inspect_json.get("serial").and_then(|v| v.as_u64()), Some(1));
+        assert_eq!(
+            inspect_json
+                .get("delegation_count")
+                .and_then(|v| v.as_u64()),
+            Some(1)
+        );
+        assert_eq!(
+            inspect_json.get("ent_count").and_then(|v| v.as_u64()),
+            Some(2)
+        );
+        assert_eq!(
+            inspect_json.get("wildcard_count").and_then(|v| v.as_u64()),
+            Some(1)
+        );
 
         let formatted = execute_zone(&ZoneCommand::Format {
             file: f1.path().to_path_buf(),
@@ -528,14 +549,35 @@ added IN A 192.0.2.3
         }))
         .unwrap();
         assert_eq!(diff.exit_code, EXIT_OK);
-        let diff_json: serde_json::Value = serde_json::from_str(&diff.output).unwrap();
-        assert_eq!(diff_json["schema_version"], SCHEMA_VERSION);
-        assert_eq!(diff_json["old_serial"], 1);
-        assert_eq!(diff_json["new_serial"], 2);
-        assert_eq!(diff_json["serial_advance"], true);
-        assert_eq!(diff_json["added_count"], 1);
-        assert_eq!(diff_json["removed_count"], 4);
-        assert_eq!(diff_json["modified_count"], 1);
+        let diff_json: sonic_rs::Value = sonic_rs::from_str(&diff.output).unwrap();
+        assert_eq!(
+            diff_json.get("schema_version").and_then(|v| v.as_u64()),
+            Some(u64::from(SCHEMA_VERSION))
+        );
+        assert_eq!(
+            diff_json.get("old_serial").and_then(|v| v.as_u64()),
+            Some(1)
+        );
+        assert_eq!(
+            diff_json.get("new_serial").and_then(|v| v.as_u64()),
+            Some(2)
+        );
+        assert_eq!(
+            diff_json.get("serial_advance").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            diff_json.get("added_count").and_then(|v| v.as_u64()),
+            Some(1)
+        );
+        assert_eq!(
+            diff_json.get("removed_count").and_then(|v| v.as_u64()),
+            Some(4)
+        );
+        assert_eq!(
+            diff_json.get("modified_count").and_then(|v| v.as_u64()),
+            Some(1)
+        );
     }
 
     #[test]

@@ -13,7 +13,7 @@ dnsr-proto = { workspace = true, features = ["std"] }
 serde = { workspace = true }
 
 [dev-dependencies]
-serde_json = { workspace = true }
+sonic-rs = { workspace = true }
 
 [lints]
 workspace = true

@@ -34,8 +34,8 @@ pub struct BenchmarkEvidence {
 
 impl BenchmarkEvidence {
     /// Serializes this evidence metadata record as pretty-printed JSON.
-    pub fn to_json_pretty(&self) -> Result<String, serde_json::Error> {
-        serde_json::to_string_pretty(self)
+    pub fn to_json_pretty(&self) -> Result<String, sonic_rs::Error> {
+        sonic_rs::to_string_pretty(self)
     }
 }
 

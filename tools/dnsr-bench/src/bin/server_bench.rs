@@ -883,7 +883,7 @@ async fn main() -> ExitCode {
         }
     };
     match run_bench(smoke, policy_rules).await {
-        Ok(report) => match serde_json::to_string_pretty(&report) {
+        Ok(report) => match sonic_rs::to_string_pretty(&report) {
             Ok(json) => {
                 println!("{json}");
                 ExitCode::SUCCESS

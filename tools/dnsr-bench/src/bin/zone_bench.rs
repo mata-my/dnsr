@@ -209,7 +209,7 @@ fn run_suite(smoke: bool) -> Result<ZoneBenchReport, String> {
 fn main() -> ExitCode {
     let smoke = std::env::args().any(|arg| arg == "--smoke");
     match run_suite(smoke) {
-        Ok(report) => match serde_json::to_string_pretty(&report) {
+        Ok(report) => match sonic_rs::to_string_pretty(&report) {
             Ok(json) => {
                 println!("{json}");
                 ExitCode::SUCCESS

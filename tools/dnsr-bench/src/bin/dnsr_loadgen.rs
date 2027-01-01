@@ -608,7 +608,7 @@ async fn main() -> ExitCode {
     match run_loadgen(&cfg).await {
         Ok(report) => {
             if cfg.json {
-                match serde_json::to_string_pretty(&report) {
+                match sonic_rs::to_string_pretty(&report) {
                     Ok(text) => println!("{text}"),
                     Err(err) => {
                         eprintln!("error: serialize report: {err}");

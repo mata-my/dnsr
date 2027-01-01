@@ -27,7 +27,7 @@ dnsr-authoritative = { workspace = true }
 dnsr-server = { workspace = true }
 hickory-proto = { version = "0.24", optional = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+sonic-rs = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
 
 [lints]

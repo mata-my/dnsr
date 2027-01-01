@@ -571,7 +571,7 @@ fn main() -> ExitCode {
         }
     };
     match run_suite(smoke, iterations, repetitions) {
-        Ok(report) => match serde_json::to_string_pretty(&report) {
+        Ok(report) => match sonic_rs::to_string_pretty(&report) {
             Ok(json) => {
                 println!("{json}");
                 ExitCode::SUCCESS

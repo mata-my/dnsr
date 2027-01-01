@@ -67,7 +67,7 @@ fn run_check(args: &PolicyCheckArgs, limits: RpzLimits) -> Result<QueryOutcome, 
     let snapshot = parse_rpz(&text, &args.origin, 1, limits).map_err(|err| format!("{err}"))?;
 
     let output = if args.json {
-        serde_json::to_string_pretty(&PolicyCheckReport {
+        sonic_rs::to_string_pretty(&PolicyCheckReport {
             schema_version: JSON_SCHEMA_VERSION,
             valid: true,
             origin: args.origin.to_string(),
@@ -98,7 +98,7 @@ fn run_explain(args: &PolicyExplainArgs, limits: RpzLimits) -> Result<QueryOutco
     let action = format_action(&decision.action);
 
     let output = if args.json {
-        serde_json::to_string_pretty(&PolicyExplainReport {
+        sonic_rs::to_string_pretty(&PolicyExplainReport {
             schema_version: JSON_SCHEMA_VERSION,
             origin: args.origin.to_string(),
             qname: args.qname.to_string(),
@@ -200,10 +200,20 @@ safe.bad.example CNAME rpz-passthru.
         }))
         .unwrap();
         assert_eq!(check.exit_code, EXIT_OK);
-        let check_json: serde_json::Value = serde_json::from_str(&check.output).unwrap();
-        assert_eq!(check_json["schema_version"], 1);
-        assert_eq!(check_json["valid"], true);
-        assert_eq!(check_json["rule_count"], 2);
+        use sonic_rs::JsonValueTrait;
+        let check_json: sonic_rs::Value = sonic_rs::from_str(&check.output).unwrap();
+        assert_eq!(
+            check_json.get("schema_version").and_then(|v| v.as_u64()),
+            Some(1)
+        );
+        assert_eq!(
+            check_json.get("valid").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            check_json.get("rule_count").and_then(|v| v.as_u64()),
+            Some(2)
+        );
 
         let explain = execute_policy(&PolicyCommand::Explain(PolicyExplainArgs {
             file: guard.path.clone(),
@@ -214,10 +224,16 @@ safe.bad.example CNAME rpz-passthru.
             json: true,
         }))
         .unwrap();
-        let ex_json: serde_json::Value = serde_json::from_str(&explain.output).unwrap();
-        assert_eq!(ex_json["schema_version"], 1);
-        assert_eq!(ex_json["action"], "nxdomain");
-        assert_eq!(ex_json["ede"], 17);
+        let ex_json: sonic_rs::Value = sonic_rs::from_str(&explain.output).unwrap();
+        assert_eq!(
+            ex_json.get("schema_version").and_then(|v| v.as_u64()),
+            Some(1)
+        );
+        assert_eq!(
+            ex_json.get("action").and_then(|v| v.as_str()),
+            Some("nxdomain")
+        );
+        assert_eq!(ex_json.get("ede").and_then(|v| v.as_u64()), Some(17));
 
         let allow = execute_policy(&PolicyCommand::Explain(PolicyExplainArgs {
             file: guard.path.clone(),

@@ -218,9 +218,21 @@ mod tests {
         };
         let outcome = execute_query(&args).await.unwrap();
         assert_eq!(outcome.exit_code, EXIT_OK);
-        let parsed: serde_json::Value = serde_json::from_str(&outcome.output).unwrap();
-        assert_eq!(parsed["schema_version"], 1);
-        assert_eq!(parsed["protocol"], "TCP");
-        assert_eq!(parsed["answers"][0]["rdata"], "192.0.2.42");
+        use sonic_rs::{JsonContainerTrait, JsonValueTrait};
+        let parsed: sonic_rs::Value = sonic_rs::from_str(&outcome.output).unwrap();
+        assert_eq!(
+            parsed.get("schema_version").and_then(|v| v.as_u64()),
+            Some(1)
+        );
+        assert_eq!(parsed.get("protocol").and_then(|v| v.as_str()), Some("TCP"));
+        assert_eq!(
+            parsed
+                .get("answers")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|v| v.get("rdata"))
+                .and_then(|v| v.as_str()),
+            Some("192.0.2.42")
+        );
     }
 }
