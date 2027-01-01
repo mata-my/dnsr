@@ -22,6 +22,7 @@ pub struct PolicySnapshot {
     rule_id_index: HashMap<String, usize>,
     exact_map: HashMap<Name, Vec<usize>>,
     suffix_map: HashMap<Name, Vec<usize>>,
+    strict_subdomain_map: HashMap<Name, Vec<usize>>,
     global_rules: Vec<usize>,
     ip_rules: Vec<usize>,
     nsip_rules: Vec<usize>,
@@ -50,6 +51,7 @@ impl Clone for PolicySnapshot {
             rule_id_index: self.rule_id_index.clone(),
             exact_map: self.exact_map.clone(),
             suffix_map: self.suffix_map.clone(),
+            strict_subdomain_map: self.strict_subdomain_map.clone(),
             global_rules: self.global_rules.clone(),
             ip_rules: self.ip_rules.clone(),
             nsip_rules: self.nsip_rules.clone(),
@@ -75,6 +77,7 @@ impl PolicySnapshot {
         let mut rule_id_index: HashMap<String, usize> = HashMap::with_capacity(rules.len());
         let mut exact_map: HashMap<Name, Vec<usize>> = HashMap::new();
         let mut suffix_map: HashMap<Name, Vec<usize>> = HashMap::new();
+        let mut strict_subdomain_map: HashMap<Name, Vec<usize>> = HashMap::new();
         let mut global_rules: Vec<usize> = Vec::new();
         let mut ip_rules: Vec<usize> = Vec::new();
         let mut nsip_rules: Vec<usize> = Vec::new();
@@ -99,6 +102,12 @@ impl PolicySnapshot {
                 Some(DomainMatch::Suffix(name)) => {
                     suffix_map.entry(name.clone()).or_default().push(idx);
                 }
+                Some(DomainMatch::StrictSubdomain(name)) => {
+                    strict_subdomain_map
+                        .entry(name.clone())
+                        .or_default()
+                        .push(idx);
+                }
                 None => {
                     global_rules.push(idx);
                 }
@@ -114,25 +123,42 @@ impl PolicySnapshot {
             rule_id_index,
             exact_map,
             suffix_map,
+            strict_subdomain_map,
             global_rules,
             ip_rules,
             nsip_rules,
             nsdname_rules,
             cname_rules,
-            match_cname_against_domain_rules: false,
+            match_cname_against_domain_rules: true,
             hit_counters: hit_counters.into_boxed_slice(),
             suspended: suspended.into_boxed_slice(),
         })
     }
 
-    /// Returns `true` when any response-phase policy trigger is active in this snapshot.
+    /// Returns a cloned snapshot with CNAME-target matching against domain rules toggled.
+    #[must_use]
+    pub fn with_cname_domain_matching(&self, enabled: bool) -> Arc<Self> {
+        let mut cloned = self.clone();
+        cloned.match_cname_against_domain_rules = enabled;
+        Arc::new(cloned)
+    }
+
+    /// Returns `true` when any explicit response-phase policy trigger is active in this snapshot.
     #[must_use]
     pub fn has_response_rules(&self) -> bool {
         !self.ip_rules.is_empty()
             || !self.nsip_rules.is_empty()
             || !self.nsdname_rules.is_empty()
             || !self.cname_rules.is_empty()
-            || self.match_cname_against_domain_rules
+    }
+
+    /// Returns `true` when CNAME targets must be checked against request-phase domain rules.
+    #[must_use]
+    pub fn has_cname_domain_matching(&self) -> bool {
+        self.match_cname_against_domain_rules
+            && (!self.exact_map.is_empty()
+                || !self.suffix_map.is_empty()
+                || !self.strict_subdomain_map.is_empty())
     }
 
     /// Dynamically suspends rule `id` without recompiling the snapshot.
@@ -177,7 +203,7 @@ impl PolicySnapshot {
     /// `rpz-nsdname`, `CNAME` targets), skipping suspended rules and recording hits.
     #[must_use]
     pub fn evaluate_response(&self, ctx: &PolicyResponseContext<'_>) -> Option<PolicyDecision> {
-        if !self.has_response_rules() {
+        if !self.has_response_rules() && !self.has_cname_domain_matching() {
             return None;
         }
         let mut best: Option<(u32, bool, Reverse<usize>, usize, &PolicyRule)> = None;
@@ -300,6 +326,16 @@ impl PolicySnapshot {
                             cursor = name_ref.parent();
                         }
                     }
+                    if !self.strict_subdomain_map.is_empty() {
+                        let mut cursor = target.as_name_ref().parent();
+                        while let Some(name_ref) = cursor {
+                            let candidate_name = name_ref.to_owned_name();
+                            if let Some(indices) = self.strict_subdomain_map.get(&candidate_name) {
+                                self.consider_indices(indices, &target_query, &mut dom_best);
+                            }
+                            cursor = name_ref.parent();
+                        }
+                    }
                     if let Some((bp, be, bi, widx, rule)) = dom_best {
                         let replace = match best {
                             Some((cp, ce, ci, _, _)) => (bp, be, bi) > (cp, ce, ci),
@@ -371,6 +407,17 @@ impl PolicySnapshot {
             while let Some(name_ref) = cursor {
                 let candidate_name = name_ref.to_owned_name();
                 if let Some(indices) = self.suffix_map.get(&candidate_name) {
+                    self.consider_indices(indices, query, &mut best);
+                }
+                cursor = name_ref.parent();
+            }
+        }
+
+        if !self.strict_subdomain_map.is_empty() {
+            let mut cursor = query.qname.as_name_ref().parent();
+            while let Some(name_ref) = cursor {
+                let candidate_name = name_ref.to_owned_name();
+                if let Some(indices) = self.strict_subdomain_map.get(&candidate_name) {
                     self.consider_indices(indices, query, &mut best);
                 }
                 cursor = name_ref.parent();
@@ -450,6 +497,12 @@ fn domain_match_hits(dm: &DomainMatch, candidate: &Name) -> bool {
         DomainMatch::Suffix(suffix) => candidate
             .as_name_ref()
             .is_subdomain_of(suffix.as_name_ref()),
+        DomainMatch::StrictSubdomain(suffix) => {
+            candidate != suffix
+                && candidate
+                    .as_name_ref()
+                    .is_subdomain_of(suffix.as_name_ref())
+        }
     }
 }
 

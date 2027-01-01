@@ -1,8 +1,6 @@
 //! Bounded per-shard LRU storage and occupancy tracking.
 
 use std::collections::BTreeMap;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
@@ -272,10 +270,4 @@ pub(super) fn shard_cap(total: usize, shard_count: usize, shard_idx: usize) -> u
     let base = total / shard_count;
     let rem = total % shard_count;
     base.saturating_add(usize::from(shard_idx < rem))
-}
-
-pub(super) fn hash_shard_index(key_bytes: &[u8], mask: usize) -> usize {
-    let mut hasher = DefaultHasher::new();
-    key_bytes.hash(&mut hasher);
-    usize::try_from(hasher.finish()).unwrap_or(0) & mask
 }

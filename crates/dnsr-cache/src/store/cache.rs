@@ -1,8 +1,10 @@
 //! Thread-safe sharded [`DnsCache`] operations and byte-accounting helpers.
 
 use std::mem::size_of;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+
+use ahash::RandomState;
 
 use dnsr_proto::{
     HEADER_LEN, HeaderFlags, MAX_NAME_LEN, MessageBuilder, Name, NameRef, RData, RecordClass,
@@ -15,7 +17,7 @@ use super::entry::{
     SharedPositiveHit, canonical_key_partition, canonical_key_qname, encode_canonical_key,
     lowercase_wire_into_slice,
 };
-use super::shard::{CacheInner, CacheShard, LruEntry, ShardOccupancy, hash_shard_index, shard_cap};
+use super::shard::{CacheInner, CacheShard, LruEntry, ShardOccupancy, shard_cap};
 use crate::clock::CacheClock;
 use crate::config::CacheConfig;
 use crate::stats::{CacheStats, CacheStatsSnapshot};
@@ -27,6 +29,8 @@ pub struct DnsCache {
     stats: CacheStats,
     shards: Box<[CacheShard]>,
     shard_mask: usize,
+    shard_hasher: RandomState,
+    evict_cursor: AtomicUsize,
 }
 
 impl DnsCache {
@@ -51,11 +55,14 @@ impl DnsCache {
             stats: CacheStats::new(),
             shards: shards.into_boxed_slice(),
             shard_mask: shard_count.saturating_sub(1),
+            shard_hasher: RandomState::new(),
+            evict_cursor: AtomicUsize::new(0),
         }
     }
 
     fn shard_for_bytes(&self, key_bytes: &[u8]) -> Option<&CacheShard> {
-        let idx = hash_shard_index(key_bytes, self.shard_mask);
+        let idx =
+            usize::try_from(self.shard_hasher.hash_one(key_bytes)).unwrap_or(0) & self.shard_mask;
         // `self.shards.len()` is a non-zero power of two and `shard_mask == len - 1`.
         self.shards.get(idx).or_else(|| self.shards.first())
     }
@@ -308,6 +315,19 @@ impl DnsCache {
 
         let key_bytes = key_buf.as_slice();
         let mut guard = shard.lock();
+        // RFC 2181 §5.4.1: refuse to overwrite an unexpired higher-credibility positive or negative entry.
+        if let Some(existing_pos) = guard.positive.peek(key_bytes)
+            && now_ms < existing_pos.expires_at_ms
+            && validation.credibility < existing_pos.validation.credibility
+        {
+            return false;
+        }
+        if let Some(existing_neg) = guard.negative.peek(key_bytes)
+            && now_ms < existing_neg.expires_at_ms
+            && validation.credibility < existing_neg.validation.credibility
+        {
+            return false;
+        }
         let _ = guard.positive.remove(key_bytes);
         let _ = guard.failure.remove(key_bytes);
 
@@ -752,9 +772,17 @@ impl DnsCache {
     }
 
     fn enforce_global_positive_cap(&self) {
+        let shard_count = self.shards.len();
+        if shard_count == 0 {
+            return;
+        }
         while self.total_pos_entries() > self.config.max_positive_entries {
+            let start = self.evict_cursor.fetch_add(1, Ordering::Relaxed) % shard_count;
             let mut evicted = false;
-            for shard in &self.shards {
+            for offset in 0..shard_count {
+                let Some(shard) = self.shards.get((start + offset) % shard_count) else {
+                    continue;
+                };
                 if shard.occupancy.pos_entries.load(Ordering::Relaxed) == 0 {
                     continue;
                 }
@@ -773,9 +801,17 @@ impl DnsCache {
     }
 
     fn enforce_global_negative_cap(&self) {
+        let shard_count = self.shards.len();
+        if shard_count == 0 {
+            return;
+        }
         while self.total_neg_entries() > self.config.max_negative_entries {
+            let start = self.evict_cursor.fetch_add(1, Ordering::Relaxed) % shard_count;
             let mut evicted = false;
-            for shard in &self.shards {
+            for offset in 0..shard_count {
+                let Some(shard) = self.shards.get((start + offset) % shard_count) else {
+                    continue;
+                };
                 if shard.occupancy.neg_entries.load(Ordering::Relaxed) == 0 {
                     continue;
                 }
@@ -794,9 +830,17 @@ impl DnsCache {
     }
 
     fn enforce_global_failure_cap(&self) {
+        let shard_count = self.shards.len();
+        if shard_count == 0 {
+            return;
+        }
         while self.total_fail_entries() > self.config.max_failure_entries {
+            let start = self.evict_cursor.fetch_add(1, Ordering::Relaxed) % shard_count;
             let mut evicted = false;
-            for shard in &self.shards {
+            for offset in 0..shard_count {
+                let Some(shard) = self.shards.get((start + offset) % shard_count) else {
+                    continue;
+                };
                 if shard.occupancy.fail_entries.load(Ordering::Relaxed) == 0 {
                     continue;
                 }
@@ -815,9 +859,17 @@ impl DnsCache {
     }
 
     fn enforce_global_memory_cap(&self) {
+        let shard_count = self.shards.len();
+        if shard_count == 0 {
+            return;
+        }
         while self.total_memory_bytes() > self.config.max_memory_bytes {
+            let start = self.evict_cursor.fetch_add(1, Ordering::Relaxed) % shard_count;
             let mut evicted = false;
-            for shard in &self.shards {
+            for offset in 0..shard_count {
+                let Some(shard) = self.shards.get((start + offset) % shard_count) else {
+                    continue;
+                };
                 let occ = &shard.occupancy;
                 let has_any = occ.pos_entries.load(Ordering::Relaxed) > 0
                     || occ.neg_entries.load(Ordering::Relaxed) > 0

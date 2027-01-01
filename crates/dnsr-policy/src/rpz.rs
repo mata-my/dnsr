@@ -84,7 +84,37 @@ pub fn parse_rpz(
         }
 
         let upper = stripped.to_ascii_uppercase();
-        if upper.starts_with("$TTL ") || upper.starts_with("$ORIGIN ") {
+        if upper.starts_with("$TTL ") {
+            continue;
+        }
+        if upper.starts_with("$ORIGIN ") {
+            let mut parts = stripped.split_ascii_whitespace();
+            let _ = parts.next();
+            let Some(origin_arg) = parts.next() else {
+                return Err(PolicyError::RpzParse {
+                    line: line_no,
+                    message: String::from("missing domain argument for `$ORIGIN`"),
+                });
+            };
+            if parts.next().is_some() {
+                return Err(PolicyError::RpzParse {
+                    line: line_no,
+                    message: String::from("unexpected trailing tokens in `$ORIGIN` directive"),
+                });
+            }
+            let parsed =
+                Name::from_presentation(origin_arg).map_err(|err| PolicyError::RpzParse {
+                    line: line_no,
+                    message: format!("invalid `$ORIGIN` domain `{origin_arg}`: {err}"),
+                })?;
+            if parsed.to_string().to_ascii_lowercase() != origin_fqdn {
+                return Err(PolicyError::RpzParse {
+                    line: line_no,
+                    message: format!(
+                        "`$ORIGIN` `{origin_arg}` does not match RPZ origin `{origin_fqdn}`"
+                    ),
+                });
+            }
             continue;
         }
 
@@ -150,6 +180,13 @@ pub fn parse_rpz(
             action,
             ede,
             tags: vec![String::from("rpz")],
+        });
+    }
+
+    if paren_depth != 0 {
+        return Err(PolicyError::RpzParse {
+            line: text.lines().count().max(1),
+            message: String::from("unclosed `(` in RPZ file"),
         });
     }
 
@@ -359,7 +396,7 @@ fn parse_trigger_domain(trigger: &str, line: usize) -> Result<DomainMatch, Polic
             line,
             message: format!("invalid wildcard suffix `{trigger}`: {err}"),
         })?;
-        Ok(DomainMatch::Suffix(name))
+        Ok(DomainMatch::StrictSubdomain(name))
     } else {
         let name = Name::from_presentation(trigger).map_err(|err| PolicyError::RpzParse {
             line,

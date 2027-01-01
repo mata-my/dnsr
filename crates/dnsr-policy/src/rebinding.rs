@@ -95,13 +95,13 @@ impl RebindingConfig {
     }
 }
 
-/// Returns `true` when `ip` belongs to a private, loopback, link-local, CGNAT, or unspecified
-/// range commonly targeted by DNS rebinding attacks.
+/// Returns `true` when `ip` belongs to a private, loopback, link-local, CGNAT, special-purpose,
+/// or unspecified range commonly targeted by DNS rebinding attacks.
 #[must_use]
 pub const fn is_private_or_reserved_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
-            let [a, b, _, _] = v4.octets();
+            let [a, b, c, _] = v4.octets();
             // 0.0.0.0/8 (unspecified / "this host")
             a == 0
                 // 10.0.0.0/8 (RFC 1918)
@@ -114,10 +114,16 @@ pub const fn is_private_or_reserved_ip(ip: IpAddr) -> bool {
                 || (a == 169 && b == 254)
                 // 172.16.0.0/12 (RFC 1918)
                 || (a == 172 && (b & 0xf0) == 16)
+                // 192.0.0.0/24 (IETF protocol assignments, RFC 6890)
+                || (a == 192 && b == 0 && c == 0)
                 // 192.168.0.0/16 (RFC 1918)
                 || (a == 192 && b == 168)
+                // 198.18.0.0/15 (benchmarking, RFC 2544)
+                || (a == 198 && (b & 0xfe) == 18)
                 // 224.0.0.0/4 (multicast)
                 || (a & 0xf0) == 224
+                // 240.0.0.0/4 (Class E reserved) including 255.255.255.255/32 (limited broadcast)
+                || (a & 0xf0) == 240
         }
         IpAddr::V6(v6) => {
             if let Some(mapped) = v6.to_ipv4_mapped() {
@@ -127,6 +133,43 @@ pub const fn is_private_or_reserved_ip(ip: IpAddr) -> bool {
             // :: and ::1
             v6.is_unspecified()
                 || v6.is_loopback()
+                // ::/96 (deprecated IPv4-compatible IPv6)
+                || (s[0] == 0
+                    && s[1] == 0
+                    && s[2] == 0
+                    && s[3] == 0
+                    && s[4] == 0
+                    && s[5] == 0
+                    && s[6] == 0
+                    && s[7] == 0
+                    && s[8] == 0
+                    && s[9] == 0
+                    && s[10] == 0
+                    && s[11] == 0)
+                // 64:ff9b::/96 (NAT64 well-known prefix, RFC 6052)
+                || (s[0] == 0x00
+                    && s[1] == 0x64
+                    && s[2] == 0xff
+                    && s[3] == 0x9b
+                    && s[4] == 0
+                    && s[5] == 0
+                    && s[6] == 0
+                    && s[7] == 0
+                    && s[8] == 0
+                    && s[9] == 0
+                    && s[10] == 0
+                    && s[11] == 0)
+                // 64:ff9b:1::/48 (NAT64 local-use prefix, RFC 8215)
+                || (s[0] == 0x00
+                    && s[1] == 0x64
+                    && s[2] == 0xff
+                    && s[3] == 0x9b
+                    && s[4] == 0x00
+                    && s[5] == 0x01)
+                // 2001::/32 (Teredo, RFC 4380)
+                || (s[0] == 0x20 && s[1] == 0x01 && s[2] == 0x00 && s[3] == 0x00)
+                // 2002::/16 (6to4, RFC 3056)
+                || (s[0] == 0x20 && s[1] == 0x02)
                 // fc00::/7 (ULA)
                 || (s[0] & 0xfe) == 0xfc
                 // fe80::/10 (link-local)

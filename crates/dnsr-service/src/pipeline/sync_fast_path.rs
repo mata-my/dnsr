@@ -960,6 +960,14 @@ where
             return SyncFastPathMeta::NeedsAsync;
         };
 
+        if active_policy
+            .as_ref()
+            .is_some_and(|p| p.has_cname_domain_matching())
+            && hit.records.iter().any(|rr| rr.rtype() == RecordType::CNAME)
+        {
+            return SyncFastPathMeta::NeedsAsync;
+        }
+
         if self.rebinding.as_ref().is_some_and(|r| {
             r.response_triggers_rebinding_with_additionals(
                 qname_ref,

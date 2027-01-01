@@ -121,13 +121,15 @@ fn cache_partition(
         profile.to_owned()
     } else if let Some(subnet) = ecs {
         format!(
-            "{profile}\0cd={}\0do={}\0ecs={subnet}",
+            "{}:{profile}\0cd={}\0do={}\0ecs={subnet}",
+            profile.len(),
             u8::from(checking_disabled),
             u8::from(isolate_dnssec_ok)
         )
     } else {
         format!(
-            "{profile}\0cd={}\0do={}",
+            "{}:{profile}\0cd={}\0do={}",
+            profile.len(),
             u8::from(checking_disabled),
             u8::from(isolate_dnssec_ok)
         )
@@ -401,8 +403,13 @@ where
             return Err(ResolverError::InvalidName(err));
         }
 
+        let started = Instant::now();
+        let deadline = started.checked_add(self.config.overall_timeout);
         let mut last_outcome: Option<ResolveOutcome> = None;
         for candidate in candidates {
+            if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                return Err(ResolverError::Transport(TransportError::Timeout));
+            }
             let outcome = self.resolve(profile, &candidate, qtype).await?;
             if outcome.status != ResolveStatus::NxDomain {
                 return Ok(outcome);
@@ -584,12 +591,15 @@ where
         enum Role {
             Leader(CoalesceGuard),
             Waiter(watch::Receiver<Option<Result<ResolveOutcome, String>>>),
+            Bypass,
         }
 
         let role = {
             let mut guard = self.in_flight.lock().unwrap_or_else(|err| err.into_inner());
             if let Some(rx) = guard.get(&key) {
                 Role::Waiter(rx.clone())
+            } else if guard.len() >= self.config.max_in_flight {
+                Role::Bypass
             } else {
                 let (tx, rx) = watch::channel(None);
                 let _ = guard.insert(key.clone(), rx);
@@ -602,6 +612,7 @@ where
         };
 
         match role {
+            Role::Bypass => self.resolve_uncached(&key, wire_opts, started).await,
             Role::Leader(coalesce_guard) => {
                 let result = self.resolve_uncached(&key, wire_opts, started).await;
                 let broadcast = match &result {
@@ -611,23 +622,40 @@ where
                 coalesce_guard.finish(broadcast);
                 result
             }
-            Role::Waiter(mut rx) => loop {
-                if let Some(res) = rx.borrow_and_update().clone() {
-                    return match res {
-                        Ok(mut outcome) => {
-                            outcome.coalesced = true;
-                            outcome.trace.coalesced = true;
-                            outcome.trace.elapsed_us = elapsed_us(started);
-                            Ok(outcome)
+            Role::Waiter(mut rx) => {
+                let wait_deadline = Instant::now().checked_add(self.config.timeout);
+                loop {
+                    if let Some(res) = rx.borrow_and_update().clone() {
+                        return match res {
+                            Ok(mut outcome) => {
+                                outcome.coalesced = true;
+                                outcome.trace.coalesced = true;
+                                outcome.trace.elapsed_us = elapsed_us(started);
+                                Ok(outcome)
+                            }
+                            Err(msg) => Err(ResolverError::Coalesced(msg)),
+                        };
+                    }
+                    let wait_res = if let Some(dl) = wait_deadline {
+                        let remaining = dl.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            return Err(ResolverError::Transport(TransportError::Timeout));
                         }
-                        Err(msg) => Err(ResolverError::Coalesced(msg)),
+                        match tokio::time::timeout(remaining, rx.changed()).await {
+                            Ok(changed) => changed,
+                            Err(_) => {
+                                return Err(ResolverError::Transport(TransportError::Timeout));
+                            }
+                        }
+                    } else {
+                        rx.changed().await
                     };
+                    if wait_res.is_err() {
+                        // Leader dropped before completing; execute independently to avoid stalling.
+                        return self.resolve_uncached(&key, wire_opts, started).await;
+                    }
                 }
-                if rx.changed().await.is_err() {
-                    // Leader dropped before completing; execute independently to avoid stalling.
-                    return self.resolve_uncached(&key, wire_opts, started).await;
-                }
-            },
+            }
         }
     }
 
@@ -640,13 +668,25 @@ where
         let mut upstreams_tried = Vec::with_capacity(self.config.upstreams.len());
         let mut saw_timeout = false;
         let mut last_retryable_status: Option<ResolveStatus> = None;
+        let deadline = started.checked_add(self.config.overall_timeout);
 
         for &upstream in &self.config.upstreams {
+            let attempt_timeout = if let Some(dl) = deadline {
+                let remaining = dl.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    saw_timeout = true;
+                    break;
+                }
+                self.config.timeout.min(remaining)
+            } else {
+                self.config.timeout
+            };
             upstreams_tried.push(upstream);
             let mut client_cfg = ClientConfig::new(upstream);
             client_cfg.mode = QueryMode::UdpWithTcpFallback;
-            client_cfg.timeout = self.config.timeout;
+            client_cfg.timeout = attempt_timeout;
             client_cfg.max_udp_retries = self.config.max_udp_retries;
+            client_cfg.verify_0x20 = self.config.verify_0x20;
             if wire_opts.no_edns {
                 client_cfg.edns_udp_payload_size = None;
                 client_cfg.dnssec_ok = false;
@@ -696,14 +736,17 @@ where
             let status = match rcode {
                 ResponseCode::NOERROR if !answers.is_empty() => {
                     if !wire_opts.no_cache {
-                        let _ = self.cache.insert_positive_with_sections(
-                            key.clone(),
-                            answers.clone(),
-                            authority.clone(),
-                            additionals.clone(),
-                            None,
-                            CacheValidationMeta::default(),
-                        );
+                        let cacheable = filter_relevant_answers(&key.qname, key.qtype, &answers);
+                        if !cacheable.is_empty() {
+                            let _ = self.cache.insert_positive_with_sections(
+                                key.clone(),
+                                cacheable,
+                                authority.clone(),
+                                additionals.clone(),
+                                None,
+                                CacheValidationMeta::default(),
+                            );
+                        }
                     }
                     ResolveStatus::Answer
                 }
@@ -790,7 +833,7 @@ where
         }
 
         if let Some(final_status) = last_retryable_status {
-            if final_status == ResolveStatus::ServFail {
+            if !wire_opts.no_cache && final_status == ResolveStatus::ServFail {
                 let _ = self.cache.insert_failure(
                     key.clone(),
                     FailureKind::ServFail,
@@ -823,13 +866,54 @@ where
         } else {
             FailureKind::UpstreamUnavailable
         };
-        let _ = self.cache.insert_failure(
-            key.clone(),
-            failure_kind,
-            self.config.cache_config.max_failure_ttl_secs,
-        );
+        if !wire_opts.no_cache {
+            let _ = self.cache.insert_failure(
+                key.clone(),
+                failure_kind,
+                self.config.cache_config.max_failure_ttl_secs,
+            );
+        }
         Err(ResolverError::ExhaustedUpstreams)
     }
+}
+
+fn filter_relevant_answers(
+    qname: &Name,
+    qtype: RecordType,
+    answers: &[ResourceRecord],
+) -> Vec<ResourceRecord> {
+    let mut relevant = Vec::with_capacity(answers.len());
+    let mut remaining = answers.to_vec();
+    let mut current_owner = qname.clone();
+
+    for _ in 0..=answers.len() {
+        let mut next_cname = None;
+        let mut kept_any = false;
+        remaining.retain(|rr| {
+            if rr.name == current_owner {
+                if rr.rtype() == qtype || qtype == RecordType::ANY {
+                    relevant.push(rr.clone());
+                    kept_any = true;
+                    return false;
+                }
+                if rr.rtype() == RecordType::CNAME
+                    && let RData::CNAME(ref target) = rr.rdata
+                {
+                    relevant.push(rr.clone());
+                    next_cname = Some(target.clone());
+                    kept_any = true;
+                    return false;
+                }
+            }
+            true
+        });
+        if let Some(target) = next_cname {
+            current_owner = target;
+        } else if !kept_any {
+            break;
+        }
+    }
+    relevant
 }
 
 fn find_soa(authority: &[ResourceRecord]) -> Option<&ResourceRecord> {

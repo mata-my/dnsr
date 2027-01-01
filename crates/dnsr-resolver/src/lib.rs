@@ -8,8 +8,9 @@ pub mod resolver;
 pub mod trace;
 
 pub use config::{
-    DEFAULT_MAX_UDP_RETRIES, DEFAULT_NDOTS, DEFAULT_RESOLVER_TIMEOUT,
-    DEFAULT_RESOLVER_UDP_PAYLOAD_SIZE, ResolverConfig,
+    DEFAULT_MAX_IN_FLIGHT_COALESCED, DEFAULT_MAX_UDP_RETRIES, DEFAULT_NDOTS,
+    DEFAULT_OVERALL_RESOLVER_TIMEOUT, DEFAULT_RESOLVER_TIMEOUT, DEFAULT_RESOLVER_UDP_PAYLOAD_SIZE,
+    ResolverConfig,
 };
 pub use dnsr_cache::{
     CacheValidationMeta, CachedValidation, CachedWireTemplate, SharedPositiveHit,

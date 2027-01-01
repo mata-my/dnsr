@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use dnsr_net::{DnsTransport, ExchangeRequest, ExchangeResponse, TransportError};
+use dnsr_proto::{MessageView, ResourceLimits};
 
 use crate::error::ProxyError;
 use crate::pool::{BackendPool, RoutingPolicy};
@@ -18,6 +19,9 @@ pub const DEFAULT_MAX_FAILOVER_ATTEMPTS: usize = 2;
 /// Default per-backend exchange timeout.
 pub const DEFAULT_PROXY_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Default overall wall-clock deadline across backend failover retries.
+pub const DEFAULT_PROXY_OVERALL_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Configuration governing routing, global admission quotas, failover, and timeouts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProxyConfig {
@@ -29,6 +33,8 @@ pub struct ProxyConfig {
     pub max_failover_attempts: usize,
     /// Per-attempt exchange deadline.
     pub timeout: Duration,
+    /// Overall deadline spanning all failover attempts for one forwarded query.
+    pub overall_timeout: Duration,
 }
 
 impl Default for ProxyConfig {
@@ -38,6 +44,7 @@ impl Default for ProxyConfig {
             max_in_flight: DEFAULT_PROXY_MAX_IN_FLIGHT,
             max_failover_attempts: DEFAULT_MAX_FAILOVER_ATTEMPTS,
             timeout: DEFAULT_PROXY_TIMEOUT,
+            overall_timeout: DEFAULT_PROXY_OVERALL_TIMEOUT,
         }
     }
 }
@@ -100,8 +107,17 @@ impl<T: DnsTransport> DnsProxy<T> {
     }
 
     /// Forwards `query_wire` to an eligible backend with bounded admission and failover.
+    ///
+    /// Parses and validates `query_wire` before selecting a backend so malformed client queries
+    /// never penalize backend health, and validates every backend response against the outbound
+    /// request within `config.overall_timeout`.
     pub async fn forward(&self, query_wire: &[u8]) -> Result<ProxyResponse, ProxyError> {
         let _global_guard = self.acquire_global_slot()?;
+        let limits = ResourceLimits::DEFAULT;
+        if let Err(err) = MessageView::parse(query_wire, limits) {
+            return Err(ProxyError::Transport(TransportError::Protocol(err)));
+        }
+        let deadline = Instant::now().checked_add(self.config.overall_timeout);
         let max_attempts = self
             .config
             .max_failover_attempts
@@ -111,6 +127,16 @@ impl<T: DnsTransport> DnsProxy<T> {
         let mut last_err: Option<TransportError> = None;
 
         for _ in 0..max_attempts {
+            let attempt_timeout = if let Some(dl) = deadline {
+                let remaining = dl.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    last_err.get_or_insert(TransportError::Timeout);
+                    break;
+                }
+                self.config.timeout.min(remaining)
+            } else {
+                self.config.timeout
+            };
             let Some(idx) = self.pool.select(self.config.policy, &excluded) else {
                 break;
             };
@@ -124,11 +150,18 @@ impl<T: DnsTransport> DnsProxy<T> {
                 continue;
             };
 
-            let req =
-                ExchangeRequest::new(query_wire.to_vec(), addr, self.config.timeout, protocol);
+            let req = ExchangeRequest::new(query_wire.to_vec(), addr, attempt_timeout, protocol);
             let started = Instant::now();
             match self.transport.exchange(&req).await {
                 Ok(response) => {
+                    if let Err(err) = response.validate_for_request(&req, &limits) {
+                        self.pool.record_error(idx);
+                        self.pool.record_health_result(&backend_id, false);
+                        backend_guard.mark_recorded();
+                        last_err = Some(err);
+                        excluded.push(idx);
+                        continue;
+                    }
                     let measured_us = if response.elapsed.is_zero() {
                         u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
                     } else {
@@ -212,6 +245,47 @@ mod tests {
         }
     }
 
+    fn sample_query(id: u16) -> Vec<u8> {
+        use dnsr_proto::{
+            HeaderFlags, MessageBuilder, Name, Question, RecordClass, RecordType, WireWriter,
+        };
+        let mut buf = vec![0u8; 512];
+        let mut b = MessageBuilder::new(
+            WireWriter::new(&mut buf, ResourceLimits::DEFAULT),
+            id,
+            HeaderFlags::query(true),
+            false,
+        )
+        .unwrap();
+        b.push_question(&Question::new(
+            Name::from_presentation("example.my.").unwrap(),
+            RecordType::A,
+            RecordClass::IN,
+        ))
+        .unwrap();
+        let len = b.finish().unwrap();
+        buf.truncate(len);
+        buf
+    }
+
+    fn sample_response_for(query_wire: &[u8]) -> Vec<u8> {
+        use dnsr_proto::{HeaderFlags, MessageBuilder, ResponseCode, WireWriter};
+        let qv = MessageView::parse(query_wire, ResourceLimits::DEFAULT).unwrap();
+        let q = qv.questions().next().unwrap().to_owned_question();
+        let mut buf = vec![0u8; 512];
+        let mut b = MessageBuilder::new(
+            WireWriter::new(&mut buf, ResourceLimits::DEFAULT),
+            qv.header().id,
+            HeaderFlags::response_from(qv.header().flags, ResponseCode::NOERROR),
+            false,
+        )
+        .unwrap();
+        b.push_question(&q).unwrap();
+        let len = b.finish().unwrap();
+        buf.truncate(len);
+        buf
+    }
+
     #[test]
     fn failover_admission_quota_and_raii_release() {
         let addr_bad: SocketAddr = "192.0.2.1:53".parse().unwrap();
@@ -230,7 +304,7 @@ mod tests {
                     Err(TransportError::Timeout)
                 } else {
                     Ok(ExchangeResponse {
-                        wire: vec![0xAB, 0xCD],
+                        wire: sample_response_for(&req.query_wire),
                         protocol: req.protocol,
                         elapsed: Duration::from_micros(120),
                     })
@@ -254,9 +328,11 @@ mod tests {
             },
         );
 
-        let reply = block_on_ready(proxy.forward(&[0x01, 0x02])).unwrap();
+        let query = sample_query(0x1111);
+        let expected_resp = sample_response_for(&query);
+        let reply = block_on_ready(proxy.forward(&query)).unwrap();
         assert_eq!(reply.backend_id, "good");
-        assert_eq!(reply.response.wire, vec![0xAB, 0xCD]);
+        assert_eq!(reply.response.wire, expected_resp);
         assert_eq!(proxy.active_in_flight(), 0);
         let snaps = pool.snapshots();
         assert_eq!(snaps[0].total_errors, 1);
@@ -312,15 +388,17 @@ mod tests {
             PendingTransport,
         );
 
+        let q1 = sample_query(0x2222);
+        let q2 = sample_query(0x3333);
         let waker = Waker::noop();
         let mut cx = Context::from_waker(waker);
         {
-            let mut fut1 = std::pin::pin!(proxy.forward(&[0x01, 0x02]));
+            let mut fut1 = std::pin::pin!(proxy.forward(&q1));
             assert!(fut1.as_mut().poll(&mut cx).is_pending());
             assert_eq!(proxy.active_in_flight(), 1);
             assert_eq!(pool.snapshots()[0].active_in_flight, 1);
 
-            let mut fut2 = std::pin::pin!(proxy.forward(&[0x03, 0x04]));
+            let mut fut2 = std::pin::pin!(proxy.forward(&q2));
             assert!(matches!(
                 fut2.as_mut().poll(&mut cx),
                 Poll::Ready(Err(ProxyError::QueueFull))
@@ -363,8 +441,9 @@ mod tests {
         let mut cx = Context::from_waker(waker);
 
         // Poll enters HalfOpen probe flight, then drop before completion.
+        let probe_query = sample_query(0xAABB);
         {
-            let mut probe_fut = std::pin::pin!(proxy.forward(&[0xAA, 0xBB]));
+            let mut probe_fut = std::pin::pin!(proxy.forward(&probe_query));
             assert!(probe_fut.as_mut().poll(&mut cx).is_pending());
             assert_eq!(pool.snapshots()[0].state, BackendState::HalfOpen);
         }

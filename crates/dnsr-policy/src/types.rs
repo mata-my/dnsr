@@ -53,6 +53,8 @@ pub enum DomainMatch {
     Exact(Name),
     /// Matches the domain name itself or any strict subdomain beneath it.
     Suffix(Name),
+    /// Matches strictly beneath the domain name, never the apex domain itself.
+    StrictSubdomain(Name),
 }
 
 /// Normalized IPv4 or IPv6 CIDR prefix for strict family-preserving client scoping.
