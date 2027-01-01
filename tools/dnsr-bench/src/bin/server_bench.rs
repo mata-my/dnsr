@@ -999,23 +999,32 @@ async fn bench_multicore_scaling_diagnosis(
     if smoke {
         return Ok(Vec::new());
     }
-    let addrs = [
+    let single_addr = [Ipv4Addr::LOCALHOST];
+    let four_addrs = [
         Ipv4Addr::new(127, 0, 0, 1),
         Ipv4Addr::new(127, 0, 0, 2),
         Ipv4Addr::new(127, 0, 0, 3),
         Ipv4Addr::new(127, 0, 0, 4),
     ];
-    bench_authoritative_udp_multicore_with_clients(MulticoreBatchConfig {
-        dir,
-        qname,
-        worker_counts: &[4, 8],
-        clients: 64,
-        client_addrs: &addrs,
-        warmup: 500,
-        queries: 20_000,
-        reps,
-    })
-    .await
+    let mut matrix = Vec::with_capacity(8);
+    // Controlled 2x2x2 factorial matrix: workers [4, 8] x clients [16, 64] x addresses [1, 4].
+    for &clients in &[16usize, 64usize] {
+        for client_addrs in [single_addr.as_slice(), four_addrs.as_slice()] {
+            let rows = bench_authoritative_udp_multicore_with_clients(MulticoreBatchConfig {
+                dir,
+                qname,
+                worker_counts: &[4, 8],
+                clients,
+                client_addrs,
+                warmup: 500,
+                queries: 20_000,
+                reps,
+            })
+            .await?;
+            matrix.extend(rows);
+        }
+    }
+    Ok(matrix)
 }
 
 fn bench_cache_multicore(smoke: bool, reps: usize) -> Result<Vec<CacheThreadReport>, String> {
