@@ -32,7 +32,7 @@ use crate::doh::{BoundDohServer, DohListenerConfig, RunningDohServer};
 use crate::error::ServerError;
 use crate::handlers::{AsyncRuntimeHandler, RuntimeHandler};
 use crate::http::{AdminCommandCallback, AdminHttpState, RunningAdminHttp};
-use crate::publish::PublicationCoordinator;
+use crate::publish::{InitialSnapshotParts, PublicationChange, PublicationCoordinator};
 use crate::recovery::{LkgBundle, write_lkg_bundle_atomic, write_text_atomic_durable};
 use crate::secondary::{
     ExpiredSecondarySet, SecondaryContext, SecondaryRuntimeHandle, SecondarySnapshotMap,
@@ -54,6 +54,9 @@ pub struct ServingSnapshot {
     pub publication_revision: u64,
     /// Content revision (advances on new publishes; restored on rollback).
     pub content_revision: u64,
+    /// Config deployment revision (advances only on config reloads; preserved across dynamic
+    /// updates and secondary refreshes).
+    pub config_revision: u64,
     /// Publication timestamp in Unix epoch seconds.
     pub published_at_epoch_secs: u64,
     /// Validated configuration active for this revision.
@@ -88,6 +91,7 @@ impl std::fmt::Debug for ServingSnapshot {
             .field("revision", &self.revision)
             .field("publication_revision", &self.publication_revision)
             .field("content_revision", &self.content_revision)
+            .field("config_revision", &self.config_revision)
             .field("published_at_epoch_secs", &self.published_at_epoch_secs)
             .field("config", &self.config)
             .field("router", &self.router)
@@ -267,6 +271,37 @@ pub(crate) fn persist_lkg_snapshot(
     }
 }
 
+fn overlay_matches_snapshot(
+    prev: &ServingSnapshot,
+    kept_dynamic: &DynamicSnapshotMap,
+    kept_secondary: &SecondarySnapshotMap,
+    kept_expired: &ExpiredSecondarySet,
+) -> bool {
+    if kept_dynamic.len() != prev.dynamic_snapshots.len()
+        || kept_secondary.len() != prev.secondary_snapshots.len()
+        || *kept_expired != *prev.expired_secondary_zones
+    {
+        return false;
+    }
+    for (key, (snap, _)) in kept_dynamic {
+        let Some((prev_snap, _)) = prev.dynamic_snapshots.get(key) else {
+            return false;
+        };
+        if snap.generation() != prev_snap.generation() {
+            return false;
+        }
+    }
+    for (key, snap) in kept_secondary {
+        let Some(prev_snap) = prev.secondary_snapshots.get(key) else {
+            return false;
+        };
+        if snap.generation() != prev_snap.generation() {
+            return false;
+        }
+    }
+    true
+}
+
 fn rewrite_zone_soa_serial(
     content: &str,
     origin: &dnsr_proto::Name,
@@ -327,14 +362,14 @@ impl DnsRuntime {
         deployment: ValidatedDeployment,
         axfr_policy: Option<Arc<AxfrServePolicy>>,
     ) -> Result<Self, ServerError> {
-        let ValidatedDeployment {
-            config: cfg,
+        let (
+            cfg,
             candidate,
             initial_publication_revision,
             initial_content_revision,
             recovered_from_lkg,
-            fallback_reason: _,
-        } = deployment;
+            _fallback_reason,
+        ) = deployment.into_parts();
         let readiness = Arc::new(AtomicU8::new(ReadinessState::Starting as u8));
         let metrics = Arc::new(MetricsRegistry::new());
         let events = Arc::new(BoundedEventQueue::with_metrics(
@@ -422,30 +457,27 @@ impl DnsRuntime {
             None
         };
         let cfg_arc = Arc::new(cfg);
-        let initial_snapshot = Arc::new(ServingSnapshot {
-            revision: initial_publication_revision,
-            publication_revision: initial_publication_revision,
-            content_revision: initial_content_revision,
-            published_at_epoch_secs: now,
-            config: Arc::clone(&cfg_arc),
-            router: initial_router,
-            zone_generations: Arc::new(initial_gens),
-            zone_states: Arc::new(initial_states),
-            pipeline,
-            resolver_caches: initial_caches,
-            secondary_snapshots: Arc::new(BTreeMap::new()),
-            expired_secondary_zones: Arc::new(BTreeSet::new()),
-            dynamic_snapshots: Arc::new(initial_dynamic),
-            compiled_profiles,
-            inlined_zones: Arc::new(initial_inlined_zones),
-            inlined_rpz: Arc::new(candidate.inlined_rpz),
-        });
         let runtime_id = NEXT_RUNTIME_EPOCH.fetch_add(1, Ordering::Relaxed);
-        let publisher = Arc::new(PublicationCoordinator::new(
-            Arc::clone(&initial_snapshot),
+        let (publisher_val, initial_snapshot) = PublicationCoordinator::from_initial(
+            InitialSnapshotParts {
+                publication_revision: initial_publication_revision,
+                content_revision: initial_content_revision,
+                published_at_epoch_secs: now,
+                config: Arc::clone(&cfg_arc),
+                router: initial_router,
+                zone_generations: Arc::new(initial_gens),
+                zone_states: Arc::new(initial_states),
+                pipeline,
+                resolver_caches: initial_caches,
+                dynamic_snapshots: Arc::new(initial_dynamic),
+                compiled_profiles,
+                inlined_zones: Arc::new(initial_inlined_zones),
+                inlined_rpz: Arc::new(candidate.inlined_rpz),
+            },
             Arc::clone(&metrics),
             Arc::clone(&events),
-        ));
+        );
+        let publisher = Arc::new(publisher_val);
         let secondary_zones: Arc<[ResolvedSecondaryZoneConfig]> =
             Arc::from(cfg_arc.secondary_zones.clone());
         let (secondary_shutdown_tx, secondary_handle, notify_tx) = if secondary_zones.is_empty() {
@@ -929,34 +961,24 @@ impl DnsRuntime {
             })
             .cloned()
             .collect();
-        let next_snapshot = ServingSnapshot {
-            revision: 0,
-            publication_revision: 0,
-            content_revision: 0,
-            published_at_epoch_secs: now,
-            config: Arc::new(cfg.clone()),
-            router: effective_router,
-            zone_generations: Arc::new(effective_gens),
-            zone_states: Arc::new(effective_states),
-            pipeline,
-            resolver_caches: next_caches,
-            secondary_snapshots: Arc::clone(&current.secondary_snapshots),
-            expired_secondary_zones: Arc::new(next_expired_secondary),
-            dynamic_snapshots: Arc::new(next_dynamic),
-            compiled_profiles,
-            inlined_zones: Arc::new(effective_inlined),
-            inlined_rpz: Arc::new(candidate.inlined_rpz),
-        };
-        let committed = self.publisher.commit_new_content_locked(
+        let committed = self.publisher.apply_change_locked(
             &publish_guard,
             current,
-            next_snapshot,
+            PublicationChange::ConfigReload {
+                config: Arc::new(cfg.clone()),
+                router: effective_router,
+                zone_generations: Arc::new(effective_gens),
+                zone_states: Arc::new(effective_states),
+                pipeline,
+                resolver_caches: next_caches,
+                dynamic_snapshots: Arc::new(next_dynamic),
+                expired_secondary_zones: Arc::new(next_expired_secondary),
+                compiled_profiles,
+                inlined_zones: Arc::new(effective_inlined),
+                inlined_rpz: Arc::new(candidate.inlined_rpz),
+                event_message: format!("reloaded {zone_count} zone(s)"),
+            },
             now,
-            zone_count,
-            true,
-            true,
-            "reload",
-            format!("reloaded {zone_count} zone(s)"),
         );
         Ok(committed)
     }
@@ -984,7 +1006,15 @@ impl DnsRuntime {
         let auto_bump = current.config.rollback_serial_policy == RollbackSerialPolicy::AutoBump
             || prev.config.rollback_serial_policy == RollbackSerialPolicy::AutoBump;
 
-        let restored = if auto_bump {
+        let (
+            restored_router,
+            restored_gens,
+            restored_states,
+            restored_pipeline,
+            restored_caches,
+            restored_profiles,
+            restored_inlined_zones,
+        ) = if auto_bump {
             let mut next_states = prev.zone_states.as_ref().clone();
             let mut next_gens = prev.zone_generations.as_ref().clone();
             let mut next_inlined_zones = prev.inlined_zones.as_ref().clone();
@@ -1076,24 +1106,15 @@ impl DnsRuntime {
                     Arc::clone(&self.decision_log),
                     &prev.resolver_caches,
                 )?;
-                ServingSnapshot {
-                    revision: 0,
-                    publication_revision: 0,
-                    content_revision: prev.content_revision,
-                    published_at_epoch_secs: now,
-                    config: Arc::clone(&prev.config),
-                    router: effective_router,
-                    zone_generations: Arc::new(effective_gens),
-                    zone_states: Arc::new(next_states),
+                (
+                    effective_router,
+                    Arc::new(effective_gens),
+                    Arc::new(next_states),
                     pipeline,
-                    resolver_caches: next_caches,
-                    secondary_snapshots: Arc::clone(&current.secondary_snapshots),
-                    expired_secondary_zones: Arc::clone(&current.expired_secondary_zones),
-                    dynamic_snapshots: Arc::clone(&prev.dynamic_snapshots),
+                    next_caches,
                     compiled_profiles,
-                    inlined_zones: Arc::new(next_inlined_zones),
-                    inlined_rpz: Arc::clone(&prev.inlined_rpz),
-                }
+                    Arc::new(next_inlined_zones),
+                )
             } else {
                 let (effective_router, effective_gens, pipeline, next_caches) =
                     if current.secondary_snapshots.is_empty() {
@@ -1124,24 +1145,15 @@ impl DnsRuntime {
                         };
                         (r, Arc::new(g), p, c)
                     };
-                ServingSnapshot {
-                    revision: 0,
-                    publication_revision: 0,
-                    content_revision: prev.content_revision,
-                    published_at_epoch_secs: now,
-                    config: Arc::clone(&prev.config),
-                    router: effective_router,
-                    zone_generations: effective_gens,
-                    zone_states: Arc::clone(&prev.zone_states),
+                (
+                    effective_router,
+                    effective_gens,
+                    Arc::clone(&prev.zone_states),
                     pipeline,
-                    resolver_caches: next_caches,
-                    secondary_snapshots: Arc::clone(&current.secondary_snapshots),
-                    expired_secondary_zones: Arc::clone(&current.expired_secondary_zones),
-                    dynamic_snapshots: Arc::clone(&prev.dynamic_snapshots),
-                    compiled_profiles: Arc::clone(&prev.compiled_profiles),
-                    inlined_zones: Arc::clone(&prev.inlined_zones),
-                    inlined_rpz: Arc::clone(&prev.inlined_rpz),
-                }
+                    next_caches,
+                    Arc::clone(&prev.compiled_profiles),
+                    Arc::clone(&prev.inlined_zones),
+                )
             }
         } else {
             let (effective_router, effective_gens, pipeline, next_caches) =
@@ -1173,31 +1185,21 @@ impl DnsRuntime {
                     };
                     (r, Arc::new(g), p, c)
                 };
-            ServingSnapshot {
-                revision: 0,
-                publication_revision: 0,
-                content_revision: prev.content_revision,
-                published_at_epoch_secs: now,
-                config: Arc::clone(&prev.config),
-                router: effective_router,
-                zone_generations: effective_gens,
-                zone_states: Arc::clone(&prev.zone_states),
+            (
+                effective_router,
+                effective_gens,
+                Arc::clone(&prev.zone_states),
                 pipeline,
-                resolver_caches: next_caches,
-                secondary_snapshots: Arc::clone(&current.secondary_snapshots),
-                expired_secondary_zones: Arc::clone(&current.expired_secondary_zones),
-                dynamic_snapshots: Arc::clone(&prev.dynamic_snapshots),
-                compiled_profiles: Arc::clone(&prev.compiled_profiles),
-                inlined_zones: Arc::clone(&prev.inlined_zones),
-                inlined_rpz: Arc::clone(&prev.inlined_rpz),
-            }
+                next_caches,
+                Arc::clone(&prev.compiled_profiles),
+                Arc::clone(&prev.inlined_zones),
+            )
         };
-        let zone_count = restored.zone_generations.len();
-        if let Some(ref dyn_dir) = restored.config.effective_dynamic_state_dir()
+        if let Some(ref dyn_dir) = prev.config.effective_dynamic_state_dir()
             && let Err(err) = sync_dynamic_files_on_rollback(
                 dyn_dir,
                 &current.dynamic_snapshots,
-                &restored.dynamic_snapshots,
+                &prev.dynamic_snapshots,
             )
         {
             self.publisher.record_reload_error(
@@ -1206,16 +1208,123 @@ impl DnsRuntime {
             );
             return Err(ServerError::Io(err));
         }
-        let committed = self.publisher.commit_rollback_locked(
+        let committed = self.publisher.apply_change_locked(
             &publish_guard,
             current,
-            restored,
-            prev.content_revision,
-            prev.revision,
+            PublicationChange::RollbackLast {
+                config: Arc::clone(&prev.config),
+                router: restored_router,
+                zone_generations: restored_gens,
+                zone_states: restored_states,
+                pipeline: restored_pipeline,
+                resolver_caches: restored_caches,
+                dynamic_snapshots: Arc::clone(&prev.dynamic_snapshots),
+                compiled_profiles: restored_profiles,
+                inlined_zones: restored_inlined_zones,
+                inlined_rpz: Arc::clone(&prev.inlined_rpz),
+                restored_content_revision: prev.content_revision,
+                restored_config_revision: prev.config_revision,
+                prev_pub_rev: prev.revision,
+            },
             now,
-            zone_count,
         );
         Ok(committed)
+    }
+
+    /// Rolls back the config deployment (static zones, policies, profiles, and pipeline) to the
+    /// previous deployment while preserving live dynamic primary updates and replicated secondary
+    /// zone state. Returns the new monotonic `publication_revision`.
+    pub fn rollback_deployment(&self) -> Result<u64, ServerError> {
+        let publish_guard = self.publisher.lock();
+        let current = self.publisher.active_snapshot();
+        let Some(prev_dep) = self
+            .publisher
+            .peek_previous_deployment_locked(&publish_guard)
+        else {
+            return Err(ServerError::NoPreviousRevision);
+        };
+        let now = current_epoch_secs();
+
+        let (dyn_router, dyn_gens, dyn_states, kept_dynamic, dyn_inlined, _deferred_writes) =
+            apply_dynamic_snapshots_on_reload(
+                &current.dynamic_snapshots,
+                &prev_dep.config,
+                &prev_dep.router,
+                &prev_dep.zone_generations,
+                &prev_dep.zone_states,
+                &prev_dep.inlined_zones,
+            )?;
+        let kept_secondary: SecondarySnapshotMap = current
+            .secondary_snapshots
+            .iter()
+            .filter(|((v, origin), _)| {
+                prev_dep
+                    .config
+                    .secondary_zones
+                    .iter()
+                    .any(|sz| sz.view == *v && sz.origin == *origin)
+            })
+            .map(|(k, v)| (k.clone(), Arc::clone(v)))
+            .collect();
+        let kept_expired: BTreeSet<(Option<String>, dnsr_proto::Name)> = current
+            .expired_secondary_zones
+            .iter()
+            .filter(|(v, origin)| {
+                prev_dep
+                    .config
+                    .secondary_zones
+                    .iter()
+                    .any(|sz| sz.view == *v && sz.origin == *origin)
+            })
+            .cloned()
+            .collect();
+
+        let (effective_router, effective_gens) = if kept_secondary.is_empty() {
+            (Arc::new(dyn_router), dyn_gens)
+        } else {
+            let (r, g) = apply_secondary_snapshots(
+                &dyn_router,
+                &dyn_gens,
+                &prev_dep.config,
+                &kept_secondary,
+            )?;
+            (Arc::new(r), g)
+        };
+        let (pipeline, next_caches) = build_pipeline(
+            &prev_dep.config,
+            Arc::clone(&effective_router),
+            prev_dep.compiled_profiles.to_vec(),
+            Arc::clone(&self.decision_log),
+            &prev_dep.resolver_caches,
+        )?;
+
+        let overlay_matches_prev =
+            overlay_matches_snapshot(&prev_dep, &kept_dynamic, &kept_secondary, &kept_expired);
+        let restored_content_revision = overlay_matches_prev.then_some(prev_dep.content_revision);
+
+        let committed = self.publisher.apply_change_locked(
+            &publish_guard,
+            current,
+            PublicationChange::DeploymentRollback {
+                config: Arc::clone(&prev_dep.config),
+                router: effective_router,
+                zone_generations: Arc::new(effective_gens),
+                zone_states: Arc::new(dyn_states),
+                pipeline,
+                resolver_caches: next_caches,
+                dynamic_snapshots: Arc::new(kept_dynamic),
+                secondary_snapshots: Arc::new(kept_secondary),
+                expired_secondary_zones: Arc::new(kept_expired),
+                compiled_profiles: Arc::clone(&prev_dep.compiled_profiles),
+                inlined_zones: Arc::new(dyn_inlined),
+                inlined_rpz: Arc::clone(&prev_dep.inlined_rpz),
+                restored_config_revision: prev_dep.config_revision,
+                restored_content_revision,
+                prev_pub_rev: prev_dep.publication_revision,
+            },
+            now,
+        );
+        Ok(committed.publication_revision)
     }
 
     /// Returns the current [`ReadinessState`].
@@ -1279,6 +1388,18 @@ impl DnsRuntime {
     #[must_use]
     pub fn has_previous_snapshot(&self) -> bool {
         self.publisher.has_previous()
+    }
+
+    /// Returns the active config deployment revision (advances only on config reloads).
+    #[must_use]
+    pub fn config_revision(&self) -> u64 {
+        self.publisher.active_snapshot().config_revision
+    }
+
+    /// Returns `true` when a previous config deployment is available for [`Self::rollback_deployment`].
+    #[must_use]
+    pub fn has_previous_deployment(&self) -> bool {
+        self.publisher.has_previous_deployment()
     }
 
     /// Returns the actual bound DNS-over-TLS socket addresses (empty when DoT is disabled).

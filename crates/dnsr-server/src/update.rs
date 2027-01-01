@@ -26,7 +26,7 @@ use crate::config::{
 use crate::error::ServerError;
 use crate::publish::PublicationCoordinator;
 use crate::recovery::write_text_atomic_durable;
-use crate::runtime::{ServingSnapshot, build_pipeline};
+use crate::runtime::build_pipeline;
 use crate::secondary::{apply_one_secondary_snapshot, sanitized_zone_filename};
 
 /// Live dynamic primary snapshots paired with their formatted master-file text.
@@ -471,38 +471,23 @@ pub(crate) fn handle_inbound_update(
             (Arc::clone(&updated_snap), zone_text),
         );
 
-        let zone_count = next_gens.len();
-        let next_snapshot = ServingSnapshot {
-            revision: 0,
-            publication_revision: 0,
-            content_revision: 0,
-            published_at_epoch_secs: now,
-            config: Arc::clone(&current.config),
-            router: next_router,
-            zone_generations: Arc::new(next_gens),
-            zone_states: Arc::new(next_zone_states),
-            pipeline,
-            resolver_caches: next_caches,
-            secondary_snapshots: Arc::clone(&current.secondary_snapshots),
-            expired_secondary_zones: Arc::clone(&current.expired_secondary_zones),
-            dynamic_snapshots: Arc::new(next_dynamic),
-            compiled_profiles: Arc::clone(&current.compiled_profiles),
-            inlined_zones: Arc::new(next_inlined_zones),
-            inlined_rpz: Arc::clone(&current.inlined_rpz),
-        };
-        let _ = ctx.publisher.commit_new_content_locked(
+        let _ = ctx.publisher.apply_change_locked(
             &publish_guard,
             current,
-            next_snapshot,
+            crate::publish::PublicationChange::DynamicUpdate {
+                router: next_router,
+                zone_generations: Arc::new(next_gens),
+                zone_states: Arc::new(next_zone_states),
+                dynamic_snapshots: Arc::new(next_dynamic),
+                pipeline,
+                resolver_caches: next_caches,
+                inlined_zones: Arc::new(next_inlined_zones),
+                event_message: format!(
+                    "applied RFC 2136 UPDATE to `{zname}` (serial {})",
+                    updated_snap.generation().serial.to_u32()
+                ),
+            },
             now,
-            zone_count,
-            false,
-            true,
-            "update",
-            format!(
-                "applied RFC 2136 UPDATE to `{zname}` (serial {})",
-                updated_snap.generation().serial.to_u32()
-            ),
         );
     }
 

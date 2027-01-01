@@ -413,3 +413,244 @@ file = "tls.example.zone"
 
     runtime.shutdown().await;
 }
+
+async fn query_udp_raw(server: SocketAddr, qname: &str, qtype: RecordType) -> Vec<u8> {
+    let mut buf = [0u8; 256];
+    let mut b = MessageBuilder::new(
+        WireWriter::new(&mut buf, ResourceLimits::DEFAULT),
+        0x5511,
+        HeaderFlags::query(true),
+        false,
+    )
+    .unwrap();
+    b.push_question(&Question::new(
+        Name::from_presentation(qname).unwrap(),
+        qtype,
+        RecordClass::IN,
+    ))
+    .unwrap();
+    let len = b.finish().unwrap();
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    sock.send_to(&buf[..len], server).await.unwrap();
+    let mut resp = [0u8; 2048];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut resp))
+        .await
+        .unwrap()
+        .unwrap();
+    resp[..n].to_vec()
+}
+
+#[tokio::test]
+async fn deployment_rollback_reverts_config_and_policy_while_preserving_dynamic_and_secondary() {
+    let pri_dir = TempDirGuard::new("deprb-pri");
+    let sec_dir = TempDirGuard::new("deprb-sec");
+
+    let pri_zone = pri_dir.0.join("sync.example.zone");
+    std::fs::write(
+        &pri_zone,
+        "$TTL 300\n\
+         @ IN SOA ns1.sync.example. hm.sync.example. 1 60 15 3600 60\n\
+         @ IN NS ns1.sync.example.\n\
+         ns1 IN A 127.0.0.1\n\
+         www IN A 192.0.2.1\n",
+    )
+    .unwrap();
+    let pri_cfg = parse_config_str(
+        r#"
+schema_version = 1
+[listeners]
+udp = ["127.0.0.1:0"]
+tcp = ["127.0.0.1:0"]
+[[views]]
+name = "default"
+default = true
+[[views.zones]]
+origin = "sync.example."
+file = "sync.example.zone"
+"#,
+        &pri_dir.0,
+    )
+    .unwrap();
+    let primary = DnsRuntime::start_with_axfr(
+        pri_cfg,
+        Some(AxfrServePolicy::new(
+            vec!["127.0.0.1/32".parse().unwrap()],
+            None,
+        )),
+    )
+    .await
+    .unwrap();
+    let pri_tcp = primary.local_tcp_addrs()[0];
+
+    let secret = b"deprb-coord-secret-key-01234567";
+    let secret_b64 = encode_base64(secret);
+    let key = TsigKey::new(
+        Name::from_presentation("dyn-key.").unwrap(),
+        TsigAlgorithm::HmacSha256,
+        secret.to_vec(),
+    )
+    .unwrap();
+
+    std::fs::write(
+        sec_dir.0.join("dyn.example.zone"),
+        "$TTL 300\n\
+         @ IN SOA ns1.dyn.example. hm.dyn.example. 1 60 15 3600 60\n\
+         @ IN NS ns1.dyn.example.\n\
+         ns1 IN A 127.0.0.1\n",
+    )
+    .unwrap();
+    std::fs::write(sec_dir.0.join("empty.rpz"), "").unwrap();
+    std::fs::write(
+        sec_dir.0.join("block.rpz"),
+        "blocked.corp.example CNAME .\n",
+    )
+    .unwrap();
+
+    let cfg_toml = |rpz_file: &str| {
+        format!(
+            "schema_version = 1\n\
+             [listeners]\n\
+             udp = [\"127.0.0.1:0\"]\n\
+             tcp = [\"127.0.0.1:0\"]\n\
+             [[views]]\n\
+             name = \"default\"\n\
+             default = true\n\
+             [[views.zones]]\n\
+             origin = \"dyn.example.\"\n\
+             file = \"dyn.example.zone\"\n\
+             [[profiles]]\n\
+             name = \"default\"\n\
+             networks = [\"127.0.0.1/32\"]\n\
+             rpz_file = \"{rpz_file}\"\n\
+             [[update_acls]]\n\
+             zone = \"dyn.example.\"\n\
+             key_name = \"dyn-key.\"\n\
+             tsig_algorithm = \"hmac-sha256\"\n\
+             tsig_secret_b64 = \"{secret_b64}\"\n\
+             scope = \"zonesub\"\n\
+             [[secondary_zones]]\n\
+             origin = \"sync.example.\"\n\
+             primaries = [\"{pri_tcp}\"]\n\
+             storage_dir = \"sec-store\"\n\
+             refresh_override_secs = 1\n"
+        )
+    };
+
+    // Deploy Config A (empty RPZ, config_revision == 1).
+    let cfg_a = parse_config_str(&cfg_toml("empty.rpz"), &sec_dir.0).unwrap();
+    let runtime = DnsRuntime::start(cfg_a).await.unwrap();
+    let udp_addr = runtime.local_udp_addrs()[0];
+    assert_eq!(runtime.config_revision(), 1);
+    assert!(!runtime.has_previous_deployment());
+
+    // Wait for initial secondary sync (serial 1).
+    let pub_boot = runtime.publication_revision();
+    let mut synced = false;
+    for _ in 0..40 {
+        if runtime.publication_revision() > pub_boot {
+            synced = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(synced);
+    assert_eq!(runtime.config_revision(), 1);
+
+    // Deploy Config B (blocks blocked.corp.example., config_revision == 2).
+    let cfg_b = parse_config_str(&cfg_toml("block.rpz"), &sec_dir.0).unwrap();
+    runtime.reload_from_config(&cfg_b).unwrap();
+    assert_eq!(runtime.config_revision(), 2);
+    assert!(runtime.has_previous_deployment());
+    let blocked_raw = query_udp_raw(udp_addr, "blocked.corp.example.", RecordType::A).await;
+    let blocked_view = MessageView::parse(&blocked_raw, ResourceLimits::DEFAULT).unwrap();
+    assert_eq!(blocked_view.header().flags.rcode(), ResponseCode::NXDOMAIN);
+
+    // Apply DHCP dynamic UPDATE (config_revision stays 2).
+    let pub_before_upd = runtime.publication_revision();
+    let content_before_upd = runtime.content_revision();
+    send_signed_update(udp_addr, &key, "dhcp-host.dyn.example.", "lease-42").await;
+    assert_eq!(runtime.config_revision(), 2);
+    assert!(runtime.publication_revision() > pub_before_upd);
+    assert!(runtime.content_revision() > content_before_upd);
+
+    // Apply secondary zone refresh (serial 2; config_revision stays 2).
+    std::fs::write(
+        &pri_zone,
+        "$TTL 300\n\
+         @ IN SOA ns1.sync.example. hm.sync.example. 2 60 15 3600 60\n\
+         @ IN NS ns1.sync.example.\n\
+         ns1 IN A 127.0.0.1\n\
+         www IN A 192.0.2.99\n",
+    )
+    .unwrap();
+    primary
+        .reload_from_config(
+            &parse_config_str(
+                r#"
+schema_version = 1
+[listeners]
+udp = ["127.0.0.1:0"]
+tcp = ["127.0.0.1:0"]
+[[views]]
+name = "default"
+default = true
+[[views.zones]]
+origin = "sync.example."
+file = "sync.example.zone"
+"#,
+                &pri_dir.0,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let pub_before_sec = runtime.publication_revision();
+    let mut refreshed = false;
+    for _ in 0..60 {
+        if runtime.publication_revision() > pub_before_sec {
+            refreshed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(refreshed, "secondary serial 2 did not refresh");
+    assert_eq!(runtime.config_revision(), 2);
+    let content_before_rb = runtime.content_revision();
+    let pub_before_rb = runtime.publication_revision();
+
+    // Roll back deployment ONLY: config/policy reverts to A (config_revision == 1),
+    // while BOTH DHCP dynamic record AND secondary serial 2 remain live!
+    let rb_pub = runtime.rollback_deployment().unwrap();
+    assert!(rb_pub > pub_before_rb);
+    assert_eq!(runtime.config_revision(), 1);
+    assert!(
+        runtime.content_revision() > content_before_rb,
+        "merged composite state must allocate a fresh content_revision"
+    );
+
+    // Policy from Config B (NXDOMAIN on blocked.corp.example.) is gone.
+    let unblocked_raw = query_udp_raw(udp_addr, "blocked.corp.example.", RecordType::A).await;
+    let unblocked_view = MessageView::parse(&unblocked_raw, ResourceLimits::DEFAULT).unwrap();
+    assert_ne!(
+        unblocked_view.header().flags.rcode(),
+        ResponseCode::NXDOMAIN
+    );
+
+    // DHCP dynamic TXT record survives deployment rollback.
+    let dyn_raw = query_udp_raw(udp_addr, "dhcp-host.dyn.example.", RecordType::TXT).await;
+    let dyn_view = MessageView::parse(&dyn_raw, ResourceLimits::DEFAULT).unwrap();
+    assert_eq!(dyn_view.header().flags.rcode(), ResponseCode::NOERROR);
+    assert_eq!(dyn_view.answers().count(), 1);
+
+    // Refreshed secondary serial 2 A record (192.0.2.99) survives deployment rollback.
+    let sec_raw = query_udp_raw(udp_addr, "www.sync.example.", RecordType::A).await;
+    let sec_view = MessageView::parse(&sec_raw, ResourceLimits::DEFAULT).unwrap();
+    assert_eq!(sec_view.header().flags.rcode(), ResponseCode::NOERROR);
+    let sec_ip = sec_view.answers().next().unwrap().rdata();
+    assert!(matches!(
+        sec_ip,
+        dnsr_proto::RDataRef::A(ip) if ip == std::net::Ipv4Addr::new(192, 0, 2, 99)
+    ));
+
+    runtime.shutdown().await;
+    primary.shutdown().await;
+}

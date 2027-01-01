@@ -152,7 +152,7 @@ async fn run_daemon(
             }
         };
         // Strict precedence: CLI --lkg-path > DNSR_LKG_PATH > config.lkg_state_path.
-        dep.config.lkg_state_path = Some(lkg.clone());
+        dep.set_lkg_state_path(Some(lkg.clone()));
         dep
     } else {
         let cfg = match load_config_with_token_override(&config_path, env_auth_token.as_deref()) {
@@ -185,18 +185,15 @@ async fn run_daemon(
             }
         }
     };
-    if deployment.recovered_from_lkg {
+    if deployment.recovered_from_lkg() {
         let active_lkg = deployment
-            .config
+            .config()
             .lkg_state_path
             .as_deref()
             .map_or_else(|| String::from("<unknown>"), |p| p.display().to_string());
         eprintln!(
             "dnsrd: recovered from last-known-good bundle `{active_lkg}` ({})",
-            deployment
-                .fallback_reason
-                .as_deref()
-                .unwrap_or("primary error")
+            deployment.fallback_reason().unwrap_or("primary error")
         );
     }
     let runtime = match DnsRuntime::start_from_deployment(deployment, None).await {

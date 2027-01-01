@@ -1021,7 +1021,6 @@ fn publish_secondary_snapshot(
         (view_name_key, zone_cfg.origin.clone(), RecordClass::IN),
         snap.generation(),
     );
-    let zone_count = next_gens.len();
 
     let serial_num = snap.generation().serial.to_u32();
     let mut next_secondary = current.secondary_snapshots.as_ref().clone();
@@ -1029,37 +1028,22 @@ fn publish_secondary_snapshot(
     let mut next_expired = current.expired_secondary_zones.as_ref().clone();
     next_expired.remove(&(zone_cfg.view.clone(), zone_cfg.origin.clone()));
 
-    let next_snapshot = ServingSnapshot {
-        revision: 0,
-        publication_revision: 0,
-        content_revision: 0,
-        published_at_epoch_secs: now,
-        config: Arc::clone(&current.config),
-        router: next_router,
-        zone_generations: Arc::new(next_gens),
-        zone_states: Arc::clone(&current.zone_states),
-        pipeline,
-        resolver_caches: next_caches,
-        secondary_snapshots: Arc::new(next_secondary),
-        expired_secondary_zones: Arc::new(next_expired),
-        dynamic_snapshots: Arc::clone(&current.dynamic_snapshots),
-        compiled_profiles: Arc::clone(&current.compiled_profiles),
-        inlined_zones: Arc::clone(&current.inlined_zones),
-        inlined_rpz: Arc::clone(&current.inlined_rpz),
-    };
-    let _ = ctx.publisher.commit_new_content_locked(
+    let _ = ctx.publisher.apply_change_locked(
         &publish_guard,
         current,
-        next_snapshot,
+        crate::publish::PublicationChange::SecondaryRefresh {
+            router: next_router,
+            zone_generations: Arc::new(next_gens),
+            secondary_snapshots: Arc::new(next_secondary),
+            expired_secondary_zones: Arc::new(next_expired),
+            pipeline,
+            resolver_caches: next_caches,
+            event_message: format!(
+                "published secondary zone `{}` (serial {serial_num})",
+                zone_cfg.origin
+            ),
+        },
         now,
-        zone_count,
-        false,
-        false,
-        "secondary",
-        format!(
-            "published secondary zone `{}` (serial {serial_num})",
-            zone_cfg.origin
-        ),
     );
     Ok(())
 }
@@ -1094,44 +1078,28 @@ fn withdraw_secondary_snapshot(
 
     let mut next_gens = current.zone_generations.as_ref().clone();
     next_gens.remove(&(view_name_key, zone_cfg.origin.clone(), RecordClass::IN));
-    let zone_count = next_gens.len();
 
     let mut next_secondary = current.secondary_snapshots.as_ref().clone();
     next_secondary.remove(&(zone_cfg.view.clone(), zone_cfg.origin.clone()));
     let mut next_expired = current.expired_secondary_zones.as_ref().clone();
     next_expired.insert((zone_cfg.view.clone(), zone_cfg.origin.clone()));
 
-    let next_snapshot = ServingSnapshot {
-        revision: 0,
-        publication_revision: 0,
-        content_revision: 0,
-        published_at_epoch_secs: now,
-        config: Arc::clone(&current.config),
-        router: next_router,
-        zone_generations: Arc::new(next_gens),
-        zone_states: Arc::clone(&current.zone_states),
-        pipeline,
-        resolver_caches: next_caches,
-        secondary_snapshots: Arc::new(next_secondary),
-        expired_secondary_zones: Arc::new(next_expired),
-        dynamic_snapshots: Arc::clone(&current.dynamic_snapshots),
-        compiled_profiles: Arc::clone(&current.compiled_profiles),
-        inlined_zones: Arc::clone(&current.inlined_zones),
-        inlined_rpz: Arc::clone(&current.inlined_rpz),
-    };
-    let _ = ctx.publisher.commit_new_content_locked(
+    let _ = ctx.publisher.apply_change_locked(
         &publish_guard,
         current,
-        next_snapshot,
+        crate::publish::PublicationChange::SecondaryExpire {
+            router: next_router,
+            zone_generations: Arc::new(next_gens),
+            secondary_snapshots: Arc::new(next_secondary),
+            expired_secondary_zones: Arc::new(next_expired),
+            pipeline,
+            resolver_caches: next_caches,
+            event_message: format!(
+                "withdrew expired secondary zone `{}` (serving SERVFAIL until recovered)",
+                zone_cfg.origin
+            ),
+        },
         now,
-        zone_count,
-        false,
-        false,
-        "secondary",
-        format!(
-            "withdrew expired secondary zone `{}` (serving SERVFAIL until recovered)",
-            zone_cfg.origin
-        ),
     );
     Ok(())
 }

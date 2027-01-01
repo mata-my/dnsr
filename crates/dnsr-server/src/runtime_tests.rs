@@ -1490,9 +1490,9 @@ file = \"live.zone\"
     let d1 =
         crate::recovery::load_and_compile_with_lkg_fallback(&bad_primary, &lkg_path, None, 200)
             .unwrap();
-    assert!(d1.recovered_from_lkg);
-    assert_eq!(d1.initial_publication_revision, 43);
-    assert_eq!(d1.initial_content_revision, 41);
+    assert!(d1.recovered_from_lkg());
+    assert_eq!(d1.initial_publication_revision(), 43);
+    assert_eq!(d1.initial_content_revision(), 41);
 
     let rt1 = DnsRuntime::start_from_deployment(d1, None).await.unwrap();
     assert_eq!(rt1.publication_revision(), 43);

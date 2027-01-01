@@ -234,14 +234,9 @@ pub fn load_and_compile_with_lkg_fallback(
             Ok((cfg, candidate))
         });
     match primary_attempt {
-        Ok((config, candidate)) => Ok(ValidatedDeployment {
-            config,
-            candidate,
-            initial_publication_revision: 1,
-            initial_content_revision: 1,
-            recovered_from_lkg: false,
-            fallback_reason: None,
-        }),
+        Ok((config, candidate)) => Ok(ValidatedDeployment::from_compiled(
+            config, candidate, 1, 1, false, None,
+        )),
         Err(primary_err) => {
             let lkg_attempt = read_lkg_bundle(lkg_path).and_then(|bundle| {
                 let (config, candidate) =
@@ -249,14 +244,14 @@ pub fn load_and_compile_with_lkg_fallback(
                 Ok((bundle, config, candidate))
             });
             match lkg_attempt {
-                Ok((bundle, config, candidate)) => Ok(ValidatedDeployment {
+                Ok((bundle, config, candidate)) => Ok(ValidatedDeployment::from_compiled(
                     config,
                     candidate,
-                    initial_publication_revision: bundle.publication_revision.max(1),
-                    initial_content_revision: bundle.content_revision.max(1),
-                    recovered_from_lkg: true,
-                    fallback_reason: Some(primary_err.to_string()),
-                }),
+                    bundle.publication_revision.max(1),
+                    bundle.content_revision.max(1),
+                    true,
+                    Some(primary_err.to_string()),
+                )),
                 Err(_) => Err(primary_err),
             }
         }

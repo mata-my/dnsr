@@ -115,18 +115,95 @@ pub enum CompilationSource<'a> {
 /// revision/recovery provenance.
 #[derive(Debug)]
 pub struct ValidatedDeployment {
-    /// Validated server configuration (with any CLI/env overrides applied).
-    pub config: ResolvedConfig,
-    /// Pre-compiled authoritative views, profiles, RPZ rules, and inlined bundle sources.
-    pub candidate: CompiledCandidate,
-    /// Initial publication revision (`1` on fresh start, preserved bundle revision on recovery).
-    pub initial_publication_revision: u64,
-    /// Initial content revision (`1` on fresh start, preserved bundle revision on recovery).
-    pub initial_content_revision: u64,
-    /// `true` when loaded from a last-known-good recovery bundle.
-    pub recovered_from_lkg: bool,
-    /// Diagnostic error summary explaining why primary startup failed, if recovered.
-    pub fallback_reason: Option<String>,
+    config: ResolvedConfig,
+    candidate: CompiledCandidate,
+    initial_publication_revision: u64,
+    initial_content_revision: u64,
+    recovered_from_lkg: bool,
+    fallback_reason: Option<String>,
+}
+
+impl ValidatedDeployment {
+    /// Constructs a validated deployment exclusively within `dnsr-server`.
+    pub(crate) fn from_compiled(
+        config: ResolvedConfig,
+        candidate: CompiledCandidate,
+        initial_publication_revision: u64,
+        initial_content_revision: u64,
+        recovered_from_lkg: bool,
+        fallback_reason: Option<String>,
+    ) -> Self {
+        Self {
+            config,
+            candidate,
+            initial_publication_revision,
+            initial_content_revision,
+            recovered_from_lkg,
+            fallback_reason,
+        }
+    }
+
+    /// Returns the validated server configuration.
+    #[must_use]
+    pub const fn config(&self) -> &ResolvedConfig {
+        &self.config
+    }
+
+    /// Returns the pre-compiled serving candidate.
+    #[must_use]
+    pub const fn candidate(&self) -> &CompiledCandidate {
+        &self.candidate
+    }
+
+    /// Returns the initial publication revision (`1` on fresh start, preserved on LKG recovery).
+    #[must_use]
+    pub const fn initial_publication_revision(&self) -> u64 {
+        self.initial_publication_revision
+    }
+
+    /// Returns the initial content revision (`1` on fresh start, preserved on LKG recovery).
+    #[must_use]
+    pub const fn initial_content_revision(&self) -> u64 {
+        self.initial_content_revision
+    }
+
+    /// Returns `true` when loaded from a last-known-good recovery bundle.
+    #[must_use]
+    pub const fn recovered_from_lkg(&self) -> bool {
+        self.recovered_from_lkg
+    }
+
+    /// Returns the diagnostic error summary explaining why primary startup failed, if recovered.
+    #[must_use]
+    pub fn fallback_reason(&self) -> Option<&str> {
+        self.fallback_reason.as_deref()
+    }
+
+    /// Applies an explicit CLI/env LKG bundle path override without exposing mutable config.
+    pub fn set_lkg_state_path(&mut self, path: Option<std::path::PathBuf>) {
+        self.config.lkg_state_path = path;
+    }
+
+    /// Unwraps the deployment into its validated components for [`crate::DnsRuntime`] startup.
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        ResolvedConfig,
+        CompiledCandidate,
+        u64,
+        u64,
+        bool,
+        Option<String>,
+    ) {
+        (
+            self.config,
+            self.candidate,
+            self.initial_publication_revision,
+            self.initial_content_revision,
+            self.recovered_from_lkg,
+            self.fallback_reason,
+        )
+    }
 }
 
 pub(super) struct CandidateParts {
@@ -558,14 +635,9 @@ pub fn compile_deployment(
     now_epoch_secs: u64,
 ) -> Result<ValidatedDeployment, ServerError> {
     let candidate = compile_candidate(&cfg, None, now_epoch_secs)?;
-    Ok(ValidatedDeployment {
-        config: cfg,
-        candidate,
-        initial_publication_revision: 1,
-        initial_content_revision: 1,
-        recovered_from_lkg: false,
-        fallback_reason: None,
-    })
+    Ok(ValidatedDeployment::from_compiled(
+        cfg, candidate, 1, 1, false, None,
+    ))
 }
 
 /// Validates and compiles a [`CompiledCandidate`] from an explicit [`CompilationSource`].
