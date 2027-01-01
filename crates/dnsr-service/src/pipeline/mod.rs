@@ -12,5 +12,5 @@ mod types;
 
 pub use types::{
     AccessControl, ClientProfile, ConditionalForwardRule, DnsPipeline, EcsConfig, PipelineConfig,
-    SyncFastPathMeta, UnmatchedClientPolicy,
+    SyncFastPathMeta, UnmatchedClientPolicy, ViewContext,
 };

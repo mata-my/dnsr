@@ -855,6 +855,26 @@ pub struct ResolvedPolicySetConfig {
     pub allowed_domains: Vec<Name>,
 }
 
+/// Per-view resolution policy controlling recursion, upstream pool, cache isolation, and
+/// conditional forwarding (`[views.resolution]`).
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ViewResolutionConfig {
+    /// Optional recursion permission override (`Some(false)` refuses non-authoritative queries).
+    #[serde(default)]
+    pub recursion: Option<bool>,
+    /// Optional named upstream resolver group selecting which `[forwarding.groups]` pool handles
+    /// queries matching this view.
+    #[serde(default)]
+    pub resolver_group: Option<String>,
+    /// Optional cache partition key isolating cached responses for this view.
+    #[serde(default)]
+    pub cache_partition: Option<String>,
+    /// Per-view suffix-based conditional forwarding rules.
+    #[serde(default)]
+    pub conditional_forward: Vec<ConditionalForwardConfig>,
+}
+
 /// One DNS view declaration in the TOML configuration.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -882,6 +902,9 @@ pub struct ViewConfig {
     /// Ordered composable `[policy_sets.<name>]` collections applied to this view.
     #[serde(default)]
     pub policy_sets: Vec<String>,
+    /// Optional per-view resolution context (`[views.resolution]`).
+    #[serde(default)]
+    pub resolution: Option<ViewResolutionConfig>,
     /// Authoritative zones served by this view.
     #[serde(default)]
     pub zones: Vec<ZoneEntry>,
@@ -1023,6 +1046,8 @@ pub struct ResolvedViewConfig {
     pub zone_sets: Vec<String>,
     /// Ordered composable `[policy_sets.<name>]` names.
     pub policy_sets: Vec<String>,
+    /// Optional validated per-view resolution context.
+    pub resolution: Option<ViewResolutionConfig>,
     /// Validated authoritative zone entries (override same-origin entries from `zone_sets`).
     pub zones: Vec<ResolvedZoneEntry>,
 }
@@ -1136,6 +1161,7 @@ impl ResolvedConfig {
                 default: v.is_default,
                 zone_sets: v.zone_sets.clone(),
                 policy_sets: v.policy_sets.clone(),
+                resolution: v.resolution.clone(),
                 zones: v
                     .zones
                     .iter()
@@ -1346,6 +1372,10 @@ impl ResolvedConfig {
     pub fn uses_async_pipeline(&self) -> bool {
         self.forwarding.is_some()
             || !self.profiles.is_empty()
+            || self
+                .views
+                .iter()
+                .any(|v| v.resolution.is_some() || !v.policy_sets.is_empty())
             || !self
                 .access_control
                 .permitted_authoritative_clients

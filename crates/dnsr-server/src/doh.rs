@@ -313,6 +313,11 @@ async fn run_doh_accept_loop(
         let handler = Arc::clone(&handler);
         let in_flight = Arc::clone(&in_flight);
         let conn_shutdown = shutdown_rx.clone();
+        let dest_ip = stream
+            .local_addr()
+            .map_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), |a| {
+                a.ip()
+            });
         conns.spawn(async move {
             match tls {
                 Some(acceptor) => {
@@ -324,6 +329,7 @@ async fn run_doh_accept_loop(
                     handle_doh_stream(
                         tls_stream,
                         peer,
+                        dest_ip,
                         &path,
                         &handler,
                         in_flight,
@@ -336,6 +342,7 @@ async fn run_doh_accept_loop(
                     handle_doh_stream(
                         stream,
                         peer,
+                        dest_ip,
                         &path,
                         &handler,
                         in_flight,
@@ -503,9 +510,11 @@ async fn write_dns_response<S: AsyncWrite + Unpin>(
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DoH response write timeout"))?
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_doh_stream<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     peer: SocketAddr,
+    dest_ip: std::net::IpAddr,
     expected_path: &str,
     handler: &DohDispatch,
     in_flight: Arc<Semaphore>,
@@ -704,8 +713,11 @@ async fn handle_doh_stream<S: AsyncRead + AsyncWrite + Unpin>(
 
     let mut resp_buf = vec![0u8; u16::MAX as usize];
     let outcome = match handler {
-        DohDispatch::Sync(h) => h.handle_tcp(peer, &query_wire, &mut resp_buf),
-        DohDispatch::Async(h) => h.handle_tcp(peer, &query_wire, &mut resp_buf).await,
+        DohDispatch::Sync(h) => h.handle_tcp_with_dest(peer, dest_ip, &query_wire, &mut resp_buf),
+        DohDispatch::Async(h) => {
+            h.handle_tcp_with_dest(peer, dest_ip, &query_wire, &mut resp_buf)
+                .await
+        }
     };
     match outcome {
         TcpQueryOutcome::Single(rlen) => {

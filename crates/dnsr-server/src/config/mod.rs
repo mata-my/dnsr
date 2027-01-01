@@ -37,5 +37,5 @@ pub use schema::{
     RollbackSerialPolicy, SecondaryZoneConfig, SecurityConfig, SerialPolicy, ServerFileConfig,
     TomlClientRedaction, TomlCookieConfig, TomlDecisionLogMode, TomlDohConfig, TomlEcsConfig,
     TomlRebindingConfig, TomlRrlConfig, TomlUnmatchedClientPolicy, UpdateAclConfig,
-    UpstreamGroupConfig, ViewConfig, ZoneEntry, ZoneOwnership,
+    UpstreamGroupConfig, ViewConfig, ViewResolutionConfig, ZoneEntry, ZoneOwnership,
 };

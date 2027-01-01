@@ -135,8 +135,30 @@ pub trait DnsServerHandler: Send + Sync + 'static {
     /// Handles one incoming UDP DNS query datagram, writing any reply into `resp_buf`.
     fn handle_udp(&self, peer: SocketAddr, query: &[u8], resp_buf: &mut [u8]) -> Option<usize>;
 
+    /// Handles one incoming UDP DNS query datagram with local listener destination IP.
+    fn handle_udp_with_dest(
+        &self,
+        peer: SocketAddr,
+        _destination_ip: std::net::IpAddr,
+        query: &[u8],
+        resp_buf: &mut [u8],
+    ) -> Option<usize> {
+        self.handle_udp(peer, query, resp_buf)
+    }
+
     /// Handles one framed TCP DNS query message, optionally writing a single reply into `resp_buf`.
     fn handle_tcp(&self, peer: SocketAddr, query: &[u8], resp_buf: &mut [u8]) -> TcpQueryOutcome;
+
+    /// Handles one framed TCP DNS query message with local listener destination IP.
+    fn handle_tcp_with_dest(
+        &self,
+        peer: SocketAddr,
+        _destination_ip: std::net::IpAddr,
+        query: &[u8],
+        resp_buf: &mut [u8],
+    ) -> TcpQueryOutcome {
+        self.handle_tcp(peer, query, resp_buf)
+    }
 
     /// Invoked when a query or TCP connection is shed due to semaphore saturation.
     fn on_drop(&self) {}
@@ -177,6 +199,17 @@ pub trait AsyncDnsServerHandler: Send + Sync + 'static {
         SyncFastPath::NeedsAsync
     }
 
+    /// Attempts to answer an incoming UDP datagram inline with local listener destination IP.
+    fn try_handle_udp_sync_with_dest(
+        &self,
+        peer: SocketAddr,
+        _destination_ip: std::net::IpAddr,
+        query: &[u8],
+        resp_buf: &mut [u8],
+    ) -> SyncFastPath {
+        self.try_handle_udp_sync(peer, query, resp_buf)
+    }
+
     /// Handles one incoming UDP DNS query datagram, writing any reply into `resp_buf`.
     fn handle_udp<'a>(
         &'a self,
@@ -185,6 +218,17 @@ pub trait AsyncDnsServerHandler: Send + Sync + 'static {
         resp_buf: &'a mut [u8],
     ) -> ServerHandlerFuture<'a, Option<usize>>;
 
+    /// Handles one incoming UDP DNS query datagram with local listener destination IP.
+    fn handle_udp_with_dest<'a>(
+        &'a self,
+        peer: SocketAddr,
+        _destination_ip: std::net::IpAddr,
+        query: &'a [u8],
+        resp_buf: &'a mut [u8],
+    ) -> ServerHandlerFuture<'a, Option<usize>> {
+        self.handle_udp(peer, query, resp_buf)
+    }
+
     /// Handles one framed TCP DNS query message, optionally writing a single reply into `resp_buf`.
     fn handle_tcp<'a>(
         &'a self,
@@ -192,6 +236,17 @@ pub trait AsyncDnsServerHandler: Send + Sync + 'static {
         query: &'a [u8],
         resp_buf: &'a mut [u8],
     ) -> ServerHandlerFuture<'a, TcpQueryOutcome>;
+
+    /// Handles one framed TCP DNS query message with local listener destination IP.
+    fn handle_tcp_with_dest<'a>(
+        &'a self,
+        peer: SocketAddr,
+        _destination_ip: std::net::IpAddr,
+        query: &'a [u8],
+        resp_buf: &'a mut [u8],
+    ) -> ServerHandlerFuture<'a, TcpQueryOutcome> {
+        self.handle_tcp(peer, query, resp_buf)
+    }
 
     /// Invoked when a query or TCP connection is shed due to semaphore saturation.
     fn on_drop(&self) {}
@@ -633,6 +688,7 @@ fn spawn_async_udp_miss(
     shutdown_flag: &Arc<AtomicBool>,
     rt_handle: &tokio::runtime::Handle,
     peer: SocketAddr,
+    dest_ip: std::net::IpAddr,
     query_pkt: &[u8],
 ) {
     let Ok(permit) = Arc::clone(in_flight).try_acquire_owned() else {
@@ -653,7 +709,7 @@ fn spawn_async_udp_miss(
         }
         let mut task_resp_pooled = task_pool.acquire_zeroed();
         let handled = task_handler
-            .handle_udp(peer, &query_pooled.buf, &mut task_resp_pooled.buf)
+            .handle_udp_with_dest(peer, dest_ip, &query_pooled.buf, &mut task_resp_pooled.buf)
             .await;
         if let Some(resp_len) = handled
             && let Some(resp_pkt) = task_resp_pooled.buf.get(..resp_len)
@@ -695,6 +751,11 @@ fn run_udp_worker_thread(
     use nix::sys::time::TimeSpec;
 
     let fd = socket.as_raw_fd();
+    let local_ip = socket
+        .local_addr()
+        .map_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), |a| {
+            a.ip()
+        });
     let timeout = TimeSpec::from_duration(UDP_READ_TIMEOUT);
     let empty_cmsgs: &[ControlMessage<'_>] = &[];
 
@@ -765,10 +826,12 @@ fn run_udp_worker_thread(
 
             let handled_len = match &handler {
                 HandlerKind::Sync(sync_handler) => {
-                    sync_handler.handle_udp(peer, query_pkt, resp_buf)
+                    sync_handler.handle_udp_with_dest(peer, local_ip, query_pkt, resp_buf)
                 }
                 HandlerKind::Async(async_handler) => {
-                    match async_handler.try_handle_udp_sync(peer, query_pkt, resp_buf) {
+                    match async_handler
+                        .try_handle_udp_sync_with_dest(peer, local_ip, query_pkt, resp_buf)
+                    {
                         SyncFastPath::Handled(opt_len) => opt_len,
                         SyncFastPath::NeedsAsync => {
                             spawn_async_udp_miss(
@@ -781,6 +844,7 @@ fn run_udp_worker_thread(
                                 &shutdown_flag,
                                 &rt_handle,
                                 peer,
+                                local_ip,
                                 query_pkt,
                             );
                             None
@@ -904,9 +968,15 @@ fn run_udp_worker_thread(
         let Some(query_pkt) = recv_buf.get(..n) else {
             continue;
         };
+        let local_ip = socket
+            .local_addr()
+            .map_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), |a| {
+                a.ip()
+            });
         match &handler {
             HandlerKind::Sync(sync_handler) => {
-                if let Some(resp_len) = sync_handler.handle_udp(peer, query_pkt, &mut resp_buf)
+                if let Some(resp_len) =
+                    sync_handler.handle_udp_with_dest(peer, local_ip, query_pkt, &mut resp_buf)
                     && let Some(resp_pkt) = resp_buf.get(..resp_len)
                 {
                     send_udp_checked_std(
@@ -921,7 +991,12 @@ fn run_udp_worker_thread(
                 }
             }
             HandlerKind::Async(async_handler) => {
-                match async_handler.try_handle_udp_sync(peer, query_pkt, &mut resp_buf) {
+                match async_handler.try_handle_udp_sync_with_dest(
+                    peer,
+                    local_ip,
+                    query_pkt,
+                    &mut resp_buf,
+                ) {
                     SyncFastPath::Handled(Some(resp_len)) => {
                         if let Some(resp_pkt) = resp_buf.get(..resp_len) {
                             send_udp_checked_std(
@@ -947,6 +1022,7 @@ fn run_udp_worker_thread(
                             &shutdown_flag,
                             &rt_handle,
                             peer,
+                            local_ip,
                             query_pkt,
                         );
                     }
@@ -1023,6 +1099,11 @@ async fn handle_tcp_connection(
     mut shutdown_rx: watch::Receiver<bool>,
     _conn_permit: OwnedSemaphorePermit,
 ) {
+    let local_ip = stream
+        .local_addr()
+        .map_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), |a| {
+            a.ip()
+        });
     let mut read_buf = vec![0u8; TCP_READ_BUF_INIT];
     let mut head: usize = 0;
     let mut tail: usize = 0;
@@ -1072,7 +1153,7 @@ async fn handle_tcp_connection(
             };
             let outcome = match &handler {
                 HandlerKind::Sync(sync_handler) => {
-                    sync_handler.handle_tcp(peer, query_slice, &mut resp_buf)
+                    sync_handler.handle_tcp_with_dest(peer, local_ip, query_slice, &mut resp_buf)
                 }
                 HandlerKind::Async(async_handler) => {
                     tokio::select! {
@@ -1081,7 +1162,7 @@ async fn handle_tcp_connection(
                             let _ = changed;
                             break 'conn;
                         }
-                        res = async_handler.handle_tcp(peer, query_slice, &mut resp_buf) => res,
+                        res = async_handler.handle_tcp_with_dest(peer, local_ip, query_slice, &mut resp_buf) => res,
                     }
                 }
             };

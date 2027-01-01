@@ -12,6 +12,8 @@ use dnsr_proto::{EncodeError, RecordType, ResponseCode};
 pub struct QueryContext {
     /// Client source IP address (used for DNS view selection).
     pub client_ip: IpAddr,
+    /// Local listener destination IP address, when known (`match_destinations`).
+    pub destination_ip: Option<IpAddr>,
     /// Transport carrying the incoming query.
     pub transport: TransportKind,
     /// Caller-supplied receive timestamp in microseconds.
@@ -19,11 +21,28 @@ pub struct QueryContext {
 }
 
 impl QueryContext {
-    /// Creates a new `QueryContext`.
+    /// Creates a new `QueryContext` without an explicit listener destination IP.
     #[must_use]
     pub const fn new(client_ip: IpAddr, transport: TransportKind, received_at_us: u64) -> Self {
         Self {
             client_ip,
+            destination_ip: None,
+            transport,
+            received_at_us,
+        }
+    }
+
+    /// Creates a new `QueryContext` carrying the listener's local destination IP.
+    #[must_use]
+    pub const fn with_destination(
+        client_ip: IpAddr,
+        destination_ip: IpAddr,
+        transport: TransportKind,
+        received_at_us: u64,
+    ) -> Self {
+        Self {
+            client_ip,
+            destination_ip: Some(destination_ip),
             transport,
             received_at_us,
         }

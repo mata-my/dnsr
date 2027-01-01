@@ -423,6 +423,24 @@ impl ViewRouter {
             .or(self.default_view.as_ref())
     }
 
+    /// Returns `true` when any named view uses `destinations`, `tsig_keys`, or
+    /// `match_recursive_only` selectors.
+    #[must_use]
+    pub fn uses_extended_selectors(&self) -> bool {
+        self.views.iter().any(|v| {
+            let m = v.view_match();
+            !m.destinations.is_empty() || !m.tsig_keys.is_empty() || m.match_recursive_only
+        })
+    }
+
+    /// Returns `true` when any named view matches on TSIG key name.
+    #[must_use]
+    pub fn uses_tsig_selectors(&self) -> bool {
+        self.views
+            .iter()
+            .any(|v| !v.view_match().tsig_keys.is_empty())
+    }
+
     /// Selects the first matching [`DnsView`] for `client_ip`, or `default_view` if none match.
     #[must_use]
     pub fn select(&self, client_ip: IpAddr) -> Option<&DnsView> {
@@ -470,6 +488,42 @@ impl ViewRouter {
     ) -> Option<usize> {
         self.select(client_ip)
             .and_then(|view| view.engine().find_zone_label_count(qname, qclass))
+    }
+
+    /// Returns the label count of the most specific authoritative zone covering borrowed
+    /// `(qname, qclass)` in the view selected for `ctx`, if any.
+    #[must_use]
+    pub fn matched_authoritative_zone_label_count_context(
+        &self,
+        ctx: &ViewSelectContext<'_>,
+        qname: NameRef<'_>,
+        qclass: RecordClass,
+    ) -> Option<usize> {
+        self.select_context(ctx)
+            .and_then(|view| view.engine().find_zone_label_count(qname, qclass))
+    }
+
+    /// Dispatches `query_wire` to the isolated view matching `ctx` and returns encoded response
+    /// metadata directly without reparsing the output buffer.
+    pub fn handle_query_for_context_with_meta(
+        &self,
+        ctx: &ViewSelectContext<'_>,
+        query_wire: &[u8],
+        out_buf: &mut [u8],
+        is_tcp: bool,
+    ) -> Result<Option<QueryResponseMeta>, EncodeError> {
+        if let Some(view) = self.select_context(ctx) {
+            view.engine()
+                .handle_query_with_meta(query_wire, out_buf, is_tcp)
+        } else {
+            write_refused_query_with_meta(
+                query_wire,
+                out_buf,
+                is_tcp,
+                ResourceLimits::DEFAULT,
+                DEFAULT_UDP_PAYLOAD_SIZE,
+            )
+        }
     }
 
     /// Dispatches `query_wire` to the isolated view matching `client_ip`.

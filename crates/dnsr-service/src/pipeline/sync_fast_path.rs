@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use dnsr_authoritative::ViewRouter;
+use dnsr_authoritative::{ViewRouter, ViewSelectContext};
 use dnsr_net::{DnsTransport, SyncFastPath};
 use dnsr_observe::{Observer, QueryObservation, TransportKind};
 use dnsr_policy::{PolicyAction, PolicyDecision, PolicyQuery, PolicySnapshot};
@@ -21,7 +21,7 @@ use super::encode::{
 };
 use super::types::{
     ClientProfile, ConditionalForwardRule, DecisionMeta, DnsPipeline, MIN_UDP_PAYLOAD_SIZE,
-    PipelineConfig, REDIRECT_TTL_SECS, SyncFastPathMeta, UnmatchedClientPolicy,
+    PipelineConfig, REDIRECT_TTL_SECS, SyncFastPathMeta, UnmatchedClientPolicy, ViewContext,
 };
 use crate::decisions::{DecisionLog, DecisionRecord, redact_client_ip};
 use crate::service::{QueryContext, ServiceResponse};
@@ -97,6 +97,7 @@ where
         conditional_rules.sort_by_key(|rule| std::cmp::Reverse(rule.suffix.label_count()));
         Self {
             profiles: Arc::from(profiles),
+            view_contexts: Arc::from(Vec::new()),
             default_policy,
             access_control: config.access_control,
             rebinding: config.rebinding.map(Arc::new),
@@ -111,6 +112,29 @@ where
             default_resolver_profile: config.default_resolver_profile,
             max_udp_payload_size: config.max_udp_payload_size.max(MIN_UDP_PAYLOAD_SIZE),
         }
+    }
+
+    /// Attaches per-view [`ViewContext`] resolution entries (sorting each view's conditional
+    /// forwarding rules longest-suffix first).
+    #[must_use]
+    pub fn with_view_contexts(mut self, mut contexts: Vec<ViewContext>) -> Self {
+        for vc in &mut contexts {
+            vc.conditional_forwards
+                .sort_by_key(|rule| std::cmp::Reverse(rule.suffix.label_count()));
+        }
+        self.view_contexts = Arc::from(contexts);
+        self
+    }
+
+    pub(super) fn select_view_context(
+        &self,
+        view_ctx: &ViewSelectContext<'_>,
+    ) -> Option<&ViewContext> {
+        if self.view_contexts.is_empty() {
+            return None;
+        }
+        let view = self.router.select_context(view_ctx)?;
+        self.view_contexts.iter().find(|vc| vc.name == view.name())
     }
 
     /// Returns a cloned handle to the frozen [`ViewRouter`].
@@ -241,6 +265,18 @@ where
     pub fn try_handle_sync_with_meta(
         &self,
         ctx: &QueryContext,
+        query_wire: &[u8],
+        out_buf: &mut [u8],
+    ) -> SyncFastPathMeta {
+        self.try_handle_sync_with_context(ctx, None, query_wire, out_buf)
+    }
+
+    /// Attempts to answer `query_wire` synchronously with optional parsed TSIG key name for
+    /// `match_tsig_keys` view routing.
+    pub fn try_handle_sync_with_context(
+        &self,
+        ctx: &QueryContext,
+        tsig_key: Option<&dnsr_proto::Name>,
         query_wire: &[u8],
         out_buf: &mut [u8],
     ) -> SyncFastPathMeta {
@@ -393,8 +429,11 @@ where
             out_buf.len(),
         );
 
-        // Zero-allocation fast path when no profiles, policy snapshots, conditional rules, or ECS exist.
+        // Zero-allocation fast path when no profiles, view contexts, extended selectors, policy
+        // snapshots, conditional rules, or ECS exist.
         if self.profiles.is_empty()
+            && self.view_contexts.is_empty()
+            && !self.router.uses_extended_selectors()
             && self.default_policy.is_none()
             && self.conditional_rules.is_empty()
             && self.ecs.is_none()
@@ -597,12 +636,20 @@ where
             return SyncFastPathMeta::Handled(Some(resp));
         }
 
-        // General path with profiles, policy/RPZ, conditional forwarding, or Refuse admission.
+        // General path with profiles, view contexts, policy/RPZ, conditional forwarding, or Refuse admission.
         let qname = qref.qname().to_owned_name();
         let question = Question::new(qname.clone(), qtype, qclass);
+        let view_select_ctx = ViewSelectContext {
+            client_ip: ctx.client_ip,
+            destination_ip: ctx.destination_ip,
+            tsig_key,
+            rd: qflags.recursion_desired(),
+        };
+        let matched_view_ctx = self.select_view_context(&view_select_ctx);
 
         let matched_profile = self.select_profile(ctx.client_ip);
         if matched_profile.is_none()
+            && matched_view_ctx.is_none()
             && self.access_control.unmatched_client_policy == UnmatchedClientPolicy::Refuse
         {
             let Ok(resp) =
@@ -627,19 +674,24 @@ where
             return SyncFastPathMeta::Handled(Some(resp));
         }
 
-        let profile_name = matched_profile.map_or("default", |p| p.name.as_str());
-        let policy = matched_profile
-            .and_then(|p| p.policy.clone())
+        let profile_name = matched_view_ctx
+            .map(|v| v.name.as_str())
+            .or_else(|| matched_profile.map(|p| p.name.as_str()))
+            .unwrap_or("default");
+        let policy = matched_view_ctx
+            .and_then(|v| v.policy.clone())
+            .or_else(|| matched_profile.and_then(|p| p.policy.clone()))
             .or_else(|| self.active_default_policy());
-        let cache_partition = matched_profile.map_or(
-            self.default_resolver_profile.as_str(),
-            ClientProfile::effective_cache_partition,
-        );
+        let cache_partition = matched_view_ctx
+            .and_then(|v| v.cache_partition.as_deref())
+            .or_else(|| matched_profile.map(ClientProfile::effective_cache_partition))
+            .unwrap_or(self.default_resolver_profile.as_str());
 
         let mut policy_decision: Option<PolicyDecision> = None;
         let mut policy_forward_group: Option<String> = None;
         let mut force_forward = false;
 
+        let active_policy = policy.clone();
         if let Some(snapshot) = policy {
             let decision = snapshot.evaluate(&PolicyQuery {
                 client_ip: ctx.client_ip,
@@ -834,15 +886,26 @@ where
         let matched_conditional = if force_forward {
             None
         } else {
-            self.conditional_rules
-                .iter()
-                .find(|r| qname.is_subdomain_of(&r.suffix))
+            matched_view_ctx
+                .and_then(|v| {
+                    v.conditional_forwards
+                        .iter()
+                        .find(|r| qname.is_subdomain_of(&r.suffix))
+                })
+                .or_else(|| {
+                    self.conditional_rules
+                        .iter()
+                        .find(|r| qname.is_subdomain_of(&r.suffix))
+                })
         };
         let auth_label_count = if force_forward {
             None
         } else {
-            self.router
-                .matched_authoritative_zone_label_count_ref(ctx.client_ip, qname_ref, qclass)
+            self.router.matched_authoritative_zone_label_count_context(
+                &view_select_ctx,
+                qname_ref,
+                qclass,
+            )
         };
         let conditional_overrides_auth = matched_conditional
             .zip(auth_label_count)
@@ -871,8 +934,8 @@ where
                 );
                 return SyncFastPathMeta::Handled(Some(resp));
             }
-            return match self.router.handle_query_for_with_meta(
-                ctx.client_ip,
+            return match self.router.handle_query_for_context_with_meta(
+                &view_select_ctx,
                 query_wire,
                 out_buf,
                 is_tcp,
@@ -921,7 +984,32 @@ where
             };
         }
 
-        let unmatched_disallows_forward = matched_profile.is_none()
+        let view_recursion = matched_view_ctx.and_then(|v| v.recursion);
+        if view_recursion == Some(false) {
+            let Ok(resp) =
+                encode_error_only(out_buf, id, qflags, ResponseCode::REFUSED, Some(qtype))
+            else {
+                return SyncFastPathMeta::NeedsAsync;
+            };
+            self.record_and_observe(
+                ctx,
+                0,
+                resp,
+                DecisionMeta {
+                    profile: profile_name,
+                    qname: Some(qname.as_name_ref()),
+                    action: "refuse",
+                    matched_rule_id: policy_decision.and_then(|d| d.matched_rule_id),
+                    ede_code: None,
+                    served_stale: false,
+                },
+                || String::from("view_recursion_disabled"),
+            );
+            return SyncFastPathMeta::Handled(Some(resp));
+        }
+
+        let unmatched_disallows_forward = view_recursion != Some(true)
+            && matched_profile.is_none()
             && self.access_control.unmatched_client_policy
                 == UnmatchedClientPolicy::AuthoritativeOnly;
         if unmatched_disallows_forward || !self.is_recursive_permitted(ctx.client_ip) {
@@ -950,6 +1038,7 @@ where
         let explicit_group: Option<&str> = policy_forward_group
             .as_deref()
             .or_else(|| matched_conditional.map(|r| r.group.as_str()))
+            .or_else(|| matched_view_ctx.and_then(|v| v.resolver_group.as_deref()))
             .or_else(|| matched_profile.and_then(ClientProfile::effective_resolver_group));
 
         let selected_resolver: Option<&EmbeddedResolver<U, T>> = if let Some(group) = explicit_group
@@ -1007,11 +1096,8 @@ where
         };
 
         if matched_conditional.is_some_and(|r| r.no_cache || r.no_edns)
-            || matched_profile
-                .and_then(|p| p.policy.as_ref())
-                .is_some_and(|p| p.has_response_rules())
-            || self
-                .active_default_policy()
+            || active_policy
+                .as_ref()
                 .is_some_and(|p| p.has_response_rules())
             || (self.dns64.is_some() && qtype == RecordType::AAAA)
             || self

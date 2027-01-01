@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use dnsr_authoritative::{AxfrServePolicy, ViewRouter};
+use dnsr_authoritative::{AxfrServePolicy, ViewMatch, ViewRouter};
 use dnsr_net::{
     BoundDnsServer, BoundDotServer, CookieEngine, DEFAULT_UDP_BUF_BYTES, DotListenerConfig,
     RunningDnsServer, RunningDotServer, ServerListenerConfig, TcpTransport, TlsServerCertConfig,
@@ -17,7 +17,10 @@ use dnsr_observe::{
     OperationalEvent, render_prometheus,
 };
 use dnsr_proto::{RData, RecordClass, RecordType, ResourceRecord, Serial};
-use dnsr_service::{AccessControl, ClientProfile, DecisionLog, DnsPipeline, PipelineConfig};
+use dnsr_service::{
+    AccessControl, ClientProfile, ConditionalForwardRule, DecisionLog, DnsPipeline, PipelineConfig,
+    ViewContext,
+};
 use dnsr_zone::{ZoneDocument, ZoneGeneration, ZoneLimits, format_zone, parse_zone};
 
 use crate::config::{
@@ -25,7 +28,7 @@ use crate::config::{
     ResolvedSecondaryZoneConfig, ResolverCacheMap, RollbackSerialPolicy, ValidatedDeployment,
     ZoneGenMap, ZoneOwnership, ZoneStateMap, build_resolvers_with_cache,
     compile_candidate_for_reload, compile_candidate_from_source, compile_deployment,
-    current_epoch_secs, diff_configs, normalize_bundle_key,
+    compile_view_policy_sets, current_epoch_secs, diff_configs, normalize_bundle_key,
 };
 #[cfg(test)]
 use crate::config::{ReloadSerialPolicy, compile_candidate, compile_profiles};
@@ -161,6 +164,50 @@ pub(crate) fn build_pipeline(
         .then(|| cfg.security.rebinding.clone());
     let ecs = cfg.security.ecs.enabled.then(|| cfg.security.ecs.clone());
     let dns64 = cfg.dns64.clone().filter(|d| d.enabled);
+    let mut view_contexts = Vec::with_capacity(cfg.views.len());
+    for view_cfg in &cfg.views {
+        if view_cfg.resolution.is_none() && view_cfg.policy_sets.is_empty() {
+            continue;
+        }
+        let policy = compile_view_policy_sets(cfg, view_cfg, 1)?;
+        let (recursion, resolver_group, cache_partition, conditional_forwards) =
+            match view_cfg.resolution {
+                Some(ref res) => {
+                    let mut conds = Vec::with_capacity(res.conditional_forward.len());
+                    for rule in &res.conditional_forward {
+                        let suffix = dnsr_proto::Name::from_presentation(&rule.suffix)
+                            .map_err(|err| ServerError::ConfigValidation(err.to_string()))?;
+                        conds.push(ConditionalForwardRule {
+                            suffix,
+                            group: rule.group.clone(),
+                            no_cache: rule.no_cache,
+                            no_edns: rule.no_edns,
+                        });
+                    }
+                    (
+                        res.recursion,
+                        res.resolver_group.clone(),
+                        res.cache_partition.clone(),
+                        conds,
+                    )
+                }
+                None => (None, None, None, Vec::new()),
+            };
+        view_contexts.push(ViewContext {
+            name: view_cfg.name.clone(),
+            view_match: ViewMatch {
+                clients: view_cfg.match_clients.clone(),
+                destinations: view_cfg.match_destinations.clone(),
+                tsig_keys: view_cfg.match_tsig_keys.clone(),
+                match_recursive_only: view_cfg.match_recursive_only,
+            },
+            recursion,
+            resolver_group,
+            cache_partition,
+            policy,
+            conditional_forwards,
+        });
+    }
     let pipeline = DnsPipeline::with_named_resolvers(
         PipelineConfig {
             decision_log_capacity: DEFAULT_DECISION_LOG_CAPACITY,
@@ -179,7 +226,8 @@ pub(crate) fn build_pipeline(
         // Metrics are recorded in AsyncRuntimeHandler with full end-to-end elapsed latency.
         Arc::new(NoopObserver),
         decisions,
-    );
+    )
+    .with_view_contexts(view_contexts);
     Ok((Some(Arc::new(pipeline)), next_caches))
 }
 

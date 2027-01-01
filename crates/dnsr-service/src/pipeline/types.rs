@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use dnsr_authoritative::ViewRouter;
+use dnsr_authoritative::{ViewMatch, ViewRouter};
 use dnsr_net::ClientSubnet;
 use dnsr_observe::Observer;
 use dnsr_policy::{ClientCidr, PolicySnapshot, RebindingConfig};
@@ -194,6 +194,26 @@ pub struct ConditionalForwardRule {
     pub no_edns: bool,
 }
 
+/// Per-view resolution context uniting policy composition, recursion permission, upstream
+/// resolver selection, cache partition isolation, and per-view conditional forwarding.
+#[derive(Debug, Clone)]
+pub struct ViewContext {
+    /// View identifier matching [`dnsr_authoritative::DnsView::name`].
+    pub name: String,
+    /// Selector matching inbound query context.
+    pub view_match: ViewMatch,
+    /// Optional per-view recursion permission (`Some(false)` refuses non-authoritative forwarding).
+    pub recursion: Option<bool>,
+    /// Optional named upstream resolver group overriding the pipeline default resolver.
+    pub resolver_group: Option<String>,
+    /// Optional cache partition key isolating cached responses for this view.
+    pub cache_partition: Option<String>,
+    /// Optional composed `[policy_sets]` snapshot evaluated for queries matching this view.
+    pub policy: Option<Arc<PolicySnapshot>>,
+    /// Per-view conditional forwarding rules (sorted longest-suffix first).
+    pub conditional_forwards: Vec<ConditionalForwardRule>,
+}
+
 /// Frozen immutable L7 async DNS query pipeline uniting client admission, protective policy/RPZ,
 /// authoritative zones, forwarding resolution with caching and serve-stale, structured decision
 /// logs, and telemetry.
@@ -202,6 +222,7 @@ pub struct ConditionalForwardRule {
 /// execution always matches its owning snapshot revision.
 pub struct DnsPipeline<U, T> {
     pub(super) profiles: Arc<[ClientProfile]>,
+    pub(super) view_contexts: Arc<[ViewContext]>,
     pub(super) default_policy: Option<Arc<PolicySnapshot>>,
     pub(super) access_control: AccessControl,
     pub(super) rebinding: Option<Arc<RebindingConfig>>,

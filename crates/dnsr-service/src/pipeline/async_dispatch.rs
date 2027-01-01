@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use dnsr_authoritative::ViewSelectContext;
 use dnsr_net::DnsTransport;
 use dnsr_observe::TransportKind;
 use dnsr_policy::{PolicyAction, PolicyDecision, PolicyQuery, PolicyResponseContext};
@@ -25,10 +26,37 @@ where
     U: DnsTransport + 'static,
     T: DnsTransport + 'static,
 {
+    /// Processes `query_wire` under `ctx` with an optional parsed TSIG key name for view
+    /// selection.
+    pub async fn handle_async_with_tsig(
+        &self,
+        ctx: &QueryContext,
+        tsig_key: Option<&dnsr_proto::Name>,
+        query_wire: &[u8],
+        out_buf: &mut [u8],
+        elapsed_us: u64,
+    ) -> Result<Option<ServiceResponse>, EncodeError> {
+        self.execute_with_tsig(ctx, tsig_key, query_wire, out_buf, elapsed_us)
+            .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn execute(
         &self,
         ctx: &QueryContext,
+        query_wire: &[u8],
+        out_buf: &mut [u8],
+        elapsed_us: u64,
+    ) -> Result<Option<ServiceResponse>, EncodeError> {
+        self.execute_with_tsig(ctx, None, query_wire, out_buf, elapsed_us)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn execute_with_tsig(
+        &self,
+        ctx: &QueryContext,
+        tsig_key: Option<&dnsr_proto::Name>,
         query_wire: &[u8],
         out_buf: &mut [u8],
         elapsed_us: u64,
@@ -107,9 +135,17 @@ where
         let qtype = vq.qtype;
         let qclass = vq.qclass;
         let question = Question::new(qname.clone(), qtype, qclass);
+        let view_select_ctx = ViewSelectContext {
+            client_ip: ctx.client_ip,
+            destination_ip: ctx.destination_ip,
+            tsig_key,
+            rd: vq.rd,
+        };
+        let matched_view_ctx = self.select_view_context(&view_select_ctx);
 
         let matched_profile = self.select_profile(ctx.client_ip);
         if matched_profile.is_none()
+            && matched_view_ctx.is_none()
             && self.access_control.unmatched_client_policy == UnmatchedClientPolicy::Refuse
         {
             let resp = encode_error_only(out_buf, id, qflags, ResponseCode::REFUSED, Some(qtype))?;
@@ -130,14 +166,18 @@ where
             return Ok(Some(resp));
         }
 
-        let profile_name = matched_profile.map_or("default", |p| p.name.as_str());
-        let policy = matched_profile
-            .and_then(|p| p.policy.clone())
+        let profile_name = matched_view_ctx
+            .map(|v| v.name.as_str())
+            .or_else(|| matched_profile.map(|p| p.name.as_str()))
+            .unwrap_or("default");
+        let policy = matched_view_ctx
+            .and_then(|v| v.policy.clone())
+            .or_else(|| matched_profile.and_then(|p| p.policy.clone()))
             .or_else(|| self.active_default_policy());
-        let cache_partition = matched_profile.map_or(
-            self.default_resolver_profile.as_str(),
-            ClientProfile::effective_cache_partition,
-        );
+        let cache_partition = matched_view_ctx
+            .and_then(|v| v.cache_partition.as_deref())
+            .or_else(|| matched_profile.map(ClientProfile::effective_cache_partition))
+            .unwrap_or(self.default_resolver_profile.as_str());
 
         let mut policy_decision: Option<PolicyDecision> = None;
         let mut policy_forward_group: Option<String> = None;
@@ -328,15 +368,26 @@ where
         let matched_conditional = if force_forward {
             None
         } else {
-            self.conditional_rules
-                .iter()
-                .find(|r| qname.is_subdomain_of(&r.suffix))
+            matched_view_ctx
+                .and_then(|v| {
+                    v.conditional_forwards
+                        .iter()
+                        .find(|r| qname.is_subdomain_of(&r.suffix))
+                })
+                .or_else(|| {
+                    self.conditional_rules
+                        .iter()
+                        .find(|r| qname.is_subdomain_of(&r.suffix))
+                })
         };
         let auth_label_count = if force_forward {
             None
         } else {
-            self.router
-                .matched_authoritative_zone_label_count(ctx.client_ip, &qname, qclass)
+            self.router.matched_authoritative_zone_label_count_context(
+                &view_select_ctx,
+                qname.as_name_ref(),
+                qclass,
+            )
         };
         let conditional_overrides_auth = matched_conditional
             .zip(auth_label_count)
@@ -364,8 +415,8 @@ where
                 );
                 return Ok(Some(resp));
             }
-            if let Some(meta) = self.router.handle_query_for_with_meta(
-                ctx.client_ip,
+            if let Some(meta) = self.router.handle_query_for_context_with_meta(
+                &view_select_ctx,
                 query_wire,
                 out_buf,
                 is_tcp,
@@ -409,9 +460,30 @@ where
             }
         }
 
+        let view_recursion = matched_view_ctx.and_then(|v| v.recursion);
+        if view_recursion == Some(false) {
+            let resp = encode_error_only(out_buf, id, qflags, ResponseCode::REFUSED, Some(qtype))?;
+            self.record_and_observe(
+                ctx,
+                elapsed_us,
+                resp,
+                DecisionMeta {
+                    profile: profile_name,
+                    qname: Some(qname.as_name_ref()),
+                    action: "refuse",
+                    matched_rule_id: policy_decision.and_then(|d| d.matched_rule_id),
+                    ede_code: None,
+                    served_stale: false,
+                },
+                || String::from("view_recursion_disabled"),
+            );
+            return Ok(Some(resp));
+        }
+
         // Admission check for forwarding resolution (applies deterministically regardless of
         // whether profiles is empty or non-empty).
-        let unmatched_disallows_forward = matched_profile.is_none()
+        let unmatched_disallows_forward = view_recursion != Some(true)
+            && matched_profile.is_none()
             && self.access_control.unmatched_client_policy
                 == UnmatchedClientPolicy::AuthoritativeOnly;
         if unmatched_disallows_forward || !self.is_recursive_permitted(ctx.client_ip) {
@@ -436,11 +508,13 @@ where
         // Forwarding resolution path (explicit resolver group fails closed if missing):
         // 1. Explicit PolicyAction::Forward(group)
         // 2. Longest-suffix matching ConditionalForwardRule
-        // 3. Matched ClientProfile::resolver_group (or legacy resolver_profile)
-        // 4. Default resolver when no explicit group is selected
+        // 3. Matched ViewContext::resolver_group
+        // 4. Matched ClientProfile::resolver_group (or legacy resolver_profile)
+        // 5. Default resolver when no explicit group is selected
         let explicit_group: Option<&str> = policy_forward_group
             .as_deref()
             .or_else(|| matched_conditional.map(|r| r.group.as_str()))
+            .or_else(|| matched_view_ctx.and_then(|v| v.resolver_group.as_deref()))
             .or_else(|| matched_profile.and_then(ClientProfile::effective_resolver_group));
 
         let selected_resolver: Option<&EmbeddedResolver<U, T>> = if let Some(group) = explicit_group

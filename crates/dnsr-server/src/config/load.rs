@@ -372,6 +372,53 @@ pub(super) fn resolve_config(
             });
         }
 
+        if let Some(ref res) = view.resolution {
+            if let Some(ref group_name) = res.resolver_group {
+                if group_name.trim().is_empty() {
+                    return Err(ServerError::ConfigValidation(format!(
+                        "view `{}` resolution.resolver_group must not be empty",
+                        view.name
+                    )));
+                }
+                let known = raw
+                    .forwarding
+                    .as_ref()
+                    .is_some_and(|fwd| fwd.groups.contains_key(group_name));
+                if !known {
+                    return Err(ServerError::ConfigValidation(format!(
+                        "view `{}` resolution.resolver_group references unknown upstream group `{group_name}`",
+                        view.name
+                    )));
+                }
+            }
+            if let Some(ref partition) = res.cache_partition
+                && partition.trim().is_empty()
+            {
+                return Err(ServerError::ConfigValidation(format!(
+                    "view `{}` resolution.cache_partition must not be empty",
+                    view.name
+                )));
+            }
+            for rule in &res.conditional_forward {
+                let _ = Name::from_presentation(&rule.suffix).map_err(|err| {
+                    ServerError::ConfigValidation(format!(
+                        "view `{}` resolution.conditional_forward suffix `{}` is invalid: {err}",
+                        view.name, rule.suffix
+                    ))
+                })?;
+                let known = raw
+                    .forwarding
+                    .as_ref()
+                    .is_some_and(|fwd| fwd.groups.contains_key(&rule.group));
+                if !known {
+                    return Err(ServerError::ConfigValidation(format!(
+                        "view `{}` resolution.conditional_forward references unknown upstream group `{}`",
+                        view.name, rule.group
+                    )));
+                }
+            }
+        }
+
         resolved_views.push(ResolvedViewConfig {
             name: view.name,
             match_clients,
@@ -381,6 +428,7 @@ pub(super) fn resolve_config(
             is_default: view.default,
             zone_sets: view.zone_sets,
             policy_sets: view.policy_sets,
+            resolution: view.resolution,
             zones,
         });
     }

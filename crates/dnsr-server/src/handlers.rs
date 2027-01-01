@@ -1,19 +1,19 @@
 //! Sync and async UDP/TCP/DoT/DoH server handlers backed by thread-local snapshot caching.
 
 use std::cell::RefCell;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
-use dnsr_authoritative::{AxfrServePolicy, handle_tcp_axfr_query};
+use dnsr_authoritative::{AxfrServePolicy, ViewSelectContext, handle_tcp_axfr_query};
 use dnsr_net::{
     AsyncDnsServerHandler, CookieEngine, DnsServerHandler, ServerHandlerFuture, SyncFastPath,
     TcpQueryOutcome, apply_cookie_echo, apply_nsid_echo,
 };
 use dnsr_observe::{MetricsRegistry, QueryObservation, TransportKind};
-use dnsr_proto::{RecordType, ResponseCode};
-use dnsr_service::{AsyncQueryService, DecisionLog, QueryContext, SyncFastPathMeta};
+use dnsr_proto::{MessageView, Name, RecordType, ResourceLimits, ResponseCode};
+use dnsr_service::{DecisionLog, QueryContext, SyncFastPathMeta};
 
 use crate::config::{ResolvedSecondaryZoneConfig, current_epoch_secs};
 use crate::publish::PublicationCoordinator;
@@ -81,8 +81,67 @@ pub(crate) struct RuntimeHandler {
     pub(crate) notify_tx: Option<tokio::sync::mpsc::Sender<dnsr_proto::Name>>,
 }
 
+fn extract_tsig_key_name(query: &[u8]) -> Option<Name> {
+    let arcount = u16::from_be_bytes([*query.get(10)?, *query.get(11)?]);
+    if arcount == 0 {
+        return None;
+    }
+    let view = MessageView::parse(query, ResourceLimits::DEFAULT).ok()?;
+    view.additionals()
+        .find(|rr| rr.rtype() == RecordType::TSIG)
+        .map(|rr| rr.name().to_owned_name())
+}
+
+fn query_rd_flag(query: &[u8]) -> bool {
+    query.get(2).is_some_and(|b| (b & 0x01) != 0)
+}
+
 impl DnsServerHandler for RuntimeHandler {
     fn handle_udp(&self, peer: SocketAddr, query: &[u8], resp_buf: &mut [u8]) -> Option<usize> {
+        self.handle_udp_inner(peer, None, query, resp_buf)
+    }
+
+    fn handle_udp_with_dest(
+        &self,
+        peer: SocketAddr,
+        destination_ip: IpAddr,
+        query: &[u8],
+        resp_buf: &mut [u8],
+    ) -> Option<usize> {
+        self.handle_udp_inner(peer, Some(destination_ip), query, resp_buf)
+    }
+
+    fn handle_tcp(&self, peer: SocketAddr, query: &[u8], resp_buf: &mut [u8]) -> TcpQueryOutcome {
+        self.handle_tcp_inner(peer, None, query, resp_buf)
+    }
+
+    fn handle_tcp_with_dest(
+        &self,
+        peer: SocketAddr,
+        destination_ip: IpAddr,
+        query: &[u8],
+        resp_buf: &mut [u8],
+    ) -> TcpQueryOutcome {
+        self.handle_tcp_inner(peer, Some(destination_ip), query, resp_buf)
+    }
+
+    fn on_drop(&self) {
+        self.metrics.record_dropped_query();
+    }
+
+    fn on_error(&self) {
+        self.metrics.record_error();
+    }
+}
+
+impl RuntimeHandler {
+    fn handle_udp_inner(
+        &self,
+        peer: SocketAddr,
+        destination_ip: Option<IpAddr>,
+        query: &[u8],
+        resp_buf: &mut [u8],
+    ) -> Option<usize> {
         if !self.secondary_zones.is_empty()
             && let Some(len) = handle_inbound_notify(
                 &self.secondary_zones,
@@ -121,9 +180,24 @@ impl DnsServerHandler for RuntimeHandler {
                         qtype: None,
                     }));
                 }
-                let res = snap
-                    .router
-                    .handle_query_for_with_meta(peer.ip(), query, resp_buf, false);
+                let res = if snap.router.uses_extended_selectors() {
+                    let tsig_key = snap
+                        .router
+                        .uses_tsig_selectors()
+                        .then(|| extract_tsig_key_name(query))
+                        .flatten();
+                    let vctx = ViewSelectContext {
+                        client_ip: peer.ip(),
+                        destination_ip,
+                        tsig_key: tsig_key.as_ref(),
+                        rd: query_rd_flag(query),
+                    };
+                    snap.router
+                        .handle_query_for_context_with_meta(&vctx, query, resp_buf, false)
+                } else {
+                    snap.router
+                        .handle_query_for_with_meta(peer.ip(), query, resp_buf, false)
+                };
                 match res {
                     Ok(Some(mut meta)) => {
                         if let Some(ref nsid) = snap.config.identity.nsid {
@@ -168,7 +242,13 @@ impl DnsServerHandler for RuntimeHandler {
         }
     }
 
-    fn handle_tcp(&self, peer: SocketAddr, query: &[u8], resp_buf: &mut [u8]) -> TcpQueryOutcome {
+    fn handle_tcp_inner(
+        &self,
+        peer: SocketAddr,
+        destination_ip: Option<IpAddr>,
+        query: &[u8],
+        resp_buf: &mut [u8],
+    ) -> TcpQueryOutcome {
         if !self.secondary_zones.is_empty()
             && let Some(len) = handle_inbound_notify(
                 &self.secondary_zones,
@@ -218,6 +298,22 @@ impl DnsServerHandler for RuntimeHandler {
                     query,
                 ) {
                     TcpDispatch::Axfr(axfr.rcode(), axfr.into_frames())
+                } else if snap.router.uses_extended_selectors() {
+                    let tsig_key = snap
+                        .router
+                        .uses_tsig_selectors()
+                        .then(|| extract_tsig_key_name(query))
+                        .flatten();
+                    let vctx = ViewSelectContext {
+                        client_ip: peer.ip(),
+                        destination_ip,
+                        tsig_key: tsig_key.as_ref(),
+                        rd: query_rd_flag(query),
+                    };
+                    TcpDispatch::Query(
+                        snap.router
+                            .handle_query_for_context_with_meta(&vctx, query, resp_buf, true),
+                    )
                 } else {
                     TcpDispatch::Query(snap.router.handle_query_for_with_meta(
                         peer.ip(),
@@ -266,14 +362,6 @@ impl DnsServerHandler for RuntimeHandler {
             }
         }
     }
-
-    fn on_drop(&self) {
-        self.metrics.record_dropped_query();
-    }
-
-    fn on_error(&self) {
-        self.metrics.record_error();
-    }
 }
 
 pub(crate) struct AsyncRuntimeHandler {
@@ -302,6 +390,74 @@ impl AsyncDnsServerHandler for AsyncRuntimeHandler {
     fn try_handle_udp_sync(
         &self,
         peer: SocketAddr,
+        query: &[u8],
+        resp_buf: &mut [u8],
+    ) -> SyncFastPath {
+        self.try_handle_udp_sync_inner(peer, None, query, resp_buf)
+    }
+
+    fn try_handle_udp_sync_with_dest(
+        &self,
+        peer: SocketAddr,
+        destination_ip: IpAddr,
+        query: &[u8],
+        resp_buf: &mut [u8],
+    ) -> SyncFastPath {
+        self.try_handle_udp_sync_inner(peer, Some(destination_ip), query, resp_buf)
+    }
+
+    fn handle_udp<'a>(
+        &'a self,
+        peer: SocketAddr,
+        query: &'a [u8],
+        resp_buf: &'a mut [u8],
+    ) -> ServerHandlerFuture<'a, Option<usize>> {
+        Box::pin(self.handle_udp_inner(peer, None, query, resp_buf))
+    }
+
+    fn handle_udp_with_dest<'a>(
+        &'a self,
+        peer: SocketAddr,
+        destination_ip: IpAddr,
+        query: &'a [u8],
+        resp_buf: &'a mut [u8],
+    ) -> ServerHandlerFuture<'a, Option<usize>> {
+        Box::pin(self.handle_udp_inner(peer, Some(destination_ip), query, resp_buf))
+    }
+
+    fn handle_tcp<'a>(
+        &'a self,
+        peer: SocketAddr,
+        query: &'a [u8],
+        resp_buf: &'a mut [u8],
+    ) -> ServerHandlerFuture<'a, TcpQueryOutcome> {
+        Box::pin(self.handle_tcp_inner(peer, None, query, resp_buf))
+    }
+
+    fn handle_tcp_with_dest<'a>(
+        &'a self,
+        peer: SocketAddr,
+        destination_ip: IpAddr,
+        query: &'a [u8],
+        resp_buf: &'a mut [u8],
+    ) -> ServerHandlerFuture<'a, TcpQueryOutcome> {
+        Box::pin(self.handle_tcp_inner(peer, Some(destination_ip), query, resp_buf))
+    }
+
+    fn on_drop(&self) {
+        self.metrics.record_dropped_query();
+    }
+
+    fn on_error(&self) {
+        self.metrics.record_error();
+    }
+}
+
+impl AsyncRuntimeHandler {
+    fn try_handle_udp_sync_inner(
+        &self,
+        peer: SocketAddr,
+        destination_ip: Option<IpAddr>,
         query: &[u8],
         resp_buf: &mut [u8],
     ) -> SyncFastPath {
@@ -349,8 +505,26 @@ impl AsyncDnsServerHandler for AsyncRuntimeHandler {
                     } else {
                         0
                     };
-                    let ctx = QueryContext::new(peer.ip(), TransportKind::Udp, received_at_us);
-                    match pipeline.try_handle_sync_with_meta(&ctx, query, resp_buf) {
+                    let ctx = match destination_ip {
+                        Some(dst) => QueryContext::with_destination(
+                            peer.ip(),
+                            dst,
+                            TransportKind::Udp,
+                            received_at_us,
+                        ),
+                        None => QueryContext::new(peer.ip(), TransportKind::Udp, received_at_us),
+                    };
+                    let tsig_key = snap
+                        .router
+                        .uses_tsig_selectors()
+                        .then(|| extract_tsig_key_name(query))
+                        .flatten();
+                    match pipeline.try_handle_sync_with_context(
+                        &ctx,
+                        tsig_key.as_ref(),
+                        query,
+                        resp_buf,
+                    ) {
                         SyncFastPathMeta::Handled(Some(mut resp)) => {
                             if let Some(ref nsid) = snap.config.identity.nsid {
                                 let cap = resp_buf.len();
@@ -428,13 +602,14 @@ impl AsyncDnsServerHandler for AsyncRuntimeHandler {
         }
     }
 
-    fn handle_udp<'a>(
+    async fn handle_udp_inner<'a>(
         &'a self,
         peer: SocketAddr,
+        destination_ip: Option<IpAddr>,
         query: &'a [u8],
         resp_buf: &'a mut [u8],
-    ) -> ServerHandlerFuture<'a, Option<usize>> {
-        Box::pin(async move {
+    ) -> Option<usize> {
+        {
             let snap = self.current_snapshot();
             let started = self.observability_enabled.then(Instant::now);
             if let Some(len) =
@@ -456,8 +631,24 @@ impl AsyncDnsServerHandler for AsyncRuntimeHandler {
             }
             if let Some(ref pipeline) = snap.pipeline {
                 let received_at_us = current_epoch_secs().saturating_mul(1_000_000);
-                let ctx = QueryContext::new(peer.ip(), TransportKind::Udp, received_at_us);
-                match pipeline.handle_async(&ctx, query, resp_buf, 0).await {
+                let ctx = match destination_ip {
+                    Some(dst) => QueryContext::with_destination(
+                        peer.ip(),
+                        dst,
+                        TransportKind::Udp,
+                        received_at_us,
+                    ),
+                    None => QueryContext::new(peer.ip(), TransportKind::Udp, received_at_us),
+                };
+                let tsig_key = snap
+                    .router
+                    .uses_tsig_selectors()
+                    .then(|| extract_tsig_key_name(query))
+                    .flatten();
+                match pipeline
+                    .handle_async_with_tsig(&ctx, tsig_key.as_ref(), query, resp_buf, 0)
+                    .await
+                {
                     Ok(Some(resp)) => {
                         let mut len = resp.bytes_written;
                         if let Some(ref nsid) = snap.config.identity.nsid {
@@ -524,16 +715,17 @@ impl AsyncDnsServerHandler for AsyncRuntimeHandler {
                     }
                 }
             }
-        })
+        }
     }
 
-    fn handle_tcp<'a>(
+    async fn handle_tcp_inner<'a>(
         &'a self,
         peer: SocketAddr,
+        destination_ip: Option<IpAddr>,
         query: &'a [u8],
         resp_buf: &'a mut [u8],
-    ) -> ServerHandlerFuture<'a, TcpQueryOutcome> {
-        Box::pin(async move {
+    ) -> TcpQueryOutcome {
+        {
             if !self.secondary_zones.is_empty()
                 && let Some(len) = handle_inbound_notify(
                     &self.secondary_zones,
@@ -595,8 +787,24 @@ impl AsyncDnsServerHandler for AsyncRuntimeHandler {
 
             if let Some(ref pipeline) = snap.pipeline {
                 let received_at_us = current_epoch_secs().saturating_mul(1_000_000);
-                let ctx = QueryContext::new(peer.ip(), TransportKind::Tcp, received_at_us);
-                match pipeline.handle_async(&ctx, query, resp_buf, 0).await {
+                let ctx = match destination_ip {
+                    Some(dst) => QueryContext::with_destination(
+                        peer.ip(),
+                        dst,
+                        TransportKind::Tcp,
+                        received_at_us,
+                    ),
+                    None => QueryContext::new(peer.ip(), TransportKind::Tcp, received_at_us),
+                };
+                let tsig_key = snap
+                    .router
+                    .uses_tsig_selectors()
+                    .then(|| extract_tsig_key_name(query))
+                    .flatten();
+                match pipeline
+                    .handle_async_with_tsig(&ctx, tsig_key.as_ref(), query, resp_buf, 0)
+                    .await
+                {
                     Ok(Some(resp)) => {
                         if let Some(started) = started {
                             let latency_us =
@@ -645,14 +853,6 @@ impl AsyncDnsServerHandler for AsyncRuntimeHandler {
                     }
                 }
             }
-        })
-    }
-
-    fn on_drop(&self) {
-        self.metrics.record_dropped_query();
-    }
-
-    fn on_error(&self) {
-        self.metrics.record_error();
+        }
     }
 }

@@ -26,7 +26,7 @@ pub use dns64::{DEFAULT_DNS64_PREFIX, Dns64Config};
 #[cfg(feature = "pipeline")]
 pub use pipeline::{
     AccessControl, ClientProfile, ConditionalForwardRule, DnsPipeline, EcsConfig, PipelineConfig,
-    SyncFastPathMeta, UnmatchedClientPolicy,
+    SyncFastPathMeta, UnmatchedClientPolicy, ViewContext,
 };
 pub use service::{AsyncQueryService, QueryContext, QueryService, ServiceFuture, ServiceResponse};
 pub use validated::{QueryValidationError, ValidatedQuery};
