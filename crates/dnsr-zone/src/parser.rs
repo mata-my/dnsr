@@ -79,7 +79,7 @@ pub fn parse_zone(
         limits.check_line_bytes(line.len())?;
     }
 
-    let logical_lines = tokenize(source)?;
+    let logical_lines = tokenize(source, limits)?;
     let mut doc = ZoneDocument::new(default_origin.clone(), class, limits);
 
     let mut current_origin = default_origin.clone();
@@ -270,8 +270,9 @@ fn is_unambiguous_class_token(text: &str) -> bool {
         .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn tokenize(source: &str) -> Result<Vec<LogicalLine>, ZoneError> {
+fn tokenize(source: &str, limits: ZoneLimits) -> Result<Vec<LogicalLine>, ZoneError> {
     let raw = source.as_bytes();
+    let max_logical_lines = limits.max_records.saturating_mul(2).saturating_add(64);
     let mut lines = Vec::new();
     let mut cur_tokens: Vec<Token> = Vec::new();
     let mut cur_starts_with_ws = false;
@@ -292,6 +293,11 @@ fn tokenize(source: &str) -> Result<Vec<LogicalLine>, ZoneError> {
             }
             b'\n' => {
                 if paren_depth == 0 && !cur_tokens.is_empty() {
+                    if lines.len() >= max_logical_lines {
+                        return Err(ZoneError::ResourceLimitExceeded {
+                            limit: "max_records",
+                        });
+                    }
                     lines.push(LogicalLine {
                         starts_with_ws: cur_starts_with_ws,
                         tokens: std::mem::take(&mut cur_tokens),
@@ -436,6 +442,11 @@ fn tokenize(source: &str) -> Result<Vec<LogicalLine>, ZoneError> {
         ));
     }
     if !cur_tokens.is_empty() {
+        if lines.len() >= max_logical_lines {
+            return Err(ZoneError::ResourceLimitExceeded {
+                limit: "max_records",
+            });
+        }
         lines.push(LogicalLine {
             starts_with_ws: cur_starts_with_ws,
             tokens: cur_tokens,
@@ -655,6 +666,17 @@ fn parse_txt(tokens: &[Token], type_tok: &Token) -> Result<RData, ZoneError> {
     Ok(RData::TXT(txt))
 }
 
+fn check_rdata_wire_len(wire_len: usize, type_tok: &Token, label: &str) -> Result<(), ZoneError> {
+    if wire_len > usize::from(u16::MAX) {
+        return Err(parse_err(
+            type_tok.line,
+            type_tok.column,
+            format!("{label} wire length {wire_len} exceeds 65535 octets"),
+        ));
+    }
+    Ok(())
+}
+
 fn parse_dnskey(tokens: &[Token], type_tok: &Token) -> Result<Dnskey, ZoneError> {
     if tokens.len() < 4 {
         return Err(parse_err(
@@ -669,6 +691,7 @@ fn parse_dnskey(tokens: &[Token], type_tok: &Token) -> Result<Dnskey, ZoneError>
     let key_b64 = join_unquoted(tokens.get(3..).unwrap_or(&[]), "DNSKEY public key")?;
     let public_key =
         decode_base64(&key_b64).map_err(|msg| parse_err(type_tok.line, type_tok.column, msg))?;
+    check_rdata_wire_len(4usize.saturating_add(public_key.len()), type_tok, "DNSKEY")?;
     Ok(Dnskey::new(
         flags,
         protocol,
@@ -690,6 +713,7 @@ fn parse_ds(tokens: &[Token], type_tok: &Token) -> Result<Ds, ZoneError> {
     let digest_type = parse_int_at::<u8>(tokens, 2, "DS digest type", type_tok)?;
     let hex = join_unquoted(tokens.get(3..).unwrap_or(&[]), "DS digest")?;
     let digest = decode_hex(&hex).map_err(|msg| parse_err(type_tok.line, type_tok.column, msg))?;
+    check_rdata_wire_len(4usize.saturating_add(digest.len()), type_tok, "DS")?;
     Ok(Ds::new(
         key_tag,
         algorithm,
@@ -735,6 +759,13 @@ fn parse_rrsig(tokens: &[Token], origin: &Name, type_tok: &Token) -> Result<RDat
     let sig_b64 = join_unquoted(tokens.get(8..).unwrap_or(&[]), "RRSIG signature")?;
     let signature =
         decode_base64(&sig_b64).map_err(|msg| parse_err(type_tok.line, type_tok.column, msg))?;
+    check_rdata_wire_len(
+        18usize
+            .saturating_add(signer_name.wire_len())
+            .saturating_add(signature.len()),
+        type_tok,
+        "RRSIG",
+    )?;
     Ok(RData::RRSIG(Rrsig {
         type_covered,
         algorithm,
@@ -888,6 +919,13 @@ fn parse_caa(tokens: &[Token], type_tok: &Token) -> Result<RData, ZoneError> {
         ));
     }
     let value = val_tok.raw_bytes()?;
+    check_rdata_wire_len(
+        2usize
+            .saturating_add(tag_str.len())
+            .saturating_add(value.len()),
+        type_tok,
+        "CAA",
+    )?;
     Ok(RData::CAA(Caa::new(
         flags,
         tag_str.as_bytes().to_vec().into_boxed_slice(),
@@ -934,6 +972,7 @@ fn parse_tlsa(tokens: &[Token], type_tok: &Token) -> Result<RData, ZoneError> {
     let hex = join_unquoted(tokens.get(3..).unwrap_or(&[]), "TLSA certificate data")?;
     let cert_data =
         decode_hex(&hex).map_err(|msg| parse_err(type_tok.line, type_tok.column, msg))?;
+    check_rdata_wire_len(3usize.saturating_add(cert_data.len()), type_tok, "TLSA")?;
     Ok(RData::TLSA(Tlsa::new(
         usage,
         selector,
@@ -955,6 +994,7 @@ fn parse_sshfp(tokens: &[Token], type_tok: &Token) -> Result<RData, ZoneError> {
     let hex = join_unquoted(tokens.get(2..).unwrap_or(&[]), "SSHFP fingerprint")?;
     let fingerprint =
         decode_hex(&hex).map_err(|msg| parse_err(type_tok.line, type_tok.column, msg))?;
+    check_rdata_wire_len(2usize.saturating_add(fingerprint.len()), type_tok, "SSHFP")?;
     Ok(RData::SSHFP(Sshfp::new(
         algorithm,
         fp_type,

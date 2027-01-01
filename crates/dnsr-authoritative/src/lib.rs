@@ -27,8 +27,9 @@ pub use transfer::axfr_fetch;
 pub use transfer::{
     AxfrLimits, AxfrMessageIter, AxfrProgress, AxfrQueryResponse, AxfrReceiver, AxfrServePolicy,
     IxfrOutcome, IxfrProgress, IxfrReceiver, IxfrResponseKind, JournalEntry, SecondaryAction,
-    SecondaryState, TransferError, TsigTransferParams, ZoneJournal, build_notify, build_notify_ack,
-    encode_axfr_messages, encode_ixfr_messages, handle_tcp_axfr_query, parse_notify,
+    SecondaryState, TransferError, TsigTransferParams, ZoneAxfrAcl, ZoneJournal, build_notify,
+    build_notify_ack, encode_axfr_messages, encode_ixfr_messages, handle_tcp_axfr_query,
+    handle_tcp_axfr_query_with_context, parse_notify,
 };
 pub use update::{
     UpdateAcl, UpdateOutcome, UpdateOwnerScope, apply_rfc2136_update, build_update_message,

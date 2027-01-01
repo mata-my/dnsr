@@ -17,6 +17,15 @@ use dnsr_zone::{
 
 const MAX_UPDATE_RESPONSE_BYTES: usize = 4096;
 
+/// Maximum number of resource records allowed in a single RFC 2136 `UPDATE` message.
+pub const MAX_UPDATE_RECORDS: usize = 1024;
+
+/// Absolute minimum wire size of a single DNS resource record (root + TYPE + CLASS + TTL + RDLEN).
+const MIN_UPDATE_RR_WIRE_BYTES: usize = 11;
+
+/// Conservative divisor used when pre-allocating record vectors from remaining wire bytes.
+const UPDATE_RR_ALLOC_DIVISOR: usize = 12;
+
 /// Owner matching constraint for an [`UpdateAcl`] rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateOwnerScope {
@@ -149,11 +158,37 @@ fn parse_update_message(wire_msg: &[u8]) -> Result<(Header, ParsedUpdateMessage)
     let zone_class =
         RecordClass::from_u16(cursor.read_u16_be().map_err(|_| ResponseCode::FORMERR)?);
 
-    let mut prerequisites = Vec::with_capacity(usize::from(header.ancount));
+    let pr_count = usize::from(header.ancount);
+    let upd_count = usize::from(header.nscount);
+    let add_count = usize::from(header.arcount);
+    let total_count = pr_count
+        .checked_add(upd_count)
+        .and_then(|n| n.checked_add(add_count))
+        .ok_or(ResponseCode::FORMERR)?;
+    if pr_count > MAX_UPDATE_RECORDS
+        || upd_count > MAX_UPDATE_RECORDS
+        || total_count > MAX_UPDATE_RECORDS
+    {
+        return Err(ResponseCode::FORMERR);
+    }
+    if total_count
+        .checked_mul(MIN_UPDATE_RR_WIRE_BYTES)
+        .is_none_or(|need| need > cursor.remaining())
+    {
+        return Err(ResponseCode::FORMERR);
+    }
+
+    let prereq_cap = pr_count
+        .min(cursor.remaining() / UPDATE_RR_ALLOC_DIVISOR)
+        .min(MAX_UPDATE_RECORDS);
+    let mut prerequisites = Vec::with_capacity(prereq_cap);
     for _ in 0..header.ancount {
         prerequisites.push(parse_update_record(&mut cursor)?);
     }
-    let mut updates = Vec::with_capacity(usize::from(header.nscount));
+    let upd_cap = upd_count
+        .min(cursor.remaining() / UPDATE_RR_ALLOC_DIVISOR)
+        .min(MAX_UPDATE_RECORDS);
+    let mut updates = Vec::with_capacity(upd_cap);
     for _ in 0..header.nscount {
         updates.push(parse_update_record(&mut cursor)?);
     }
@@ -388,11 +423,14 @@ pub fn apply_rfc2136_update(
         }
     }
 
-    // Stage mutable RR map cloned from current snapshot.
-    let mut records: Vec<ResourceRecord> = Vec::new();
+    // Stage mutable RR map cloned from current snapshot, keyed by (owner, rtype).
+    let mut staged: BTreeMap<(Name, RecordType), Vec<ResourceRecord>> = BTreeMap::new();
     for node in snapshot.nodes() {
         for rrset in &node.rrsets {
-            records.extend(rrset.to_records());
+            staged
+                .entry((node.owner.clone(), rrset.rtype()))
+                .or_default()
+                .extend(rrset.to_records());
         }
     }
 
@@ -400,12 +438,11 @@ pub fn apply_rfc2136_update(
     let mut mutated = false;
     for upd in &msg.updates {
         match (upd.rclass, upd.rtype, &upd.rdata) {
-            (RecordClass::IN, _, Some(rd)) => {
-                let duplicate = records
-                    .iter()
-                    .any(|rr| rr.name == upd.name && rr.rtype() == upd.rtype && rr.rdata == *rd);
+            (RecordClass::IN, rtype, Some(rd)) => {
+                let bucket = staged.entry((upd.name.clone(), rtype)).or_default();
+                let duplicate = bucket.iter().any(|rr| rr.rdata == *rd);
                 if !duplicate {
-                    records.push(ResourceRecord::new(
+                    bucket.push(ResourceRecord::new(
                         upd.name.clone(),
                         RecordClass::IN,
                         Ttl::from_wire(upd.ttl),
@@ -415,25 +452,35 @@ pub fn apply_rfc2136_update(
                 }
             }
             (RecordClass::ANY, RecordType::ANY, None) => {
-                let before = records.len();
-                records.retain(|rr| {
-                    if rr.name != upd.name {
-                        return true;
+                let start = (upd.name.clone(), RecordType::from_u16(0));
+                let end = (upd.name.clone(), RecordType::from_u16(u16::MAX));
+                let to_remove: Vec<(Name, RecordType)> = staged
+                    .range(start..=end)
+                    .filter_map(|((name, rt), bucket)| {
+                        if bucket.is_empty() {
+                            return None;
+                        }
+                        // RFC 2136 §2.5.3: preserve apex SOA and apex NS.
+                        if *name == *origin && matches!(*rt, RecordType::SOA | RecordType::NS) {
+                            return None;
+                        }
+                        Some((name.clone(), *rt))
+                    })
+                    .collect();
+                for key in to_remove {
+                    if staged.remove(&key).is_some() {
+                        mutated = true;
                     }
-                    // RFC 2136 §2.5.3: preserve apex SOA and apex NS.
-                    rr.name == *origin && matches!(rr.rtype(), RecordType::SOA | RecordType::NS)
-                });
-                if records.len() != before {
-                    mutated = true;
                 }
             }
             (RecordClass::ANY, rtype, None) => {
                 if upd.name == *origin && matches!(rtype, RecordType::SOA | RecordType::NS) {
                     continue;
                 }
-                let before = records.len();
-                records.retain(|rr| !(rr.name == upd.name && rr.rtype() == rtype));
-                if records.len() != before {
+                if staged
+                    .remove(&(upd.name.clone(), rtype))
+                    .is_some_and(|bucket| !bucket.is_empty())
+                {
                     mutated = true;
                 }
             }
@@ -441,20 +488,21 @@ pub fn apply_rfc2136_update(
                 if upd.name == *origin && rtype == RecordType::SOA {
                     continue;
                 }
-                if upd.name == *origin && rtype == RecordType::NS {
-                    let ns_count = records
-                        .iter()
-                        .filter(|rr| rr.name == *origin && rr.rtype() == RecordType::NS)
-                        .count();
-                    if ns_count <= 1 {
+                let key = (upd.name.clone(), rtype);
+                let mut remove_empty = false;
+                if let Some(bucket) = staged.get_mut(&key) {
+                    if upd.name == *origin && rtype == RecordType::NS && bucket.len() <= 1 {
                         continue;
                     }
+                    let before = bucket.len();
+                    bucket.retain(|rr| rr.rdata != *rd);
+                    if bucket.len() != before {
+                        mutated = true;
+                    }
+                    remove_empty = bucket.is_empty();
                 }
-                let before = records.len();
-                records
-                    .retain(|rr| !(rr.name == upd.name && rr.rtype() == rtype && rr.rdata == *rd));
-                if records.len() != before {
-                    mutated = true;
+                if remove_empty {
+                    staged.remove(&key);
                 }
             }
             _ => {
@@ -479,32 +527,23 @@ pub fn apply_rfc2136_update(
 
     // Bump apex SOA serial (RFC 1982 wrapping increment).
     let mut new_serial: Option<Serial> = None;
-    for rr in &mut records {
-        if rr.name == *origin
-            && rr.rtype() == RecordType::SOA
-            && let RData::SOA(ref mut soa) = rr.rdata
-        {
-            let next = Serial::new(soa.serial.to_u32().wrapping_add(1));
-            soa.serial = next;
-            new_serial = Some(next);
-            break;
+    if let Some(soa_bucket) = staged.get_mut(&(origin.clone(), RecordType::SOA)) {
+        for rr in soa_bucket {
+            if let RData::SOA(ref mut soa) = rr.rdata {
+                let next = Serial::new(soa.serial.to_u32().wrapping_add(1));
+                soa.serial = next;
+                new_serial = Some(next);
+                break;
+            }
         }
     }
     let Some(serial) = new_serial else {
         return reject_outcome(header.id, header.flags, ResponseCode::SERVFAIL, sign_ctx);
     };
 
-    // Re-group records into a ZoneDocument and compile immutable snapshot.
+    // Compile immutable snapshot directly from the ordered staged RR map.
     let mut doc = ZoneDocument::new(origin.clone(), snapshot.class(), ZoneLimits::DEFAULT);
-    // Insert apex SOA first, then remaining records grouped cleanly.
-    let mut grouped: BTreeMap<(Name, RecordType), Vec<ResourceRecord>> = BTreeMap::new();
-    for rr in records {
-        grouped
-            .entry((rr.name.clone(), rr.rtype()))
-            .or_default()
-            .push(rr);
-    }
-    for (_, group) in grouped {
+    for (_, group) in staged {
         for rr in group {
             if doc.push_record(rr).is_err() {
                 return reject_outcome(header.id, header.flags, ResponseCode::SERVFAIL, sign_ctx);

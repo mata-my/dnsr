@@ -126,6 +126,14 @@ fn format_rdata(rdata: &RData, scratch: &mut Option<Vec<u8>>) -> Result<String, 
         }
         RData::SRV(s) => format!("{} {} {} {}", s.priority, s.weight, s.port, s.target),
         RData::CAA(c) => {
+            if c.tag.is_empty() || c.tag.len() > 255 || !c.tag.iter().all(u8::is_ascii_alphanumeric)
+            {
+                return Err(ZoneError::Parse {
+                    line: 0,
+                    column: 0,
+                    message: String::from("CAA tag must be 1..=255 ASCII alphanumeric bytes"),
+                });
+            }
             let mut out = format!("{} ", c.flags);
             for &b in &c.tag {
                 out.push(char::from(b));

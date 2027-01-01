@@ -1,7 +1,8 @@
 //! Zone input source descriptors and off-hot-path synchronous zone loaders.
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -120,7 +121,25 @@ impl ZoneSourceLoader for FileZoneSource {
         let Some(path) = self.entries.get(&(origin.clone(), class)) else {
             return Ok(None);
         };
-        let text = fs::read_to_string(path)?;
+        let meta = fs::metadata(path)?;
+        if !meta.is_file() {
+            return Err(ZoneError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("zone source is not a regular file: {}", path.display()),
+            )));
+        }
+        let max_bytes = u64::try_from(self.limits.max_file_bytes).unwrap_or(u64::MAX);
+        let mut buf = Vec::new();
+        File::open(path)?
+            .take(max_bytes.saturating_add(1))
+            .read_to_end(&mut buf)?;
+        self.limits.check_file_bytes(buf.len())?;
+        let text = String::from_utf8(buf).map_err(|err| {
+            ZoneError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("zone file is not valid UTF-8: {err}"),
+            ))
+        })?;
         let doc = parse_zone(&text, origin, class, self.limits)?;
         let serial = doc
             .records()

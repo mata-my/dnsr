@@ -1,17 +1,21 @@
 //! Async dual-stack UDP and RFC 7766 TCP authoritative DNS server with atomic router reload.
 
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use dnsr_dnssec::{TsigKey, verify_message};
 use dnsr_net::{
     BoundDnsServer, DEFAULT_UDP_BUF_BYTES, DnsServerHandler, RunningDnsServer,
     ServerListenerConfig, TcpQueryOutcome, TransportLimits,
 };
+use dnsr_proto::{MessageView, Name, RecordType, ResourceLimits};
 
-use crate::transfer::axfr::{AxfrServePolicy, handle_tcp_axfr_query};
-use crate::views::ViewRouter;
+use crate::transfer::axfr::{
+    AxfrServePolicy, current_epoch_secs, handle_tcp_axfr_query_with_context,
+};
+use crate::views::{ViewRouter, ViewSelectContext};
 
 /// Default maximum concurrent in-flight queries across UDP and TCP listeners.
 pub const DEFAULT_MAX_IN_FLIGHT: usize = dnsr_net::DEFAULT_MAX_IN_FLIGHT;
@@ -44,6 +48,8 @@ pub struct ServerConfig {
     pub transport_limits: TransportLimits,
     /// Optional explicit opt-in policy authorizing TCP AXFR zone transfers (`None` denies all).
     pub axfr_policy: Option<AxfrServePolicy>,
+    /// Optional TSIG keys verified for extended view selection on UDP and TCP queries.
+    pub tsig_keys: Vec<TsigKey>,
 }
 
 impl Default for ServerConfig {
@@ -57,6 +63,7 @@ impl Default for ServerConfig {
             tcp_read_timeout: DEFAULT_TCP_READ_TIMEOUT,
             transport_limits: TransportLimits::DEFAULT,
             axfr_policy: None,
+            tsig_keys: Vec::new(),
         }
     }
 }
@@ -64,31 +71,126 @@ impl Default for ServerConfig {
 struct AuthoritativeHandler {
     router: Arc<RwLock<Arc<ViewRouter>>>,
     axfr_policy: Option<Arc<AxfrServePolicy>>,
+    tsig_keys: Arc<Vec<TsigKey>>,
 }
 
-impl DnsServerHandler for AuthoritativeHandler {
-    fn handle_udp(&self, peer: SocketAddr, query: &[u8], resp_buf: &mut [u8]) -> Option<usize> {
-        let active_router = read_router(&self.router);
-        active_router
-            .handle_query_for(peer.ip(), query, resp_buf, false)
-            .ok()
-            .flatten()
+impl AuthoritativeHandler {
+    fn extract_verified_tsig_key_name(&self, query: &[u8]) -> Option<Name> {
+        if self.tsig_keys.is_empty() {
+            return None;
+        }
+        let arcount = u16::from_be_bytes([*query.get(10)?, *query.get(11)?]);
+        if arcount == 0 {
+            return None;
+        }
+        let view = MessageView::parse(query, ResourceLimits::DEFAULT).ok()?;
+        let claimed = view
+            .additionals()
+            .find(|rr| rr.rtype() == RecordType::TSIG)?
+            .name()
+            .to_owned_name();
+        let key = self.tsig_keys.iter().find(|k| k.name() == &claimed)?;
+        verify_message(query, key, current_epoch_secs(), None).ok()?;
+        Some(claimed)
     }
 
-    fn handle_tcp(&self, peer: SocketAddr, query: &[u8], resp_buf: &mut [u8]) -> TcpQueryOutcome {
+    fn dispatch_query(
+        &self,
+        active_router: &ViewRouter,
+        peer: SocketAddr,
+        destination_ip: Option<IpAddr>,
+        query: &[u8],
+        resp_buf: &mut [u8],
+        is_tcp: bool,
+    ) -> Option<usize> {
+        if active_router.uses_extended_selectors() {
+            let tsig_key = active_router
+                .uses_tsig_selectors()
+                .then(|| self.extract_verified_tsig_key_name(query))
+                .flatten();
+            let rd = query.get(2).is_some_and(|b| (b & 0x01) != 0);
+            let ctx = ViewSelectContext {
+                client_ip: peer.ip(),
+                destination_ip,
+                tsig_key: tsig_key.as_ref(),
+                rd,
+            };
+            active_router
+                .handle_query_for_context_with_meta(&ctx, query, resp_buf, is_tcp)
+                .ok()
+                .flatten()
+                .map(|meta| meta.len)
+        } else {
+            active_router
+                .handle_query_for(peer.ip(), query, resp_buf, is_tcp)
+                .ok()
+                .flatten()
+        }
+    }
+
+    fn handle_udp_inner(
+        &self,
+        peer: SocketAddr,
+        destination_ip: Option<IpAddr>,
+        query: &[u8],
+        resp_buf: &mut [u8],
+    ) -> Option<usize> {
         let active_router = read_router(&self.router);
-        if let Some(axfr) = handle_tcp_axfr_query(
+        self.dispatch_query(&active_router, peer, destination_ip, query, resp_buf, false)
+    }
+
+    fn handle_tcp_inner(
+        &self,
+        peer: SocketAddr,
+        destination_ip: Option<IpAddr>,
+        query: &[u8],
+        resp_buf: &mut [u8],
+    ) -> TcpQueryOutcome {
+        let active_router = read_router(&self.router);
+        if let Some(axfr) = handle_tcp_axfr_query_with_context(
             &active_router,
             self.axfr_policy.as_deref(),
             peer.ip(),
+            destination_ip,
+            &self.tsig_keys,
             query,
         ) {
             return TcpQueryOutcome::Stream(axfr.into_frames());
         }
-        match active_router.handle_query_for(peer.ip(), query, resp_buf, true) {
-            Ok(Some(resp_len)) => TcpQueryOutcome::Single(resp_len),
-            _ => TcpQueryOutcome::Drop,
+        match self.dispatch_query(&active_router, peer, destination_ip, query, resp_buf, true) {
+            Some(resp_len) => TcpQueryOutcome::Single(resp_len),
+            None => TcpQueryOutcome::Drop,
         }
+    }
+}
+
+impl DnsServerHandler for AuthoritativeHandler {
+    fn handle_udp(&self, peer: SocketAddr, query: &[u8], resp_buf: &mut [u8]) -> Option<usize> {
+        self.handle_udp_inner(peer, None, query, resp_buf)
+    }
+
+    fn handle_udp_with_dest(
+        &self,
+        peer: SocketAddr,
+        destination_ip: IpAddr,
+        query: &[u8],
+        resp_buf: &mut [u8],
+    ) -> Option<usize> {
+        self.handle_udp_inner(peer, Some(destination_ip), query, resp_buf)
+    }
+
+    fn handle_tcp(&self, peer: SocketAddr, query: &[u8], resp_buf: &mut [u8]) -> TcpQueryOutcome {
+        self.handle_tcp_inner(peer, None, query, resp_buf)
+    }
+
+    fn handle_tcp_with_dest(
+        &self,
+        peer: SocketAddr,
+        destination_ip: IpAddr,
+        query: &[u8],
+        resp_buf: &mut [u8],
+    ) -> TcpQueryOutcome {
+        self.handle_tcp_inner(peer, Some(destination_ip), query, resp_buf)
     }
 }
 
@@ -103,9 +205,29 @@ impl AuthoritativeServer {
     /// Binds all configured UDP and TCP sockets and initializes the active [`ViewRouter`].
     pub async fn bind(config: ServerConfig, router: ViewRouter) -> Result<Self, io::Error> {
         let router = Arc::new(RwLock::new(Arc::new(router)));
+        let mut tsig_keys = config.tsig_keys;
+        if let Some(ref policy) = config.axfr_policy {
+            if let Some(ref key) = policy.tsig_key
+                && !tsig_keys
+                    .iter()
+                    .any(|existing| existing.name() == key.name())
+            {
+                tsig_keys.push(key.clone());
+            }
+            for acl in policy.per_zone_acls.values() {
+                if let Some(ref key) = acl.tsig_key
+                    && !tsig_keys
+                        .iter()
+                        .any(|existing| existing.name() == key.name())
+                {
+                    tsig_keys.push(key.clone());
+                }
+            }
+        }
         let handler = Arc::new(AuthoritativeHandler {
             router: Arc::clone(&router),
             axfr_policy: config.axfr_policy.map(Arc::new),
+            tsig_keys: Arc::new(tsig_keys),
         });
         let listener_cfg = ServerListenerConfig {
             udp_addrs: config.udp_addrs,

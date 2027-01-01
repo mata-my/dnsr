@@ -1,6 +1,6 @@
 //! RFC 5936 AXFR multi-message stream encoder, streaming receiver, serve policy, and TCP client.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -13,7 +13,7 @@ use dnsr_proto::{
 use dnsr_zone::{ZoneDocument, ZoneLimits, ZoneSnapshot};
 
 use crate::transfer::error::TransferError;
-use crate::views::{IpNet, ViewRouter};
+use crate::views::{IpNet, ViewRouter, ViewSelectContext};
 
 /// Default maximum number of TCP DNS messages permitted in one AXFR transfer.
 pub const DEFAULT_AXFR_MAX_MESSAGES: usize = 10_000;
@@ -51,6 +51,34 @@ impl Default for AxfrLimits {
     }
 }
 
+/// Per-zone AXFR authorization rule restricting transfers of a single `(origin, class)` zone.
+#[derive(Debug, Clone)]
+pub struct ZoneAxfrAcl {
+    /// Client CIDR prefixes permitted to transfer this zone (empty denies all clients).
+    pub allowed_clients: Vec<IpNet>,
+    /// Optional TSIG key required to authenticate AXFR queries for this zone.
+    pub tsig_key: Option<TsigKey>,
+}
+
+impl ZoneAxfrAcl {
+    /// Creates a per-zone AXFR ACL permitting `allowed_clients` with optional TSIG authentication.
+    #[must_use]
+    pub const fn new(allowed_clients: Vec<IpNet>, tsig_key: Option<TsigKey>) -> Self {
+        Self {
+            allowed_clients,
+            tsig_key,
+        }
+    }
+
+    /// Returns `true` when `client_ip` matches at least one configured allowed CIDR prefix.
+    #[must_use]
+    pub fn is_client_allowed(&self, client_ip: IpAddr) -> bool {
+        self.allowed_clients
+            .iter()
+            .any(|net| net.contains(client_ip))
+    }
+}
+
 /// Explicit opt-in policy authorizing TCP AXFR requests on [`crate::AuthoritativeServer`].
 #[derive(Debug, Clone)]
 pub struct AxfrServePolicy {
@@ -62,6 +90,10 @@ pub struct AxfrServePolicy {
     pub fudge: u16,
     /// Resource limits enforced when encoding AXFR response streams.
     pub limits: AxfrLimits,
+    /// Optional per-zone ACL overrides keyed by `(zone_origin, zone_class)`.
+    pub per_zone_acls: BTreeMap<(Name, RecordClass), ZoneAxfrAcl>,
+    /// When `true`, denies AXFR for any zone missing an entry in `per_zone_acls`.
+    pub require_explicit_zone_acl: bool,
 }
 
 impl AxfrServePolicy {
@@ -73,6 +105,8 @@ impl AxfrServePolicy {
             tsig_key,
             fudge: DEFAULT_AXFR_TSIG_FUDGE,
             limits: AxfrLimits::default(),
+            per_zone_acls: BTreeMap::new(),
+            require_explicit_zone_acl: false,
         }
     }
 
@@ -82,6 +116,25 @@ impl AxfrServePolicy {
         self.allowed_clients
             .iter()
             .any(|net| net.contains(client_ip))
+    }
+
+    /// Resolves the effective `(allowed_clients, tsig_key)` rule for `(origin, class)`.
+    ///
+    /// Returns `None` when `require_explicit_zone_acl` is `true` and `(origin, class)` has no
+    /// entry in `per_zone_acls`.
+    #[must_use]
+    pub fn effective_acl(
+        &self,
+        origin: &Name,
+        class: RecordClass,
+    ) -> Option<(&[IpNet], Option<&TsigKey>)> {
+        if let Some(zone_acl) = self.per_zone_acls.get(&(origin.clone(), class)) {
+            return Some((&zone_acl.allowed_clients, zone_acl.tsig_key.as_ref()));
+        }
+        if self.require_explicit_zone_acl {
+            return None;
+        }
+        Some((&self.allowed_clients, self.tsig_key.as_ref()))
     }
 }
 
@@ -427,6 +480,11 @@ pub fn encode_axfr_messages(
     };
 
     let origin = snapshot.origin();
+    if limits.max_records < 2 {
+        return Err(TransferError::LimitExceeded {
+            limit: "max_records",
+        });
+    }
     let mut stream_rrs: Vec<ResourceRecord> = Vec::new();
     stream_rrs.push(opening_soa.clone());
     for node in snapshot.nodes() {
@@ -438,6 +496,12 @@ pub fn encode_axfr_messages(
                 continue;
             }
             for rr in rrset.to_records() {
+                // Reserve one slot for the closing apex SOA before cloning further.
+                if stream_rrs.len().saturating_add(1) >= limits.max_records {
+                    return Err(TransferError::LimitExceeded {
+                        limit: "max_records",
+                    });
+                }
                 stream_rrs.push(rr);
             }
         }
@@ -779,6 +843,23 @@ pub fn handle_tcp_axfr_query(
     peer_ip: IpAddr,
     query_wire: &[u8],
 ) -> Option<AxfrQueryResponse> {
+    handle_tcp_axfr_query_with_context(router, policy, peer_ip, None, &[], query_wire)
+}
+
+/// Detects and prepares lazy RFC 5936 TCP AXFR responses against `router` and `policy`,
+/// threading `destination_ip`, verified TSIG key name, and query `RD` flag into view selection.
+///
+/// Enforces per-zone ACL rules (`policy.per_zone_acls` / `require_explicit_zone_acl`) before
+/// looking up the requested zone in the matched view.
+#[must_use]
+pub fn handle_tcp_axfr_query_with_context(
+    router: &ViewRouter,
+    policy: Option<&AxfrServePolicy>,
+    peer_ip: IpAddr,
+    destination_ip: Option<IpAddr>,
+    view_tsig_keys: &[TsigKey],
+    query_wire: &[u8],
+) -> Option<AxfrQueryResponse> {
     let view = dnsr_proto::MessageView::parse(query_wire, ResourceLimits::DEFAULT).ok()?;
     if view.header().flags.is_response()
         || view.header().flags.opcode() != OperationCode::QUERY
@@ -799,15 +880,21 @@ pub fn handle_tcp_axfr_query(
         return build_axfr_error_message(query_id, qflags, &question, ResponseCode::REFUSED)
             .map(AxfrQueryResponse::Error);
     };
-    if !policy.is_client_allowed(peer_ip) {
+    let Some((allowed_clients, effective_tsig_key)) =
+        policy.effective_acl(&question.qname, question.qclass)
+    else {
+        return build_axfr_error_message(query_id, qflags, &question, ResponseCode::REFUSED)
+            .map(AxfrQueryResponse::Error);
+    };
+    if !allowed_clients.iter().any(|net| net.contains(peer_ip)) {
         return build_axfr_error_message(query_id, qflags, &question, ResponseCode::REFUSED)
             .map(AxfrQueryResponse::Error);
     }
 
     let now = current_epoch_secs();
-    let req_mac = if let Some(ref key) = policy.tsig_key {
+    let (req_mac, mut verified_tsig_name) = if let Some(key) = effective_tsig_key {
         match verify_message(query_wire, key, now, None) {
-            Ok(verified) => Some(verified.mac),
+            Ok(verified) => (Some(verified.mac), Some(key.name().clone())),
             Err(_) => {
                 return build_axfr_error_message(
                     query_id,
@@ -819,10 +906,29 @@ pub fn handle_tcp_axfr_query(
             }
         }
     } else {
-        None
+        (None, None)
     };
 
-    let Some(snapshot) = router.select(peer_ip).and_then(|v| {
+    if verified_tsig_name.is_none() && router.uses_tsig_selectors() && !view_tsig_keys.is_empty() {
+        let claimed = view
+            .additionals()
+            .find(|rr| rr.rtype() == RecordType::TSIG)
+            .map(|rr| rr.name().to_owned_name());
+        if let Some(ref key_name) = claimed
+            && let Some(key) = view_tsig_keys.iter().find(|k| k.name() == key_name)
+            && verify_message(query_wire, key, now, None).is_ok()
+        {
+            verified_tsig_name = Some(key.name().clone());
+        }
+    }
+
+    let vctx = ViewSelectContext {
+        client_ip: peer_ip,
+        destination_ip,
+        tsig_key: verified_tsig_name.as_ref(),
+        rd: qflags.recursion_desired(),
+    };
+    let Some(snapshot) = router.select_context(&vctx).and_then(|v| {
         v.engine()
             .catalog()
             .get_exact_for_class(&question.qname, question.qclass)
@@ -831,7 +937,7 @@ pub fn handle_tcp_axfr_query(
             .map(AxfrQueryResponse::Error);
     };
 
-    let tsig_params = policy.tsig_key.as_ref().map(|key| TsigTransferParams {
+    let tsig_params = effective_tsig_key.map(|key| TsigTransferParams {
         key,
         request_mac: req_mac.as_deref(),
         now_epoch_secs: now,
