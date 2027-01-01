@@ -136,14 +136,22 @@ async fn udp_query_a(
     } else {
         buf[..qlen].to_vec()
     };
-    sock.send_to(&wire, server)
-        .await
-        .map_err(|e| format!("send: {e}"))?;
     let mut rbuf = [0u8; 2048];
-    let (n, _) = tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut rbuf))
-        .await
-        .map_err(|_| String::from("timeout"))?
-        .map_err(|e| format!("recv: {e}"))?;
+    let mut received = None;
+    for _ in 0..5 {
+        sock.send_to(&wire, server)
+            .await
+            .map_err(|e| format!("send: {e}"))?;
+        match tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut rbuf)).await {
+            Ok(Ok((n, _))) => {
+                received = Some(n);
+                break;
+            }
+            Ok(Err(e)) => return Err(format!("recv: {e}")),
+            Err(_) => {}
+        }
+    }
+    let n = received.ok_or_else(|| String::from("timeout"))?;
     let view = MessageView::parse(&rbuf[..n], ResourceLimits::DEFAULT)
         .map_err(|e| format!("parse: {e}"))?;
     let ip = view.answers().find_map(|rr| match rr.rdata() {

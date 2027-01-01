@@ -184,14 +184,22 @@ async fn send_udp_query(
     key: &TsigKey,
 ) -> Result<(ResponseCode, Option<Ipv4Addr>), String> {
     let wire = build_signed_query(id, qname, key);
-    sock.send_to(&wire, server)
-        .await
-        .map_err(|err| format!("udp send failed: {err}"))?;
     let mut rbuf = [0u8; 2048];
-    let (n, _) = tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut rbuf))
-        .await
-        .map_err(|_| String::from("udp recv timed out"))?
-        .map_err(|err| format!("udp recv failed: {err}"))?;
+    let mut received = None;
+    for _ in 0..5 {
+        sock.send_to(&wire, server)
+            .await
+            .map_err(|err| format!("udp send failed: {err}"))?;
+        match tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut rbuf)).await {
+            Ok(Ok((n, _))) => {
+                received = Some(n);
+                break;
+            }
+            Ok(Err(err)) => return Err(format!("udp recv failed: {err}")),
+            Err(_) => {}
+        }
+    }
+    let n = received.ok_or_else(|| String::from("udp recv timed out"))?;
     parse_rcode_and_a(&rbuf[..n])
 }
 

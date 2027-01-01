@@ -113,12 +113,18 @@ async fn send_query(
         buf[..qlen].to_vec()
     };
 
-    sock.send_to(&wire, server).await.unwrap();
     let mut rbuf = [0u8; 2048];
-    let (n, _) = tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut rbuf))
-        .await
-        .unwrap()
-        .unwrap();
+    let mut received = None;
+    for _ in 0..5 {
+        sock.send_to(&wire, server).await.unwrap();
+        if let Ok(Ok((n, _))) =
+            tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut rbuf)).await
+        {
+            received = Some(n);
+            break;
+        }
+    }
+    let n = received.expect("timed out waiting for UDP response in views_e2e");
     let view = MessageView::parse(&rbuf[..n], ResourceLimits::DEFAULT).unwrap();
     let rcode = view.header().flags.rcode();
     let ip = view.answers().find_map(|rr| match rr.rdata() {

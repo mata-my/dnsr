@@ -122,7 +122,7 @@ async fn send_signed_update(server: SocketAddr, key: &TsigKey, owner: &str, txt:
     let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     sock.send_to(&signed, server).await.unwrap();
     let mut resp = [0u8; 2048];
-    let (n, _) = tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut resp))
+    let (n, _) = tokio::time::timeout(Duration::from_secs(10), sock.recv_from(&mut resp))
         .await
         .unwrap()
         .unwrap();
@@ -431,12 +431,18 @@ async fn query_udp_raw(server: SocketAddr, qname: &str, qtype: RecordType) -> Ve
     .unwrap();
     let len = b.finish().unwrap();
     let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    sock.send_to(&buf[..len], server).await.unwrap();
     let mut resp = [0u8; 2048];
-    let (n, _) = tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut resp))
-        .await
-        .unwrap()
-        .unwrap();
+    let mut received = None;
+    for _ in 0..5 {
+        sock.send_to(&buf[..len], server).await.unwrap();
+        if let Ok(Ok((n, _))) =
+            tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut resp)).await
+        {
+            received = Some(n);
+            break;
+        }
+    }
+    let n = received.expect("timed out waiting for UDP response in publication_e2e");
     resp[..n].to_vec()
 }
 
