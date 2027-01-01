@@ -58,6 +58,7 @@ dnsr-conformance = { version = "0.1.0", path = "tools/dnsr-conformance" }
 ahash = "0.8"
 getrandom = "0.4"
 hmac = "0.12"
+nix = { version = "0.32", default-features = false, features = ["net", "uio", "time"] }
 rcgen = "0.14"
 ring = "0.17"
 rustc-hash = "2"

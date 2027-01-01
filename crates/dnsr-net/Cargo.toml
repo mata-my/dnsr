@@ -10,7 +10,7 @@ repository.workspace = true
 
 [features]
 default = ["tokio"]
-tokio = ["dep:tokio", "dep:socket2"]
+tokio = ["dep:tokio", "dep:socket2", "dep:nix"]
 tls = ["tokio", "dep:rustls", "dep:tokio-rustls", "dep:rustls-pki-types", "dep:webpki-roots"]
 
 [dependencies]
@@ -23,6 +23,9 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["net", "time", "io-util", "sync", "rt", "macros"], optional = true }
 tokio-rustls = { workspace = true, optional = true }
 webpki-roots = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { workspace = true, optional = true }
 
 [dev-dependencies]
 rcgen = { workspace = true }

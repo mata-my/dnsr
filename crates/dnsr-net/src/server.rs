@@ -8,11 +8,12 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
@@ -23,8 +24,14 @@ use crate::rrl::{ResponseRateLimiter, RrlConfig, RrlDecision};
 /// Default UDP receive and response scratch buffer size in bytes.
 pub const DEFAULT_UDP_BUF_BYTES: usize = 4096;
 
-/// Maximum number of UDP datagrams drained per readiness notification.
+/// Maximum number of UDP datagrams batched per `recvmmsg` / `sendmmsg` syscall on Linux.
 const UDP_BATCH_SIZE: usize = 64;
+
+/// Target `SO_RCVBUF` / `SO_SNDBUF` size (4 MiB, best-effort) on UDP worker sockets.
+const UDP_SOCKET_BUF_BYTES: usize = 4 * 1024 * 1024;
+
+/// UDP worker read timeout bounding idle wakeup and shutdown latency.
+const UDP_READ_TIMEOUT: Duration = Duration::from_millis(25);
 
 /// Initial per-connection TCP read buffer size in bytes.
 const TCP_READ_BUF_INIT: usize = 8192;
@@ -225,7 +232,7 @@ impl HandlerKind {
 #[derive(Debug)]
 pub struct BoundDnsServer {
     config: ServerListenerConfig,
-    udp_sockets: Vec<Arc<UdpSocket>>,
+    udp_sockets: Vec<Arc<std::net::UdpSocket>>,
     tcp_listeners: Vec<TcpListener>,
     local_udp_addrs: Vec<SocketAddr>,
     local_tcp_addrs: Vec<SocketAddr>,
@@ -273,7 +280,7 @@ impl BoundDnsServer {
                 }
                 continue;
             }
-            let socket = Arc::new(UdpSocket::bind(addr).await?);
+            let socket = Arc::new(bind_standard_udp(addr)?);
             local_udp_addrs.push(socket.local_addr()?);
             udp_sockets.push(Arc::clone(&socket));
             for _ in 1..workers {
@@ -311,10 +318,12 @@ impl BoundDnsServer {
         &self.local_tcp_addrs
     }
 
-    /// Spawns all UDP and TCP listener loops and returns a [`RunningDnsServer`] handle.
+    /// Spawns dedicated OS-thread UDP workers and Tokio TCP listener loops, returning a
+    /// [`RunningDnsServer`] handle.
     #[must_use]
     pub fn spawn(self) -> RunningDnsServer {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
         let in_flight = Arc::new(Semaphore::new(self.config.max_in_flight.max(1)));
         let tcp_conns = Arc::new(Semaphore::new(self.config.max_tcp_connections.max(1)));
         let udp_buf_bytes = self.config.udp_buf_bytes.max(512);
@@ -327,26 +336,37 @@ impl BoundDnsServer {
         } else {
             None
         };
-        let mut tasks = Vec::with_capacity(
-            self.udp_sockets
-                .len()
-                .saturating_add(self.tcp_listeners.len()),
-        );
+        let tokio_handle = tokio::runtime::Handle::current();
 
-        for socket in self.udp_sockets {
-            tasks.push(tokio::spawn(run_udp_listener(
-                socket,
-                self.handler.clone(),
-                Arc::clone(&in_flight),
-                Arc::clone(&buf_pool),
-                udp_buf_bytes,
-                rrl.clone(),
-                shutdown_rx.clone(),
-            )));
+        let mut udp_threads = Vec::with_capacity(self.udp_sockets.len());
+        for (idx, socket) in self.udp_sockets.into_iter().enumerate() {
+            let handler = self.handler.clone();
+            let in_flight = Arc::clone(&in_flight);
+            let buf_pool = Arc::clone(&buf_pool);
+            let rrl = rrl.clone();
+            let shutdown_flag = Arc::clone(&shutdown_flag);
+            let rt_handle = tokio_handle.clone();
+            let name = format!("dnsr-udp-{idx}");
+            let thread = std::thread::Builder::new().name(name).spawn(move || {
+                run_udp_worker_thread(
+                    socket,
+                    handler,
+                    in_flight,
+                    buf_pool,
+                    udp_buf_bytes,
+                    rrl,
+                    shutdown_flag,
+                    rt_handle,
+                );
+            });
+            if let Ok(handle) = thread {
+                udp_threads.push(handle);
+            }
         }
 
+        let mut tcp_tasks = Vec::with_capacity(self.tcp_listeners.len());
         for listener in self.tcp_listeners {
-            tasks.push(tokio::spawn(run_tcp_listener(
+            tcp_tasks.push(tokio::spawn(run_tcp_listener(
                 listener,
                 self.handler.clone(),
                 Arc::clone(&in_flight),
@@ -362,7 +382,9 @@ impl BoundDnsServer {
             local_udp_addrs: self.local_udp_addrs,
             local_tcp_addrs: self.local_tcp_addrs,
             shutdown_tx,
-            tasks,
+            shutdown_flag,
+            udp_threads,
+            tcp_tasks,
         }
     }
 }
@@ -373,7 +395,16 @@ pub struct RunningDnsServer {
     local_udp_addrs: Vec<SocketAddr>,
     local_tcp_addrs: Vec<SocketAddr>,
     shutdown_tx: watch::Sender<bool>,
-    tasks: Vec<JoinHandle<()>>,
+    shutdown_flag: Arc<AtomicBool>,
+    udp_threads: Vec<std::thread::JoinHandle<()>>,
+    tcp_tasks: Vec<JoinHandle<()>>,
+}
+
+impl Drop for RunningDnsServer {
+    fn drop(&mut self) {
+        self.shutdown_flag.store(true, Ordering::Release);
+        let _ = self.shutdown_tx.send(true);
+    }
 }
 
 impl RunningDnsServer {
@@ -389,25 +420,51 @@ impl RunningDnsServer {
         &self.local_tcp_addrs
     }
 
-    /// Signals graceful shutdown and waits for every listener and connection task to exit.
-    pub async fn shutdown(self) {
+    /// Signals graceful shutdown and waits for every UDP worker thread and TCP task to exit.
+    pub async fn shutdown(mut self) {
+        self.shutdown_flag.store(true, Ordering::Release);
         let _ = self.shutdown_tx.send(true);
-        for task in self.tasks {
+        let tcp_tasks = std::mem::take(&mut self.tcp_tasks);
+        for task in tcp_tasks {
             let _ = task.await;
+        }
+        let udp_threads = std::mem::take(&mut self.udp_threads);
+        if !udp_threads.is_empty() {
+            let _ = tokio::task::spawn_blocking(move || {
+                for handle in udp_threads {
+                    let _ = handle.join();
+                }
+            })
+            .await;
         }
     }
 }
 
+fn configure_udp_socket(sock: &socket2::Socket) -> io::Result<std::net::UdpSocket> {
+    // Best-effort 4 MiB socket buffers; ignore EPERM or kernel rmem_max/wmem_max caps cleanly.
+    let _ = sock.set_recv_buffer_size(UDP_SOCKET_BUF_BYTES);
+    let _ = sock.set_send_buffer_size(UDP_SOCKET_BUF_BYTES);
+    let std_sock: std::net::UdpSocket = sock.try_clone()?.into();
+    std_sock.set_nonblocking(false)?;
+    std_sock.set_read_timeout(Some(UDP_READ_TIMEOUT))?;
+    Ok(std_sock)
+}
+
+fn bind_standard_udp(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
+    let domain = socket2::Domain::for_address(addr);
+    let sock = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+    sock.bind(&addr.into())?;
+    configure_udp_socket(&sock)
+}
+
 #[cfg(unix)]
-fn bind_reuseport_udp(addr: SocketAddr) -> io::Result<UdpSocket> {
+fn bind_reuseport_udp(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
     let domain = socket2::Domain::for_address(addr);
     let sock = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
     sock.set_reuse_address(true)?;
     sock.set_reuse_port(true)?;
-    sock.set_nonblocking(true)?;
     sock.bind(&addr.into())?;
-    let std_sock: std::net::UdpSocket = sock.into();
-    UdpSocket::from_std(std_sock)
+    configure_udp_socket(&sock)
 }
 
 #[derive(Debug)]
@@ -479,18 +536,8 @@ impl Drop for PooledBuf {
     }
 }
 
-async fn send_udp_fast(socket: &UdpSocket, pkt: &[u8], peer: SocketAddr) {
-    match socket.try_send_to(pkt, peer) {
-        Ok(_) => {}
-        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-            let _ = socket.send_to(pkt, peer).await;
-        }
-        Err(_) => {}
-    }
-}
-
-async fn send_udp_checked(
-    socket: &UdpSocket,
+fn send_udp_checked_std(
+    socket: &std::net::UdpSocket,
     pkt: &[u8],
     query_pkt: &[u8],
     peer: SocketAddr,
@@ -509,13 +556,13 @@ async fn send_udp_checked(
                 if let Some(slip_len) = build_truncated_slip(query_pkt, slip_buf)
                     && let Some(slip_pkt) = slip_buf.get(..slip_len)
                 {
-                    send_udp_fast(socket, slip_pkt, peer).await;
+                    let _ = socket.send_to(slip_pkt, peer);
                 }
                 return;
             }
         }
     }
-    send_udp_fast(socket, pkt, peer).await;
+    let _ = socket.send_to(pkt, peer);
 }
 
 fn build_truncated_slip(query: &[u8], out: &mut [u8]) -> Option<usize> {
@@ -575,143 +622,338 @@ fn build_truncated_slip(query: &[u8], out: &mut [u8]) -> Option<usize> {
     Some(dnsr_proto::HEADER_LEN)
 }
 
-async fn run_udp_listener(
-    socket: Arc<UdpSocket>,
+#[allow(clippy::too_many_arguments)]
+fn spawn_async_udp_miss(
+    socket: &Arc<std::net::UdpSocket>,
+    async_handler: &Arc<dyn AsyncDnsServerHandler>,
+    handler_kind: &HandlerKind,
+    in_flight: &Arc<Semaphore>,
+    buf_pool: &Arc<BufferPool>,
+    rrl: Option<&Arc<ResponseRateLimiter>>,
+    shutdown_flag: &Arc<AtomicBool>,
+    rt_handle: &tokio::runtime::Handle,
+    peer: SocketAddr,
+    query_pkt: &[u8],
+) {
+    let Ok(permit) = Arc::clone(in_flight).try_acquire_owned() else {
+        async_handler.on_drop();
+        return;
+    };
+    let query_pooled = buf_pool.acquire_copy(query_pkt);
+    let task_pool = Arc::clone(buf_pool);
+    let task_sock = Arc::clone(socket);
+    let task_handler = Arc::clone(async_handler);
+    let task_handler_kind = handler_kind.clone();
+    let task_rrl = rrl.cloned();
+    let task_shutdown = Arc::clone(shutdown_flag);
+    rt_handle.spawn(async move {
+        let _permit = permit;
+        if task_shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        let mut task_resp_pooled = task_pool.acquire_zeroed();
+        let handled = task_handler
+            .handle_udp(peer, &query_pooled.buf, &mut task_resp_pooled.buf)
+            .await;
+        if let Some(resp_len) = handled
+            && let Some(resp_pkt) = task_resp_pooled.buf.get(..resp_len)
+        {
+            let mut task_slip_buf = [0u8; 512];
+            send_udp_checked_std(
+                &task_sock,
+                resp_pkt,
+                &query_pooled.buf,
+                peer,
+                &task_handler_kind,
+                task_rrl.as_deref(),
+                &mut task_slip_buf,
+            );
+        }
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn run_udp_worker_thread(
+    socket: Arc<std::net::UdpSocket>,
     handler: HandlerKind,
     in_flight: Arc<Semaphore>,
     buf_pool: Arc<BufferPool>,
     udp_buf_bytes: usize,
     rrl: Option<Arc<ResponseRateLimiter>>,
-    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown_flag: Arc<AtomicBool>,
+    rt_handle: tokio::runtime::Handle,
 ) {
-    let mut recv_buf = vec![0u8; udp_buf_bytes];
-    let mut resp_buf = vec![0u8; udp_buf_bytes];
-    let mut slip_buf = [0u8; 512];
-    let mut udp_tasks: JoinSet<()> = JoinSet::new();
+    use std::io::{IoSlice, IoSliceMut};
+    use std::net::{SocketAddrV4, SocketAddrV6};
+    use std::os::fd::AsRawFd;
 
-    'outer: loop {
-        while udp_tasks.try_join_next().is_some() {}
-        if *shutdown_rx.borrow() {
-            break;
-        }
-        tokio::select! {
-            biased;
-            changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() {
-                    break;
-                }
-                continue;
-            }
-            res = socket.readable() => {
-                if res.is_err() {
-                    if *shutdown_rx.borrow() {
+    use nix::errno::Errno;
+    use nix::sys::socket::{
+        ControlMessage, MsgFlags, MultiHeaders, SockaddrStorage, recvmmsg, sendmmsg,
+    };
+    use nix::sys::time::TimeSpec;
+
+    let fd = socket.as_raw_fd();
+    let timeout = TimeSpec::from_duration(UDP_READ_TIMEOUT);
+    let empty_cmsgs: &[ControlMessage<'_>] = &[];
+
+    let mut recv_bufs: Vec<Vec<u8>> = (0..UDP_BATCH_SIZE)
+        .map(|_| vec![0u8; udp_buf_bytes])
+        .collect();
+    let mut resp_bufs: Vec<Vec<u8>> = (0..UDP_BATCH_SIZE)
+        .map(|_| vec![0u8; udp_buf_bytes])
+        .collect();
+    let mut recv_headers = MultiHeaders::<SockaddrStorage>::preallocate(UDP_BATCH_SIZE, None);
+    let mut send_headers = MultiHeaders::<SockaddrStorage>::preallocate(UDP_BATCH_SIZE, None);
+    let mut received: Vec<(usize, SockaddrStorage)> = Vec::with_capacity(UDP_BATCH_SIZE);
+    let mut pending: Vec<(usize, usize, SockaddrStorage)> = Vec::with_capacity(UDP_BATCH_SIZE);
+    let mut send_addrs: Vec<Option<SockaddrStorage>> = Vec::with_capacity(UDP_BATCH_SIZE);
+    let mut slip_buf = [0u8; 512];
+
+    while !shutdown_flag.load(Ordering::Acquire) {
+        received.clear();
+        pending.clear();
+        {
+            let mut recv_iovs: Vec<[IoSliceMut<'_>; 1]> = recv_bufs
+                .iter_mut()
+                .map(|b| [IoSliceMut::new(b.as_mut_slice())])
+                .collect();
+            let results = match recvmmsg(
+                fd,
+                &mut recv_headers,
+                &mut recv_iovs,
+                MsgFlags::MSG_WAITFORONE,
+                Some(timeout),
+            ) {
+                Ok(res) => res,
+                Err(Errno::EAGAIN | Errno::ETIMEDOUT | Errno::EINTR) => continue,
+                Err(_) => {
+                    if shutdown_flag.load(Ordering::Acquire) {
                         break;
                     }
                     continue;
                 }
+            };
+            for msg in results {
+                if let Some(raw_addr) = msg.address {
+                    received.push((msg.bytes, raw_addr));
+                }
             }
         }
-        for _ in 0..UDP_BATCH_SIZE {
-            let (n, peer) = match socket.try_recv_from(&mut recv_buf) {
-                Ok(pair) => pair,
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                Err(_) => {
-                    if *shutdown_rx.borrow() {
-                        break 'outer;
-                    }
-                    break;
-                }
-            };
-            let Some(query_pkt) = recv_buf.get(..n) else {
+
+        let mut out_slot = 0usize;
+        for (recv_idx, &(msg_bytes, raw_addr)) in received.iter().enumerate() {
+            let peer = if let Some(v4) = raw_addr.as_sockaddr_in() {
+                SocketAddr::V4(SocketAddrV4::new(v4.ip(), v4.port()))
+            } else if let Some(v6) = raw_addr.as_sockaddr_in6() {
+                SocketAddr::V6(SocketAddrV6::new(
+                    v6.ip(),
+                    v6.port(),
+                    v6.flowinfo(),
+                    v6.scope_id(),
+                ))
+            } else {
                 continue;
             };
-            match &handler {
+            let Some(query_pkt) = recv_bufs.get(recv_idx).and_then(|b| b.get(..msg_bytes)) else {
+                continue;
+            };
+            let Some(resp_buf) = resp_bufs.get_mut(out_slot) else {
+                continue;
+            };
+
+            let handled_len = match &handler {
                 HandlerKind::Sync(sync_handler) => {
-                    // Each sync worker processes at most one datagram at a time; skip semaphore CAS.
-                    if let Some(resp_len) = sync_handler.handle_udp(peer, query_pkt, &mut resp_buf)
-                        && let Some(resp_pkt) = resp_buf.get(..resp_len)
-                    {
-                        send_udp_checked(
-                            &socket,
-                            resp_pkt,
-                            query_pkt,
-                            peer,
-                            &handler,
-                            rrl.as_deref(),
-                            &mut slip_buf,
-                        )
-                        .await;
-                    }
+                    sync_handler.handle_udp(peer, query_pkt, resp_buf)
                 }
                 HandlerKind::Async(async_handler) => {
-                    match async_handler.try_handle_udp_sync(peer, query_pkt, &mut resp_buf) {
-                        SyncFastPath::Handled(Some(resp_len)) => {
-                            if let Some(resp_pkt) = resp_buf.get(..resp_len) {
-                                send_udp_checked(
-                                    &socket,
-                                    resp_pkt,
-                                    query_pkt,
-                                    peer,
-                                    &handler,
-                                    rrl.as_deref(),
-                                    &mut slip_buf,
-                                )
-                                .await;
-                            }
-                            continue;
-                        }
-                        SyncFastPath::Handled(None) => continue,
-                        SyncFastPath::NeedsAsync => {}
-                    }
-                    let Ok(permit) = Arc::clone(&in_flight).try_acquire_owned() else {
-                        async_handler.on_drop();
-                        continue;
-                    };
-                    let query_pooled = buf_pool.acquire_copy(query_pkt);
-                    let task_pool = Arc::clone(&buf_pool);
-                    let task_sock = Arc::clone(&socket);
-                    let task_handler = Arc::clone(async_handler);
-                    let task_handler_kind = handler.clone();
-                    let task_rrl = rrl.clone();
-                    let mut task_shutdown = shutdown_rx.clone();
-                    udp_tasks.spawn(async move {
-                        let _permit = permit;
-                        if *task_shutdown.borrow() {
-                            return;
-                        }
-                        let mut task_resp_pooled = task_pool.acquire_zeroed();
-                        let handled = tokio::select! {
-                            changed = task_shutdown.changed() => {
-                                let _ = changed;
-                                return;
-                            }
-                            res = task_handler.handle_udp(peer, &query_pooled.buf, &mut task_resp_pooled.buf) => res,
-                        };
-                        if let Some(resp_len) = handled
-                            && let Some(resp_pkt) = task_resp_pooled.buf.get(..resp_len)
-                        {
-                            let mut task_slip_buf = [0u8; 512];
-                            send_udp_checked(
-                                &task_sock,
-                                resp_pkt,
-                                &query_pooled.buf,
+                    match async_handler.try_handle_udp_sync(peer, query_pkt, resp_buf) {
+                        SyncFastPath::Handled(opt_len) => opt_len,
+                        SyncFastPath::NeedsAsync => {
+                            spawn_async_udp_miss(
+                                &socket,
+                                async_handler,
+                                &handler,
+                                &in_flight,
+                                &buf_pool,
+                                rrl.as_ref(),
+                                &shutdown_flag,
+                                &rt_handle,
                                 peer,
-                                &task_handler_kind,
-                                task_rrl.as_deref(),
-                                &mut task_slip_buf,
-                            )
-                            .await;
+                                query_pkt,
+                            );
+                            None
                         }
-                    });
+                    }
+                }
+            };
+            let Some(resp_len) = handled_len else {
+                continue;
+            };
+
+            let final_len = if let Some(ref limiter) = rrl {
+                match limiter.check(peer.ip()) {
+                    RrlDecision::Allow => Some(resp_len),
+                    RrlDecision::Drop => {
+                        handler.on_drop();
+                        None
+                    }
+                    RrlDecision::Slip => {
+                        if let Some(slip_len) = build_truncated_slip(query_pkt, &mut slip_buf)
+                            && let Some(src) = slip_buf.get(..slip_len)
+                            && let Some(dst) = resp_buf.get_mut(..slip_len)
+                        {
+                            dst.copy_from_slice(src);
+                            Some(slip_len)
+                        } else {
+                            None
+                        }
+                    }
+                }
+            } else {
+                Some(resp_len)
+            };
+
+            if let Some(len) = final_len {
+                pending.push((out_slot, len, raw_addr));
+                out_slot = out_slot.saturating_add(1);
+            }
+        }
+
+        if pending.is_empty() {
+            continue;
+        }
+        let mut sent_offset = 0usize;
+        while sent_offset < pending.len() {
+            let Some(slice) = pending.get(sent_offset..) else {
+                break;
+            };
+            send_addrs.clear();
+            send_addrs.extend(slice.iter().map(|&(_, _, addr)| Some(addr)));
+            let send_iovs: Vec<[IoSlice<'_>; 1]> = slice
+                .iter()
+                .filter_map(|&(slot, len, _)| {
+                    resp_bufs
+                        .get(slot)
+                        .and_then(|b| b.get(..len))
+                        .map(|pkt| [IoSlice::new(pkt)])
+                })
+                .collect();
+            if send_iovs.is_empty() {
+                break;
+            }
+            match sendmmsg(
+                fd,
+                &mut send_headers,
+                &send_iovs,
+                &send_addrs,
+                empty_cmsgs,
+                MsgFlags::empty(),
+            ) {
+                Ok(res) => {
+                    let sent = res.count();
+                    if sent == 0 {
+                        break;
+                    }
+                    sent_offset = sent_offset.saturating_add(sent);
+                }
+                Err(Errno::EINTR) => continue,
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
+fn run_udp_worker_thread(
+    socket: Arc<std::net::UdpSocket>,
+    handler: HandlerKind,
+    in_flight: Arc<Semaphore>,
+    buf_pool: Arc<BufferPool>,
+    udp_buf_bytes: usize,
+    rrl: Option<Arc<ResponseRateLimiter>>,
+    shutdown_flag: Arc<AtomicBool>,
+    rt_handle: tokio::runtime::Handle,
+) {
+    let mut recv_buf = vec![0u8; udp_buf_bytes];
+    let mut resp_buf = vec![0u8; udp_buf_bytes];
+    let mut slip_buf = [0u8; 512];
+
+    while !shutdown_flag.load(Ordering::Acquire) {
+        let (n, peer) = match socket.recv_from(&mut recv_buf) {
+            Ok(pair) => pair,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => {
+                if shutdown_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                continue;
+            }
+        };
+        let Some(query_pkt) = recv_buf.get(..n) else {
+            continue;
+        };
+        match &handler {
+            HandlerKind::Sync(sync_handler) => {
+                if let Some(resp_len) = sync_handler.handle_udp(peer, query_pkt, &mut resp_buf)
+                    && let Some(resp_pkt) = resp_buf.get(..resp_len)
+                {
+                    send_udp_checked_std(
+                        &socket,
+                        resp_pkt,
+                        query_pkt,
+                        peer,
+                        &handler,
+                        rrl.as_deref(),
+                        &mut slip_buf,
+                    );
+                }
+            }
+            HandlerKind::Async(async_handler) => {
+                match async_handler.try_handle_udp_sync(peer, query_pkt, &mut resp_buf) {
+                    SyncFastPath::Handled(Some(resp_len)) => {
+                        if let Some(resp_pkt) = resp_buf.get(..resp_len) {
+                            send_udp_checked_std(
+                                &socket,
+                                resp_pkt,
+                                query_pkt,
+                                peer,
+                                &handler,
+                                rrl.as_deref(),
+                                &mut slip_buf,
+                            );
+                        }
+                    }
+                    SyncFastPath::Handled(None) => {}
+                    SyncFastPath::NeedsAsync => {
+                        spawn_async_udp_miss(
+                            &socket,
+                            async_handler,
+                            &handler,
+                            &in_flight,
+                            &buf_pool,
+                            rrl.as_ref(),
+                            &shutdown_flag,
+                            &rt_handle,
+                            peer,
+                            query_pkt,
+                        );
+                    }
                 }
             }
         }
-        if *shutdown_rx.borrow() {
-            break;
-        }
     }
-
-    while udp_tasks.join_next().await.is_some() {}
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1041,6 +1283,8 @@ async fn write_framed_message(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::net::UdpSocket;
 
     use super::*;
 
@@ -1424,6 +1668,44 @@ mod tests {
             let got = recv_frame(&mut stream).await;
             assert_eq!(got, expected.as_bytes());
         }
+
+        running.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn batched_multi_worker_udp_handles_burst_and_joins_cleanly() {
+        let probe = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let fixed_addr = probe.local_addr().unwrap();
+        drop(probe);
+
+        let cfg = ServerListenerConfig {
+            udp_addrs: vec![fixed_addr],
+            udp_workers: 4,
+            ..ServerListenerConfig::default()
+        };
+        let running = BoundDnsServer::bind_async(cfg, Arc::new(AsyncEchoHandler))
+            .await
+            .unwrap()
+            .spawn();
+
+        let burst = 128usize;
+        let cli = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        for i in 0..burst {
+            let payload = (i as u32).to_be_bytes();
+            cli.send_to(&payload, fixed_addr).await.unwrap();
+        }
+        let mut received = std::collections::BTreeSet::new();
+        let mut buf = [0u8; 32];
+        for _ in 0..burst {
+            let (n, _) = tokio::time::timeout(Duration::from_secs(2), cli.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(n, 4);
+            let id = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+            received.insert(id);
+        }
+        assert_eq!(received.len(), burst);
 
         running.shutdown().await;
     }
