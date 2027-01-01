@@ -94,7 +94,7 @@ impl Default for AccessControl {
         Self {
             permitted_authoritative_clients: Vec::new(),
             permitted_recursive_clients: Vec::new(),
-            unmatched_client_policy: UnmatchedClientPolicy::AllowForwarding,
+            unmatched_client_policy: UnmatchedClientPolicy::AuthoritativeOnly,
             default_profile: None,
         }
     }

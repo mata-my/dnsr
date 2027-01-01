@@ -83,6 +83,9 @@ pub struct RecursorConfig {
     pub max_delegation_depth: usize,
     /// Enables RFC 9156 QNAME minimisation when querying ancestor servers.
     pub qname_minimisation: bool,
+    /// When `true`, strict RFC 9156 mode falls back to full QNAME only on `NXDOMAIN`/`FORMERR`,
+    /// avoiding full QNAME disclosure on `SERVFAIL`/`REFUSED`.
+    pub strict_qname_minimisation: bool,
     /// Enables RFC 4035 DNSSEC validation against `trust_anchors`.
     pub validate_dnssec: bool,
     /// Enables optional `0x20` ASCII case randomization on outbound query names, requiring exact
@@ -111,6 +114,7 @@ impl RecursorConfig {
             max_cname_depth: DEFAULT_MAX_CNAME_DEPTH,
             max_delegation_depth: DEFAULT_MAX_DELEGATION_DEPTH,
             qname_minimisation: true,
+            strict_qname_minimisation: false,
             validate_dnssec: false,
             enable_0x20: false,
             allow_private_egress: false,

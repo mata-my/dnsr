@@ -514,11 +514,19 @@ mod tests {
         ));
         assert!(stale.is_err());
 
-        // Operator dry-run and live rollback restore content revision under a new publication rev.
+        // Operator is denied Admin-only Rollback; Admin dry-run and live rollback succeed.
+        assert_eq!(
+            dispatcher.dispatch(&AdminRequest::new(
+                AdminCommand::Rollback,
+                AdminRole::Operator,
+                false,
+            )),
+            Err(AdminError::Unauthorized("rollback"))
+        );
         let rb_dry = dispatcher
             .dispatch(&AdminRequest::new(
                 AdminCommand::Rollback,
-                AdminRole::Operator,
+                AdminRole::Admin,
                 true,
             ))
             .unwrap();
@@ -526,7 +534,7 @@ mod tests {
         let rb = dispatcher
             .dispatch(&AdminRequest::new(
                 AdminCommand::Rollback,
-                AdminRole::Operator,
+                AdminRole::Admin,
                 false,
             ))
             .unwrap();
@@ -773,11 +781,19 @@ mod tests {
         assert_eq!(runtime.publication_revision(), initial_rev + 1);
         assert_eq!(runtime.content_revision(), initial_content + 1);
 
-        // Admin token (or downward-attenuated operator) rollback restores prior content revision.
+        // Admin token (role `admin`) is required for Rollback; operator token gets 403.
+        let (code, _) = send_http_post(
+            http_addr,
+            Some("Bearer test-operator-token"),
+            None,
+            r#"{"command":"rollback"}"#,
+        )
+        .await;
+        assert_eq!(code, 403);
         let (code, body) = send_http_post(
             http_addr,
             Some("Bearer test-secret-token"),
-            Some("operator"),
+            None,
             r#"{"command":"rollback"}"#,
         )
         .await;

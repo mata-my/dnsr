@@ -1,7 +1,7 @@
 //! Backend pools, health state machine, EWMA latency tracking, and routing policies.
 
 use std::collections::HashSet;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -9,6 +9,73 @@ use std::time::{Duration, Instant};
 use dnsr_net::TransportProtocol;
 
 use crate::error::ProxyError;
+
+/// Upper bound applied to individual EWMA latency samples (5 seconds in microseconds).
+pub const MAX_EWMA_SAMPLE_US: u64 = 5_000_000;
+
+/// Returns `true` when `ip` falls in a loopback, private, link-local, CGNAT, NAT64, transition,
+/// multicast, or reserved range that should be blocked when `allow_private_backends == false`.
+const fn is_disallowed_backend_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            a == 0
+                || a == 10
+                || (a == 100 && (b & 0xc0) == 64)
+                || a == 127
+                || (a == 169 && b == 254)
+                || (a == 172 && (b & 0xf0) == 16)
+                || (a == 192 && b == 0 && c == 0)
+                || (a == 192 && b == 168)
+                || (a == 198 && (b & 0xfe) == 18)
+                || (a & 0xf0) == 224
+                || (a & 0xf0) == 240
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_disallowed_backend_ip(IpAddr::V4(mapped));
+            }
+            let s = v6.octets();
+            v6.is_unspecified()
+                || v6.is_loopback()
+                || (s[0] == 0
+                    && s[1] == 0
+                    && s[2] == 0
+                    && s[3] == 0
+                    && s[4] == 0
+                    && s[5] == 0
+                    && s[6] == 0
+                    && s[7] == 0
+                    && s[8] == 0
+                    && s[9] == 0
+                    && s[10] == 0
+                    && s[11] == 0)
+                || (s[0] == 0x00
+                    && s[1] == 0x64
+                    && s[2] == 0xff
+                    && s[3] == 0x9b
+                    && s[4] == 0
+                    && s[5] == 0
+                    && s[6] == 0
+                    && s[7] == 0
+                    && s[8] == 0
+                    && s[9] == 0
+                    && s[10] == 0
+                    && s[11] == 0)
+                || (s[0] == 0x00
+                    && s[1] == 0x64
+                    && s[2] == 0xff
+                    && s[3] == 0x9b
+                    && s[4] == 0x00
+                    && s[5] == 0x01)
+                || (s[0] == 0x20 && s[1] == 0x01 && s[2] == 0x00 && s[3] == 0x00)
+                || (s[0] == 0x20 && s[1] == 0x02)
+                || (s[0] & 0xfe) == 0xfc
+                || (s[0] == 0xfe && (s[1] & 0xc0) == 0x80)
+                || s[0] == 0xff
+        }
+    }
+}
 
 /// Default consecutive failures required to mark a backend [`BackendState::Unhealthy`].
 pub const DEFAULT_FAILURE_THRESHOLD: u32 = 3;
@@ -139,6 +206,17 @@ pub struct BackendPool {
 impl BackendPool {
     /// Validates `backends` and constructs a new `BackendPool` with all nodes [`BackendState::Healthy`].
     pub fn new(backends: Vec<BackendConfig>) -> Result<Self, ProxyError> {
+        Self::new_with_address_policy(backends, true)
+    }
+
+    /// Validates `backends` against an explicit address policy and constructs a [`BackendPool`].
+    ///
+    /// When `allow_private_backends` is `false`, rejects loopback, RFC 1918, link-local, CGNAT,
+    /// metadata, ULA, NAT64, transition, multicast, and reserved backend IP addresses.
+    pub fn new_with_address_policy(
+        backends: Vec<BackendConfig>,
+        allow_private_backends: bool,
+    ) -> Result<Self, ProxyError> {
         if backends.is_empty() {
             return Err(ProxyError::InvalidConfig(
                 "backend pool requires at least one backend",
@@ -147,6 +225,11 @@ impl BackendPool {
         let mut seen = HashSet::with_capacity(backends.len());
         let mut slots = Vec::with_capacity(backends.len());
         for cfg in backends {
+            if !allow_private_backends && is_disallowed_backend_ip(cfg.addr.ip()) {
+                return Err(ProxyError::InvalidConfig(
+                    "backend address falls in disallowed private/reserved range",
+                ));
+            }
             if cfg.weight == 0 {
                 return Err(ProxyError::InvalidConfig(
                     "backend weight must be greater than zero",
@@ -397,17 +480,21 @@ impl BackendPool {
         }
     }
 
-    /// Updates integer EWMA latency `(old * 3 + sample_us) / 4` for backend `id`.
+    /// Updates integer EWMA latency `(old * 3 + clamped_sample_us) / 4` for backend `id`.
+    ///
+    /// Clamps outlier samples to [`MAX_EWMA_SAMPLE_US`] (5 seconds) so a single stall cannot skew
+    /// `LowestLatency` routing indefinitely.
     pub fn record_latency_us(&self, id: &str, sample_us: u64) {
         let Some(slot) = self.find_slot(id) else {
             return;
         };
+        let clamped = sample_us.min(MAX_EWMA_SAMPLE_US);
         let mut current = slot.ewma_latency_us.load(Ordering::Relaxed);
         loop {
             let next = if current == 0 {
-                sample_us
+                clamped
             } else {
-                current.saturating_mul(3).saturating_add(sample_us) / 4
+                current.saturating_mul(3).saturating_add(clamped) / 4
             };
             match slot.ewma_latency_us.compare_exchange_weak(
                 current,

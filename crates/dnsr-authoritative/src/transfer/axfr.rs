@@ -442,23 +442,56 @@ impl AxfrQueryResponse {
     }
 
     /// Converts this response into a lazy frame iterator suitable for TCP streaming.
+    ///
+    /// Mid-stream encoding errors (such as `LimitExceeded`) emit a final `SERVFAIL` frame
+    /// instead of silently terminating the stream.
     pub fn into_frames(self) -> Box<dyn Iterator<Item = Vec<u8>> + Send> {
         match self {
             Self::Error(msg) => Box::new(std::iter::once(msg)),
-            Self::Stream(iter) => Box::new(AxfrFrameAdapter { inner: iter }),
+            Self::Stream(iter) => {
+                let query_id = iter.query_id;
+                let flags = iter.flags;
+                let origin = iter.origin.clone();
+                let qclass = iter.qclass;
+                Box::new(AxfrFrameAdapter {
+                    inner: iter,
+                    query_id,
+                    flags,
+                    question: Question::new(origin, RecordType::AXFR, qclass),
+                    done: false,
+                })
+            }
         }
     }
 }
 
 struct AxfrFrameAdapter {
     inner: Box<AxfrMessageIter>,
+    query_id: u16,
+    flags: HeaderFlags,
+    question: Question,
+    done: bool,
 }
 
 impl Iterator for AxfrFrameAdapter {
     type Item = Vec<u8>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next()?.ok()
+        if self.done {
+            return None;
+        }
+        match self.inner.next()? {
+            Ok(frame) => Some(frame),
+            Err(_) => {
+                self.done = true;
+                build_axfr_error_message(
+                    self.query_id,
+                    self.flags,
+                    &self.question,
+                    ResponseCode::SERVFAIL,
+                )
+            }
+        }
     }
 }
 
@@ -813,6 +846,54 @@ pub(crate) fn current_epoch_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+fn build_axfr_tsig_error_message(
+    id: u16,
+    qflags: HeaderFlags,
+    question: &Question,
+    key: &TsigKey,
+    now_epoch_secs: u64,
+    fudge: u16,
+    tsig_error_code: u16,
+) -> Option<Vec<u8>> {
+    use dnsr_proto::{MAX_TSIG_TIME_SIGNED, Tsig, Ttl};
+    let mut flags = HeaderFlags::response_from(qflags, ResponseCode::NOTAUTH);
+    flags.set_authoritative(false);
+    flags.set_recursion_available(false);
+    let mut buf = vec![0u8; 512];
+    let writer = WireWriter::new(&mut buf, ResourceLimits::DEFAULT);
+    let mut b = MessageBuilder::new(writer, id, flags, true).ok()?;
+    b.push_question(question).ok()?;
+    let tsig_rr = ResourceRecord::new(
+        key.name().clone(),
+        RecordClass::ANY,
+        Ttl::from_wire(0),
+        RData::TSIG(Tsig {
+            algorithm_name: key.algorithm().as_wire_name(),
+            time_signed: now_epoch_secs.min(MAX_TSIG_TIME_SIGNED),
+            fudge,
+            mac: Box::new([]),
+            original_id: id,
+            error: tsig_error_code,
+            other: Box::new([]),
+        }),
+    );
+    let _ = b.try_push_additional(&tsig_rr).ok()?;
+    let len = b.finish().ok()?;
+    buf.truncate(len);
+    Some(buf)
+}
+
+fn tsig_error_wire_code(err: &dnsr_dnssec::TsigError) -> u16 {
+    use dnsr_dnssec::TsigError;
+    match err {
+        TsigError::BadSig => 16,
+        TsigError::BadKey => 17,
+        TsigError::BadTime => 18,
+        TsigError::BadTrunc => 22,
+        _ => 16,
+    }
+}
+
 fn build_axfr_error_message(
     id: u16,
     qflags: HeaderFlags,
@@ -895,14 +976,21 @@ pub fn handle_tcp_axfr_query_with_context(
     let (req_mac, mut verified_tsig_name) = if let Some(key) = effective_tsig_key {
         match verify_message(query_wire, key, now, None) {
             Ok(verified) => (Some(verified.mac), Some(key.name().clone())),
-            Err(_) => {
-                return build_axfr_error_message(
-                    query_id,
-                    qflags,
-                    &question,
-                    ResponseCode::NOTAUTH,
-                )
-                .map(AxfrQueryResponse::Error);
+            Err(err) => {
+                let err_msg = if view.additionals().any(|rr| rr.rtype() == RecordType::TSIG) {
+                    build_axfr_tsig_error_message(
+                        query_id,
+                        qflags,
+                        &question,
+                        key,
+                        now,
+                        policy.fudge,
+                        tsig_error_wire_code(&err),
+                    )
+                } else {
+                    build_axfr_error_message(query_id, qflags, &question, ResponseCode::NOTAUTH)
+                };
+                return err_msg.map(AxfrQueryResponse::Error);
             }
         }
     } else {

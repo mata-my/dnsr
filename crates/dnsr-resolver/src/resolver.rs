@@ -439,10 +439,25 @@ where
         }
 
         let dots = input.bytes().filter(|&b| b == b'.').count();
-        let abs_name = Name::from_presentation(&format!("{input}.")).ok();
-        let mut searched = Vec::with_capacity(self.config.search_domains.len());
-        for domain in &self.config.search_domains {
-            let candidate_str = format!("{input}.{domain}");
+        let abs_name = (input.len().saturating_add(1) <= dnsr_proto::MAX_NAME_LEN)
+            .then(|| Name::from_presentation(&format!("{input}.")).ok())
+            .flatten();
+        let search_cap = self
+            .config
+            .search_domains
+            .len()
+            .min(crate::config::MAX_SEARCH_DOMAINS);
+        let mut searched = Vec::with_capacity(search_cap);
+        for domain in self.config.search_domains.iter().take(search_cap) {
+            let domain_str = domain.to_string();
+            let projected_len = input
+                .len()
+                .saturating_add(domain_str.len())
+                .saturating_add(2);
+            if projected_len > dnsr_proto::MAX_NAME_LEN {
+                continue;
+            }
+            let candidate_str = format!("{input}.{domain_str}");
             if let Ok(name) = Name::from_presentation(&candidate_str) {
                 searched.push(name);
             }

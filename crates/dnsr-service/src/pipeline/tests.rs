@@ -164,7 +164,13 @@ async fn pipeline_routes_local_zone_and_forwards_external_domain() {
     let resolver = Arc::new(EmbeddedResolver::new(rcfg).unwrap());
     let metrics = Arc::new(MetricsRegistry::new());
     let pipeline = DnsPipeline::new(
-        PipelineConfig::default(),
+        PipelineConfig {
+            access_control: AccessControl {
+                unmatched_client_policy: UnmatchedClientPolicy::AllowForwarding,
+                ..AccessControl::default()
+            },
+            ..PipelineConfig::default()
+        },
         make_local_router(),
         Some(resolver),
         None,
@@ -451,7 +457,13 @@ async fn pipeline_serves_stale_with_ede_on_upstream_outage_and_truncates_udp() {
     rcfg.cache_config.stale_ttl_secs = 30;
     let resolver = Arc::new(EmbeddedResolver::new(rcfg).unwrap());
     let pipeline = DnsPipeline::new(
-        PipelineConfig::default(),
+        PipelineConfig {
+            access_control: AccessControl {
+                unmatched_client_policy: UnmatchedClientPolicy::AllowForwarding,
+                ..AccessControl::default()
+            },
+            ..PipelineConfig::default()
+        },
         make_local_router(),
         Some(resolver),
         None,
@@ -507,7 +519,13 @@ async fn pipeline_serves_stale_with_ede_on_upstream_outage_and_truncates_udp() {
     )
     .await;
     let big_pipeline = DnsPipeline::new(
-        PipelineConfig::default(),
+        PipelineConfig {
+            access_control: AccessControl {
+                unmatched_client_policy: UnmatchedClientPolicy::AllowForwarding,
+                ..AccessControl::default()
+            },
+            ..PipelineConfig::default()
+        },
         make_local_router(),
         Some(Arc::new(
             EmbeddedResolver::new(ResolverConfig::new(vec![big_upstream])).unwrap(),
@@ -1426,6 +1444,10 @@ async fn rebinding_protection_blocks_private_external_answers_on_async_and_sync_
     ));
     let pipeline = DnsPipeline::with_shared_state(
         PipelineConfig {
+            access_control: AccessControl {
+                unmatched_client_policy: UnmatchedClientPolicy::AllowForwarding,
+                ..AccessControl::default()
+            },
             rebinding: Some(RebindingConfig {
                 enabled: true,
                 allow_domains: vec![Name::from_presentation("trusted.internal.").unwrap()],
@@ -1566,6 +1588,10 @@ async fn conditional_no_cache_no_edns_and_selective_ecs_subnet_isolation() {
     );
     let pipeline = DnsPipeline::with_named_resolvers(
         PipelineConfig {
+            access_control: AccessControl {
+                unmatched_client_policy: UnmatchedClientPolicy::AllowForwarding,
+                ..AccessControl::default()
+            },
             ecs: Some(EcsConfig {
                 enabled: true,
                 ipv4_prefix: 24,

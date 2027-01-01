@@ -1,7 +1,9 @@
 //! Async DNS traffic proxy with bounded global admission, failover, and RAII in-flight guards.
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use dnsr_net::{DnsTransport, ExchangeRequest, ExchangeResponse, TransportError};
@@ -12,6 +14,9 @@ use crate::pool::{BackendPool, RoutingPolicy};
 
 /// Default global concurrent in-flight limit enforced by [`DnsProxy`].
 pub const DEFAULT_PROXY_MAX_IN_FLIGHT: usize = 1024;
+
+/// Default maximum concurrent in-flight requests allowed per client source IP.
+pub const DEFAULT_PROXY_MAX_INFLIGHT_PER_CLIENT: usize = 64;
 
 /// Default maximum failover attempts after an initial backend failure.
 pub const DEFAULT_MAX_FAILOVER_ATTEMPTS: usize = 2;
@@ -29,6 +34,8 @@ pub struct ProxyConfig {
     pub policy: RoutingPolicy,
     /// Maximum concurrent in-flight requests accepted before returning [`ProxyError::QueueFull`].
     pub max_in_flight: usize,
+    /// Maximum concurrent in-flight requests accepted from a single client source IP.
+    pub max_inflight_per_client: usize,
     /// Additional backend attempts executed after a transport failure.
     pub max_failover_attempts: usize,
     /// Per-attempt exchange deadline.
@@ -42,6 +49,7 @@ impl Default for ProxyConfig {
         Self {
             policy: RoutingPolicy::RoundRobin,
             max_in_flight: DEFAULT_PROXY_MAX_IN_FLIGHT,
+            max_inflight_per_client: DEFAULT_PROXY_MAX_INFLIGHT_PER_CLIENT,
             max_failover_attempts: DEFAULT_MAX_FAILOVER_ATTEMPTS,
             timeout: DEFAULT_PROXY_TIMEOUT,
             overall_timeout: DEFAULT_PROXY_OVERALL_TIMEOUT,
@@ -68,12 +76,31 @@ impl Drop for GlobalInFlightGuard<'_> {
     }
 }
 
+struct ClientInFlightGuard<'a> {
+    map: &'a Mutex<BTreeMap<IpAddr, usize>>,
+    client_ip: IpAddr,
+}
+
+impl Drop for ClientInFlightGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.map.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(count) = guard.get_mut(&self.client_ip) {
+            if *count <= 1 {
+                let _ = guard.remove(&self.client_ip);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
 /// DNS traffic proxy forwarding queries across a [`BackendPool`] over `T`.
 pub struct DnsProxy<T> {
     config: ProxyConfig,
     pool: Arc<BackendPool>,
     transport: T,
     in_flight: AtomicUsize,
+    client_in_flight: Mutex<BTreeMap<IpAddr, usize>>,
 }
 
 impl<T: DnsTransport> DnsProxy<T> {
@@ -85,6 +112,7 @@ impl<T: DnsTransport> DnsProxy<T> {
             pool,
             transport,
             in_flight: AtomicUsize::new(0),
+            client_in_flight: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -104,6 +132,37 @@ impl<T: DnsTransport> DnsProxy<T> {
     #[must_use]
     pub fn active_in_flight(&self) -> usize {
         self.in_flight.load(Ordering::Acquire)
+    }
+
+    /// Forwards `query_wire` to an eligible backend enforcing both global and per-client
+    /// (`config.max_inflight_per_client`) admission limits.
+    pub async fn forward_for_client(
+        &self,
+        client_ip: IpAddr,
+        query_wire: &[u8],
+    ) -> Result<ProxyResponse, ProxyError> {
+        let _client_guard = self.acquire_client_slot(client_ip)?;
+        self.forward(query_wire).await
+    }
+
+    fn acquire_client_slot(
+        &self,
+        client_ip: IpAddr,
+    ) -> Result<ClientInFlightGuard<'_>, ProxyError> {
+        let limit = self.config.max_inflight_per_client;
+        let mut guard = self
+            .client_in_flight
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let current = guard.get(&client_ip).copied().unwrap_or(0);
+        if current >= limit {
+            return Err(ProxyError::QueueFull);
+        }
+        guard.insert(client_ip, current.saturating_add(1));
+        Ok(ClientInFlightGuard {
+            map: &self.client_in_flight,
+            client_ip,
+        })
     }
 
     /// Forwards `query_wire` to an eligible backend with bounded admission and failover.

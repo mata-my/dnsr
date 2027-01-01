@@ -22,6 +22,18 @@ pub enum AdminRole {
     Admin,
 }
 
+impl AdminRole {
+    /// Returns the numeric privilege rank (`ReadOnly = 1`, `Operator = 2`, `Admin = 3`).
+    #[must_use]
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::ReadOnly => 1,
+            Self::Operator => 2,
+            Self::Admin => 3,
+        }
+    }
+}
+
 /// Administrative operations shared identically between CLI and AXP surfaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -51,6 +63,22 @@ impl AdminCommand {
     #[must_use]
     pub const fn is_mutating(self) -> bool {
         matches!(self, Self::Reload | Self::Rollback)
+    }
+
+    /// Returns the minimum [`AdminRole`] required to execute this command.
+    #[must_use]
+    pub const fn minimum_role(self) -> AdminRole {
+        match self {
+            Self::Status
+            | Self::Capabilities
+            | Self::Readiness
+            | Self::Metrics
+            | Self::Diagnostics
+            | Self::Simulate
+            | Self::CompareViews => AdminRole::ReadOnly,
+            Self::Reload => AdminRole::Operator,
+            Self::Rollback => AdminRole::Admin,
+        }
     }
 
     /// Returns the canonical lowercase command name.
@@ -252,13 +280,19 @@ impl<H: AdminHandler> AuthorizedDispatcher<H> {
         &self.handler
     }
 
-    /// Checks `request.caller_role` before delegating to the inner [`AdminHandler`].
+    /// Checks `request.caller_role` against [`AdminCommand::minimum_role`] before delegating to
+    /// the inner [`AdminHandler`].
     ///
-    /// Returns [`AdminError::ReadOnlyViolation`] without invoking the handler when a
-    /// [`AdminRole::ReadOnly`] caller attempts a mutating command.
+    /// Returns [`AdminError::ReadOnlyViolation`] when a [`AdminRole::ReadOnly`] caller attempts a
+    /// mutating command, and [`AdminError::Unauthorized`] when an [`AdminRole::Operator`] attempts
+    /// an [`AdminRole::Admin`]-only command such as `Rollback`.
     pub fn dispatch(&self, request: &AdminRequest) -> Result<AdminResponse, AdminError> {
-        if request.command.is_mutating() && request.caller_role == AdminRole::ReadOnly {
-            return Err(AdminError::ReadOnlyViolation(request.command.as_str()));
+        let required = request.command.minimum_role();
+        if request.caller_role.rank() < required.rank() {
+            if request.caller_role == AdminRole::ReadOnly && request.command.is_mutating() {
+                return Err(AdminError::ReadOnlyViolation(request.command.as_str()));
+            }
+            return Err(AdminError::Unauthorized(request.command.as_str()));
         }
         self.handler.execute(request)
     }
@@ -403,10 +437,19 @@ mod tests {
                 message: String::from("reload applied")
             }
         );
+        // Operator is denied Admin-only Rollback; Admin succeeds.
+        assert_eq!(
+            dispatcher.dispatch(&AdminRequest::new(
+                AdminCommand::Rollback,
+                AdminRole::Operator,
+                false,
+            )),
+            Err(AdminError::Unauthorized("rollback"))
+        );
         let rolled = dispatcher
             .dispatch(&AdminRequest::new(
                 AdminCommand::Rollback,
-                AdminRole::Operator,
+                AdminRole::Admin,
                 false,
             ))
             .unwrap();

@@ -217,6 +217,13 @@ async fn simulator_matches_live_udp_across_views_forwarding_policies_tsig_dest_a
     // Base64 of "ops-view-secret-1234567".
     let ops_secret_b64 = "b3BzLXZpZXctc2VjcmV0LTEyMzQ1Njc=";
 
+    let has_loopback_2 = std::net::UdpSocket::bind("127.0.0.2:0").is_ok();
+    let udp_listeners = if has_loopback_2 {
+        "[\"127.0.0.1:0\", \"127.0.0.2:0\"]"
+    } else {
+        "[\"127.0.0.1:0\"]"
+    };
+
     // Case 1: broader `corp.example.` -> upstream-a is deliberately listed BEFORE more specific
     // `ad.corp.example.` -> upstream-b so longest-suffix-first selection is verified end-to-end.
     let toml = format!(
@@ -225,7 +232,7 @@ schema_version = 1
 lkg_state_path = "dnsr-lkg.toml"
 
 [listeners]
-udp = ["127.0.0.1:0", "127.0.0.2:0"]
+udp = {udp_listeners}
 tcp = ["127.0.0.1:0"]
 
 [forwarding]
@@ -335,11 +342,12 @@ recursion = false
         .iter()
         .find(|a| a.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST))
         .unwrap();
-    let udp_2 = *rt
-        .local_udp_addrs()
-        .iter()
-        .find(|a| a.ip() == IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)))
-        .unwrap();
+    let udp_2 = has_loopback_2.then(|| {
+        *rt.local_udp_addrs()
+            .iter()
+            .find(|a| a.ip() == IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)))
+            .unwrap()
+    });
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -479,10 +487,12 @@ recursion = false
     ));
     assert_eq!(sim_dst_b.matched_view.as_deref(), Some("dst_b"));
     assert_eq!(sim_dst_b.answers, vec!["10.2.0.2"]);
-    assert_eq!(
-        send_udp_query(udp_2, "www.dst.example.", true, None).await,
-        (ResponseCode::NOERROR, vec![Ipv4Addr::new(10, 2, 0, 2)])
-    );
+    if let Some(addr_2) = udp_2 {
+        assert_eq!(
+            send_udp_query(addr_2, "www.dst.example.", true, None).await,
+            (ResponseCode::NOERROR, vec![Ipv4Addr::new(10, 2, 0, 2)])
+        );
+    }
 
     let sim_dst_a = rt.simulate_query(&sim_req(
         Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),

@@ -9,9 +9,10 @@ pub mod proxy;
 pub use error::ProxyError;
 pub use pool::{
     BackendConfig, BackendPool, BackendState, BackendStatsSnapshot, DEFAULT_FAILURE_THRESHOLD,
-    DEFAULT_RECOVERY_THRESHOLD, RoutingPolicy,
+    DEFAULT_RECOVERY_THRESHOLD, MAX_EWMA_SAMPLE_US, RoutingPolicy,
 };
 pub use proxy::{
-    DEFAULT_MAX_FAILOVER_ATTEMPTS, DEFAULT_PROXY_MAX_IN_FLIGHT, DEFAULT_PROXY_OVERALL_TIMEOUT,
-    DEFAULT_PROXY_TIMEOUT, DnsProxy, ProxyConfig, ProxyResponse,
+    DEFAULT_MAX_FAILOVER_ATTEMPTS, DEFAULT_PROXY_MAX_IN_FLIGHT,
+    DEFAULT_PROXY_MAX_INFLIGHT_PER_CLIENT, DEFAULT_PROXY_OVERALL_TIMEOUT, DEFAULT_PROXY_TIMEOUT,
+    DnsProxy, ProxyConfig, ProxyResponse,
 };

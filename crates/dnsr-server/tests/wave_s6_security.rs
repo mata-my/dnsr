@@ -194,8 +194,8 @@ async fn srv_02_unauthenticated_diagnostics_returns_403_and_admin_https_works() 
              [[views.zones]]\n\
              origin = \"example.my.\"\n\
              file = \"example.zone\"\n",
-            cert_path.display(),
-            key_path.display()
+            cert_path.display().to_string().replace('\\', "/"),
+            key_path.display().to_string().replace('\\', "/")
         ),
     );
     let rt_tls = DnsRuntime::start(load_config(&tls_cfg_path).unwrap())

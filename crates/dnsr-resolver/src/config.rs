@@ -22,6 +22,9 @@ pub const DEFAULT_MAX_IN_FLIGHT_COALESCED: usize = 4096;
 /// Default POSIX `ndots` threshold for search-domain expansion.
 pub const DEFAULT_NDOTS: usize = 1;
 
+/// Maximum number of configured search domains expanded in `resolve_with_search`.
+pub const MAX_SEARCH_DOMAINS: usize = 16;
+
 /// Default EDNS(0) UDP payload size advertised by the resolver (RFC 9715).
 pub const DEFAULT_RESOLVER_UDP_PAYLOAD_SIZE: u16 = DEFAULT_UDP_PAYLOAD_SIZE;
 

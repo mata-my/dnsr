@@ -57,7 +57,7 @@ impl Default for DecisionLogConfig {
         Self {
             capacity: 256,
             mode: DecisionLogMode::Full,
-            client_redaction: ClientRedaction::None,
+            client_redaction: ClientRedaction::SubnetPrefix,
             redact_qname: false,
         }
     }
@@ -125,7 +125,7 @@ pub struct DecisionLog {
 
 impl DecisionLog {
     /// Creates a `DecisionLog` retaining at most `capacity` entries in [`DecisionLogMode::Full`]
-    /// with [`ClientRedaction::None`].
+    /// with privacy-preserving [`ClientRedaction::SubnetPrefix`] redaction.
     #[must_use]
     pub fn new(capacity: usize) -> Self {
         Self::with_config(DecisionLogConfig {

@@ -379,7 +379,22 @@ impl<T: DnsTransport> IterativeRecursor<T> {
 
                 // RFC 9156 section 3 fallback: if minimised query hit NXDOMAIN or unexpected error,
                 // stop minimising and ask the current zone cut for the full (qname, qtype).
+                // In strict mode, only NXDOMAIN/FORMERR trigger full-QNAME fallback (never SERVFAIL/REFUSED).
                 if is_minimised {
+                    if self.config.strict_qname_minimisation
+                        && !matches!(rcode, ResponseCode::NXDOMAIN | ResponseCode::FORMERR)
+                    {
+                        ctx.trace.hops.push(RecursorHop {
+                            server,
+                            zone_cut: zone_cut.clone(),
+                            queried_name: send_name,
+                            queried_type: send_type,
+                            rcode,
+                            minimised: true,
+                            outcome: "strict_no_fallback",
+                        });
+                        return Err(RecursorError::NoNameservers);
+                    }
                     ctx.trace.hops.push(RecursorHop {
                         server,
                         zone_cut: zone_cut.clone(),
