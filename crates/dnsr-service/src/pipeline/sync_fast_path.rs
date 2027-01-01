@@ -20,6 +20,7 @@ use super::encode::{
     encode_error_only, encode_policy_response, encode_shared_positive_response,
     encode_truncate_response, read_u16_be_sync,
 };
+use super::environment::ResolutionEnvironment;
 use super::types::{
     ClientProfile, ConditionalForwardRule, DecisionMeta, DnsPipeline, MIN_UDP_PAYLOAD_SIZE,
     PipelineConfig, REDIRECT_TTL_SECS, SyncFastPathMeta, UnmatchedClientPolicy, ViewContext,
@@ -96,22 +97,52 @@ where
         decisions: Arc<DecisionLog>,
     ) -> Self {
         conditional_rules.sort_by_key(|rule| std::cmp::Reverse(rule.suffix.label_count()));
-        Self {
-            profiles: Arc::from(profiles),
+        let known_resolver_groups = Arc::new(named_resolvers.keys().cloned().collect());
+        let env = Arc::new(ResolutionEnvironment {
+            router,
             view_contexts: Arc::from(Vec::new()),
+            profiles: Arc::from(profiles),
             default_policy,
             access_control: config.access_control,
-            rebinding: config.rebinding.map(Arc::new),
-            ecs: config.ecs.map(Arc::new),
-            dns64: config.dns64.map(Arc::new),
-            router,
-            resolver,
-            named_resolvers: Arc::new(named_resolvers),
             conditional_rules: Arc::from(conditional_rules),
+            default_resolver_profile: config.default_resolver_profile,
+            has_default_resolver: resolver.is_some(),
+            known_resolver_groups,
+            rebinding: config.rebinding.map(Arc::new),
+            dns64: config.dns64.map(Arc::new),
+        });
+        Self::from_environment(
+            env,
+            config.ecs.map(Arc::new),
+            config.max_udp_payload_size,
+            resolver,
+            Arc::new(named_resolvers),
             observer,
             decisions,
-            default_resolver_profile: config.default_resolver_profile,
-            max_udp_payload_size: config.max_udp_payload_size.max(MIN_UDP_PAYLOAD_SIZE),
+        )
+    }
+
+    /// Constructs a frozen `DnsPipeline` directly from a pre-compiled
+    /// [`ResolutionEnvironment`], sharing it without cloning or rebuilding.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_environment(
+        env: Arc<ResolutionEnvironment>,
+        ecs: Option<Arc<super::types::EcsConfig>>,
+        max_udp_payload_size: u16,
+        resolver: Option<Arc<EmbeddedResolver<U, T>>>,
+        named_resolvers: Arc<HashMap<String, Arc<EmbeddedResolver<U, T>>>>,
+        observer: Arc<dyn Observer>,
+        decisions: Arc<DecisionLog>,
+    ) -> Self {
+        Self {
+            env,
+            ecs,
+            resolver,
+            named_resolvers,
+            observer,
+            decisions,
+            max_udp_payload_size: max_udp_payload_size.max(MIN_UDP_PAYLOAD_SIZE),
         }
     }
 
@@ -123,14 +154,20 @@ where
             vc.conditional_forwards
                 .sort_by_key(|rule| std::cmp::Reverse(rule.suffix.label_count()));
         }
-        self.view_contexts = Arc::from(contexts);
+        Arc::make_mut(&mut self.env).view_contexts = Arc::from(contexts);
         self
+    }
+
+    /// Returns a cloned handle to the immutable [`ResolutionEnvironment`].
+    #[must_use]
+    pub fn environment(&self) -> &Arc<ResolutionEnvironment> {
+        &self.env
     }
 
     /// Returns a cloned handle to the frozen [`ViewRouter`].
     #[must_use]
     pub fn router(&self) -> Arc<ViewRouter> {
-        Arc::clone(&self.router)
+        Arc::clone(&self.env.router)
     }
 
     /// Returns a reference to the bounded [`DecisionLog`].
@@ -146,23 +183,11 @@ where
     }
 
     pub(super) fn is_authoritative_permitted(&self, client_ip: IpAddr) -> bool {
-        self.access_control
-            .permitted_authoritative_clients
-            .is_empty()
-            || self
-                .access_control
-                .permitted_authoritative_clients
-                .iter()
-                .any(|cidr| cidr.contains(client_ip))
+        self.env.is_authoritative_permitted(client_ip)
     }
 
     pub(super) fn is_recursive_permitted(&self, client_ip: IpAddr) -> bool {
-        self.access_control.permitted_recursive_clients.is_empty()
-            || self
-                .access_control
-                .permitted_recursive_clients
-                .iter()
-                .any(|cidr| cidr.contains(client_ip))
+        self.env.is_recursive_permitted(client_ip)
     }
 
     pub(super) fn record_and_observe(
@@ -405,15 +430,15 @@ where
 
         // Zero-allocation fast path when no profiles, view contexts, extended selectors, policy
         // snapshots, conditional rules, or ECS exist.
-        if self.profiles.is_empty()
-            && self.view_contexts.is_empty()
-            && !self.router.uses_extended_selectors()
-            && self.default_policy.is_none()
-            && self.conditional_rules.is_empty()
+        if self.env.profiles.is_empty()
+            && self.env.view_contexts.is_empty()
+            && !self.env.router.uses_extended_selectors()
+            && self.env.default_policy.is_none()
+            && self.env.conditional_rules.is_empty()
             && self.ecs.is_none()
-            && self.access_control.unmatched_client_policy != UnmatchedClientPolicy::Refuse
+            && self.env.access_control.unmatched_client_policy != UnmatchedClientPolicy::Refuse
         {
-            let auth_label_count = self.router.matched_authoritative_zone_label_count_ref(
+            let auth_label_count = self.env.router.matched_authoritative_zone_label_count_ref(
                 ctx.client_ip,
                 qname_ref,
                 qclass,
@@ -441,7 +466,7 @@ where
                     );
                     return SyncFastPathMeta::Handled(Some(resp));
                 }
-                return match self.router.handle_query_for_with_meta(
+                return match self.env.router.handle_query_for_with_meta(
                     ctx.client_ip,
                     query_wire,
                     out_buf,
@@ -475,7 +500,7 @@ where
                 };
             }
 
-            let unmatched_disallows_forward = self.access_control.unmatched_client_policy
+            let unmatched_disallows_forward = self.env.access_control.unmatched_client_policy
                 == UnmatchedClientPolicy::AuthoritativeOnly;
             if unmatched_disallows_forward || !self.is_recursive_permitted(ctx.client_ip) {
                 let Ok(resp) =
@@ -523,11 +548,11 @@ where
                 return SyncFastPathMeta::Handled(Some(resp));
             };
 
-            if self.dns64.is_some() && qtype == RecordType::AAAA {
+            if self.env.dns64.is_some() && qtype == RecordType::AAAA {
                 return SyncFastPathMeta::NeedsAsync;
             }
             let Some(hit) = resolver.try_resolve_cached_shared(
-                self.default_resolver_profile.as_str(),
+                self.env.default_resolver_profile.as_str(),
                 qname_ref,
                 qtype,
                 qclass,
@@ -537,7 +562,7 @@ where
                 return SyncFastPathMeta::NeedsAsync;
             };
 
-            if self.rebinding.as_ref().is_some_and(|r| {
+            if self.env.rebinding.as_ref().is_some_and(|r| {
                 r.response_triggers_rebinding_with_additionals(
                     qname_ref,
                     &hit.records,
@@ -838,7 +863,7 @@ where
                 return SyncFastPathMeta::Handled(Some(resp));
             }
             PlanResolutionMode::Authoritative => {
-                return match self.router.handle_query_for_context_with_meta(
+                return match self.env.router.handle_query_for_context_with_meta(
                     &view_select_ctx,
                     query_wire,
                     out_buf,
@@ -939,7 +964,7 @@ where
             || active_policy
                 .as_ref()
                 .is_some_and(|p| p.has_response_rules())
-            || (self.dns64.is_some() && qtype == RecordType::AAAA)
+            || (self.env.dns64.is_some() && qtype == RecordType::AAAA)
             || self
                 .ecs
                 .as_deref()
@@ -968,7 +993,7 @@ where
             return SyncFastPathMeta::NeedsAsync;
         }
 
-        if self.rebinding.as_ref().is_some_and(|r| {
+        if self.env.rebinding.as_ref().is_some_and(|r| {
             r.response_triggers_rebinding_with_additionals(
                 qname_ref,
                 &hit.records,

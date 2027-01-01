@@ -4,13 +4,14 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use dnsr_authoritative::{ViewMatch, ViewRouter};
+use dnsr_authoritative::ViewMatch;
 use dnsr_net::ClientSubnet;
 use dnsr_observe::Observer;
 use dnsr_policy::{ClientCidr, PolicySnapshot, RebindingConfig};
 use dnsr_proto::{DEFAULT_EDNS_UDP_PAYLOAD_SIZE, Name, NameRef};
 use dnsr_resolver::EmbeddedResolver;
 
+use super::environment::ResolutionEnvironment;
 use crate::decisions::DecisionLog;
 use crate::dns64::Dns64Config;
 use crate::service::ServiceResponse;
@@ -221,20 +222,12 @@ pub struct ViewContext {
 /// Contains no interior mutability on routing, profiles, policy, or admission state so published
 /// execution always matches its owning snapshot revision.
 pub struct DnsPipeline<U, T> {
-    pub(super) profiles: Arc<[ClientProfile]>,
-    pub(super) view_contexts: Arc<[ViewContext]>,
-    pub(super) default_policy: Option<Arc<PolicySnapshot>>,
-    pub(super) access_control: AccessControl,
-    pub(super) rebinding: Option<Arc<RebindingConfig>>,
+    pub(super) env: Arc<ResolutionEnvironment>,
     pub(super) ecs: Option<Arc<EcsConfig>>,
-    pub(super) dns64: Option<Arc<Dns64Config>>,
-    pub(super) router: Arc<ViewRouter>,
     pub(super) resolver: Option<Arc<EmbeddedResolver<U, T>>>,
     pub(super) named_resolvers: Arc<HashMap<String, Arc<EmbeddedResolver<U, T>>>>,
-    pub(super) conditional_rules: Arc<[ConditionalForwardRule]>,
     pub(super) observer: Arc<dyn Observer>,
     pub(super) decisions: Arc<DecisionLog>,
-    pub(super) default_resolver_profile: String,
     pub(super) max_udp_payload_size: u16,
 }
 

@@ -1136,13 +1136,12 @@ fn publish_secondary_snapshot(
         Arc::clone(&snap),
     )?;
     let next_router = Arc::new(next_router);
+    let next_env = Arc::new(current.env.with_router(Arc::clone(&next_router)));
 
     let (pipeline, next_caches) = if current.pipeline.is_some() {
         build_pipeline(
             &current.config,
-            Arc::clone(&next_router),
-            current.compiled_profiles.to_vec(),
-            &current.compiled_view_policies,
+            Arc::clone(&next_env),
             Arc::clone(&ctx.decision_log),
             &current.resolver_caches,
         )?
@@ -1167,6 +1166,7 @@ fn publish_secondary_snapshot(
         current,
         crate::publish::PublicationChange::SecondaryRefresh {
             router: next_router,
+            env: next_env,
             zone_generations: Arc::new(next_gens),
             secondary_snapshots: Arc::new(next_secondary),
             expired_secondary_zones: Arc::new(next_expired),
@@ -1197,13 +1197,12 @@ fn withdraw_secondary_snapshot(
         &zone_cfg.origin,
     )?;
     let next_router = Arc::new(next_router);
+    let next_env = Arc::new(current.env.with_router(Arc::clone(&next_router)));
 
     let (pipeline, next_caches) = if current.pipeline.is_some() {
         build_pipeline(
             &current.config,
-            Arc::clone(&next_router),
-            current.compiled_profiles.to_vec(),
-            &current.compiled_view_policies,
+            Arc::clone(&next_env),
             Arc::clone(&ctx.decision_log),
             &current.resolver_caches,
         )?
@@ -1224,6 +1223,7 @@ fn withdraw_secondary_snapshot(
         current,
         crate::publish::PublicationChange::SecondaryExpire {
             router: next_router,
+            env: next_env,
             zone_generations: Arc::new(next_gens),
             secondary_snapshots: Arc::new(next_secondary),
             expired_secondary_zones: Arc::new(next_expired),

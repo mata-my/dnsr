@@ -414,13 +414,12 @@ pub(crate) fn handle_inbound_update(
             }
         };
         let next_router = Arc::new(next_router);
+        let next_env = Arc::new(current.env.with_router(Arc::clone(&next_router)));
 
         let (pipeline, next_caches) = if current.pipeline.is_some() {
             match build_pipeline(
                 &current.config,
-                Arc::clone(&next_router),
-                current.compiled_profiles.to_vec(),
-                &current.compiled_view_policies,
+                Arc::clone(&next_env),
                 Arc::clone(ctx.decision_log),
                 &current.resolver_caches,
             ) {
@@ -477,6 +476,7 @@ pub(crate) fn handle_inbound_update(
             current,
             crate::publish::PublicationChange::DynamicUpdate {
                 router: next_router,
+                env: next_env,
                 zone_generations: Arc::new(next_gens),
                 zone_states: Arc::new(next_zone_states),
                 dynamic_snapshots: Arc::new(next_dynamic),

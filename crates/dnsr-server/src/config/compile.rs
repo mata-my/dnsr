@@ -19,7 +19,9 @@ use dnsr_policy::{
 };
 use dnsr_proto::{ExtendedDnsErrorCode, Name, RData, RecordClass, RecordType, Serial};
 use dnsr_resolver::{EmbeddedResolver, ResolverConfig};
-use dnsr_service::{ClientProfile, ConditionalForwardRule};
+use dnsr_service::{
+    AccessControl, ClientProfile, ConditionalForwardRule, ResolutionEnvironment, ViewContext,
+};
 use dnsr_zone::{
     ZoneCatalog, ZoneDocument, ZoneGeneration, ZoneLimits, ZoneSnapshot, compile_snapshot,
     parse_zone, validate_zone,
@@ -104,6 +106,8 @@ pub struct CompiledCandidate {
     pub profiles: Vec<ClientProfile>,
     /// Pre-compiled composable `[policy_sets]` snapshots keyed by view name.
     pub compiled_view_policies: Arc<ViewPolicyMap>,
+    /// Unified immutable resolution environment shared by live serving and simulators.
+    pub env: Arc<ResolutionEnvironment>,
     /// Inlined zone file contents keyed by normalized resolved path string.
     pub inlined_zones: BTreeMap<String, String>,
     /// Inlined RPZ file contents keyed by normalized resolved path string.
@@ -220,13 +224,117 @@ impl ValidatedDeployment {
 }
 
 pub(super) struct CandidateParts {
-    router: ViewRouter,
+    router: Arc<ViewRouter>,
     zone_states: ZoneStateMap,
     zone_generations: ZoneGenMap,
     profiles: Vec<ClientProfile>,
     compiled_view_policies: Arc<ViewPolicyMap>,
+    env: Arc<ResolutionEnvironment>,
     inlined_zones: BTreeMap<String, String>,
     inlined_rpz: BTreeMap<String, String>,
+}
+
+/// Compiles the single immutable [`ResolutionEnvironment`] shared identically by live sync/async
+/// query serving and offline/live deterministic simulators.
+///
+/// Populates one [`ViewContext`] per configured view (never skipping plain views that omit
+/// `[views.resolution]` and `policy_sets`), sorts all conditional forwarding rules longest-suffix
+/// first, and captures known named resolver groups.
+pub(crate) fn compile_resolution_environment(
+    cfg: &ResolvedConfig,
+    router: Arc<ViewRouter>,
+    profiles: &[ClientProfile],
+    compiled_view_policies: &ViewPolicyMap,
+) -> Result<Arc<ResolutionEnvironment>, ServerError> {
+    let mut view_contexts = Vec::with_capacity(cfg.views.len());
+    for view_cfg in &cfg.views {
+        let policy = compiled_view_policies.get(&view_cfg.name).cloned();
+        let (recursion, resolver_group, cache_partition, conditional_forwards) =
+            match view_cfg.resolution {
+                Some(ref res) => {
+                    let mut conds = Vec::with_capacity(res.conditional_forward.len());
+                    for rule in &res.conditional_forward {
+                        let suffix = Name::from_presentation(&rule.suffix)
+                            .map_err(|err| ServerError::ConfigValidation(err.to_string()))?;
+                        conds.push(ConditionalForwardRule {
+                            suffix,
+                            group: rule.group.clone(),
+                            no_cache: rule.no_cache,
+                            no_edns: rule.no_edns,
+                        });
+                    }
+                    conds.sort_by_key(|rule| std::cmp::Reverse(rule.suffix.label_count()));
+                    (
+                        res.recursion,
+                        res.resolver_group.clone(),
+                        res.cache_partition.clone(),
+                        conds,
+                    )
+                }
+                None => (None, None, None, Vec::new()),
+            };
+        view_contexts.push(ViewContext {
+            name: view_cfg.name.clone(),
+            view_match: ViewMatch {
+                clients: view_cfg.match_clients.clone(),
+                destinations: view_cfg.match_destinations.clone(),
+                tsig_keys: view_cfg.match_tsig_keys.clone(),
+                match_recursive_only: view_cfg.match_recursive_only,
+            },
+            recursion,
+            resolver_group,
+            cache_partition,
+            policy,
+            conditional_forwards,
+        });
+    }
+
+    let mut conditional_rules = Vec::new();
+    let mut known_resolver_groups = BTreeSet::new();
+    let mut has_default_resolver = false;
+    if let Some(ref fwd) = cfg.forwarding {
+        has_default_resolver = !fwd.upstreams.is_empty();
+        known_resolver_groups.extend(fwd.groups.keys().cloned());
+        conditional_rules.reserve(fwd.rules.len());
+        for rule in &fwd.rules {
+            let suffix = Name::from_presentation(&rule.suffix)
+                .map_err(|err| ServerError::ConfigValidation(err.to_string()))?;
+            conditional_rules.push(ConditionalForwardRule {
+                suffix,
+                group: rule.group.clone(),
+                no_cache: rule.no_cache,
+                no_edns: rule.no_edns,
+            });
+        }
+        conditional_rules.sort_by_key(|rule| std::cmp::Reverse(rule.suffix.label_count()));
+    }
+
+    let access_control = AccessControl {
+        permitted_authoritative_clients: cfg.access_control.permitted_authoritative_clients.clone(),
+        permitted_recursive_clients: cfg.access_control.permitted_recursive_clients.clone(),
+        unmatched_client_policy: cfg.access_control.unmatched_client_policy,
+        default_profile: cfg.access_control.default_profile.clone(),
+    };
+    let rebinding = cfg
+        .security
+        .rebinding
+        .enabled
+        .then(|| Arc::new(cfg.security.rebinding.clone()));
+    let dns64 = cfg.dns64.clone().filter(|d| d.enabled).map(Arc::new);
+
+    Ok(Arc::new(ResolutionEnvironment {
+        router,
+        view_contexts: Arc::from(view_contexts),
+        profiles: Arc::from(profiles),
+        default_policy: None,
+        access_control,
+        conditional_rules: Arc::from(conditional_rules),
+        default_resolver_profile: String::from("default"),
+        has_default_resolver,
+        known_resolver_groups: Arc::new(known_resolver_groups),
+        rebinding,
+        dns64,
+    }))
 }
 
 /// Normalizes a filesystem path into a canonical `/`-separated bundle key with `.` and `..`
@@ -709,12 +817,22 @@ pub(super) fn compile_candidate_inner(
             inlined_rpz.extend(view_inlined);
         }
     }
+    let router = ViewRouter::new(named_views, default_view);
+    let router_arc = Arc::new(router);
+    let compiled_view_policies = Arc::new(compiled_view_policies);
+    let env = compile_resolution_environment(
+        cfg,
+        Arc::clone(&router_arc),
+        &profiles,
+        &compiled_view_policies,
+    )?;
     Ok(CandidateParts {
-        router: ViewRouter::new(named_views, default_view),
+        router: router_arc,
         zone_states: next_states,
         zone_generations: next_gens,
         profiles,
-        compiled_view_policies: Arc::new(compiled_view_policies),
+        compiled_view_policies,
+        env,
         inlined_zones,
         inlined_rpz,
     })
@@ -765,11 +883,12 @@ pub(crate) fn compile_candidate_for_reload(
         CompilationSource::Filesystem,
     )?;
     Ok(CompiledCandidate {
-        router: Arc::new(parts.router),
+        router: parts.router,
         zone_states: parts.zone_states,
         zone_generations: parts.zone_generations,
         profiles: parts.profiles,
         compiled_view_policies: parts.compiled_view_policies,
+        env: parts.env,
         inlined_zones: parts.inlined_zones,
         inlined_rpz: parts.inlined_rpz,
     })
@@ -784,11 +903,12 @@ pub fn compile_candidate_from_source(
 ) -> Result<CompiledCandidate, ServerError> {
     let parts = compile_candidate_inner(cfg, prev_zones, None, None, now_epoch_secs, source)?;
     Ok(CompiledCandidate {
-        router: Arc::new(parts.router),
+        router: parts.router,
         zone_states: parts.zone_states,
         zone_generations: parts.zone_generations,
         profiles: parts.profiles,
         compiled_view_policies: parts.compiled_view_policies,
+        env: parts.env,
         inlined_zones: parts.inlined_zones,
         inlined_rpz: parts.inlined_rpz,
     })
@@ -833,7 +953,11 @@ pub fn dry_run_validate_with_state(
         now_epoch_secs,
         CompilationSource::Filesystem,
     )?;
-    Ok((parts.router, parts.zone_states, parts.zone_generations))
+    Ok((
+        Arc::try_unwrap(parts.router).unwrap_or_else(|arc| (*arc).clone()),
+        parts.zone_states,
+        parts.zone_generations,
+    ))
 }
 
 /// Loads, parses, validates, and compiles every configured zone into a candidate [`ViewRouter`]
@@ -855,7 +979,10 @@ pub fn dry_run_validate_with_history(
         now_epoch_secs,
         CompilationSource::Filesystem,
     )?;
-    Ok((parts.router, parts.zone_generations))
+    Ok((
+        Arc::try_unwrap(parts.router).unwrap_or_else(|arc| (*arc).clone()),
+        parts.zone_generations,
+    ))
 }
 
 /// Compiles every configured [`ResolvedProfileConfig`](super::ResolvedProfileConfig) (including any RPZ master file) into

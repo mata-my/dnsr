@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use dnsr_authoritative::{AxfrServePolicy, ViewMatch, ViewRouter};
+use dnsr_authoritative::{AxfrServePolicy, ViewRouter};
 use dnsr_net::{
     BoundDnsServer, BoundDotServer, CookieEngine, DEFAULT_UDP_BUF_BYTES, DotListenerConfig,
     RunningDnsServer, RunningDotServer, ServerListenerConfig, TcpTransport, TlsServerCertConfig,
@@ -18,8 +18,7 @@ use dnsr_observe::{
 };
 use dnsr_proto::{RData, RecordClass, RecordType, ResourceRecord, Serial};
 use dnsr_service::{
-    AccessControl, ClientProfile, ConditionalForwardRule, DecisionLog, DnsPipeline, PipelineConfig,
-    ViewContext,
+    ClientProfile, DecisionLog, DnsPipeline, PipelineConfig, ResolutionEnvironment,
 };
 use dnsr_zone::{ZoneDocument, ZoneGeneration, ZoneLimits, format_zone, parse_zone};
 
@@ -87,6 +86,8 @@ pub struct ServingSnapshot {
     pub(crate) compiled_profiles: Arc<[ClientProfile]>,
     /// Pre-compiled composable `[policy_sets]` snapshots keyed by view name.
     pub(crate) compiled_view_policies: Arc<ViewPolicyMap>,
+    /// Unified immutable resolution environment shared by live serving and simulators.
+    pub env: Arc<ResolutionEnvironment>,
     /// Inlined zone file contents captured for self-contained LKG bundle persistence.
     pub(crate) inlined_zones: Arc<BTreeMap<String, String>>,
     /// Inlined RPZ file contents captured for self-contained LKG bundle persistence.
@@ -137,9 +138,7 @@ impl ReadinessState {
 #[allow(clippy::type_complexity)]
 pub(crate) fn build_pipeline(
     cfg: &ResolvedConfig,
-    router: Arc<ViewRouter>,
-    profiles: Vec<ClientProfile>,
-    compiled_view_policies: &ViewPolicyMap,
+    env: Arc<ResolutionEnvironment>,
     decisions: Arc<DecisionLog>,
     prev_caches: &ResolverCacheMap,
 ) -> Result<
@@ -152,85 +151,23 @@ pub(crate) fn build_pipeline(
     if !cfg.uses_async_pipeline() {
         return Ok((None, BTreeMap::new()));
     }
-    let (default_resolver, named_resolvers, conditional_rules, next_caches) =
+    let (default_resolver, named_resolvers, _conditional_rules, next_caches) =
         build_resolvers_with_cache(cfg, prev_caches)?;
-    let access_control = AccessControl {
-        permitted_authoritative_clients: cfg.access_control.permitted_authoritative_clients.clone(),
-        permitted_recursive_clients: cfg.access_control.permitted_recursive_clients.clone(),
-        unmatched_client_policy: cfg.access_control.unmatched_client_policy,
-        default_profile: cfg.access_control.default_profile.clone(),
-    };
-    let rebinding = cfg
+    let ecs = cfg
         .security
-        .rebinding
+        .ecs
         .enabled
-        .then(|| cfg.security.rebinding.clone());
-    let ecs = cfg.security.ecs.enabled.then(|| cfg.security.ecs.clone());
-    let dns64 = cfg.dns64.clone().filter(|d| d.enabled);
-    let mut view_contexts = Vec::with_capacity(cfg.views.len());
-    for view_cfg in &cfg.views {
-        if view_cfg.resolution.is_none() && view_cfg.policy_sets.is_empty() {
-            continue;
-        }
-        let policy = compiled_view_policies.get(&view_cfg.name).cloned();
-        let (recursion, resolver_group, cache_partition, conditional_forwards) =
-            match view_cfg.resolution {
-                Some(ref res) => {
-                    let mut conds = Vec::with_capacity(res.conditional_forward.len());
-                    for rule in &res.conditional_forward {
-                        let suffix = dnsr_proto::Name::from_presentation(&rule.suffix)
-                            .map_err(|err| ServerError::ConfigValidation(err.to_string()))?;
-                        conds.push(ConditionalForwardRule {
-                            suffix,
-                            group: rule.group.clone(),
-                            no_cache: rule.no_cache,
-                            no_edns: rule.no_edns,
-                        });
-                    }
-                    (
-                        res.recursion,
-                        res.resolver_group.clone(),
-                        res.cache_partition.clone(),
-                        conds,
-                    )
-                }
-                None => (None, None, None, Vec::new()),
-            };
-        view_contexts.push(ViewContext {
-            name: view_cfg.name.clone(),
-            view_match: ViewMatch {
-                clients: view_cfg.match_clients.clone(),
-                destinations: view_cfg.match_destinations.clone(),
-                tsig_keys: view_cfg.match_tsig_keys.clone(),
-                match_recursive_only: view_cfg.match_recursive_only,
-            },
-            recursion,
-            resolver_group,
-            cache_partition,
-            policy,
-            conditional_forwards,
-        });
-    }
-    let pipeline = DnsPipeline::with_named_resolvers(
-        PipelineConfig {
-            decision_log_capacity: DEFAULT_DECISION_LOG_CAPACITY,
-            access_control,
-            rebinding,
-            ecs,
-            dns64,
-            ..PipelineConfig::default()
-        },
-        router,
+        .then(|| Arc::new(cfg.security.ecs.clone()));
+    let pipeline = DnsPipeline::from_environment(
+        env,
+        ecs,
+        PipelineConfig::default().max_udp_payload_size,
         default_resolver,
-        named_resolvers,
-        conditional_rules,
-        None,
-        profiles,
+        Arc::new(named_resolvers),
         // Metrics are recorded in AsyncRuntimeHandler with full end-to-end elapsed latency.
         Arc::new(NoopObserver),
         decisions,
-    )
-    .with_view_contexts(view_contexts);
+    );
     Ok((Some(Arc::new(pipeline)), next_caches))
 }
 
@@ -513,11 +450,14 @@ impl DnsRuntime {
                 Vec::new(),
             )
         };
+        let initial_env = if Arc::ptr_eq(&initial_router, &candidate.env.router) {
+            Arc::clone(&candidate.env)
+        } else {
+            Arc::new(candidate.env.with_router(Arc::clone(&initial_router)))
+        };
         let (pipeline, initial_caches) = build_pipeline(
             &cfg,
-            Arc::clone(&initial_router),
-            candidate.profiles,
-            &candidate.compiled_view_policies,
+            Arc::clone(&initial_env),
             Arc::clone(&decision_log),
             &empty_caches,
         )?;
@@ -570,6 +510,7 @@ impl DnsRuntime {
                 dynamic_seed_contents: Arc::new(initial_dynamic_seeds),
                 compiled_profiles,
                 compiled_view_policies: Arc::clone(&candidate.compiled_view_policies),
+                env: initial_env,
                 inlined_zones: Arc::new(initial_inlined_zones),
                 inlined_rpz: Arc::new(candidate.inlined_rpz),
             },
@@ -997,11 +938,14 @@ impl DnsRuntime {
         };
         let zone_count = effective_gens.len();
         let compiled_profiles: Arc<[ClientProfile]> = Arc::from(candidate.profiles.as_slice());
+        let effective_env = if Arc::ptr_eq(&effective_router, &candidate.env.router) {
+            Arc::clone(&candidate.env)
+        } else {
+            Arc::new(candidate.env.with_router(Arc::clone(&effective_router)))
+        };
         let (pipeline, next_caches) = match build_pipeline(
             cfg,
-            Arc::clone(&effective_router),
-            candidate.profiles,
-            &candidate.compiled_view_policies,
+            Arc::clone(&effective_env),
             Arc::clone(&self.decision_log),
             &current.resolver_caches,
         ) {
@@ -1121,6 +1065,7 @@ impl DnsRuntime {
                 expired_secondary_zones: Arc::new(next_expired_secondary),
                 compiled_profiles,
                 compiled_view_policies: Arc::clone(&candidate.compiled_view_policies),
+                env: effective_env,
                 inlined_zones: Arc::new(effective_inlined),
                 inlined_rpz: Arc::new(candidate.inlined_rpz),
                 event_message: format!("reloaded {zone_count} zone(s)"),
@@ -1155,6 +1100,7 @@ impl DnsRuntime {
 
         let (
             restored_router,
+            restored_env,
             restored_gens,
             restored_states,
             restored_dynamic,
@@ -1259,16 +1205,20 @@ impl DnsRuntime {
                 };
                 let compiled_profiles: Arc<[ClientProfile]> =
                     Arc::from(candidate.profiles.as_slice());
+                let effective_env = if Arc::ptr_eq(&effective_router, &candidate.env.router) {
+                    Arc::clone(&candidate.env)
+                } else {
+                    Arc::new(candidate.env.with_router(Arc::clone(&effective_router)))
+                };
                 let (pipeline, next_caches) = build_pipeline(
                     &prev.config,
-                    Arc::clone(&effective_router),
-                    candidate.profiles,
-                    &candidate.compiled_view_policies,
+                    Arc::clone(&effective_env),
                     Arc::clone(&self.decision_log),
                     &prev.resolver_caches,
                 )?;
                 (
                     effective_router,
+                    effective_env,
                     Arc::new(effective_gens),
                     Arc::new(next_states),
                     Arc::new(next_dynamic),
@@ -1278,10 +1228,11 @@ impl DnsRuntime {
                     Arc::new(next_inlined_zones),
                 )
             } else {
-                let (effective_router, effective_gens, pipeline, next_caches) =
+                let (effective_router, effective_env, effective_gens, pipeline, next_caches) =
                     if current.secondary_snapshots.is_empty() {
                         (
                             Arc::clone(&prev.router),
+                            Arc::clone(&prev.env),
                             Arc::clone(&prev.zone_generations),
                             prev.pipeline.clone(),
                             prev.resolver_caches.clone(),
@@ -1294,22 +1245,22 @@ impl DnsRuntime {
                             &current.secondary_snapshots,
                         )?;
                         let r = Arc::new(r);
+                        let e = Arc::new(prev.env.with_router(Arc::clone(&r)));
                         let (p, c) = if prev.pipeline.is_some() {
                             build_pipeline(
                                 &prev.config,
-                                Arc::clone(&r),
-                                prev.compiled_profiles.to_vec(),
-                                &prev.compiled_view_policies,
+                                Arc::clone(&e),
                                 Arc::clone(&self.decision_log),
                                 &prev.resolver_caches,
                             )?
                         } else {
                             (None, prev.resolver_caches.clone())
                         };
-                        (r, Arc::new(g), p, c)
+                        (r, e, Arc::new(g), p, c)
                     };
                 (
                     effective_router,
+                    effective_env,
                     effective_gens,
                     Arc::clone(&prev.zone_states),
                     Arc::clone(&prev.dynamic_snapshots),
@@ -1320,10 +1271,11 @@ impl DnsRuntime {
                 )
             }
         } else {
-            let (effective_router, effective_gens, pipeline, next_caches) =
+            let (effective_router, effective_env, effective_gens, pipeline, next_caches) =
                 if current.secondary_snapshots.is_empty() {
                     (
                         Arc::clone(&prev.router),
+                        Arc::clone(&prev.env),
                         Arc::clone(&prev.zone_generations),
                         prev.pipeline.clone(),
                         prev.resolver_caches.clone(),
@@ -1336,22 +1288,22 @@ impl DnsRuntime {
                         &current.secondary_snapshots,
                     )?;
                     let r = Arc::new(r);
+                    let e = Arc::new(prev.env.with_router(Arc::clone(&r)));
                     let (p, c) = if prev.pipeline.is_some() {
                         build_pipeline(
                             &prev.config,
-                            Arc::clone(&r),
-                            prev.compiled_profiles.to_vec(),
-                            &prev.compiled_view_policies,
+                            Arc::clone(&e),
                             Arc::clone(&self.decision_log),
                             &prev.resolver_caches,
                         )?
                     } else {
                         (None, prev.resolver_caches.clone())
                     };
-                    (r, Arc::new(g), p, c)
+                    (r, e, Arc::new(g), p, c)
                 };
             (
                 effective_router,
+                effective_env,
                 effective_gens,
                 Arc::clone(&prev.zone_states),
                 Arc::clone(&prev.dynamic_snapshots),
@@ -1380,6 +1332,7 @@ impl DnsRuntime {
             PublicationChange::RollbackLast {
                 config: Arc::clone(&prev.config),
                 router: restored_router,
+                env: restored_env,
                 zone_generations: restored_gens,
                 zone_states: restored_states,
                 pipeline: restored_pipeline,
@@ -1458,11 +1411,14 @@ impl DnsRuntime {
             )?;
             (Arc::new(r), g)
         };
+        let effective_env = if Arc::ptr_eq(&effective_router, &prev_dep.router) {
+            Arc::clone(&prev_dep.env)
+        } else {
+            Arc::new(prev_dep.env.with_router(Arc::clone(&effective_router)))
+        };
         let (pipeline, next_caches) = build_pipeline(
             &prev_dep.config,
-            Arc::clone(&effective_router),
-            prev_dep.compiled_profiles.to_vec(),
-            &prev_dep.compiled_view_policies,
+            Arc::clone(&effective_env),
             Arc::clone(&self.decision_log),
             &prev_dep.resolver_caches,
         )?;
@@ -1477,6 +1433,7 @@ impl DnsRuntime {
             PublicationChange::DeploymentRollback {
                 config: Arc::clone(&prev_dep.config),
                 router: effective_router,
+                env: effective_env,
                 zone_generations: Arc::new(effective_gens),
                 zone_states: Arc::new(dyn_states),
                 pipeline,
@@ -1583,9 +1540,7 @@ impl DnsRuntime {
         let snap = self.active_snapshot();
         crate::simulate::simulate_query_for_state(
             &snap.config,
-            &snap.router,
-            &snap.compiled_profiles,
-            &snap.compiled_view_policies,
+            &snap.env,
             snap.config_revision,
             snap.publication_revision,
             req,
@@ -1621,14 +1576,7 @@ impl DnsRuntime {
         mode: crate::simulate::CompareMode,
     ) -> Vec<crate::simulate::ViewComparisonRow> {
         let snap = self.active_snapshot();
-        crate::simulate::compare_all_views_with_mode_for_state(
-            &snap.config,
-            &snap.router,
-            &snap.compiled_profiles,
-            &snap.compiled_view_policies,
-            req,
-            mode,
-        )
+        crate::simulate::compare_all_views_with_mode_for_state(&snap.config, &snap.env, req, mode)
     }
 
     /// Returns the actual bound DNS-over-TLS socket addresses (empty when DoT is disabled).

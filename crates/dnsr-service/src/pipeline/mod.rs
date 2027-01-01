@@ -5,6 +5,7 @@
 mod async_dispatch;
 mod decision;
 mod encode;
+mod environment;
 mod sync_fast_path;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
@@ -15,6 +16,7 @@ pub use decision::{
     PlanInputs, PlanResolutionMode, ResolutionPlan, plan_resolution_for_forced_view,
     plan_resolution_inputs, select_cache_partition, select_profile,
 };
+pub use environment::ResolutionEnvironment;
 pub use types::{
     AccessControl, ClientProfile, ConditionalForwardRule, DnsPipeline, EcsConfig, PipelineConfig,
     SyncFastPathMeta, UnmatchedClientPolicy, ViewContext,

@@ -235,8 +235,11 @@ fn plan_for_selected_view<'a>(
         inputs.default_resolver_profile,
     );
 
+    // A catch-all default view (`view_match.is_empty()`) does not explicitly admit a client when
+    // `unmatched_client_policy = Refuse`; only a matching profile or explicitly selected view does.
+    let explicitly_matched_view = matched_view_ctx.is_some_and(|vc| !vc.view_match.is_empty());
     if matched_profile.is_none()
-        && matched_view_ctx.is_none()
+        && !explicitly_matched_view
         && inputs.access_control.unmatched_client_policy == UnmatchedClientPolicy::Refuse
     {
         return ResolutionPlan {
@@ -543,19 +546,6 @@ impl<U, T> DnsPipeline<U, T> {
         qtype: RecordType,
         qclass: RecordClass,
     ) -> ResolutionPlan<'a> {
-        plan_resolution_inputs(PlanInputs {
-            router: &self.router,
-            view_contexts: &self.view_contexts,
-            profiles: &self.profiles,
-            default_policy: self.default_policy.as_ref(),
-            access_control: &self.access_control,
-            global_conditional_rules: &self.conditional_rules,
-            default_resolver_profile: &self.default_resolver_profile,
-            has_default_resolver: self.resolver.is_some(),
-            view_select_ctx,
-            qname,
-            qtype,
-            qclass,
-        })
+        plan_resolution_inputs(self.env.plan_inputs(view_select_ctx, qname, qtype, qclass))
     }
 }

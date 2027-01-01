@@ -900,3 +900,519 @@ file = "shadowed.zone"
 
     rt.shutdown().await;
 }
+
+async fn send_udp_from(
+    local_ip: Ipv4Addr,
+    server: SocketAddr,
+    qname: &str,
+    rd: bool,
+) -> (ResponseCode, Vec<Ipv4Addr>) {
+    let sock = UdpSocket::bind(SocketAddr::from((local_ip, 0)))
+        .await
+        .unwrap();
+    let mut buf = [0u8; 512];
+    let mut mb = MessageBuilder::new(
+        WireWriter::new(&mut buf, ResourceLimits::DEFAULT),
+        0x5253,
+        HeaderFlags::query(rd),
+        false,
+    )
+    .unwrap();
+    mb.push_question(&Question::new(
+        Name::from_presentation(qname).unwrap(),
+        RecordType::A,
+        RecordClass::IN,
+    ))
+    .unwrap();
+    let qlen = mb.finish().unwrap();
+    sock.send_to(&buf[..qlen], server).await.unwrap();
+    let mut rbuf = [0u8; 2048];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut rbuf))
+        .await
+        .unwrap()
+        .unwrap();
+    let view = MessageView::parse(&rbuf[..n], ResourceLimits::DEFAULT).unwrap();
+    let ips = view
+        .answers()
+        .filter_map(|rr| match rr.rdata() {
+            RDataRef::A(ip) => Some(ip),
+            _ => None,
+        })
+        .collect();
+    (view.header().flags.rcode(), ips)
+}
+
+async fn send_tcp_from(
+    local_ip: Ipv4Addr,
+    server: SocketAddr,
+    qname: &str,
+    rd: bool,
+) -> (ResponseCode, Vec<Ipv4Addr>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let sock = tokio::net::TcpSocket::new_v4().unwrap();
+    sock.bind(SocketAddr::from((local_ip, 0))).unwrap();
+    let mut stream = sock.connect(server).await.unwrap();
+    let mut buf = [0u8; 512];
+    let mut mb = MessageBuilder::new(
+        WireWriter::new(&mut buf, ResourceLimits::DEFAULT),
+        0x5455,
+        HeaderFlags::query(rd),
+        false,
+    )
+    .unwrap();
+    mb.push_question(&Question::new(
+        Name::from_presentation(qname).unwrap(),
+        RecordType::A,
+        RecordClass::IN,
+    ))
+    .unwrap();
+    let qlen = mb.finish().unwrap();
+    let prefix = (qlen as u16).to_be_bytes();
+    stream.write_all(&prefix).await.unwrap();
+    stream.write_all(&buf[..qlen]).await.unwrap();
+    stream.flush().await.unwrap();
+    let mut rprefix = [0u8; 2];
+    tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut rprefix))
+        .await
+        .unwrap()
+        .unwrap();
+    let rlen = u16::from_be_bytes(rprefix) as usize;
+    let mut rbuf = vec![0u8; rlen];
+    tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut rbuf))
+        .await
+        .unwrap()
+        .unwrap();
+    let view = MessageView::parse(&rbuf, ResourceLimits::DEFAULT).unwrap();
+    let ips = view
+        .answers()
+        .filter_map(|rr| match rr.rdata() {
+            RDataRef::A(ip) => Some(ip),
+            _ => None,
+        })
+        .collect();
+    (view.header().flags.rcode(), ips)
+}
+
+async fn spawn_counting_upstream(
+    counter: std::sync::Arc<AtomicU64>,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = sock.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        let mut out = [0u8; 2048];
+        loop {
+            let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+                break;
+            };
+            let Ok(view) = MessageView::parse(&buf[..n], ResourceLimits::DEFAULT) else {
+                continue;
+            };
+            let Some(q) = view.questions().next() else {
+                continue;
+            };
+            let seq = counter.fetch_add(1, Ordering::Relaxed) + 1;
+            let ip = Ipv4Addr::new(198, 51, 100, (seq % 250) as u8);
+            let qname = q.qname().to_owned_name();
+            let mut flags = HeaderFlags::response_from(view.header().flags, ResponseCode::NOERROR);
+            flags.set_recursion_available(true);
+            let mut mb = MessageBuilder::new(
+                WireWriter::new(&mut out, ResourceLimits::DEFAULT),
+                view.header().id,
+                flags,
+                false,
+            )
+            .unwrap();
+            mb.push_question(&q.to_owned_question()).unwrap();
+            let rr = ResourceRecord::new(qname, RecordClass::IN, Ttl::from_wire(300), RData::A(ip));
+            mb.try_push_answer(&rr).unwrap();
+            let len = mb.finish().unwrap();
+            let _ = sock.send_to(&out[..len], peer).await;
+        }
+    });
+    (addr, task)
+}
+
+/// Plain source-only views (no `[views.resolution]`, no `policy_sets`) must appear uniformly in
+/// `ResolutionEnvironment.view_contexts` and match identically across offline simulator, live
+/// runtime simulator, sync authoritative UDP, and async UDP/TCP pipeline execution.
+#[tokio::test]
+async fn plain_source_only_views_match_sync_async_offline_and_live_simulators() {
+    let can_bind_127_0_0_2 = std::net::UdpSocket::bind("127.0.0.2:0").is_ok();
+    let dir = TempDirGuard::new("plain-views-eq");
+    std::fs::write(
+        dir.0.join("a.zone"),
+        zone_text("plain.example.", "10.11.0.1"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.0.join("b.zone"),
+        zone_text("plain.example.", "10.22.0.2"),
+    )
+    .unwrap();
+
+    // 1. Sync authoritative-only runtime (no forwarding).
+    let toml_sync = r#"
+schema_version = 1
+[listeners]
+udp = ["127.0.0.1:0"]
+tcp = ["127.0.0.1:0"]
+[[views]]
+name = "plain_a"
+match_clients = ["127.0.0.1/32"]
+[[views.zones]]
+origin = "plain.example."
+file = "a.zone"
+[[views]]
+name = "plain_b"
+match_clients = ["127.0.0.2/32"]
+[[views.zones]]
+origin = "plain.example."
+file = "b.zone"
+"#;
+    let dep_sync =
+        dnsr_server::compile_deployment(parse_config_str(toml_sync, &dir.0).unwrap(), 0).unwrap();
+    assert_eq!(dep_sync.candidate().env.view_contexts.len(), 2);
+    let req_a_auth = SimulationRequest {
+        client_ip: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+        destination_ip: None,
+        qname: Name::from_presentation("www.plain.example.").unwrap(),
+        qtype: RecordType::A,
+        transport: String::from("udp"),
+        rd: false,
+        tsig_key: None,
+    };
+    let req_b_auth = SimulationRequest {
+        client_ip: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
+        ..req_a_auth.clone()
+    };
+    let off_sync_a = simulate_query_for_deployment(&dep_sync, &req_a_auth);
+    let off_sync_b = simulate_query_for_deployment(&dep_sync, &req_b_auth);
+    assert_eq!(off_sync_a.matched_view.as_deref(), Some("plain_a"));
+    assert_eq!(off_sync_b.matched_view.as_deref(), Some("plain_b"));
+
+    let rt_sync = DnsRuntime::start_from_deployment(dep_sync, None)
+        .await
+        .unwrap();
+    assert_eq!(rt_sync.simulate_query(&req_a_auth), off_sync_a);
+    assert_eq!(rt_sync.simulate_query(&req_b_auth), off_sync_b);
+    let sync_udp = rt_sync.local_udp_addrs()[0];
+    let sync_tcp = rt_sync.local_tcp_addrs()[0];
+    assert_eq!(
+        send_udp_from(
+            Ipv4Addr::new(127, 0, 0, 1),
+            sync_udp,
+            "www.plain.example.",
+            false
+        )
+        .await,
+        (ResponseCode::NOERROR, vec![Ipv4Addr::new(10, 11, 0, 1)])
+    );
+    assert_eq!(
+        send_tcp_from(
+            Ipv4Addr::new(127, 0, 0, 1),
+            sync_tcp,
+            "www.plain.example.",
+            false
+        )
+        .await,
+        (ResponseCode::NOERROR, vec![Ipv4Addr::new(10, 11, 0, 1)])
+    );
+    if can_bind_127_0_0_2 {
+        assert_eq!(
+            send_udp_from(
+                Ipv4Addr::new(127, 0, 0, 2),
+                sync_udp,
+                "www.plain.example.",
+                false
+            )
+            .await,
+            (ResponseCode::NOERROR, vec![Ipv4Addr::new(10, 22, 0, 2)])
+        );
+        assert_eq!(
+            send_tcp_from(
+                Ipv4Addr::new(127, 0, 0, 2),
+                sync_tcp,
+                "www.plain.example.",
+                false
+            )
+            .await,
+            (ResponseCode::NOERROR, vec![Ipv4Addr::new(10, 22, 0, 2)])
+        );
+    }
+    rt_sync.shutdown().await;
+
+    // 2. Async forwarding-enabled runtime with the same plain views and Refuse admission check.
+    let (up_addr, up_task) = spawn_fixed_upstream(Ipv4Addr::new(198, 51, 100, 77)).await;
+    let toml_async = format!(
+        r#"
+schema_version = 1
+[listeners]
+udp = ["127.0.0.1:0"]
+tcp = ["127.0.0.1:0"]
+[forwarding]
+upstreams = ["{up_addr}"]
+timeout_ms = 500
+[access_control]
+unmatched_client_policy = "refuse"
+[[views]]
+name = "plain_a"
+match_clients = ["127.0.0.1/32"]
+[[views.zones]]
+origin = "plain.example."
+file = "a.zone"
+[[views]]
+name = "plain_b"
+match_clients = ["127.0.0.2/32"]
+[[views.zones]]
+origin = "plain.example."
+file = "b.zone"
+"#
+    );
+    let dep_async =
+        dnsr_server::compile_deployment(parse_config_str(&toml_async, &dir.0).unwrap(), 0).unwrap();
+    let req_ext_a = SimulationRequest {
+        qname: Name::from_presentation("ext.plain.test.").unwrap(),
+        rd: true,
+        ..req_a_auth.clone()
+    };
+    let req_ext_b = SimulationRequest {
+        client_ip: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
+        ..req_ext_a.clone()
+    };
+    let off_async_a = simulate_query_for_deployment(&dep_async, &req_ext_a);
+    let off_async_b = simulate_query_for_deployment(&dep_async, &req_ext_b);
+    assert_eq!(off_async_a.matched_view.as_deref(), Some("plain_a"));
+    assert_eq!(off_async_a.resolution_mode, "forward");
+    assert_eq!(
+        off_async_a.cache_partition.as_deref(),
+        Some("view::plain_a")
+    );
+    assert_eq!(off_async_b.matched_view.as_deref(), Some("plain_b"));
+    assert_eq!(off_async_b.resolution_mode, "forward");
+    assert_eq!(
+        off_async_b.cache_partition.as_deref(),
+        Some("view::plain_b")
+    );
+
+    let rt_async = DnsRuntime::start_from_deployment(dep_async, None)
+        .await
+        .unwrap();
+    let snap = rt_async.active_snapshot();
+    // Live pipeline and simulator must share the exact same compiled Arc<ResolutionEnvironment>.
+    assert!(std::sync::Arc::ptr_eq(
+        &snap.env,
+        snap.pipeline.as_ref().unwrap().environment()
+    ));
+    assert_eq!(snap.env.view_contexts.len(), 2);
+    assert_eq!(rt_async.simulate_query(&req_ext_a), off_async_a);
+    assert_eq!(rt_async.simulate_query(&req_ext_b), off_async_b);
+
+    let async_udp = rt_async.local_udp_addrs()[0];
+    let async_tcp = rt_async.local_tcp_addrs()[0];
+    assert_eq!(
+        send_udp_from(
+            Ipv4Addr::new(127, 0, 0, 1),
+            async_udp,
+            "www.plain.example.",
+            false
+        )
+        .await,
+        (ResponseCode::NOERROR, vec![Ipv4Addr::new(10, 11, 0, 1)])
+    );
+    assert_eq!(
+        send_udp_from(
+            Ipv4Addr::new(127, 0, 0, 1),
+            async_udp,
+            "ext.plain.test.",
+            true
+        )
+        .await,
+        (ResponseCode::NOERROR, vec![Ipv4Addr::new(198, 51, 100, 77)])
+    );
+    assert_eq!(
+        send_tcp_from(
+            Ipv4Addr::new(127, 0, 0, 1),
+            async_tcp,
+            "ext.plain.test.",
+            true
+        )
+        .await,
+        (ResponseCode::NOERROR, vec![Ipv4Addr::new(198, 51, 100, 77)])
+    );
+    if can_bind_127_0_0_2 {
+        assert_eq!(
+            send_udp_from(
+                Ipv4Addr::new(127, 0, 0, 2),
+                async_udp,
+                "www.plain.example.",
+                false
+            )
+            .await,
+            (ResponseCode::NOERROR, vec![Ipv4Addr::new(10, 22, 0, 2)])
+        );
+        assert_eq!(
+            send_tcp_from(
+                Ipv4Addr::new(127, 0, 0, 2),
+                async_tcp,
+                "ext.plain.test.",
+                true
+            )
+            .await,
+            (ResponseCode::NOERROR, vec![Ipv4Addr::new(198, 51, 100, 77)])
+        );
+    }
+
+    rt_async.shutdown().await;
+    up_task.abort();
+}
+
+/// Two plain source-only views sharing one default upstream pool must isolate cached answers under
+/// `view::<name>`, matching the simulator's reported `cache_partition`.
+#[tokio::test]
+async fn plain_views_sharing_upstream_isolate_cache_partitions_matching_simulator() {
+    if std::net::UdpSocket::bind("127.0.0.2:0").is_err() {
+        return;
+    }
+    let dir = TempDirGuard::new("plain-views-cache-iso");
+    std::fs::write(dir.0.join("a.zone"), zone_text("iso.example.", "10.31.0.1")).unwrap();
+    std::fs::write(dir.0.join("b.zone"), zone_text("iso.example.", "10.32.0.2")).unwrap();
+
+    let upstream_hits = std::sync::Arc::new(AtomicU64::new(0));
+    let (up_addr, up_task) = spawn_counting_upstream(std::sync::Arc::clone(&upstream_hits)).await;
+    let toml = format!(
+        r#"
+schema_version = 1
+[listeners]
+udp = ["127.0.0.1:0"]
+tcp = ["127.0.0.1:0"]
+[forwarding]
+upstreams = ["{up_addr}"]
+timeout_ms = 500
+[access_control]
+unmatched_client_policy = "allow_forwarding"
+[[views]]
+name = "plain_a"
+match_clients = ["127.0.0.1/32"]
+[[views.zones]]
+origin = "iso.example."
+file = "a.zone"
+[[views]]
+name = "plain_b"
+match_clients = ["127.0.0.2/32"]
+[[views.zones]]
+origin = "iso.example."
+file = "b.zone"
+"#
+    );
+    let dep = dnsr_server::compile_deployment(parse_config_str(&toml, &dir.0).unwrap(), 0).unwrap();
+    let req_a = SimulationRequest {
+        client_ip: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+        destination_ip: None,
+        qname: Name::from_presentation("shared.upstream.example.").unwrap(),
+        qtype: RecordType::A,
+        transport: String::from("udp"),
+        rd: true,
+        tsig_key: None,
+    };
+    let req_b = SimulationRequest {
+        client_ip: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
+        ..req_a.clone()
+    };
+    assert_eq!(
+        simulate_query_for_deployment(&dep, &req_a)
+            .cache_partition
+            .as_deref(),
+        Some("view::plain_a")
+    );
+    assert_eq!(
+        simulate_query_for_deployment(&dep, &req_b)
+            .cache_partition
+            .as_deref(),
+        Some("view::plain_b")
+    );
+
+    let rt = DnsRuntime::start_from_deployment(dep, None).await.unwrap();
+    assert_eq!(
+        rt.simulate_query(&req_a).cache_partition.as_deref(),
+        Some("view::plain_a")
+    );
+    assert_eq!(
+        rt.simulate_query(&req_b).cache_partition.as_deref(),
+        Some("view::plain_b")
+    );
+    let udp = rt.local_udp_addrs()[0];
+    let tcp = rt.local_tcp_addrs()[0];
+
+    // View A misses once -> .1, second query hits cache.
+    assert_eq!(
+        send_udp_from(
+            Ipv4Addr::new(127, 0, 0, 1),
+            udp,
+            "shared.upstream.example.",
+            true
+        )
+        .await,
+        (ResponseCode::NOERROR, vec![Ipv4Addr::new(198, 51, 100, 1)])
+    );
+    assert_eq!(
+        send_udp_from(
+            Ipv4Addr::new(127, 0, 0, 1),
+            udp,
+            "shared.upstream.example.",
+            true
+        )
+        .await,
+        (ResponseCode::NOERROR, vec![Ipv4Addr::new(198, 51, 100, 1)])
+    );
+    assert_eq!(upstream_hits.load(Ordering::Relaxed), 1);
+
+    // View B MUST NOT reuse View A's cached answer -> misses once -> .2, second query hits cache.
+    assert_eq!(
+        send_udp_from(
+            Ipv4Addr::new(127, 0, 0, 2),
+            udp,
+            "shared.upstream.example.",
+            true
+        )
+        .await,
+        (ResponseCode::NOERROR, vec![Ipv4Addr::new(198, 51, 100, 2)])
+    );
+    assert_eq!(
+        send_udp_from(
+            Ipv4Addr::new(127, 0, 0, 2),
+            udp,
+            "shared.upstream.example.",
+            true
+        )
+        .await,
+        (ResponseCode::NOERROR, vec![Ipv4Addr::new(198, 51, 100, 2)])
+    );
+    assert_eq!(upstream_hits.load(Ordering::Relaxed), 2);
+
+    // TCP observes the exact same isolated partitions.
+    assert_eq!(
+        send_tcp_from(
+            Ipv4Addr::new(127, 0, 0, 1),
+            tcp,
+            "shared.upstream.example.",
+            true
+        )
+        .await,
+        (ResponseCode::NOERROR, vec![Ipv4Addr::new(198, 51, 100, 1)])
+    );
+    assert_eq!(
+        send_tcp_from(
+            Ipv4Addr::new(127, 0, 0, 2),
+            tcp,
+            "shared.upstream.example.",
+            true
+        )
+        .await,
+        (ResponseCode::NOERROR, vec![Ipv4Addr::new(198, 51, 100, 2)])
+    );
+    assert_eq!(upstream_hits.load(Ordering::Relaxed), 2);
+
+    rt.shutdown().await;
+    up_task.abort();
+}

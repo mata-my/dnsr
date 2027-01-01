@@ -26,9 +26,9 @@ pub use dns64::{DEFAULT_DNS64_PREFIX, Dns64Config};
 #[cfg(feature = "pipeline")]
 pub use pipeline::{
     AccessControl, ClientProfile, ConditionalForwardRule, DnsPipeline, EcsConfig, PipelineConfig,
-    PlanInputs, PlanResolutionMode, ResolutionPlan, SyncFastPathMeta, UnmatchedClientPolicy,
-    ViewContext, plan_resolution_for_forced_view, plan_resolution_inputs, select_cache_partition,
-    select_profile,
+    PlanInputs, PlanResolutionMode, ResolutionEnvironment, ResolutionPlan, SyncFastPathMeta,
+    UnmatchedClientPolicy, ViewContext, plan_resolution_for_forced_view, plan_resolution_inputs,
+    select_cache_partition, select_profile,
 };
 pub use service::{AsyncQueryService, QueryContext, QueryService, ServiceFuture, ServiceResponse};
 pub use validated::{QueryValidationError, ValidatedQuery};

@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use dnsr_authoritative::ViewRouter;
 use dnsr_net::{TcpTransport, UdpTransport};
 use dnsr_observe::{BoundedEventQueue, EventLevel, MetricsRegistry, OperationalEvent};
-use dnsr_service::{ClientProfile, DnsPipeline};
+use dnsr_service::{ClientProfile, DnsPipeline, ResolutionEnvironment};
 
 use crate::config::{
     DynamicSeedMap, ResolvedConfig, ResolverCacheMap, ViewPolicyMap, ZoneGenMap, ZoneStateMap,
@@ -38,6 +38,7 @@ pub(crate) enum PublicationChange {
         expired_secondary_zones: Arc<ExpiredSecondarySet>,
         compiled_profiles: Arc<[ClientProfile]>,
         compiled_view_policies: Arc<ViewPolicyMap>,
+        env: Arc<ResolutionEnvironment>,
         inlined_zones: Arc<BTreeMap<String, String>>,
         inlined_rpz: Arc<BTreeMap<String, String>>,
         event_message: String,
@@ -47,6 +48,7 @@ pub(crate) enum PublicationChange {
     /// Preserves `config_revision` and never overwrites `previous_deployment`.
     DynamicUpdate {
         router: Arc<ViewRouter>,
+        env: Arc<ResolutionEnvironment>,
         zone_generations: Arc<ZoneGenMap>,
         zone_states: Arc<ZoneStateMap>,
         dynamic_snapshots: Arc<DynamicSnapshotMap>,
@@ -60,6 +62,7 @@ pub(crate) enum PublicationChange {
     /// Preserves `config_revision` and never overwrites `previous_deployment`.
     SecondaryRefresh {
         router: Arc<ViewRouter>,
+        env: Arc<ResolutionEnvironment>,
         zone_generations: Arc<ZoneGenMap>,
         secondary_snapshots: Arc<SecondarySnapshotMap>,
         expired_secondary_zones: Arc<ExpiredSecondarySet>,
@@ -72,6 +75,7 @@ pub(crate) enum PublicationChange {
     /// Preserves `config_revision` and never overwrites `previous_deployment`.
     SecondaryExpire {
         router: Arc<ViewRouter>,
+        env: Arc<ResolutionEnvironment>,
         zone_generations: Arc<ZoneGenMap>,
         secondary_snapshots: Arc<SecondarySnapshotMap>,
         expired_secondary_zones: Arc<ExpiredSecondarySet>,
@@ -83,6 +87,7 @@ pub(crate) enum PublicationChange {
     RollbackLast {
         config: Arc<ResolvedConfig>,
         router: Arc<ViewRouter>,
+        env: Arc<ResolutionEnvironment>,
         zone_generations: Arc<ZoneGenMap>,
         zone_states: Arc<ZoneStateMap>,
         pipeline: Option<Arc<DnsPipeline<UdpTransport, TcpTransport>>>,
@@ -102,6 +107,7 @@ pub(crate) enum PublicationChange {
     DeploymentRollback {
         config: Arc<ResolvedConfig>,
         router: Arc<ViewRouter>,
+        env: Arc<ResolutionEnvironment>,
         zone_generations: Arc<ZoneGenMap>,
         zone_states: Arc<ZoneStateMap>,
         pipeline: Option<Arc<DnsPipeline<UdpTransport, TcpTransport>>>,
@@ -137,6 +143,7 @@ pub(crate) struct InitialSnapshotParts {
     pub dynamic_seed_contents: Arc<DynamicSeedMap>,
     pub compiled_profiles: Arc<[ClientProfile]>,
     pub compiled_view_policies: Arc<ViewPolicyMap>,
+    pub env: Arc<ResolutionEnvironment>,
     pub inlined_zones: Arc<BTreeMap<String, String>>,
     pub inlined_rpz: Arc<BTreeMap<String, String>>,
 }
@@ -182,6 +189,7 @@ impl PublicationCoordinator {
             dynamic_seed_contents: parts.dynamic_seed_contents,
             compiled_profiles: parts.compiled_profiles,
             compiled_view_policies: parts.compiled_view_policies,
+            env: parts.env,
             inlined_zones: parts.inlined_zones,
             inlined_rpz: parts.inlined_rpz,
         });
@@ -309,6 +317,7 @@ impl PublicationCoordinator {
                 expired_secondary_zones,
                 compiled_profiles,
                 compiled_view_policies,
+                env,
                 inlined_zones,
                 inlined_rpz,
                 event_message: msg,
@@ -336,12 +345,14 @@ impl PublicationCoordinator {
                     dynamic_seed_contents,
                     compiled_profiles,
                     compiled_view_policies,
+                    env,
                     inlined_zones,
                     inlined_rpz,
                 }
             }
             PublicationChange::DynamicUpdate {
                 router,
+                env,
                 zone_generations,
                 zone_states,
                 dynamic_snapshots,
@@ -371,12 +382,14 @@ impl PublicationCoordinator {
                     dynamic_seed_contents: Arc::clone(&current.dynamic_seed_contents),
                     compiled_profiles: Arc::clone(&current.compiled_profiles),
                     compiled_view_policies: Arc::clone(&current.compiled_view_policies),
+                    env,
                     inlined_zones,
                     inlined_rpz: Arc::clone(&current.inlined_rpz),
                 }
             }
             PublicationChange::SecondaryRefresh {
                 router,
+                env,
                 zone_generations,
                 secondary_snapshots,
                 expired_secondary_zones,
@@ -386,6 +399,7 @@ impl PublicationCoordinator {
             }
             | PublicationChange::SecondaryExpire {
                 router,
+                env,
                 zone_generations,
                 secondary_snapshots,
                 expired_secondary_zones,
@@ -413,6 +427,7 @@ impl PublicationCoordinator {
                     dynamic_seed_contents: Arc::clone(&current.dynamic_seed_contents),
                     compiled_profiles: Arc::clone(&current.compiled_profiles),
                     compiled_view_policies: Arc::clone(&current.compiled_view_policies),
+                    env,
                     inlined_zones: Arc::clone(&current.inlined_zones),
                     inlined_rpz: Arc::clone(&current.inlined_rpz),
                 }
@@ -420,6 +435,7 @@ impl PublicationCoordinator {
             PublicationChange::RollbackLast {
                 config,
                 router,
+                env,
                 zone_generations,
                 zone_states,
                 pipeline,
@@ -458,6 +474,7 @@ impl PublicationCoordinator {
                     dynamic_seed_contents,
                     compiled_profiles,
                     compiled_view_policies,
+                    env,
                     inlined_zones,
                     inlined_rpz,
                 }
@@ -465,6 +482,7 @@ impl PublicationCoordinator {
             PublicationChange::DeploymentRollback {
                 config,
                 router,
+                env,
                 zone_generations,
                 zone_states,
                 pipeline,
@@ -508,6 +526,7 @@ impl PublicationCoordinator {
                     dynamic_seed_contents,
                     compiled_profiles,
                     compiled_view_policies,
+                    env,
                     inlined_zones,
                     inlined_rpz,
                 }

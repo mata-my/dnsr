@@ -6,19 +6,19 @@
 
 use std::net::IpAddr;
 
-use dnsr_authoritative::{DnsView, ViewMatch, ViewRouter, ViewSelectContext};
+use dnsr_authoritative::{DnsView, ViewRouter, ViewSelectContext};
 use dnsr_policy::PolicyAction;
 use dnsr_proto::{
     HeaderFlags, MessageBuilder, MessageView, Name, Question, RData, RDataRef, RecordClass,
     RecordType, ResourceLimits, WireWriter,
 };
 use dnsr_service::{
-    AccessControl, ClientProfile, ConditionalForwardRule, PlanInputs, PlanResolutionMode,
-    ViewContext, plan_resolution_for_forced_view, plan_resolution_inputs,
+    PlanResolutionMode, ResolutionEnvironment, plan_resolution_for_forced_view,
+    plan_resolution_inputs,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::config::{ResolvedConfig, ResolvedViewConfig, ValidatedDeployment, ViewPolicyMap};
+use crate::config::{ResolvedConfig, ResolvedViewConfig, ValidatedDeployment};
 
 /// Controls how multi-view comparison evaluates each configured view.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -235,85 +235,9 @@ fn evaluate_authoritative_in_view(
     (selected_zone, rcode, answers, min_ttl)
 }
 
-fn build_view_contexts(
-    cfg: &ResolvedConfig,
-    compiled_view_policies: &ViewPolicyMap,
-) -> Vec<ViewContext> {
-    let mut contexts = Vec::with_capacity(cfg.views.len());
-    for view_cfg in &cfg.views {
-        let policy = compiled_view_policies.get(&view_cfg.name).cloned();
-        let (recursion, resolver_group, cache_partition, conditional_forwards) =
-            match view_cfg.resolution {
-                Some(ref res) => {
-                    let mut conds = Vec::with_capacity(res.conditional_forward.len());
-                    for rule in &res.conditional_forward {
-                        if let Ok(suffix) = Name::from_presentation(&rule.suffix) {
-                            conds.push(ConditionalForwardRule {
-                                suffix,
-                                group: rule.group.clone(),
-                                no_cache: rule.no_cache,
-                                no_edns: rule.no_edns,
-                            });
-                        }
-                    }
-                    (
-                        res.recursion,
-                        res.resolver_group.clone(),
-                        res.cache_partition.clone(),
-                        conds,
-                    )
-                }
-                None => (None, None, None, Vec::new()),
-            };
-        contexts.push(ViewContext {
-            name: view_cfg.name.clone(),
-            view_match: ViewMatch {
-                clients: view_cfg.match_clients.clone(),
-                destinations: view_cfg.match_destinations.clone(),
-                tsig_keys: view_cfg.match_tsig_keys.clone(),
-                match_recursive_only: view_cfg.match_recursive_only,
-            },
-            recursion,
-            resolver_group,
-            cache_partition,
-            policy,
-            conditional_forwards,
-        });
-    }
-    contexts
-}
-
-fn build_global_conditionals(cfg: &ResolvedConfig) -> Vec<ConditionalForwardRule> {
-    let Some(ref fwd) = cfg.forwarding else {
-        return Vec::new();
-    };
-    let mut rules = Vec::with_capacity(fwd.rules.len());
-    for rule in &fwd.rules {
-        if let Ok(suffix) = Name::from_presentation(&rule.suffix) {
-            rules.push(ConditionalForwardRule {
-                suffix,
-                group: rule.group.clone(),
-                no_cache: rule.no_cache,
-                no_edns: rule.no_edns,
-            });
-        }
-    }
-    rules
-}
-
-fn build_access_control(cfg: &ResolvedConfig) -> AccessControl {
-    AccessControl {
-        permitted_authoritative_clients: cfg.access_control.permitted_authoritative_clients.clone(),
-        permitted_recursive_clients: cfg.access_control.permitted_recursive_clients.clone(),
-        unmatched_client_policy: cfg.access_control.unmatched_client_policy,
-        default_profile: cfg.access_control.default_profile.clone(),
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn materialize_plan(
-    cfg: &ResolvedConfig,
-    router: &ViewRouter,
+    env: &ResolutionEnvironment,
     view_cfg: Option<&ResolvedViewConfig>,
     plan: &dnsr_service::ResolutionPlan<'_>,
     req: &SimulationRequest,
@@ -457,7 +381,7 @@ fn materialize_plan(
         PlanResolutionMode::Authoritative => {
             let (selected_zone, rcode, answers, min_ttl) = plan
                 .matched_view_name
-                .and_then(|n| router.find_view(n))
+                .and_then(|n| env.router.find_view(n))
                 .map_or_else(
                     || (None, String::from("SERVFAIL"), Vec::new(), None),
                     |v| evaluate_authoritative_in_view(v, &req.qname, req.qtype, req.rd, is_tcp),
@@ -487,10 +411,7 @@ fn materialize_plan(
             let resolver_group = plan.resolver_group.as_deref().map(str::to_owned);
             let cache_partition = Some(plan.cache_partition.as_ref().to_owned());
             if let Some(ref grp) = resolver_group {
-                let exists = cfg
-                    .forwarding
-                    .as_ref()
-                    .is_some_and(|f| f.groups.contains_key(grp));
+                let exists = env.known_resolver_groups.contains(grp);
                 if !exists {
                     trace.push(format!("missing_resolver_group: group={grp}"));
                     return SimulationResult {
@@ -537,46 +458,24 @@ fn materialize_plan(
 
 pub(crate) fn simulate_query_for_state(
     cfg: &ResolvedConfig,
-    router: &ViewRouter,
-    profiles: &[ClientProfile],
-    compiled_view_policies: &ViewPolicyMap,
+    env: &ResolutionEnvironment,
     config_revision: u64,
     publication_revision: u64,
     req: &SimulationRequest,
 ) -> SimulationResult {
-    let view_contexts = build_view_contexts(cfg, compiled_view_policies);
-    let global_conditionals = build_global_conditionals(cfg);
-    let access_control = build_access_control(cfg);
-    let has_default_resolver = cfg
-        .forwarding
-        .as_ref()
-        .is_some_and(|f| !f.upstreams.is_empty());
     let vctx = ViewSelectContext {
         client_ip: req.client_ip,
         destination_ip: req.destination_ip,
         tsig_key: req.tsig_key.as_ref(),
         rd: req.rd,
     };
-    let plan = plan_resolution_inputs(PlanInputs {
-        router,
-        view_contexts: &view_contexts,
-        profiles,
-        default_policy: None,
-        access_control: &access_control,
-        global_conditional_rules: &global_conditionals,
-        default_resolver_profile: "default",
-        has_default_resolver,
-        view_select_ctx: &vctx,
-        qname: &req.qname,
-        qtype: req.qtype,
-        qclass: RecordClass::IN,
-    });
+    let plan =
+        plan_resolution_inputs(env.plan_inputs(&vctx, &req.qname, req.qtype, RecordClass::IN));
     let view_cfg = plan
         .matched_view_name
         .and_then(|name| cfg.views.iter().find(|v| v.name == name));
     materialize_plan(
-        cfg,
-        router,
+        env,
         view_cfg,
         &plan,
         req,
@@ -616,39 +515,18 @@ fn selector_mismatch_reason(view: &DnsView, vctx: &ViewSelectContext<'_>) -> Str
 
 pub(crate) fn compare_all_views_with_mode_for_state(
     cfg: &ResolvedConfig,
-    router: &ViewRouter,
-    profiles: &[ClientProfile],
-    compiled_view_policies: &ViewPolicyMap,
+    env: &ResolutionEnvironment,
     req: &SimulationRequest,
     mode: CompareMode,
 ) -> Vec<ViewComparisonRow> {
-    let view_contexts = build_view_contexts(cfg, compiled_view_policies);
-    let global_conditionals = build_global_conditionals(cfg);
-    let access_control = build_access_control(cfg);
-    let has_default_resolver = cfg
-        .forwarding
-        .as_ref()
-        .is_some_and(|f| !f.upstreams.is_empty());
     let vctx = ViewSelectContext {
         client_ip: req.client_ip,
         destination_ip: req.destination_ip,
         tsig_key: req.tsig_key.as_ref(),
         rd: req.rd,
     };
-    let inputs = PlanInputs {
-        router,
-        view_contexts: &view_contexts,
-        profiles,
-        default_policy: None,
-        access_control: &access_control,
-        global_conditional_rules: &global_conditionals,
-        default_resolver_profile: "default",
-        has_default_resolver,
-        view_select_ctx: &vctx,
-        qname: &req.qname,
-        qtype: req.qtype,
-        qclass: RecordClass::IN,
-    };
+    let inputs = env.plan_inputs(&vctx, &req.qname, req.qtype, RecordClass::IN);
+    let router: &ViewRouter = &env.router;
 
     let selected_view_name = router.select_context(&vctx).map(DnsView::name);
     let mut rows = Vec::with_capacity(cfg.views.len());
@@ -678,7 +556,7 @@ pub(crate) fn compare_all_views_with_mode_for_state(
             }
         };
         let plan = plan_resolution_for_forced_view(inputs, &view_cfg.name);
-        let res = materialize_plan(cfg, router, Some(view_cfg), &plan, req, 0, 0, Vec::new());
+        let res = materialize_plan(env, Some(view_cfg), &plan, req, 0, 0, Vec::new());
         rows.push(ViewComparisonRow {
             view_name: view_cfg.name.clone(),
             eligible,
@@ -706,9 +584,7 @@ pub fn simulate_query_for_deployment(
     let cand = deployment.candidate();
     simulate_query_for_state(
         deployment.config(),
-        &cand.router,
-        &cand.profiles,
-        &cand.compiled_view_policies,
+        &cand.env,
         1,
         deployment.initial_publication_revision(),
         req,
@@ -744,12 +620,5 @@ pub fn compare_all_views_with_mode_for_deployment(
     mode: CompareMode,
 ) -> Vec<ViewComparisonRow> {
     let cand = deployment.candidate();
-    compare_all_views_with_mode_for_state(
-        deployment.config(),
-        &cand.router,
-        &cand.profiles,
-        &cand.compiled_view_policies,
-        req,
-        mode,
-    )
+    compare_all_views_with_mode_for_state(deployment.config(), &cand.env, req, mode)
 }

@@ -346,7 +346,7 @@ where
                 return Ok(Some(resp));
             }
             PlanResolutionMode::Authoritative => {
-                if let Some(meta) = self.router.handle_query_for_context_with_meta(
+                if let Some(meta) = self.env.router.handle_query_for_context_with_meta(
                     &view_select_ctx,
                     query_wire,
                     out_buf,
@@ -610,7 +610,7 @@ where
                         }
                     }
                 }
-                if self.rebinding.as_ref().is_some_and(|r| {
+                if self.env.rebinding.as_ref().is_some_and(|r| {
                     r.response_triggers_rebinding_with_additionals(
                         qname.as_name_ref(),
                         &outcome.records,
@@ -648,7 +648,7 @@ where
                     return Ok(Some(resp));
                 }
                 // RFC 6147 DNS64 synthesis when AAAA query yielded NOERROR without any AAAA answer.
-                if let Some(dns64) = self.dns64.as_deref()
+                if let Some(dns64) = self.env.dns64.as_deref()
                     && dns64.should_apply(
                         ctx.client_ip,
                         qname.as_name_ref(),
@@ -706,7 +706,7 @@ where
                                 )
                             })
                         });
-                        let a_blocked_by_rebind = self.rebinding.as_ref().is_some_and(|r| {
+                        let a_blocked_by_rebind = self.env.rebinding.as_ref().is_some_and(|r| {
                             r.response_triggers_rebinding_with_additionals(
                                 target_name.as_name_ref(),
                                 &a_outcome.records,
