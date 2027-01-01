@@ -21,6 +21,7 @@ use dnsr_proto::{ExtendedDnsErrorCode, Name, RData, RecordClass, RecordType, Ser
 use dnsr_resolver::{EmbeddedResolver, ResolverConfig};
 use dnsr_service::{
     AccessControl, ClientProfile, ConditionalForwardRule, ResolutionEnvironment, ViewContext,
+    build_profile_cidr_index,
 };
 use dnsr_zone::{
     ZoneCatalog, ZoneDocument, ZoneGeneration, ZoneLimits, ZoneSnapshot, compile_snapshot,
@@ -322,10 +323,12 @@ pub(crate) fn compile_resolution_environment(
         .then(|| Arc::new(cfg.security.rebinding.clone()));
     let dns64 = cfg.dns64.clone().filter(|d| d.enabled).map(Arc::new);
 
+    let profile_cidr_index = Arc::new(build_profile_cidr_index(profiles));
     Ok(Arc::new(ResolutionEnvironment {
         router,
         view_contexts: Arc::from(view_contexts),
         profiles: Arc::from(profiles),
+        profile_cidr_index,
         default_policy: None,
         access_control,
         conditional_rules: Arc::from(conditional_rules),

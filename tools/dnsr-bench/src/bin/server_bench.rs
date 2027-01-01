@@ -79,7 +79,9 @@ struct MultiViewScaleReport {
     views_1_vs_100: ViewCountScaleReport,
     cidrs_100_vs_10000: CidrScaleReport,
     shared_zones_100x100: SharedZonesScaleReport,
+    fresh_process_zone_memory: Option<FreshProcessZoneMemoryReport>,
     concurrent_simulation_under_live_load: ConcurrentSimulationReport,
+    concurrent_large_view_simulation: ConcurrentSimulationReport,
 }
 
 #[derive(Debug, Serialize)]
@@ -94,6 +96,27 @@ struct ViewCountScaleReport {
 struct CidrScaleReport {
     cidrs_100_match_ns: f64,
     cidrs_10000_match_ns: f64,
+    cidrs_100000_match_ns: f64,
+}
+
+#[derive(Debug, Serialize, serde::Deserialize)]
+struct ZoneMemorySample {
+    mode: String,
+    zones: usize,
+    views: usize,
+    logical_bindings: usize,
+    compile_ms: f64,
+    pss_kib: Option<u64>,
+    vmhwm_kib: Option<u64>,
+    vmrss_kib: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+struct FreshProcessZoneMemoryReport {
+    shared: ZoneMemorySample,
+    duplicated: ZoneMemorySample,
+    pss_saving_ratio: Option<f64>,
+    vmhwm_saving_ratio: Option<f64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -260,12 +283,12 @@ fn aggregate_latency_reps(mut reps: Vec<LatencyReport>) -> LatencyReport {
     chosen
 }
 
-fn read_self_vmrss_kib() -> Option<u64> {
+fn read_self_proc_kib(path: &str, prefix: &str) -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
-        let status = std::fs::read_to_string("/proc/self/status").ok()?;
-        for line in status.lines() {
-            if let Some(rest) = line.strip_prefix("VmRSS:") {
+        let contents = std::fs::read_to_string(path).ok()?;
+        for line in contents.lines() {
+            if let Some(rest) = line.strip_prefix(prefix) {
                 let tok = rest.split_whitespace().next()?;
                 return tok.parse::<u64>().ok();
             }
@@ -274,8 +297,132 @@ fn read_self_vmrss_kib() -> Option<u64> {
     }
     #[cfg(not(target_os = "linux"))]
     {
+        let _ = (path, prefix);
         None
     }
+}
+
+fn read_self_vmrss_kib() -> Option<u64> {
+    read_self_proc_kib("/proc/self/status", "VmRSS:")
+}
+
+fn read_self_vmhwm_kib() -> Option<u64> {
+    read_self_proc_kib("/proc/self/status", "VmHWM:")
+}
+
+fn read_self_pss_kib() -> Option<u64> {
+    read_self_proc_kib("/proc/self/smaps_rollup", "Pss:")
+}
+
+fn measure_zone_memory_in_process(
+    mode: &str,
+    zones: usize,
+    views: usize,
+) -> Result<ZoneMemorySample, String> {
+    let dir = TempDirGuard::create()?;
+    let records_per_zone = 50usize;
+    let mut toml = String::from(
+        "schema_version = 1\n[listeners]\nudp = [\"127.0.0.1:0\"]\ntcp = [\"127.0.0.1:0\"]\n",
+    );
+    for z in 0..zones {
+        let zname = format!("z{z}.mem.bench.");
+        let fname = format!("z{z}.zone");
+        let mut ztext = format!(
+            "$TTL 300\n\
+             @ IN SOA ns1.{zname} hm.{zname} 1 3600 600 86400 300\n\
+             @ IN NS ns1.{zname}\n\
+             ns1 IN A 127.0.0.1\n"
+        );
+        for r in 0..records_per_zone {
+            let _ = writeln!(ztext, "h{r} IN A 10.{}.{}.{}", z % 250, r % 250, 1);
+        }
+        std::fs::write(dir.path.join(&fname), ztext).map_err(|e| format!("write {fname}: {e}"))?;
+        if mode == "shared" {
+            let _ = writeln!(
+                toml,
+                "[[zone_sets.shared]]\norigin = \"{zname}\"\nfile = \"{fname}\""
+            );
+        }
+    }
+    for v in 0..views {
+        let _ = writeln!(
+            toml,
+            "[[views]]\nname = \"v{v}\"\nmatch_clients = [\"10.200.{}.0/24\"]",
+            v % 250
+        );
+        if mode == "shared" {
+            let _ = writeln!(toml, "zone_sets = [\"shared\"]");
+        } else {
+            for z in 0..zones {
+                let zname = format!("z{z}.mem.bench.");
+                let fname = format!("z{z}.zone");
+                let _ = writeln!(
+                    toml,
+                    "[[views.zones]]\norigin = \"{zname}\"\nfile = \"{fname}\""
+                );
+            }
+        }
+    }
+    let t_compile = Instant::now();
+    let cfg = parse_config_str(&toml, &dir.path).map_err(|e| format!("mem cfg ({mode}): {e}"))?;
+    let dep = compile_deployment(cfg, 0).map_err(|e| format!("mem compile ({mode}): {e}"))?;
+    let compile_ms = t_compile.elapsed().as_secs_f64() * 1_000.0;
+    let pss_kib = read_self_pss_kib();
+    let vmhwm_kib = read_self_vmhwm_kib();
+    let vmrss_kib = read_self_vmrss_kib();
+    black_box(&dep);
+    Ok(ZoneMemorySample {
+        mode: String::from(mode),
+        zones,
+        views,
+        logical_bindings: zones.saturating_mul(views),
+        compile_ms,
+        pss_kib,
+        vmhwm_kib,
+        vmrss_kib,
+    })
+}
+
+fn measure_fresh_process_zone_memory(
+    zones: usize,
+    views: usize,
+) -> Result<FreshProcessZoneMemoryReport, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let run_child = |mode: &str| -> Result<ZoneMemorySample, String> {
+        let output = std::process::Command::new(&exe)
+            .args([
+                "--measure-zone-memory",
+                mode,
+                "--zones",
+                &zones.to_string(),
+                "--views",
+                &views.to_string(),
+            ])
+            .output()
+            .map_err(|e| format!("spawn subprocess ({mode}): {e}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("subprocess ({mode}) failed: {stderr}"));
+        }
+        sonic_rs::from_slice::<ZoneMemorySample>(&output.stdout)
+            .map_err(|e| format!("parse subprocess JSON ({mode}): {e}"))
+    };
+    let shared = run_child("shared")?;
+    let duplicated = run_child("duplicated")?;
+    let pss_saving_ratio = match (shared.pss_kib, duplicated.pss_kib) {
+        (Some(s), Some(d)) if s > 0 => Some(d as f64 / s as f64),
+        _ => None,
+    };
+    let vmhwm_saving_ratio = match (shared.vmhwm_kib, duplicated.vmhwm_kib) {
+        (Some(s), Some(d)) if s > 0 => Some(d as f64 / s as f64),
+        _ => None,
+    };
+    Ok(FreshProcessZoneMemoryReport {
+        shared,
+        duplicated,
+        pss_saving_ratio,
+        vmhwm_saving_ratio,
+    })
 }
 
 fn percentile(sorted: &[f64], num: usize, den: usize) -> f64 {
@@ -1440,6 +1587,7 @@ async fn bench_multi_view_scale(dir: &TempDirGuard) -> Result<MultiViewScaleRepo
 
     let (router_100, ip_100) = build_cidr_router(100)?;
     let (router_10k, ip_10k) = build_cidr_router(10_000)?;
+    let (router_100k, ip_100k) = build_cidr_router(100_000)?;
     let cidr_iters = 20_000usize;
     let ctx_c100 = ViewSelectContext {
         client_ip: ip_100,
@@ -1453,16 +1601,27 @@ async fn bench_multi_view_scale(dir: &TempDirGuard) -> Result<MultiViewScaleRepo
         tsig_key: None,
         rd: false,
     };
+    let ctx_c100k = ViewSelectContext {
+        client_ip: ip_100k,
+        destination_ip: None,
+        tsig_key: None,
+        rd: false,
+    };
     let tc0 = Instant::now();
     for _ in 0..cidr_iters {
-        black_box(router_100.select_context(&ctx_c100));
+        black_box(router_100.select_context(black_box(&ctx_c100)));
     }
     let cidrs_100_match_ns = tc0.elapsed().as_nanos() as f64 / cidr_iters as f64;
     let tc1 = Instant::now();
     for _ in 0..cidr_iters {
-        black_box(router_10k.select_context(&ctx_c10k));
+        black_box(router_10k.select_context(black_box(&ctx_c10k)));
     }
     let cidrs_10000_match_ns = tc1.elapsed().as_nanos() as f64 / cidr_iters as f64;
+    let tc2 = Instant::now();
+    for _ in 0..cidr_iters {
+        black_box(router_100k.select_context(black_box(&ctx_c100k)));
+    }
+    let cidrs_100000_match_ns = tc2.elapsed().as_nanos() as f64 / cidr_iters as f64;
 
     // 3. shared_zones_100x100: 100 shared zones referenced by 100 views (10,000 bindings).
     let zones = 100usize;
@@ -1648,6 +1807,131 @@ file = \"p-pub.zone\"
         / udp_queries_sent as f64)
         * 100.0;
 
+    let fresh_process_zone_memory = Some(measure_fresh_process_zone_memory(100, 100)?);
+
+    // 5. concurrent_large_view_simulation: 100 views / 10,000 CIDRs under live UDP load.
+    let large_dir = dir.path.join("sim-large-100v-10kc");
+    std::fs::create_dir_all(&large_dir).map_err(|e| format!("mkdir large sim: {e}"))?;
+    std::fs::write(
+        large_dir.join("common.zone"),
+        "$TTL 300\n\
+         @ IN SOA ns1.large.bench. hm.large.bench. 1 3600 600 86400 300\n\
+         @ IN NS ns1.large.bench.\n\
+         ns1 IN A 127.0.0.1\n\
+         www IN A 10.77.0.1\n",
+    )
+    .map_err(|e| format!("write large zone: {e}"))?;
+    let mut large_toml = String::from(
+        "schema_version = 1\n\
+         [listeners]\n\
+         udp = [\"127.0.0.1:0\"]\n\
+         tcp = [\"127.0.0.1:0\"]\n\
+         [[zone_sets.common]]\n\
+         origin = \"large.bench.\"\n\
+         file = \"common.zone\"\n",
+    );
+    let mut cidx = 0usize;
+    for v in 0..100usize {
+        let mut cidrs = Vec::with_capacity(100);
+        for k in 0..100usize {
+            if v == 99 && k == 99 {
+                cidrs.push(String::from("\"127.0.0.1/32\""));
+            } else {
+                let b1 = ((cidx >> 16) & 0xFF) as u8;
+                let b2 = ((cidx >> 8) & 0xFF) as u8;
+                let b3 = (cidx & 0xFF) as u8;
+                cidrs.push(format!("\"10.{b1}.{b2}.{b3}/32\""));
+            }
+            cidx = cidx.saturating_add(1);
+        }
+        let _ = writeln!(
+            large_toml,
+            "[[views]]\nname = \"lv{v}\"\nmatch_clients = [{}]\nzone_sets = [\"common\"]",
+            cidrs.join(", ")
+        );
+    }
+    let large_cfg =
+        parse_config_str(&large_toml, &large_dir).map_err(|e| format!("large sim cfg: {e}"))?;
+    let large_rt = DnsRuntime::start(large_cfg)
+        .await
+        .map_err(|e| format!("start large sim rt: {e}"))?;
+    let large_udp = large_rt
+        .local_udp_addrs()
+        .first()
+        .copied()
+        .ok_or_else(|| String::from("missing large sim UDP addr"))?;
+    let mut lq_buf = [0u8; 256];
+    let mut lqb = MessageBuilder::new(
+        WireWriter::new(&mut lq_buf, ResourceLimits::DEFAULT),
+        0x7788,
+        HeaderFlags::query(false),
+        false,
+    )
+    .map_err(|e| format!("lq mb: {e}"))?;
+    lqb.push_question(&dnsr_proto::Question::new(
+        Name::from_presentation("www.large.bench.").map_err(|e| format!("lq name: {e}"))?,
+        RecordType::A,
+        RecordClass::IN,
+    ))
+    .map_err(|e| format!("lq push: {e}"))?;
+    let lq_len = lqb.finish().map_err(|e| format!("lq finish: {e}"))?;
+    let lq_wire = lq_buf
+        .get(..lq_len)
+        .ok_or_else(|| String::from("lq slice"))?
+        .to_vec();
+    let large_load = tokio::spawn(async move {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.ok()?;
+        let _ = sock.connect(large_udp).await;
+        let mut rbuf = [0u8; 512];
+        let mut ok = 0usize;
+        let start = Instant::now();
+        for _ in 0..udp_queries_sent {
+            if sock.send(&lq_wire).await.is_ok()
+                && let Ok(Ok(n)) =
+                    tokio::time::timeout(Duration::from_millis(500), sock.recv(&mut rbuf)).await
+                && let Ok(view) =
+                    MessageView::parse(rbuf.get(..n).unwrap_or(&[]), ResourceLimits::DEFAULT)
+                && view.header().flags.rcode() == ResponseCode::NOERROR
+            {
+                ok = ok.saturating_add(1);
+            }
+        }
+        Some((ok, start.elapsed()))
+    });
+    let large_sim_req = SimulationRequest {
+        client_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        destination_ip: None,
+        qname: Name::from_presentation("www.large.bench.")
+            .map_err(|e| format!("large sim req qname: {e}"))?,
+        qtype: RecordType::A,
+        transport: String::from("udp"),
+        rd: false,
+        tsig_key: None,
+    };
+    let mut lsim_us = Vec::with_capacity(simulations_run);
+    let mut lcmp_us = Vec::with_capacity(simulations_run);
+    for _ in 0..simulations_run {
+        let ts = Instant::now();
+        let res = large_rt.simulate_query(&large_sim_req);
+        black_box(&res);
+        lsim_us.push(ts.elapsed().as_secs_f64() * 1_000_000.0);
+
+        let tc = Instant::now();
+        let rows = large_rt.compare_all_views_with_mode(&large_sim_req, CompareMode::Effective);
+        black_box(&rows);
+        lcmp_us.push(tc.elapsed().as_secs_f64() * 1_000_000.0);
+    }
+    let (large_udp_ok, large_udp_elapsed) = large_load
+        .await
+        .map_err(|e| format!("large load join: {e}"))?
+        .unwrap_or((0, Duration::from_secs(1)));
+    large_rt.shutdown().await;
+    lsim_us.sort_by(f64::total_cmp);
+    lcmp_us.sort_by(f64::total_cmp);
+    let large_udp_qps = large_udp_ok as f64 / large_udp_elapsed.as_secs_f64().max(f64::EPSILON);
+    let large_udp_loss_pct =
+        ((udp_queries_sent.saturating_sub(large_udp_ok)) as f64 / udp_queries_sent as f64) * 100.0;
+
     Ok(MultiViewScaleReport {
         views_1_vs_100: ViewCountScaleReport {
             one_view_select_ns,
@@ -1658,6 +1942,7 @@ file = \"p-pub.zone\"
         cidrs_100_vs_10000: CidrScaleReport {
             cidrs_100_match_ns,
             cidrs_10000_match_ns,
+            cidrs_100000_match_ns,
         },
         shared_zones_100x100: SharedZonesScaleReport {
             zones,
@@ -1666,6 +1951,7 @@ file = \"p-pub.zone\"
             compile_ms,
             delta_rss_kib,
         },
+        fresh_process_zone_memory,
         concurrent_simulation_under_live_load: ConcurrentSimulationReport {
             udp_queries_sent,
             udp_queries_ok,
@@ -1676,6 +1962,17 @@ file = \"p-pub.zone\"
             simulate_p95_us: percentile(&sim_us, 95, 100),
             compare_effective_median_us: percentile(&cmp_us, 1, 2),
             compare_effective_p95_us: percentile(&cmp_us, 95, 100),
+        },
+        concurrent_large_view_simulation: ConcurrentSimulationReport {
+            udp_queries_sent,
+            udp_queries_ok: large_udp_ok,
+            udp_qps: large_udp_qps,
+            udp_loss_pct: large_udp_loss_pct,
+            simulations_run,
+            simulate_median_us: percentile(&lsim_us, 1, 2),
+            simulate_p95_us: percentile(&lsim_us, 95, 100),
+            compare_effective_median_us: percentile(&lcmp_us, 1, 2),
+            compare_effective_p95_us: percentile(&lcmp_us, 95, 100),
         },
     })
 }
@@ -1835,14 +2132,33 @@ file = \"bench.zone\"
     })
 }
 
-fn parse_cli() -> Result<(bool, usize, usize), String> {
+enum CliMode {
+    Run {
+        smoke: bool,
+        policy_rules: usize,
+        reps: usize,
+        multi_view_only: bool,
+    },
+    MeasureZoneMemory {
+        mode: String,
+        zones: usize,
+        views: usize,
+    },
+}
+
+fn parse_cli() -> Result<CliMode, String> {
     let mut smoke = false;
+    let mut multi_view_only = false;
     let mut policy_rules: Option<usize> = None;
     let mut reps: usize = 3;
+    let mut mem_mode: Option<String> = None;
+    let mut mem_zones: usize = 100;
+    let mut mem_views: usize = 100;
     let mut iter = std::env::args().skip(1);
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--smoke" => smoke = true,
+            "--multi-view-only" => multi_view_only = true,
             "--policy-rules" => {
                 let raw = iter
                     .next()
@@ -1867,37 +2183,129 @@ fn parse_cli() -> Result<(bool, usize, usize), String> {
                 }
                 reps = parsed;
             }
+            "--measure-zone-memory" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| String::from("missing value for `--measure-zone-memory`"))?;
+                if raw != "shared" && raw != "duplicated" {
+                    return Err(format!(
+                        "invalid `--measure-zone-memory` mode `{raw}` (expected `shared` or `duplicated`)"
+                    ));
+                }
+                mem_mode = Some(raw);
+            }
+            "--zones" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| String::from("missing value for `--zones`"))?;
+                mem_zones = raw
+                    .parse()
+                    .map_err(|_| format!("invalid `--zones` value `{raw}`"))?;
+            }
+            "--views" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| String::from("missing value for `--views`"))?;
+                mem_views = raw
+                    .parse()
+                    .map_err(|_| format!("invalid `--views` value `{raw}`"))?;
+            }
             other => return Err(format!("unknown argument `{other}`")),
         }
     }
+    if let Some(mode) = mem_mode {
+        return Ok(CliMode::MeasureZoneMemory {
+            mode,
+            zones: mem_zones.max(1),
+            views: mem_views.max(1),
+        });
+    }
     let default_rules = if smoke { 1_000 } else { 100_000 };
-    Ok((smoke, policy_rules.unwrap_or(default_rules), reps))
+    Ok(CliMode::Run {
+        smoke,
+        policy_rules: policy_rules.unwrap_or(default_rules),
+        reps,
+        multi_view_only,
+    })
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let (smoke, policy_rules, reps) = match parse_cli() {
+    let mode = match parse_cli() {
         Ok(cfg) => cfg,
         Err(err) => {
             eprintln!("error: {err}");
             return ExitCode::FAILURE;
         }
     };
-    match run_bench(smoke, policy_rules, reps).await {
-        Ok(report) => match sonic_rs::to_string_pretty(&report) {
-            Ok(json) => {
-                println!("{json}");
-                ExitCode::SUCCESS
+    match mode {
+        CliMode::MeasureZoneMemory { mode, zones, views } => {
+            match measure_zone_memory_in_process(&mode, zones, views) {
+                Ok(sample) => match sonic_rs::to_string(&sample) {
+                    Ok(json) => {
+                        println!("{json}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => {
+                        eprintln!("error: failed to serialize zone memory sample: {err}");
+                        ExitCode::FAILURE
+                    }
+                },
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
             }
+        }
+        CliMode::Run {
+            multi_view_only: true,
+            ..
+        } => {
+            let dir = match TempDirGuard::create() {
+                Ok(d) => d,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match bench_multi_view_scale(&dir).await {
+                Ok(report) => match sonic_rs::to_string_pretty(&report) {
+                    Ok(json) => {
+                        println!("{json}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => {
+                        eprintln!("error: failed to serialize multi-view report: {err}");
+                        ExitCode::FAILURE
+                    }
+                },
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        CliMode::Run {
+            smoke,
+            policy_rules,
+            reps,
+            multi_view_only: false,
+        } => match run_bench(smoke, policy_rules, reps).await {
+            Ok(report) => match sonic_rs::to_string_pretty(&report) {
+                Ok(json) => {
+                    println!("{json}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("error: failed to serialize report: {err}");
+                    ExitCode::FAILURE
+                }
+            },
             Err(err) => {
-                eprintln!("error: failed to serialize report: {err}");
+                eprintln!("error: {err}");
                 ExitCode::FAILURE
             }
         },
-        Err(err) => {
-            eprintln!("error: {err}");
-            ExitCode::FAILURE
-        }
     }
 }
 

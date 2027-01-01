@@ -20,7 +20,7 @@ use super::encode::{
     encode_error_only, encode_policy_response, encode_shared_positive_response,
     encode_truncate_response, read_u16_be_sync,
 };
-use super::environment::ResolutionEnvironment;
+use super::environment::{ResolutionEnvironment, build_profile_cidr_index};
 use super::types::{
     ClientProfile, ConditionalForwardRule, DecisionMeta, DnsPipeline, MIN_UDP_PAYLOAD_SIZE,
     PipelineConfig, REDIRECT_TTL_SECS, SyncFastPathMeta, UnmatchedClientPolicy, ViewContext,
@@ -98,10 +98,12 @@ where
     ) -> Self {
         conditional_rules.sort_by_key(|rule| std::cmp::Reverse(rule.suffix.label_count()));
         let known_resolver_groups = Arc::new(named_resolvers.keys().cloned().collect());
+        let profile_cidr_index = Arc::new(build_profile_cidr_index(&profiles));
         let env = Arc::new(ResolutionEnvironment {
             router,
             view_contexts: Arc::from(Vec::new()),
             profiles: Arc::from(profiles),
+            profile_cidr_index,
             default_policy,
             access_control: config.access_control,
             conditional_rules: Arc::from(conditional_rules),

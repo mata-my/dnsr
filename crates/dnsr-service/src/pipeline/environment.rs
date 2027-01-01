@@ -5,13 +5,35 @@ use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use dnsr_authoritative::{ViewRouter, ViewSelectContext};
-use dnsr_policy::{PolicySnapshot, RebindingConfig};
+use dnsr_authoritative::{CidrIndex, CidrIndexBuilder, IpNet, ViewRouter, ViewSelectContext};
+use dnsr_policy::{ClientCidr, PolicySnapshot, RebindingConfig};
 use dnsr_proto::{Name, RecordClass, RecordType};
 
 use super::decision::PlanInputs;
 use super::types::{AccessControl, ClientProfile, ConditionalForwardRule, ViewContext};
 use crate::dns64::Dns64Config;
+
+/// Builds a flat-arena [`CidrIndex`] over ordered [`ClientProfile`] networks preserving exact
+/// first-match precedence.
+#[must_use]
+pub fn build_profile_cidr_index(profiles: &[ClientProfile]) -> CidrIndex {
+    let mut builder = CidrIndexBuilder::new();
+    for (idx, profile) in profiles.iter().enumerate() {
+        let Ok(rule_idx) = u32::try_from(idx) else {
+            break;
+        };
+        for cidr in &profile.networks {
+            let net = match *cidr {
+                ClientCidr::V4 { addr, prefix } => IpNet::new_v4(addr, prefix),
+                ClientCidr::V6 { addr, prefix } => IpNet::new_v6(addr, prefix),
+            };
+            if let Ok(ip_net) = net {
+                builder.insert(ip_net, rule_idx, true);
+            }
+        }
+    }
+    builder.build()
+}
 
 /// Immutable compiled resolution environment shared via [`Arc`] across live serving and
 /// deterministic simulation so both evaluate the exact same routing, view-context, policy,
@@ -24,6 +46,8 @@ pub struct ResolutionEnvironment {
     pub view_contexts: Arc<[ViewContext]>,
     /// Ordered client profiles.
     pub profiles: Arc<[ClientProfile]>,
+    /// Flat-arena IPv4/IPv6 CIDR index matching `profiles` in exact first-match order.
+    pub profile_cidr_index: Arc<CidrIndex>,
     /// Optional environment-wide fallback policy snapshot.
     pub default_policy: Option<Arc<PolicySnapshot>>,
     /// Client admission rules.
@@ -65,6 +89,7 @@ impl ResolutionEnvironment {
             router: &self.router,
             view_contexts: &self.view_contexts,
             profiles: &self.profiles,
+            profile_cidr_index: Some(&self.profile_cidr_index),
             default_policy: self.default_policy.as_ref(),
             access_control: &self.access_control,
             global_conditional_rules: &self.conditional_rules,

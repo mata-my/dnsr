@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use dnsr_authoritative::{ViewRouter, ViewSelectContext};
+use dnsr_authoritative::{CidrIndex, ViewRouter, ViewSelectContext};
 use dnsr_policy::{PolicyAction, PolicyDecision, PolicyQuery, PolicySnapshot};
 use dnsr_proto::{Name, RecordClass, RecordType};
 
@@ -97,6 +97,8 @@ pub struct PlanInputs<'a> {
     pub view_contexts: &'a [ViewContext],
     /// Ordered client profiles.
     pub profiles: &'a [ClientProfile],
+    /// Optional flat-arena CIDR index matching `profiles` in first-match order.
+    pub profile_cidr_index: Option<&'a CidrIndex>,
     /// Optional pipeline-wide fallback policy snapshot.
     pub default_policy: Option<&'a Arc<PolicySnapshot>>,
     /// Client admission rules.
@@ -208,7 +210,19 @@ fn plan_for_selected_view<'a>(
     let client_ip = inputs.view_select_ctx.client_ip;
     let matched_view_ctx =
         matched_view_name.and_then(|name| inputs.view_contexts.iter().find(|vc| vc.name == name));
-    let matched_profile = select_profile(inputs.profiles, inputs.access_control, client_ip);
+    let matched_profile = if let Some(idx) = inputs.profile_cidr_index {
+        idx.find_first_match(client_ip, |_| true)
+            .and_then(|i| inputs.profiles.get(i as usize))
+            .or_else(|| {
+                inputs
+                    .access_control
+                    .default_profile
+                    .as_deref()
+                    .and_then(|name| inputs.profiles.iter().find(|p| p.name == name))
+            })
+    } else {
+        select_profile(inputs.profiles, inputs.access_control, client_ip)
+    };
 
     let profile_label = matched_profile
         .map(|p| p.name.as_str())

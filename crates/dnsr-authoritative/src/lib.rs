@@ -4,6 +4,7 @@
 //! with RFC 4592 wildcards, RFC 6672 `DNAME` synthesis, RFC 9471 glue referrals, EDNS(0)
 //! negotiation, and RRset-atomic truncation. Never performs recursion (`RA = 0`).
 
+pub mod cidr_index;
 pub mod config;
 pub mod engine;
 #[cfg(feature = "server")]
@@ -11,6 +12,8 @@ pub mod server;
 pub mod transfer;
 pub mod update;
 pub mod views;
+
+pub use cidr_index::{CidrIndex, CidrIndexBuilder};
 
 pub use config::{
     AuthoritativeConfig, DEFAULT_MAX_CNAME_DEPTH, DEFAULT_UDP_PAYLOAD_SIZE, MAX_UDP_PAYLOAD_SIZE,

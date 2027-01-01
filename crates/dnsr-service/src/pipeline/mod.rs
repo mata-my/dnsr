@@ -16,7 +16,7 @@ pub use decision::{
     PlanInputs, PlanResolutionMode, ResolutionPlan, plan_resolution_for_forced_view,
     plan_resolution_inputs, select_cache_partition, select_profile,
 };
-pub use environment::ResolutionEnvironment;
+pub use environment::{ResolutionEnvironment, build_profile_cidr_index};
 pub use types::{
     AccessControl, ClientProfile, ConditionalForwardRule, DnsPipeline, EcsConfig, PipelineConfig,
     SyncFastPathMeta, UnmatchedClientPolicy, ViewContext,

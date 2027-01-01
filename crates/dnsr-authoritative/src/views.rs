@@ -6,6 +6,7 @@ use std::str::FromStr;
 
 use dnsr_proto::{EncodeError, Name, NameRef, RecordClass, ResourceLimits};
 
+use crate::cidr_index::{CidrIndex, CidrIndexBuilder};
 use crate::config::DEFAULT_UDP_PAYLOAD_SIZE;
 use crate::engine::{AuthoritativeEngine, QueryResponseMeta, write_refused_query_with_meta};
 
@@ -240,15 +241,10 @@ impl ViewMatch {
             && !self.match_recursive_only
     }
 
-    /// Returns `true` when `ctx` satisfies every non-empty selector clause.
+    /// Returns `true` when `ctx` satisfies every non-client selector clause (`destinations`,
+    /// `tsig_keys`, and `match_recursive_only`).
     #[must_use]
-    pub fn matches(&self, ctx: &ViewSelectContext<'_>) -> bool {
-        if self.is_empty() {
-            return false;
-        }
-        if !self.clients.is_empty() && !self.clients.iter().any(|net| net.contains(ctx.client_ip)) {
-            return false;
-        }
+    pub fn matches_non_client(&self, ctx: &ViewSelectContext<'_>) -> bool {
         if !self.destinations.is_empty()
             && !ctx
                 .destination_ip
@@ -267,6 +263,18 @@ impl ViewMatch {
             return false;
         }
         true
+    }
+
+    /// Returns `true` when `ctx` satisfies every non-empty selector clause.
+    #[must_use]
+    pub fn matches(&self, ctx: &ViewSelectContext<'_>) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        if !self.clients.is_empty() && !self.clients.iter().any(|net| net.contains(ctx.client_ip)) {
+            return false;
+        }
+        self.matches_non_client(ctx)
     }
 }
 
@@ -363,15 +371,42 @@ impl DnsView {
 pub struct ViewRouter {
     views: Vec<DnsView>,
     default_view: Option<DnsView>,
+    cidr_index: CidrIndex,
+}
+
+fn build_view_cidr_index(views: &[DnsView]) -> CidrIndex {
+    let mut builder = CidrIndexBuilder::new();
+    for (idx, view) in views.iter().enumerate() {
+        let Ok(rule_idx) = u32::try_from(idx) else {
+            break;
+        };
+        let m = view.view_match();
+        if m.is_empty() {
+            continue;
+        }
+        let unconditional =
+            m.destinations.is_empty() && m.tsig_keys.is_empty() && !m.match_recursive_only;
+        if m.clients.is_empty() {
+            builder.insert_unconstrained(rule_idx, unconditional);
+        } else {
+            for &net in &m.clients {
+                builder.insert(net, rule_idx, unconditional);
+            }
+        }
+    }
+    builder.build()
 }
 
 impl ViewRouter {
-    /// Constructs a `ViewRouter` with ordered `views` and an optional `default_view`.
+    /// Constructs a `ViewRouter` with ordered `views` and an optional `default_view`, compiling
+    /// a flat-arena IPv4/IPv6 [`CidrIndex`] preserving exact first-match precedence.
     #[must_use]
-    pub const fn new(views: Vec<DnsView>, default_view: Option<DnsView>) -> Self {
+    pub fn new(views: Vec<DnsView>, default_view: Option<DnsView>) -> Self {
+        let cidr_index = build_view_cidr_index(&views);
         Self {
             views,
             default_view,
+            cidr_index,
         }
     }
 
@@ -381,6 +416,7 @@ impl ViewRouter {
         Self {
             views: Vec::new(),
             default_view: Some(DnsView::new("default", Vec::new(), engine)),
+            cidr_index: CidrIndex::default(),
         }
     }
 
@@ -402,6 +438,7 @@ impl ViewRouter {
         Self {
             views: self.views.iter().map(DnsView::freeze).collect(),
             default_view: self.default_view.as_ref().map(DnsView::freeze),
+            cidr_index: self.cidr_index.clone(),
         }
     }
 
@@ -417,9 +454,13 @@ impl ViewRouter {
     /// Selects the first matching [`DnsView`] for `ctx`, falling back to `default_view`.
     #[must_use]
     pub fn select_context(&self, ctx: &ViewSelectContext<'_>) -> Option<&DnsView> {
-        self.views
-            .iter()
-            .find(|view| view.matches_context(ctx))
+        let matched_idx = self.cidr_index.find_first_match(ctx.client_ip, |rule_idx| {
+            self.views
+                .get(rule_idx as usize)
+                .is_some_and(|view| view.view_match.matches_non_client(ctx))
+        });
+        matched_idx
+            .and_then(|i| self.views.get(i as usize))
             .or(self.default_view.as_ref())
     }
 
@@ -874,5 +915,147 @@ mod tests {
         assert!(router.find_view("dest-only").is_some());
         assert!(router.find_view("fallback").is_some());
         assert!(router.find_view("missing").is_none());
+    }
+
+    #[test]
+    fn cidr_index_matches_linear_scan_across_overlapping_v4_v6_and_predicates() {
+        struct XorShift64(u64);
+        impl XorShift64 {
+            fn next(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.0 = x;
+                x
+            }
+            fn next_u128(&mut self) -> u128 {
+                (u128::from(self.next()) << 64) | u128::from(self.next())
+            }
+        }
+
+        let mut rng = XorShift64(0xD15E_A5E5_C0DE_2027);
+        let shared_eng = make_engine_with_zones(&[]);
+        let key_a = Name::from_presentation("key-a.").unwrap();
+        let key_b = Name::from_presentation("key-b.").unwrap();
+        let dst_a = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        let dst_b = IpAddr::V6("2001:db8::53".parse().unwrap());
+
+        let mut views = Vec::new();
+        // Force deep overlap across /0..=/32 and /0..=/128, plus unconstrained and conditional rules.
+        for i in 0..2_200usize {
+            let mut clients = Vec::new();
+            let roll = rng.next() % 100;
+            if roll < 5 {
+                // Unconstrained view requiring a secondary predicate.
+            } else if roll < 55 {
+                let count = 1 + (rng.next() % 2) as usize;
+                for _ in 0..count {
+                    let prefix = match i % 11 {
+                        0 => 0,
+                        1 => 32,
+                        _ => (rng.next() % 33) as u8,
+                    };
+                    let addr = Ipv4Addr::from_bits(rng.next() as u32);
+                    clients.push(IpNet::new_v4(addr, prefix).unwrap());
+                }
+            } else {
+                let count = 1 + (rng.next() % 2) as usize;
+                for _ in 0..count {
+                    let prefix = match i % 13 {
+                        0 => 0,
+                        1 => 128,
+                        _ => (rng.next() % 129) as u8,
+                    };
+                    let addr = Ipv6Addr::from_bits(rng.next_u128());
+                    clients.push(IpNet::new_v6(addr, prefix).unwrap());
+                }
+            }
+            // Place explicit high-priority overlapping /0 catch-alls late so pruning must stay exact.
+            if i == 1_900 {
+                clients.push("0.0.0.0/0".parse().unwrap());
+            } else if i == 1_901 {
+                clients.push("::/0".parse().unwrap());
+            }
+
+            let destinations = match rng.next() % 6 {
+                0 => vec![IpNet::new_v4(Ipv4Addr::new(192, 0, 2, 1), 32).unwrap()],
+                1 => vec![IpNet::new_v6("2001:db8::53".parse().unwrap(), 128).unwrap()],
+                _ => Vec::new(),
+            };
+            let tsig_keys = match rng.next() % 7 {
+                0 => vec![key_a.clone()],
+                1 => vec![key_b.clone()],
+                _ => Vec::new(),
+            };
+            let match_recursive_only = rng.next().is_multiple_of(5);
+            let vm = ViewMatch {
+                clients,
+                destinations,
+                tsig_keys,
+                match_recursive_only,
+            };
+            // Ensure unconstrained entries always carry at least one predicate or skip empty.
+            if vm.is_empty() {
+                continue;
+            }
+            views.push(DnsView::with_match(format!("v{i}"), vm, shared_eng.clone()));
+        }
+        let default_view = DnsView::new("default", Vec::new(), shared_eng);
+        let router = ViewRouter::new(views, Some(default_view));
+
+        // Check duplicate/exact-prefix, ancestor/descendant splits, and IPv4-mapped IPv6 isolation.
+        let mut probe_ips: Vec<IpAddr> = vec![
+            "0.0.0.0".parse().unwrap(),
+            "255.255.255.255".parse().unwrap(),
+            "127.0.0.1".parse().unwrap(),
+            "10.0.0.1".parse().unwrap(),
+            "::".parse().unwrap(),
+            "::1".parse().unwrap(),
+            "::ffff:10.0.0.1".parse().unwrap(),
+            "2001:db8::1".parse().unwrap(),
+            "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff".parse().unwrap(),
+        ];
+        // Include exact network addresses from random rules to hit leaf & internal nodes heavily.
+        for (idx, v) in router.views().iter().enumerate() {
+            if idx % 3 == 0 {
+                for net in v.match_clients() {
+                    match *net {
+                        IpNet::V4 { addr, .. } => probe_ips.push(IpAddr::V4(addr)),
+                        IpNet::V6 { addr, .. } => probe_ips.push(IpAddr::V6(addr)),
+                    }
+                }
+            }
+        }
+        for _ in 0..500 {
+            if (rng.next() & 1) == 0 {
+                probe_ips.push(IpAddr::V4(Ipv4Addr::from_bits(rng.next() as u32)));
+            } else {
+                probe_ips.push(IpAddr::V6(Ipv6Addr::from_bits(rng.next_u128())));
+            }
+        }
+
+        let dests = [None, Some(dst_a), Some(dst_b)];
+        let keys = [None, Some(&key_a), Some(&key_b)];
+        let rds = [false, true];
+        for (pidx, ip) in probe_ips.iter().enumerate() {
+            let ctx = ViewSelectContext {
+                client_ip: *ip,
+                destination_ip: dests[pidx % dests.len()],
+                tsig_key: keys[(pidx / 3) % keys.len()],
+                rd: rds[(pidx / 9) % rds.len()],
+            };
+            let indexed = router.select_context(&ctx).map(DnsView::name);
+            let linear = router
+                .views()
+                .iter()
+                .find(|v| v.matches_context(&ctx))
+                .or_else(|| router.default_view())
+                .map(DnsView::name);
+            assert_eq!(
+                indexed, linear,
+                "mismatch for ctx={ctx:?}: indexed={indexed:?}, linear={linear:?}"
+            );
+        }
     }
 }
