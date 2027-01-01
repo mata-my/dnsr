@@ -1,0 +1,21 @@
+//! Reusable, read-only multi-file BIND configuration bundle auditor and migration engine.
+
+mod bundle;
+mod emit;
+mod lexer;
+mod migration;
+mod parser;
+mod report;
+mod semantic;
+
+pub use bundle::UnresolvedDependency;
+pub use emit::verify_namespace_matrix;
+pub use lexer::SourceLocation;
+pub use migration::{ClassificationBreakdown, ClassifiedDirective, DirectiveCategory};
+pub use report::{
+    BindAuditOptions, BindAuditReport, MigrationCompleteness, MigrationItem, audit_bind_bundle,
+    audit_named_conf_text, format_bind_audit_human,
+};
+pub use semantic::{
+    BindKeySummary, BindViewSummary, BindZoneSummary, NamespaceMatrix, SharedZoneCandidate,
+};

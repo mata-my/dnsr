@@ -1,0 +1,452 @@
+//! Integration tests for `dnsr_server::bind_migration`: exact view-membership zone-set
+//! partitioning, 5-category nested directive classification, multi-file include safety, and
+//! secret redaction.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use dnsr_server::{
+    BindAuditOptions, DirectiveCategory, SourceLocation, audit_bind_bundle, audit_named_conf_text,
+    parse_config_str,
+};
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(tag: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "dnsr-bind-mig-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn exact_view_membership_zone_set_partitioning_prevents_visibility_leaks() {
+    let dir = TempDirGuard::new("partition");
+    let conf = r#"
+view "staff" {
+    match-clients { 10.1.0.0/16; };
+    zone "org.example." IN { type primary; file "org.zone"; };
+    zone "hr.example." IN { type primary; file "hr.zone"; };
+};
+view "students" {
+    match-clients { 10.2.0.0/16; };
+    zone "org.example." IN { type primary; file "org.zone"; };
+    zone "student.example." IN { type primary; file "student.zone"; };
+};
+view "research" {
+    match-clients { 10.3.0.0/16; };
+    zone "org.example." IN { type primary; file "org.zone"; };
+    zone "hr.example." IN { type primary; file "hr.zone"; };
+    zone "student.example." IN { type primary; file "student.zone"; };
+};
+"#;
+    let report = audit_named_conf_text("named.conf", conf).unwrap();
+    assert_eq!(report.completeness.zone_set_count, 3);
+    assert!(report.completeness.namespace_matrix_verified);
+    assert!(!report.completeness.requires_manual_review);
+    assert!((report.completeness.completeness_pct - 100.0).abs() < f64::EPSILON);
+
+    // Parse emitted starter TOML through the production config loader and check exact visibility.
+    let parsed = parse_config_str(&report.starter_toml, &dir.0).unwrap();
+    let zones_for = |view_name: &str| -> BTreeSet<String> {
+        let view = parsed.views.iter().find(|v| v.name == view_name).unwrap();
+        let mut out: BTreeSet<String> = view.zones.iter().map(|z| z.origin.to_string()).collect();
+        for set_name in &view.zone_sets {
+            let entries = parsed.zone_sets.get(set_name).unwrap();
+            for z in entries {
+                out.insert(z.origin.to_string());
+            }
+        }
+        out
+    };
+
+    let staff = zones_for("staff");
+    let students = zones_for("students");
+    let research = zones_for("research");
+
+    assert_eq!(
+        staff,
+        BTreeSet::from([String::from("org.example."), String::from("hr.example.")])
+    );
+    assert_eq!(
+        students,
+        BTreeSet::from([
+            String::from("org.example."),
+            String::from("student.example."),
+        ])
+    );
+    assert_eq!(
+        research,
+        BTreeSet::from([
+            String::from("org.example."),
+            String::from("hr.example."),
+            String::from("student.example."),
+        ])
+    );
+    assert!(!students.contains("hr.example."));
+    assert!(!staff.contains("student.example."));
+}
+
+#[test]
+fn nested_zone_directives_are_classified_and_trigger_manual_review() {
+    let conf = r#"
+view "corp" {
+    match-clients { 10.10.0.0/16; };
+    zone "corp.example." IN {
+        type primary;
+        file "corp.zone";
+        allow-update { 10.10.0.5; };
+        auto-dnssec maintain;
+        unknown-vendor-knob yes;
+    };
+};
+"#;
+    let report = audit_named_conf_text("named.conf", conf).unwrap();
+    assert!(report.completeness.completeness_pct < 100.0);
+    assert!(report.completeness.requires_manual_review);
+
+    let find_kw = |kw: &str| {
+        report
+            .completeness
+            .classified_directives
+            .iter()
+            .find(|d| d.keyword == kw)
+            .unwrap()
+    };
+    assert_eq!(
+        find_kw("allow-update").category,
+        DirectiveCategory::ManualInterventionRequired
+    );
+    assert_eq!(
+        find_kw("auto-dnssec").category,
+        DirectiveCategory::ManualInterventionRequired
+    );
+    assert_eq!(
+        find_kw("unknown-vendor-knob").category,
+        DirectiveCategory::Unrecognized
+    );
+    assert_eq!(
+        report.completeness.breakdown.manual_intervention_required,
+        2
+    );
+    assert_eq!(report.completeness.breakdown.unrecognized, 1);
+}
+
+#[test]
+fn multi_file_bundle_resolves_cross_file_acls_redacts_secrets_and_tracks_provenance() {
+    let dir = TempDirGuard::new("bundle");
+    fs::create_dir_all(dir.0.join("views")).unwrap();
+    fs::create_dir_all(dir.0.join("zones")).unwrap();
+
+    fs::write(
+        dir.0.join("named.conf"),
+        "include \"acls.conf\";\n\
+         include \"keys.conf\";\n\
+         include \"views/internal.conf\";\n\
+         view \"public\" {\n\
+           match-clients { any; };\n\
+           include \"zones/shared.conf\";\n\
+         };\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.0.join("acls.conf"),
+        "acl \"corp\" { 10.10.0.0/16; 192.0.2.0/24; };\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.0.join("keys.conf"),
+        "key \"ops-key.\" {\n\
+           algorithm hmac-sha256;\n\
+           secret \"BUNDLE_SECRET_MUST_STAY_REDACTED==\";\n\
+         };\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.0.join("views/internal.conf"),
+        "view \"internal\" {\n\
+           match-clients { key \"ops-key.\"; corp; };\n\
+           recursion yes;\n\
+           include \"../zones/shared.conf\";\n\
+         };\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.0.join("zones/shared.conf"),
+        "zone \"shared.example.\" IN { type primary; file \"shared.zone\"; };\n",
+    )
+    .unwrap();
+
+    let report = audit_bind_bundle(
+        &dir.0.join("named.conf"),
+        BindAuditOptions { root: Some(&dir.0) },
+    )
+    .unwrap();
+    assert_eq!(report.completeness.included_files.len(), 5);
+    assert!(report.completeness.unresolved_dependencies.is_empty());
+    assert!(report.completeness.namespace_matrix_verified);
+    assert!(!report.completeness.requires_manual_review);
+    assert!((report.completeness.completeness_pct - 100.0).abs() < f64::EPSILON);
+
+    let internal = report.views.iter().find(|v| v.name == "internal").unwrap();
+    assert_eq!(
+        internal.location,
+        Some(SourceLocation {
+            file: String::from("views/internal.conf"),
+            line: 1,
+        })
+    );
+    assert!(internal.clients.contains(&String::from("10.10.0.0/16")));
+    assert_eq!(internal.tsig_keys, vec!["ops-key."]);
+    assert!(
+        !report
+            .starter_toml
+            .contains("BUNDLE_SECRET_MUST_STAY_REDACTED")
+    );
+}
+
+#[test]
+fn include_cycles_path_traversal_and_symlink_escape_are_rejected() {
+    let root = TempDirGuard::new("escape-root");
+    let outside = TempDirGuard::new("escape-outside");
+    let secret_file = outside.0.join("outside.conf");
+    fs::write(
+        &secret_file,
+        "key \"leak.\" { algorithm hmac-sha256; secret \"OUTSIDE_LEAK_SECRET\"; };\n",
+    )
+    .unwrap();
+
+    fs::write(
+        root.0.join("a.conf"),
+        "include \"b.conf\";\n\
+         include \"../outside-missing.conf\";\n",
+    )
+    .unwrap();
+    fs::write(root.0.join("b.conf"), "include \"a.conf\";\n").unwrap();
+
+    #[cfg(unix)]
+    let symlink_line = {
+        std::os::unix::fs::symlink(&secret_file, root.0.join("escape.conf")).unwrap();
+        "include \"escape.conf\";\n"
+    };
+    #[cfg(not(unix))]
+    let symlink_line = "";
+
+    fs::write(
+        root.0.join("named.conf"),
+        format!("include \"a.conf\";\n{symlink_line}"),
+    )
+    .unwrap();
+
+    let report = audit_bind_bundle(
+        &root.0.join("named.conf"),
+        BindAuditOptions {
+            root: Some(&root.0),
+        },
+    )
+    .unwrap();
+    assert!(report.completeness.requires_manual_review);
+    assert!(
+        report
+            .completeness
+            .unresolved_dependencies
+            .iter()
+            .any(|d| d.kind == "include_cycle" && d.detail.contains("a.conf -> b.conf -> a.conf"))
+    );
+    assert!(
+        report
+            .completeness
+            .unresolved_dependencies
+            .iter()
+            .any(|d| d.kind == "path_escape" && d.target.contains("outside-missing.conf"))
+    );
+    #[cfg(unix)]
+    assert!(
+        report
+            .completeness
+            .unresolved_dependencies
+            .iter()
+            .any(|d| d.kind == "path_escape" && d.target == "escape.conf")
+    );
+    assert!(report.keys.is_empty());
+    assert!(!report.starter_toml.contains("OUTSIDE_LEAK_SECRET"));
+}
+
+#[test]
+fn negated_acl_and_special_keywords_forbid_default_true_and_require_review() {
+    let conf = r#"
+view "restricted" {
+    match-clients { !10.0.0.0/8; any; };
+    zone "a.example." IN { type primary; file "a.zone"; };
+};
+view "local-only" {
+    match-clients { localhost; none; };
+    zone "b.example." IN { type primary; file "b.zone"; };
+};
+"#;
+    let report = audit_named_conf_text("named.conf", conf).unwrap();
+    assert!(report.completeness.requires_manual_review);
+    assert!(report.completeness.completeness_pct < 100.0);
+    assert!(
+        !report.starter_toml.contains("default = true"),
+        "negated ACL must NEVER collapse into `default = true`:\n{}",
+        report.starter_toml
+    );
+    assert!(
+        report
+            .completeness
+            .unresolved_dependencies
+            .iter()
+            .any(|d| d.kind == "negated_acl" && d.target == "!10.0.0.0/8")
+    );
+    assert!(
+        report
+            .completeness
+            .unresolved_dependencies
+            .iter()
+            .any(|d| d.kind == "special_acl_keyword" && d.target == "localhost")
+    );
+    assert!(
+        report
+            .completeness
+            .unresolved_dependencies
+            .iter()
+            .any(|d| d.kind == "special_acl_keyword" && d.target == "none")
+    );
+}
+
+#[test]
+fn utf8_quoted_strings_and_windows_backslash_paths_round_trip_cleanly() {
+    let dir = TempDirGuard::new("utf8-win");
+    let conf = "view \"café\" {\n\
+                  match-clients { 10.0.0.0/8; };\n\
+                  zone \"utf8.example.\" IN { type primary; file \"C:\\\\zones\\\\café.zone\"; };\n\
+                };\n";
+    let report = audit_named_conf_text("named.conf", conf).unwrap();
+    let view = report.views.first().unwrap();
+    assert_eq!(view.name, "café");
+    assert_eq!(
+        view.zones.first().unwrap().file.as_deref(),
+        Some("C:\\zones\\café.zone")
+    );
+    assert!(report.completeness.namespace_matrix_verified);
+    let parsed = parse_config_str(&report.starter_toml, &dir.0).unwrap();
+    assert_eq!(parsed.views.len(), 1);
+    assert!(
+        parsed
+            .views
+            .first()
+            .unwrap()
+            .zones
+            .first()
+            .unwrap()
+            .file
+            .to_string_lossy()
+            .contains("café.zone")
+    );
+}
+
+#[test]
+fn non_regular_and_oversized_includes_are_rejected_without_hanging() {
+    let root = TempDirGuard::new("bounds");
+    fs::create_dir_all(root.0.join("subdir")).unwrap();
+    // Write a file just over MAX_INCLUDE_FILE_BYTES (8 MiB + 1 byte).
+    let oversized = vec![b' '; 8 * 1024 * 1024 + 1];
+    fs::write(root.0.join("huge.conf"), oversized).unwrap();
+    fs::write(
+        root.0.join("named.conf"),
+        "include \"subdir\";\ninclude \"huge.conf\";\n",
+    )
+    .unwrap();
+
+    let report = audit_bind_bundle(
+        &root.0.join("named.conf"),
+        BindAuditOptions {
+            root: Some(&root.0),
+        },
+    )
+    .unwrap();
+    assert!(report.completeness.requires_manual_review);
+    assert!(
+        report
+            .completeness
+            .unresolved_dependencies
+            .iter()
+            .any(|d| d.kind == "non_regular_include" && d.target == "subdir")
+    );
+    assert!(
+        report
+            .completeness
+            .unresolved_dependencies
+            .iter()
+            .any(|d| d.kind == "include_limit" && d.target == "huge.conf")
+    );
+}
+
+#[test]
+fn views_empty_verifies_namespace_matrix_and_unemitted_directives_lower_completeness() {
+    let conf = r#"
+options {
+    listen-on { 127.0.0.1; };
+    forwarders { 192.0.2.53; };
+    response-policy { zone "rpz.example"; };
+};
+zone "." IN { type hint; file "root.hints"; };
+zone "solo.example." IN { type primary; file "solo.zone"; };
+"#;
+    let report = audit_named_conf_text("named.conf", conf).unwrap();
+    assert!(report.completeness.namespace_matrix_verified);
+    assert!(!report.starter_toml.contains("file = \"root.hints\""));
+    assert!(report.starter_toml.contains("solo.example."));
+    assert!(report.completeness.requires_manual_review);
+    assert!(report.completeness.completeness_pct < 100.0);
+    assert!(report.completeness.breakdown.manual_intervention_required >= 3);
+}
+
+#[test]
+fn colliding_sanitized_view_names_and_unnormalized_tsig_keys_are_handled() {
+    let conf = r#"
+key "ops" {
+    algorithm hmac-sha256;
+    secret "COLLISION_TEST_SECRET_REDACTED";
+};
+view "a.b" {
+    match-clients { key "ops."; 10.1.0.0/16; };
+    zone "one.example." IN { type primary; file "one.zone"; };
+};
+view "a_b" {
+    match-clients { 10.2.0.0/16; };
+    zone "two.example." IN { type primary; file "two.zone"; };
+};
+"#;
+    let report = audit_named_conf_text("named.conf", conf).unwrap();
+    assert!(report.completeness.namespace_matrix_verified);
+    assert!(
+        !report
+            .completeness
+            .unresolved_dependencies
+            .iter()
+            .any(|d| d.kind == "unknown_tsig_key")
+    );
+    assert!(
+        !report
+            .starter_toml
+            .contains("COLLISION_TEST_SECRET_REDACTED")
+    );
+}
