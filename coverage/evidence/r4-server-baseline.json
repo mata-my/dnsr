@@ -1,120 +1,149 @@
 {
   "schema_version": 1,
   "kind": "server_baseline_benchmark",
-  "commit": "e9f0c1e",
+  "commit": "3b0b631",
   "smoke": false,
   "reproduction_command": "cargo run --release -p dnsr-bench --bin server_bench",
   "authoritative_udp_loopback": {
     "queries": 1000,
-    "median_us": 31.848,
-    "p95_us": 33.3,
-    "p99_us": 42.575,
-    "qps": 31005.91561864088
+    "median_us": 31.447,
+    "p95_us": 34.162,
+    "p99_us": 42.795,
+    "qps": 31306.38965604327
   },
   "authoritative_tcp_loopback": {
     "queries": 1000,
-    "median_us": 33.44,
-    "p95_us": 40.261,
-    "p99_us": 46.841,
-    "qps": 28516.285408208198
+    "median_us": 32.82,
+    "p95_us": 40.251,
+    "p99_us": 45.429,
+    "qps": 29617.093920395473
   },
   "authoritative_udp_multicore": [
     {
       "udp_workers": 1,
       "clients": 16,
       "queries": 10000,
-      "qps": 207285.22581807966,
+      "qps": 185278.04036308048,
       "loss_pct": 0.0,
-      "p50_us": 75.56,
-      "p95_us": 92.649,
-      "p99_us": 102.755
+      "p50_us": 85.064,
+      "p95_us": 104.392,
+      "p99_us": 117.498
     },
     {
       "udp_workers": 4,
       "clients": 16,
       "queries": 10000,
-      "qps": 436242.4085641364,
+      "qps": 344909.6271244105,
       "loss_pct": 0.0,
-      "p50_us": 34.438,
-      "p95_us": 57.988,
-      "p99_us": 74.457
+      "p50_us": 39.619,
+      "p95_us": 94.072,
+      "p99_us": 150.107
     },
     {
       "udp_workers": 8,
       "clients": 16,
       "queries": 10000,
-      "qps": 447952.02827974904,
+      "qps": 334572.14245278854,
       "loss_pct": 0.0,
-      "p50_us": 34.121,
-      "p95_us": 54.352,
-      "p99_us": 66.336
+      "p50_us": 38.278,
+      "p95_us": 121.623,
+      "p99_us": 143.157
     }
   ],
   "protective_forwarding_loopback": {
     "rpz_rules": 10000,
     "blocked_rpz_hit": {
       "queries": 1000,
-      "median_us": 32.439,
-      "p95_us": 34.833,
-      "p99_us": 43.646,
-      "qps": 30346.758142315917
+      "median_us": 32.579,
+      "p95_us": 36.545,
+      "p99_us": 45.934,
+      "qps": 30113.73536254137
     },
     "warm_cached_forward_hit": {
       "queries": 1000,
-      "median_us": 32.149,
-      "p95_us": 39.159,
-      "p99_us": 59.581,
-      "qps": 30083.84397399396
+      "median_us": 32.088,
+      "p95_us": 37.446,
+      "p99_us": 44.047,
+      "qps": 30328.720567455217
     }
   },
   "cache_multicore_scaling": [
     {
       "threads": 1,
       "ops_total": 50000,
-      "ops_per_sec": 5133229.902172958,
+      "ops_per_sec": 5043776.448933226,
       "scaling_vs_1t": 1.0
     },
     {
       "threads": 4,
       "ops_total": 200000,
-      "ops_per_sec": 12177658.149876405,
-      "scaling_vs_1t": 2.3723188678382505
+      "ops_per_sec": 12439182.504389321,
+      "scaling_vs_1t": 2.466243821535795
     },
     {
       "threads": 8,
       "ops_total": 400000,
-      "ops_per_sec": 15078956.810625717,
-      "scaling_vs_1t": 2.9375183067960027
+      "ops_per_sec": 15038534.741421418,
+      "scaling_vs_1t": 2.98160215736804
     }
   ],
   "zone_large_scale": [
     {
       "record_count": 100000,
-      "compile_ms": 733.252236,
-      "lookup_median_ns": 2191.09716,
-      "qps": 456392.3582466786,
+      "compile_ms": 746.034962,
+      "lookup_median_ns": 2113.61196,
+      "qps": 473123.74216504715,
       "delta_rss_kib": 75860
     },
     {
       "record_count": 1000000,
-      "compile_ms": 8906.912607,
-      "lookup_median_ns": 2664.68784,
-      "qps": 375278.47914823674,
+      "compile_ms": 8932.042548,
+      "lookup_median_ns": 2554.30926,
+      "qps": 391495.27258104994,
       "delta_rss_kib": 706436
     }
   ],
   "policy_large_scale": {
     "rule_count": 100000,
-    "compile_ms": 36.026347,
-    "median_ns_per_query": 271.64028,
-    "qps": 3681339.159273433,
+    "compile_ms": 48.659454,
+    "median_ns_per_query": 277.95102,
+    "qps": 3597756.180207577,
     "delta_rss_kib": 0
   },
   "policy_1m_scale": {
     "rule_count": 1000000,
-    "compile_ms": 665.68364,
-    "median_ns_per_query": 303.16894,
-    "qps": 3298490.933800804,
+    "compile_ms": 701.7786980000001,
+    "median_ns_per_query": 275.15278,
+    "qps": 3634344.5267025833,
     "delta_rss_kib": 179688
+  },
+  "protected_forwarding_1m_rules_udp": {
+    "rpz_rules": 1000000,
+    "compile_ms": 2668.183978,
+    "blocked_rpz_hit": {
+      "queries": 1000,
+      "median_us": 33.581,
+      "p95_us": 36.866,
+      "p99_us": 43.856,
+      "qps": 29360.684024076698
+    },
+    "blocked_loss_pct": 0.0,
+    "warm_cached_forward_hit": {
+      "queries": 1000,
+      "median_us": 33.541,
+      "p95_us": 37.026,
+      "p99_us": 46.42,
+      "qps": 29380.235392683153
+    },
+    "forward_loss_pct": 0.0
+  },
+  "dynamic_updates_under_live_traffic": {
+    "udp_queries_sent": 2400,
+    "udp_queries_ok": 2400,
+    "udp_qps": 107128.22744429679,
+    "udp_loss_pct": 0.0,
+    "updates_applied": 24,
+    "update_median_us": 405.473,
+    "update_p95_us": 453.646
   }
 }

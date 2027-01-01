@@ -22,6 +22,7 @@ Run a standalone authoritative and protective DNS server, or embed the zero-depe
 ## Why dnsr
 
 - **Server or library:** Deploy `dnsrd` as an authoritative, protective, and encrypted DNS server, or embed the `no_std` wire core directly into apps and appliances.
+- **One domain, different networks:** First-class views match source IP, destination IP, TSIG key, or recursion flag, share zone sets, compose policies, and simulate answers before deploy.
 - **Built to stay online:** Every reload compiles and checks a candidate before swapping atomically, and broken restarts recover automatically from a secret-free last-known-good bundle.
 - **Security by construction:** Typed DNSSEC trust chains, resolution-wide DoS budgets, DNS rebinding guards, and redacted diagnostics come built in.
 
@@ -58,18 +59,20 @@ Evidence: [coverage/evidence/r4-server-vs-competitors.json](coverage/evidence/r4
 <details>
 <summary>Full-server scaling, 1M-record zone, and 1M-rule policy baselines</summary>
 
-Evidence: [coverage/evidence/r4-server-baseline.json](coverage/evidence/r4-server-baseline.json) (commit e9f0c1e). Reproduce with `cargo run --release -p dnsr-bench --bin server_bench`.
+Evidence: [coverage/evidence/r4-server-baseline.json](coverage/evidence/r4-server-baseline.json) (commit 3b0b631). Reproduce with `cargo run --release -p dnsr-bench --bin server_bench`.
 
 | Workload | Median latency | p95 latency | Throughput |
 |---|---:|---:|---:|
-| Authoritative UDP multi-worker (1 / 4 / 8 workers, 16 clients, 10,000 queries) | 75.6 / 34.4 / 34.1 us | — | 207,285 / 436,242 (2.10x) / 447,952 (2.16x) QPS |
-| Authoritative UDP loopback (1,000-record zone) | 31.8 us | — | 31,006 QPS |
-| Authoritative TCP loopback (1,000-record zone) | 33.4 us | — | 28,516 QPS |
-| Sharded cache hit scaling (1 / 4 / 8 threads) | — | — | 5.13M / 12.18M (2.37x) / 15.08M (2.94x) ops/s |
-| Authoritative zone scale (100,000 records, 733.3 ms compile, 74.1 MiB) | 2,191 ns | — | 456,392 QPS |
-| Authoritative zone scale (1,000,000 records, 8,906.9 ms compile, 689.9 MiB) | 2,665 ns | — | 375,278 QPS |
-| Protective policy evaluation (100,000 rules, 36.0 ms compile) | 271.6 ns | — | 3.68M QPS |
-| Protective policy evaluation (1,000,000 rules, 665.7 ms compile, 175.5 MiB) | 303.2 ns | — | 3.30M QPS |
+| Authoritative UDP multi-worker (1 / 4 / 8 workers, 16 clients, 10,000 queries) | 85.1 / 39.6 / 38.3 us | 104.4 / 94.1 / 121.6 us | 185,278 / 344,910 (1.86x) / 334,572 (1.81x) QPS |
+| Authoritative UDP loopback (1,000-record zone) | 31.4 us | 34.2 us | 31,306 QPS |
+| Authoritative TCP loopback (1,000-record zone) | 32.8 us | 40.3 us | 29,617 QPS |
+| Sharded cache hit scaling (1 / 4 / 8 threads) | — | — | 5.04M / 12.44M (2.47x) / 15.04M (2.98x) ops/s |
+| Authoritative zone scale (100,000 records, 746.0 ms compile, 74.1 MiB) | 2,114 ns | — | 473,124 QPS |
+| Authoritative zone scale (1,000,000 records, 8,932.0 ms compile, 689.9 MiB) | 2,554 ns | — | 391,495 QPS |
+| Protective policy evaluation (100,000 rules, 48.7 ms compile) | 278.0 ns | — | 3.60M QPS |
+| Protective policy evaluation (1,000,000 rules, 701.8 ms compile, 175.5 MiB) | 275.2 ns | — | 3.63M QPS |
+| Live protected forwarding UDP (1,000,000 RPZ rules, 2,668.2 ms compile, 0.0% loss) | 33.6 us blocked / 33.5 us cached | 36.9 / 37.0 us | 29,361 / 29,380 QPS |
+| Concurrent dynamic updates under live UDP traffic (24 durable updates, 0.0% loss) | 405.5 us update commit | 453.6 us update commit | 107,128 UDP QPS |
 
 Single-core pre-encoded authoritative lookup and wire emit measured 38.8 ns median (25.79M QPS) in the frozen engine benchmark (`cargo run --release -p dnsr-bench --bin auth_bench`).
 
@@ -100,7 +103,8 @@ See [benchmarks/README.md](benchmarks/README.md) for methodology.
 
 | Area | Capabilities | Standards |
 |---|---|---|
-| **Authoritative DNS** | Split-horizon views, streaming AXFR and IXFR, automated secondary replication with NOTIFY, dynamic updates with TSIG access lists, ZONEMD, catalog zones, NSID, CHAOS identity hiding | RFC 1035, 1995, 1996, 2136, 4592, 5001, 5936, 8945, 8976, 9432 |
+| **Full DNS Views** | Match source IP, destination IP, verified TSIG key, or recursion flag, share zone sets, compose ordered policy sets, detect shadowed or overlapping views, and simulate queries or compare all views offline and via admin API | RFC 1035, 8945 |
+| **Authoritative DNS** | Streaming AXFR and IXFR, automated secondary replication with NOTIFY, dynamic updates with TSIG access lists, ZONEMD, catalog zones, NSID, CHAOS identity hiding | RFC 1035, 1995, 1996, 2136, 4592, 5001, 5936, 8945, 8976, 9432 |
 | **DNSSEC** | Typed trust chains, NSEC and NSEC3 proofs with modern defaults, inline signing, ZSK/KSK rollover, BIND key import, automated trust anchors, negative trust anchors | RFC 4034, 4035, 5011, 5155, 6840, 7646, 9276 |
 | **Encrypted & fast transport** | `SO_REUSEPORT` multi-worker UDP, pipelined TCP, DoT and DoH listeners with atomic certificate reload | RFC 7766, 7858, 8484, 9715 |
 | **Protective DNS & filtering** | Client admission control, conditional forwarding, named upstream groups with failover and serve-stale, response-phase RPZ for IP, NSIP, NSDNAME, and CNAME, truncate and mirror actions, hit counters, DNS64 | RFC 6147, 8767, 8914, 9520 |
@@ -121,8 +125,9 @@ cargo run -p dnsrd -- --check --config examples/enterprise/dnsrd.toml
 DNSR_ADMIN_AUTH_TOKEN="replace-with-random-token" \
   cargo run -p dnsrd -- --config examples/enterprise/dnsrd.toml --lkg-path /var/lib/dnsr/dnsrd-lkg.toml
 
-# 4. Query the running server with dnsr-cli or dig
+# 4. Query the running server with dnsr-cli or dig, or simulate views offline
 cargo run -p dnsr-cli -- query www.corp.example. --server 127.0.0.1 --port 5353 --type A
+cargo run -p dnsr-cli -- simulate --config examples/enterprise/dnsrd.toml --client 127.0.0.1 --qname www.corp.example. --compare-views
 dig @127.0.0.1 -p 5353 www.corp.example A
 ```
 
@@ -170,9 +175,9 @@ Sources of truth: [coverage/capabilities/readiness.toml](coverage/capabilities/r
 | Authoritative server | Wire-verified | Live BIND `dig` interop verified, including NSEC and RRSIG negative proofs |
 | Transport, zones, and secondary transfers | Interoperable | Live BIND 9, Knot DNS, NSD, and Unbound interop verified |
 | Cache, policy, resolver, and proxy | In progress | Automated, negative-cache interop against Unbound and Knot DNS, and scaling suites pass |
-| Server runtime, daemon, and observability | In progress | Reload-under-load zero-loss, durable dynamic updates, RFC 1034 secondary expiry, IXFR, DoT, and DoH pass |
+| Server runtime, daemon, and observability | In progress | Cross-transport differential equivalence (UDP, TCP, DoT, DoH, sync and async), deployment rollback separating config and operational state, durable dynamic updates, secondary expiry state machine, IXFR, DoT, and DoH pass |
 | Recursive resolver and DNSSEC validation | Experimental | Typed validation wrappers, NSEC3, trust-anchor lifecycle, and negative-cache interop pass |
-| Admin contracts | Tested | Authenticated HTTP command endpoint wired in the daemon with fail-closed role checks |
+| Admin contracts | Tested | Authenticated HTTP command endpoint wired in the daemon with fail-closed role checks, deterministic query simulation, and all-views comparison |
 
 ---
 
