@@ -7,7 +7,7 @@
 //! sessions after 5-10 s, so the default of 4 s stays below that. A reused connection that the
 //! peer closed anyway is retried once on a fresh connection.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -28,6 +28,8 @@ use crate::transport::{DnsTransport, ExchangeRequest, ExchangeResponse};
 pub const DEFAULT_ENCRYPTED_IDLE_TIMEOUT: Duration = Duration::from_secs(4);
 /// Default maximum number of idle connections kept per upstream address.
 pub const DEFAULT_ENCRYPTED_MAX_IDLE: usize = 4;
+/// Multiplier deriving the total idle connection cap across all endpoints from `max_idle`.
+const MAX_TOTAL_IDLE_MULTIPLIER: usize = 16;
 /// Default maximum number of concurrent exchanges per upstream address.
 pub const DEFAULT_ENCRYPTED_MAX_IN_FLIGHT: usize = 64;
 
@@ -81,14 +83,15 @@ impl EncryptedUpstreamConfig {
 
 type Conn = BufReader<TlsStream<TcpStream>>;
 
-/// Pooled DoT or DoH client for one upstream socket address.
+/// Pooled DoT or DoH client partitioned by remote socket address.
 pub struct EncryptedUpstream {
     tls: TlsTransport,
     protocol: EncryptedProtocol,
     limits: TransportLimits,
     idle_timeout: Duration,
     max_idle: usize,
-    idle: Mutex<Vec<(Conn, Instant)>>,
+    max_total_idle: usize,
+    idle: Mutex<HashMap<SocketAddr, VecDeque<(Conn, Instant)>>>,
     in_flight: Semaphore,
 }
 
@@ -111,46 +114,93 @@ impl EncryptedUpstream {
             // why: only HTTP/1.1 is implemented; offering h2 would let the server pick it.
             EncryptedProtocol::Doh { .. } => vec![b"http/1.1".to_vec()],
         };
+        let max_idle = cfg.max_idle;
+        let max_total_idle = max_idle
+            .saturating_mul(MAX_TOTAL_IDLE_MULTIPLIER)
+            .max(max_idle);
         Ok(Self {
             tls: TlsTransport::with_alpn(&cfg.tls, alpn)?,
             protocol: cfg.protocol.clone(),
             limits: cfg.tls.limits,
             idle_timeout: cfg.idle_timeout,
-            max_idle: cfg.max_idle,
-            idle: Mutex::new(Vec::new()),
+            max_idle,
+            max_total_idle,
+            idle: Mutex::new(HashMap::new()),
             in_flight: Semaphore::new(cfg.max_in_flight.max(1)),
         })
     }
 
-    /// Number of idle pooled connections (for tests and diagnostics).
+    /// Total number of idle pooled connections across all remote endpoints.
     #[must_use]
     pub fn idle_connections(&self) -> usize {
-        self.lock_idle().len()
+        self.lock_idle().values().map(VecDeque::len).sum()
     }
 
-    fn lock_idle(&self) -> MutexGuard<'_, Vec<(Conn, Instant)>> {
+    /// Number of idle pooled connections cached specifically for `server`.
+    #[must_use]
+    pub fn idle_connections_for(&self, server: SocketAddr) -> usize {
+        self.lock_idle().get(&server).map_or(0, VecDeque::len)
+    }
+
+    fn lock_idle(&self) -> MutexGuard<'_, HashMap<SocketAddr, VecDeque<(Conn, Instant)>>> {
         match self.idle.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         }
     }
 
-    fn take_idle(&self) -> Option<Conn> {
+    fn take_idle(&self, server: SocketAddr) -> Option<Conn> {
         let mut idle = self.lock_idle();
         let now = Instant::now();
-        idle.retain(|(_, since)| now.saturating_duration_since(*since) < self.idle_timeout);
-        idle.pop().map(|(conn, _)| conn)
+        let bucket = idle.get_mut(&server)?;
+        bucket.retain(|(_, since)| now.saturating_duration_since(*since) < self.idle_timeout);
+        let conn = bucket.pop_back().map(|(c, _)| c);
+        if bucket.is_empty() {
+            idle.remove(&server);
+        }
+        conn
     }
 
-    fn put_idle(&self, conn: Conn) {
-        let mut idle = self.lock_idle();
-        if idle.len() < self.max_idle {
-            idle.push((conn, Instant::now()));
+    fn put_idle(&self, server: SocketAddr, conn: Conn) {
+        if self.max_idle == 0 || self.max_total_idle == 0 {
+            return;
         }
+        let mut idle = self.lock_idle();
+        let now = Instant::now();
+        let total: usize = idle.values().map(VecDeque::len).sum();
+        if total >= self.max_total_idle {
+            idle.retain(|_, bucket| {
+                bucket
+                    .retain(|(_, since)| now.saturating_duration_since(*since) < self.idle_timeout);
+                !bucket.is_empty()
+            });
+        }
+        if let Some(bucket) = idle.get_mut(&server) {
+            while bucket.len() >= self.max_idle {
+                bucket.pop_front();
+            }
+        }
+        let total_after: usize = idle.values().map(VecDeque::len).sum();
+        if total_after >= self.max_total_idle {
+            let oldest_addr = idle
+                .iter()
+                .filter_map(|(&addr, bucket)| bucket.front().map(|(_, since)| (addr, *since)))
+                .min_by_key(|&(_, since)| since)
+                .map(|(addr, _)| addr);
+            if let Some(addr) = oldest_addr
+                && let Some(bucket) = idle.get_mut(&addr)
+            {
+                bucket.pop_front();
+                if bucket.is_empty() {
+                    idle.remove(&addr);
+                }
+            }
+        }
+        idle.entry(server).or_default().push_back((conn, now));
     }
 
     async fn exchange_pooled(&self, req: &ExchangeRequest) -> Result<Vec<u8>, TransportError> {
-        if let Some(conn) = self.take_idle() {
+        if let Some(conn) = self.take_idle(req.server) {
             match self.exchange_on(conn, req).await {
                 Ok(wire) => return Ok(wire),
                 // why: the peer may have closed the pooled session while it sat idle; that
@@ -184,7 +234,7 @@ impl EncryptedUpstream {
         };
         resp.validate_for_request(req, &self.limits.decode_limits)?;
         if reusable {
-            self.put_idle(conn);
+            self.put_idle(req.server, conn);
         }
         Ok(resp.wire)
     }

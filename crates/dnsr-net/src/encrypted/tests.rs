@@ -64,7 +64,13 @@ struct TestServer {
     ca_pem: Vec<u8>,
 }
 
-async fn spawn_server(b: Behaviour) -> TestServer {
+struct SharedTestCert {
+    certs: Vec<CertificateDer<'static>>,
+    key_der: Vec<u8>,
+    ca_pem: Vec<u8>,
+}
+
+fn gen_shared_cert() -> SharedTestCert {
     let rng = cyphr_core::OsCsprng;
     let ca = cyphr_pki::ClusterCa::generate(
         "dnsr test CA",
@@ -92,13 +98,25 @@ async fn spawn_server(b: Behaviour) -> TestServer {
     let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_pem)
         .map(Result::unwrap)
         .collect();
-    let key = PrivateKeyDer::from_pem_slice(&key_pem).unwrap();
+    SharedTestCert {
+        certs,
+        key_der: key_pem,
+        ca_pem,
+    }
+}
+
+async fn spawn_server_with_ip(
+    b: Behaviour,
+    shared: &SharedTestCert,
+    answer_ip: [u8; 4],
+) -> TestServer {
+    let key = PrivateKeyDer::from_pem_slice(&shared.key_der).unwrap();
     let provider = crate::tls::cyphr_rustls_provider().unwrap();
     let cfg = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()
-        .with_single_cert(certs, key)
+        .with_single_cert(shared.certs.clone(), key)
         .unwrap();
     let acceptor = TlsAcceptor::from(Arc::new(cfg));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -119,9 +137,9 @@ async fn spawn_server(b: Behaviour) -> TestServer {
                 let mut conn = BufReader::new(tls);
                 loop {
                     let served = match b.wire {
-                        Wire::Dot => serve_dot(&mut conn, b.wrong_id).await,
+                        Wire::Dot => serve_dot_ip(&mut conn, b.wrong_id, answer_ip).await,
                         Wire::Doh { chunked, status } => {
-                            serve_doh(&mut conn, b.wrong_id, chunked, status).await
+                            serve_doh_ip(&mut conn, b.wrong_id, chunked, status, answer_ip).await
                         }
                         Wire::DohRaw { response } => serve_doh_raw(&mut conn, response).await,
                     };
@@ -135,8 +153,94 @@ async fn spawn_server(b: Behaviour) -> TestServer {
     TestServer {
         addr,
         accepts,
-        ca_pem,
+        ca_pem: shared.ca_pem.clone(),
     }
+}
+
+async fn spawn_server(b: Behaviour) -> TestServer {
+    let shared = gen_shared_cert();
+    spawn_server_with_ip(b, &shared, [192, 0, 2, 1]).await
+}
+
+fn echo_answer_with_ip(query: &[u8], wrong_id: bool, ip: [u8; 4]) -> Vec<u8> {
+    let mut resp = query.to_vec();
+    resp[2] |= 0x80; // QR
+    resp[6] = 0;
+    resp[7] = 1; // ANCOUNT = 1
+    if wrong_id {
+        resp[0] ^= 0xff;
+    }
+    resp.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+    resp.extend_from_slice(&ip);
+    resp
+}
+
+async fn serve_dot_ip<S>(conn: &mut BufReader<S>, wrong_id: bool, ip: [u8; 4]) -> Option<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let mut len = [0u8; 2];
+    conn.read_exact(&mut len).await.ok()?;
+    let mut q = vec![0u8; usize::from(u16::from_be_bytes(len))];
+    conn.read_exact(&mut q).await.ok()?;
+    let resp = echo_answer_with_ip(&q, wrong_id, ip);
+    let mut out = u16::try_from(resp.len()).unwrap().to_be_bytes().to_vec();
+    out.extend_from_slice(&resp);
+    conn.get_mut().write_all(&out).await.ok()?;
+    conn.get_mut().flush().await.ok()
+}
+
+async fn serve_doh_ip<S>(
+    conn: &mut BufReader<S>,
+    wrong_id: bool,
+    chunked: bool,
+    status: u16,
+    ip: [u8; 4],
+) -> Option<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let mut len = 0usize;
+    let mut saw_post = false;
+    loop {
+        let mut line = String::new();
+        if conn.read_line(&mut line).await.ok()? == 0 {
+            return None;
+        }
+        let line = line.trim_end();
+        if line.is_empty() {
+            break;
+        }
+        if line.starts_with("POST /dns-query HTTP/1.1") {
+            saw_post = true;
+        }
+        if let Some(v) = line.strip_prefix("Content-Length: ") {
+            len = v.parse().ok()?;
+        }
+    }
+    assert!(saw_post, "client must POST to the configured path");
+    let mut q = vec![0u8; len];
+    conn.read_exact(&mut q).await.ok()?;
+    let body = echo_answer_with_ip(&q, wrong_id, ip);
+    let mut out = format!("HTTP/1.1 {status} X\r\nContent-Type: application/dns-message\r\n");
+    if chunked {
+        out.push_str("Transfer-Encoding: chunked\r\n\r\n");
+        let mut bytes = out.into_bytes();
+        let (a, b) = body.split_at(body.len() / 2);
+        for part in [a, b] {
+            bytes.extend_from_slice(format!("{:x}\r\n", part.len()).as_bytes());
+            bytes.extend_from_slice(part);
+            bytes.extend_from_slice(b"\r\n");
+        }
+        bytes.extend_from_slice(b"0\r\n\r\n");
+        conn.get_mut().write_all(&bytes).await.ok()?;
+    } else {
+        out.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
+        let mut bytes = out.into_bytes();
+        bytes.extend_from_slice(&body);
+        conn.get_mut().write_all(&bytes).await.ok()?;
+    }
+    conn.get_mut().flush().await.ok()
 }
 
 async fn serve_doh_raw<S>(conn: &mut BufReader<S>, response: &[u8]) -> Option<()>
@@ -170,73 +274,6 @@ fn echo_answer(query: &[u8], wrong_id: bool) -> Vec<u8> {
         resp[0] ^= 0xff;
     }
     resp
-}
-
-async fn serve_dot<S>(conn: &mut BufReader<S>, wrong_id: bool) -> Option<()>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    let mut len = [0u8; 2];
-    conn.read_exact(&mut len).await.ok()?;
-    let mut q = vec![0u8; usize::from(u16::from_be_bytes(len))];
-    conn.read_exact(&mut q).await.ok()?;
-    let resp = echo_answer(&q, wrong_id);
-    let mut out = u16::try_from(resp.len()).unwrap().to_be_bytes().to_vec();
-    out.extend_from_slice(&resp);
-    conn.get_mut().write_all(&out).await.ok()?;
-    conn.get_mut().flush().await.ok()
-}
-
-async fn serve_doh<S>(
-    conn: &mut BufReader<S>,
-    wrong_id: bool,
-    chunked: bool,
-    status: u16,
-) -> Option<()>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    let mut len = 0usize;
-    let mut saw_post = false;
-    loop {
-        let mut line = String::new();
-        if conn.read_line(&mut line).await.ok()? == 0 {
-            return None;
-        }
-        let line = line.trim_end();
-        if line.is_empty() {
-            break;
-        }
-        if line.starts_with("POST /dns-query HTTP/1.1") {
-            saw_post = true;
-        }
-        if let Some(v) = line.strip_prefix("Content-Length: ") {
-            len = v.parse().ok()?;
-        }
-    }
-    assert!(saw_post, "client must POST to the configured path");
-    let mut q = vec![0u8; len];
-    conn.read_exact(&mut q).await.ok()?;
-    let body = echo_answer(&q, wrong_id);
-    let mut out = format!("HTTP/1.1 {status} X\r\nContent-Type: application/dns-message\r\n");
-    if chunked {
-        out.push_str("Transfer-Encoding: chunked\r\n\r\n");
-        let mut bytes = out.into_bytes();
-        let (a, b) = body.split_at(body.len() / 2);
-        for part in [a, b] {
-            bytes.extend_from_slice(format!("{:x}\r\n", part.len()).as_bytes());
-            bytes.extend_from_slice(part);
-            bytes.extend_from_slice(b"\r\n");
-        }
-        bytes.extend_from_slice(b"0\r\n\r\n");
-        conn.get_mut().write_all(&bytes).await.ok()?;
-    } else {
-        out.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
-        let mut bytes = out.into_bytes();
-        bytes.extend_from_slice(&body);
-        conn.get_mut().write_all(&bytes).await.ok()?;
-    }
-    conn.get_mut().flush().await.ok()
 }
 
 fn query(id: u16) -> Vec<u8> {
@@ -371,7 +408,10 @@ async fn doh_accepts_chunked_response_body() {
     let srv = spawn_server(Behaviour::doh(true, 200)).await;
     let up = upstream(&srv, doh());
     let resp = up.exchange(&request(9, srv.addr)).await.unwrap();
-    assert_eq!(resp.wire, echo_answer(&query(9), false));
+    assert_eq!(
+        resp.wire,
+        echo_answer_with_ip(&query(9), false, [192, 0, 2, 1])
+    );
     assert_eq!(up.idle_connections(), 1);
 }
 
@@ -450,4 +490,50 @@ async fn doh_rejects_duplicate_conflicting_content_length() {
         "got {err:?}"
     );
     assert_eq!(up.idle_connections(), 0);
+}
+
+#[tokio::test]
+async fn dot_partitions_pool_by_remote_endpoint() {
+    let shared = gen_shared_cert();
+    let srv_a = spawn_server_with_ip(Behaviour::dot(), &shared, [192, 0, 2, 10]).await;
+    let srv_b = spawn_server_with_ip(Behaviour::dot(), &shared, [192, 0, 2, 20]).await;
+    let up = upstream(&srv_a, EncryptedProtocol::Dot);
+
+    let r1 = up.exchange(&request(1, srv_a.addr)).await.unwrap();
+    assert_eq!(&r1.wire[r1.wire.len() - 4..], &[192, 0, 2, 10]);
+    let r2 = up.exchange(&request(2, srv_b.addr)).await.unwrap();
+    assert_eq!(&r2.wire[r2.wire.len() - 4..], &[192, 0, 2, 20]);
+    let r3 = up.exchange(&request(3, srv_a.addr)).await.unwrap();
+    assert_eq!(&r3.wire[r3.wire.len() - 4..], &[192, 0, 2, 10]);
+    let r4 = up.exchange(&request(4, srv_b.addr)).await.unwrap();
+    assert_eq!(&r4.wire[r4.wire.len() - 4..], &[192, 0, 2, 20]);
+
+    assert_eq!(srv_a.accepts.load(Ordering::SeqCst), 1);
+    assert_eq!(srv_b.accepts.load(Ordering::SeqCst), 1);
+    assert_eq!(up.idle_connections_for(srv_a.addr), 1);
+    assert_eq!(up.idle_connections_for(srv_b.addr), 1);
+    assert_eq!(up.idle_connections(), 2);
+}
+
+#[tokio::test]
+async fn doh_partitions_pool_by_remote_endpoint() {
+    let shared = gen_shared_cert();
+    let srv_a = spawn_server_with_ip(Behaviour::doh(false, 200), &shared, [192, 0, 2, 10]).await;
+    let srv_b = spawn_server_with_ip(Behaviour::doh(false, 200), &shared, [192, 0, 2, 20]).await;
+    let up = upstream(&srv_a, doh());
+
+    let r1 = up.exchange(&request(1, srv_a.addr)).await.unwrap();
+    assert_eq!(&r1.wire[r1.wire.len() - 4..], &[192, 0, 2, 10]);
+    let r2 = up.exchange(&request(2, srv_b.addr)).await.unwrap();
+    assert_eq!(&r2.wire[r2.wire.len() - 4..], &[192, 0, 2, 20]);
+    let r3 = up.exchange(&request(3, srv_a.addr)).await.unwrap();
+    assert_eq!(&r3.wire[r3.wire.len() - 4..], &[192, 0, 2, 10]);
+    let r4 = up.exchange(&request(4, srv_b.addr)).await.unwrap();
+    assert_eq!(&r4.wire[r4.wire.len() - 4..], &[192, 0, 2, 20]);
+
+    assert_eq!(srv_a.accepts.load(Ordering::SeqCst), 1);
+    assert_eq!(srv_b.accepts.load(Ordering::SeqCst), 1);
+    assert_eq!(up.idle_connections_for(srv_a.addr), 1);
+    assert_eq!(up.idle_connections_for(srv_b.addr), 1);
+    assert_eq!(up.idle_connections(), 2);
 }

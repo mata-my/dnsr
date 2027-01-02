@@ -284,3 +284,193 @@ upstreams = [
     );
     assert!(bad.is_err());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn encrypted_pool_partitions_two_upstream_endpoints_sharing_cert() {
+    use dnsr_net::{
+        DnsTransport, EncryptedProtocol, EncryptedUpstream, EncryptedUpstreamConfig,
+        ExchangeRequest, TlsClientConfig, TransportProtocol,
+    };
+
+    let dir_a = TempDirGuard::new("pool-a");
+    let dir_b = TempDirGuard::new("pool-b");
+
+    let rng = cyphr_core::OsCsprng;
+    let ca = cyphr_pki::ClusterCa::generate(
+        "dnsr test CA",
+        cyphr_keys::KeyAlgorithm::EcdsaP256,
+        1_700_000_000,
+        2_524_521_600,
+        &rng,
+    )
+    .unwrap();
+    let req = cyphr_pki::LeafCertRequest::new(UPSTREAM_NAME, 1_700_000_000, 2_524_521_600)
+        .with_dns_san(UPSTREAM_NAME)
+        .with_server_auth(true);
+    let issued = ca
+        .issue_leaf(&req, cyphr_keys::KeyAlgorithm::EcdsaP256, &rng)
+        .unwrap();
+    let ca_pem = ca.ca_cert().pem().unwrap();
+    let cert_pem = format!("{}{ca_pem}", issued.cert.pem().unwrap());
+    let key_pem = issued
+        .key_pkcs8_der
+        .unwrap()
+        .expose(|der| cyphr_keys::encode_pem("PRIVATE KEY", der))
+        .unwrap();
+
+    async fn start_with_shared_cert(
+        dir: &std::path::Path,
+        cert_pem: &str,
+        key_pem: &str,
+        answer_ip: &str,
+    ) -> DnsRuntime {
+        std::fs::write(
+            dir.join("e2e.test.zone"),
+            format!(
+                "$TTL 300\n\
+                 @ IN SOA ns1.e2e.test. hm.e2e.test. 1 60 15 3600 60\n\
+                 @ IN NS ns1.e2e.test.\n\
+                 ns1 IN A 192.0.2.1\n\
+                 www IN A {answer_ip}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.join("server.crt"), cert_pem).unwrap();
+        std::fs::write(dir.join("server.key"), key_pem).unwrap();
+        let toml = r#"
+schema_version = 1
+
+[listeners]
+udp = ["127.0.0.1:0"]
+tcp = ["127.0.0.1:0"]
+dot = ["127.0.0.1:0"]
+dot_cert_file = "server.crt"
+dot_key_file = "server.key"
+
+[listeners.doh]
+listen = "127.0.0.1:0"
+path = "/dns-query"
+cert_pem = "server.crt"
+key_pem = "server.key"
+
+[[views]]
+name = "default"
+default = true
+
+[[views.zones]]
+origin = "e2e.test."
+file = "e2e.test.zone"
+"#;
+        DnsRuntime::start(parse_config_str(toml, dir).unwrap())
+            .await
+            .unwrap()
+    }
+
+    let up_a = start_with_shared_cert(&dir_a.0, &cert_pem, &key_pem, "192.0.2.10").await;
+    let up_b = start_with_shared_cert(&dir_b.0, &cert_pem, &key_pem, "192.0.2.20").await;
+    let dot_a = up_a.local_dot_addrs()[0];
+    let dot_b = up_b.local_dot_addrs()[0];
+    let doh_a = up_a.local_doh_addr().unwrap();
+    let doh_b = up_b.local_doh_addr().unwrap();
+
+    let extract_ip = |wire: &[u8]| {
+        let view = MessageView::parse(wire, ResourceLimits::DEFAULT).unwrap();
+        view.answers().find_map(|rr| match rr.rdata() {
+            RDataRef::A(ip) => Some(ip),
+            _ => None,
+        })
+    };
+
+    // 1. DoT pool partitioned by remote SocketAddr.
+    let mut tls_dot = TlsClientConfig::new(UPSTREAM_NAME);
+    tls_dot.custom_ca_pem = Some(ca_pem.as_bytes().to_vec());
+    let dot_client = EncryptedUpstream::new(&EncryptedUpstreamConfig::new(
+        EncryptedProtocol::Dot,
+        tls_dot,
+    ))
+    .unwrap();
+    let q = build_query(0x3001, "www.e2e.test.");
+    let ra1 = dot_client
+        .exchange(&ExchangeRequest::new(
+            q.clone(),
+            dot_a,
+            Duration::from_secs(5),
+            TransportProtocol::Tcp,
+        ))
+        .await
+        .unwrap();
+    let rb1 = dot_client
+        .exchange(&ExchangeRequest::new(
+            q.clone(),
+            dot_b,
+            Duration::from_secs(5),
+            TransportProtocol::Tcp,
+        ))
+        .await
+        .unwrap();
+    let ra2 = dot_client
+        .exchange(&ExchangeRequest::new(
+            q.clone(),
+            dot_a,
+            Duration::from_secs(5),
+            TransportProtocol::Tcp,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(extract_ip(&ra1.wire), Some(Ipv4Addr::new(192, 0, 2, 10)));
+    assert_eq!(extract_ip(&rb1.wire), Some(Ipv4Addr::new(192, 0, 2, 20)));
+    assert_eq!(extract_ip(&ra2.wire), Some(Ipv4Addr::new(192, 0, 2, 10)));
+    assert_eq!(dot_client.idle_connections_for(dot_a), 1);
+    assert_eq!(dot_client.idle_connections_for(dot_b), 1);
+    assert_eq!(dot_client.idle_connections(), 2);
+
+    // 2. DoH pool partitioned by remote SocketAddr with server-side keep-alive reuse.
+    let mut tls_doh = TlsClientConfig::new(UPSTREAM_NAME);
+    tls_doh.custom_ca_pem = Some(ca_pem.into_bytes());
+    let doh_client = EncryptedUpstream::new(&EncryptedUpstreamConfig::new(
+        EncryptedProtocol::Doh {
+            host: UPSTREAM_NAME.to_owned(),
+            path: String::from("/dns-query"),
+        },
+        tls_doh,
+    ))
+    .unwrap();
+    let ha1 = doh_client
+        .exchange(&ExchangeRequest::new(
+            q.clone(),
+            doh_a,
+            Duration::from_secs(5),
+            TransportProtocol::Tcp,
+        ))
+        .await
+        .unwrap();
+    let hb1 = doh_client
+        .exchange(&ExchangeRequest::new(
+            q.clone(),
+            doh_b,
+            Duration::from_secs(5),
+            TransportProtocol::Tcp,
+        ))
+        .await
+        .unwrap();
+    let ha2 = doh_client
+        .exchange(&ExchangeRequest::new(
+            q,
+            doh_a,
+            Duration::from_secs(5),
+            TransportProtocol::Tcp,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(extract_ip(&ha1.wire), Some(Ipv4Addr::new(192, 0, 2, 10)));
+    assert_eq!(extract_ip(&hb1.wire), Some(Ipv4Addr::new(192, 0, 2, 20)));
+    assert_eq!(extract_ip(&ha2.wire), Some(Ipv4Addr::new(192, 0, 2, 10)));
+    assert_eq!(doh_client.idle_connections_for(doh_a), 1);
+    assert_eq!(doh_client.idle_connections_for(doh_b), 1);
+    assert_eq!(doh_client.idle_connections(), 2);
+    assert_eq!(up_a.doh_accepted_connections(), Some(1));
+    assert_eq!(up_b.doh_accepted_connections(), Some(1));
+
+    up_a.shutdown().await;
+    up_b.shutdown().await;
+}
