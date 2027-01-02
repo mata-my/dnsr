@@ -764,8 +764,8 @@ pub struct ListenersConfig {
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct UpstreamGroupConfig {
-    /// Ordered list of upstream DNS server addresses tried during failover.
-    pub upstreams: Vec<SocketAddr>,
+    /// Ordered list of upstreams tried during failover (`ip:port`, `tls://...` or `https://...`).
+    pub upstreams: Vec<super::UpstreamSpec>,
     /// Optional per-attempt upstream timeout override in milliseconds.
     #[serde(default)]
     pub timeout_ms: Option<u64>,
@@ -803,9 +803,10 @@ pub struct ConditionalForwardConfig {
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ForwardingConfig {
-    /// Ordered list of default upstream DNS server addresses tried during failover.
+    /// Ordered list of default upstreams tried during failover (`ip:port`, `tls://...` or
+    /// `https://...`).
     #[serde(default)]
-    pub upstreams: Vec<SocketAddr>,
+    pub upstreams: Vec<super::UpstreamSpec>,
     /// Per-attempt upstream timeout in milliseconds.
     #[serde(default = "default_forwarding_timeout_ms")]
     pub timeout_ms: u64,

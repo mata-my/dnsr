@@ -111,7 +111,7 @@ impl std::fmt::Debug for TlsTransport {
     }
 }
 
-fn cyphr_rustls_provider() -> Result<Arc<rustls::crypto::CryptoProvider>, TlsError> {
+pub(crate) fn cyphr_rustls_provider() -> Result<Arc<rustls::crypto::CryptoProvider>, TlsError> {
     let policy = cyphr_core::CryptoPolicy::from_profile(cyphr_core::PqProfile::HybridPreferred)
         .tls_versions([cyphr_core::TlsVersion::Tls13, cyphr_core::TlsVersion::Tls12])
         .build()
@@ -124,6 +124,15 @@ impl TlsTransport {
     /// Constructs a [`TlsTransport`] using `cyphr-tls` (TLS 1.3 + hybrid `X25519MLKEM768` and
     /// TLS 1.2 compatibility) with strict certificate verification.
     pub fn new(cfg: &TlsClientConfig) -> Result<Self, TlsError> {
+        Self::with_alpn(cfg, Vec::new())
+    }
+
+    /// Like [`TlsTransport::new`], additionally offering `alpn_protocols` during the handshake
+    /// (e.g. `b"http/1.1"` for DNS-over-HTTPS).
+    pub fn with_alpn(
+        cfg: &TlsClientConfig,
+        alpn_protocols: Vec<Vec<u8>>,
+    ) -> Result<Self, TlsError> {
         let server_name = ServerName::try_from(cfg.server_name.clone())
             .map_err(|_| TlsError::InvalidServerName(cfg.server_name.clone()))?;
         let mut root_store = RootCertStore::empty();
@@ -142,10 +151,11 @@ impl TlsTransport {
             }
         }
         let provider = cyphr_rustls_provider()?;
-        let client_cfg = ClientConfig::builder_with_provider(provider)
+        let mut client_cfg = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()?
             .with_root_certificates(root_store)
             .with_no_client_auth();
+        client_cfg.alpn_protocols = alpn_protocols;
         Ok(Self {
             connector: TlsConnector::from(Arc::new(client_cfg)),
             server_name,
@@ -160,6 +170,15 @@ impl TlsTransport {
         timeout: Duration,
     ) -> Result<impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send, TransportError>
     {
+        self.connect_stream(server, timeout).await
+    }
+
+    /// Opens a strictly verified TLS stream, returning the concrete type so callers can pool it.
+    pub(crate) async fn connect_stream(
+        &self,
+        server: SocketAddr,
+        timeout: Duration,
+    ) -> Result<tokio_rustls::client::TlsStream<TcpStream>, TransportError> {
         let deadline = Instant::now().checked_add(timeout);
         let remaining = || -> Result<Duration, TransportError> {
             let Some(dl) = deadline else {

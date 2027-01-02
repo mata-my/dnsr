@@ -383,3 +383,33 @@ positive_tests = ["dnsr_policy::snapshot::tests::exact_suffix_ancestor_and_defau
 negative_tests = ["dnsr_policy::rpz::tests::rejects_malformed_lines_with_line_numbers_and_enforces_limits", "dnsr_policy::snapshot::tests::client_cidr_and_qtype_scoping"]
 interop_tests = []
 evidence = []
+
+[[obligation]]
+id = "DNSR-TRANS-003"
+category = "transport"
+rfc = 7858
+section = "3.4"
+role = "transport"
+level = "optional"
+status = "tested"
+summary = "Forward to DNS-over-TLS upstreams with strict certificate and name verification, reusing idle sessions and retrying once when a reused session was closed by the server."
+implementation = ["crates/dnsr-net/src/encrypted.rs", "crates/dnsr-net/src/tls.rs", "crates/dnsr-server/src/config/upstream.rs", "crates/dnsr-server/src/config/compile.rs"]
+positive_tests = ["dnsr_net::encrypted::tests::dot_reuses_one_pooled_connection", "dnsr_net::encrypted::tests::dot_retries_once_when_pooled_connection_was_closed", "dnsr_net::encrypted::tests::dot_discards_connections_idle_past_timeout", "encrypted_upstream_e2e::forwarder_resolves_over_dot_and_doh_with_failover_and_strict_names"]
+negative_tests = ["dnsr_net::encrypted::tests::dot_rejects_certificate_from_untrusted_ca", "dnsr_net::encrypted::tests::dot_rejects_certificate_for_another_name", "dnsr_net::encrypted::tests::dot_rejects_reply_with_wrong_id_and_drops_the_connection"]
+interop_tests = []
+evidence = []
+
+[[obligation]]
+id = "DNSR-TRANS-004"
+category = "transport"
+rfc = 8484
+section = "4.1"
+role = "transport"
+level = "optional"
+status = "tested"
+summary = "Forward to DNS-over-HTTPS upstreams using POST with application/dns-message over HTTP/1.1 keep-alive, validating status, content type, and body framing."
+implementation = ["crates/dnsr-net/src/encrypted.rs", "crates/dnsr-server/src/config/upstream.rs"]
+positive_tests = ["dnsr_net::encrypted::tests::doh_post_roundtrip_reuses_connection", "dnsr_net::encrypted::tests::doh_accepts_chunked_response_body", "dnsr_net::encrypted::tests::doh_retries_once_when_pooled_connection_was_closed", "encrypted_upstream_e2e::forwarder_resolves_over_dot_and_doh_with_failover_and_strict_names"]
+negative_tests = ["dnsr_net::encrypted::tests::doh_non_200_status_is_an_error"]
+interop_tests = []
+evidence = []

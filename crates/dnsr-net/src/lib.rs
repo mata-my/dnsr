@@ -6,6 +6,8 @@ pub mod cookies;
 #[cfg(feature = "tokio")]
 pub mod dual;
 pub mod ecs;
+#[cfg(feature = "tls")]
+pub mod encrypted;
 pub mod error;
 pub mod framing;
 pub mod memory;
@@ -30,6 +32,11 @@ pub use cookies::{
 #[cfg(feature = "tokio")]
 pub use dual::DualTransport;
 pub use ecs::ClientSubnet;
+#[cfg(feature = "tls")]
+pub use encrypted::{
+    DEFAULT_ENCRYPTED_IDLE_TIMEOUT, DEFAULT_ENCRYPTED_MAX_IDLE, DEFAULT_ENCRYPTED_MAX_IN_FLIGHT,
+    EncryptedProtocol, EncryptedUpstream, EncryptedUpstreamConfig, RoutedTransport,
+};
 pub use error::TransportError;
 pub use framing::{TCP_LEN_PREFIX_BYTES, decode_tcp_frame, encode_tcp_frame, read_tcp_frame_len};
 pub use memory::InMemoryTransport;

@@ -8,14 +8,16 @@ mod schema;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests;
+mod upstream;
 
 #[cfg(test)]
 pub(crate) use compile::compile_profiles;
 pub use compile::{
-    CompilationSource, CompiledCandidate, CompiledZoneState, ValidatedDeployment, ViewPolicyMap,
-    ZoneGenMap, ZoneStateMap, compile_candidate, compile_candidate_from_source,
-    compile_candidate_with_inlined, compile_deployment, compile_view_policy_sets, dry_run_validate,
-    dry_run_validate_with_history, dry_run_validate_with_state, normalize_bundle_key,
+    CompilationSource, CompiledCandidate, CompiledZoneState, ForwardingResolver,
+    UpstreamTcpTransport, UpstreamUdpTransport, ValidatedDeployment, ViewPolicyMap, ZoneGenMap,
+    ZoneStateMap, compile_candidate, compile_candidate_from_source, compile_candidate_with_inlined,
+    compile_deployment, compile_view_policy_sets, dry_run_validate, dry_run_validate_with_history,
+    dry_run_validate_with_state, normalize_bundle_key,
 };
 pub(crate) use compile::{
     DynamicSeedMap, ResolverCacheMap, build_resolvers_with_cache, compile_candidate_for_reload,
@@ -40,3 +42,4 @@ pub use schema::{
     UpdateAclConfig, UpstreamGroupConfig, ViewConfig, ViewResolutionConfig, ZoneEntry,
     ZoneOwnership,
 };
+pub use upstream::{EncryptedScheme, EncryptedTarget, UpstreamSpec, UpstreamTarget};
