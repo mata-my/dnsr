@@ -116,22 +116,48 @@ Controlled 2x2x2 UDP scaling matrix (20,000 queries per cell, 3 repetitions, 0.0
 
 Raising client concurrency from 16 to 64 increased median QPS across every pair (5% to 18%). Doubling workers from 4 to 8 stayed near or below parity (0.88x to 0.99x), spreading across 4 loopback addresses did not improve throughput over 1 address, and client CPU matched or exceeded server CPU in 7 of 8 cells. Isolating multi-worker server scaling beyond 4 cores requires a separate multi-core load generator process on dedicated cores.
 
-Controlled separate-process alternating A/B and 3-way A/B/C reproducibility ([coverage/evidence/r4-perf-reproducibility.json](coverage/evidence/r4-perf-reproducibility.json), clean detached worktrees, `working_tree_clean = true`, `rustc 1.100.0`, AMD EPYC 9V45, 16 vCPUs, virtualized CPU governor, 4 pinned server cores vs 12 pinned `dnsperf` cores, 3 rotating repetitions, RCODE-validated with `0` unexpected RCODEs / `0` `SERVFAIL` / `0` `REFUSED` and `median_successful_qps == median_qps` across every workload):
+Controlled separate-process alternating A/B and 4-way observability isolation reproducibility ([coverage/evidence/r4-perf-reproducibility.json](coverage/evidence/r4-perf-reproducibility.json), clean detached worktrees, working tree clean, rustc 1.100.0, AMD EPYC 9V45, 16 vCPUs, virtualized CPU governor, 4 pinned server cores vs 12 pinned dnsperf cores, 3 rotating repetitions, RCODE-validated with 0 lost queries, 0 unexpected RCODEs, and matching successful QPS across every workload):
 
-| Experiment | Baseline (`ring`-backed) | Candidate (pure-Rust `cyphr` `0.1.0`) | Delta QPS | Delta QPS / core | Delta latency |
+| Experiment | Baseline (ring-backed) | Candidate (pure-Rust cyphr 0.1.0) | Delta QPS | Delta QPS / core | Delta latency |
 |---|---|---|---:|---:|---:|
-| Revision A/B UDP (15 s) | `79d0dac`: 396,309 QPS (136,379/core, 0/0 lost, 8,984 KiB PSS) | `47a093e`: 527,414 QPS (143,348/core, 0/0 lost, 9,091 KiB PSS) | +33.08% | +5.11% | -26.36% |
-| Revision A/B TCP (10 s) | `79d0dac`: 475,654 QPS (135,746/core, 157/456 lost, 10,508 KiB PSS) | `47a093e`: 1,058,603 QPS (272,136/core, 0/0 lost, 10,183 KiB PSS) | +122.56% | +100.47% | +21.15% |
+| Revision A/B UDP (15 s) | `79d0dac`: 74,867 QPS (136,196/core, 0.55 cores, 1,148.0 us, 8,980 KiB PSS) | `df54346`: 74,936 QPS (139,146/core, 0.54 cores, 1,149.0 us, 9,471 KiB PSS) | +0.09% | +2.17% | +0.09% |
+| Revision A/B TCP (10 s) | `79d0dac`: 55,465 QPS (306,586/core, 0.18 cores, 1,590.0 us, 10,178 KiB PSS) | `df54346`: 51,902 QPS (316,529/core, 0.16 cores, 1,734.0 us, 10,703 KiB PSS) | -6.42% | +3.24% | +9.06% |
 
-3-way observability isolation on `47a093e` (15 s UDP, 3 rotating repetitions, Admin HTTP enabled in all three modes, `global_histograms = false` in Modes A and B, 0/0 lost and 0 unexpected RCODEs across every mode):
+4-way observability isolation on `df54346` (15 s UDP, 3 rotating repetitions, Admin HTTP enabled in all four modes, 0 lost and 0 unexpected RCODEs across every mode):
 
-| Mode | Median QPS | Min–Max QPS | QPS / core | Avg Lat (us) | Loaded PSS (KiB) |
+| Mode | Median QPS | QPS / core | CPU cores | Avg Lat (us) | Loaded PSS (KiB) |
 |---|---:|---:|---:|---:|---:|
-| Admin HTTP only (`global_histograms = false`, `view_metrics = false`, `view_histograms = false`) | 539,914 | 439,076–553,337 | 145,900 | 171.0 | 6,487 |
-| Counters only (`global_histograms = false`, `view_metrics = true`, `view_histograms = false`) | 447,052 | 384,882–541,196 | 134,415 | 209.0 | 6,562 |
-| Counters + 12-bucket histograms (`global_histograms = true`, `view_metrics = true`, `view_histograms = true`) | 406,013 | 374,183–437,056 | 132,525 | 230.0 | 6,925 |
+| Admin HTTP only (all histograms and view counters off) | 275,729 | 140,469 | 2.01 | 317.0 | 6,164 |
+| Counters only (view counters on, all histograms off) | 151,300 | 136,356 | 1.17 | 459.0 | 6,353 |
+| Global histograms + view counters (view histograms off) | 247,081 | 130,800 | 1.98 | 360.0 | 6,299 |
+| Counters + global and per-view histograms | 264,381 | 132,507 | 2.03 | 298.0 | 6,271 |
 
-Counters vs Admin-only measured -17.20% QPS (-7.87% QPS/core, +75 KiB PSS), histograms vs counters-only measured -9.18% QPS (-1.41% QPS/core, +363 KiB PSS), and total counters + histograms vs Admin-only measured -24.80% QPS (-9.17% QPS/core, +438 KiB PSS). Counters-only and Admin-only skip per-query latency clock reads and global latency histogram updates so no fabricated zero-microsecond samples are recorded. Both binaries were built from clean detached worktrees with recorded full commit SHAs and binary SHA-256 digests; virtualized host CPU frequency ranged from 2,596.12 to 4,676.26 MHz (median 4,530.8 MHz) during the run, contributing to wide per-repetition raw QPS spreads (`A`: 439k–553k, `B`: 385k–541k, `C`: 374k–437k).
+CPU-normalized QPS/core deltas (preferred under virtualized CPU throttling where raw QPS tracks allocated vCPU time): view counters vs Admin-only -2.93%, global histograms + view counters vs counters-only -4.07%, all histograms vs counters-only -2.82%, all histograms vs global-only +1.31%, global histograms + view counters vs Admin-only -6.88%, and all histograms vs Admin-only -5.67%. Counters-only and Admin-only skip per-query latency clock reads and global latency histogram updates so no fabricated zero-microsecond samples are recorded.
+
+Dedicated pure-Rust cyphr cryptography benchmark ([coverage/evidence/r4-cyphr-crypto.json](coverage/evidence/r4-cyphr-crypto.json), zero errors across all 7 workloads on `df54346`):
+
+| Workload | Measured result |
+|---|---|
+| DoT TLS 1.3 hybrid handshakes (100 completed) | 1,561.42 hs/s, p50 641.41 us, p99 694.16 us |
+| DoT persistent queries (1,000 completed) | 32,137.85 QPS, p50 30.63 us, p99 42.51 us |
+| DoH persistent queries (1,000 completed) | 1,416.88 QPS (1,315.79 QPS/core), p50 704.14 us, p99 806.30 us, 8,191 KiB PSS |
+| DNSSEC verify (Ed25519 / P-256 / P-384 / RSA-2048 SHA-256) | 28,759.57 / 7,436.20 / 2,064.18 / 19,978.78 ops/s (34.77 / 134.48 / 484.45 / 50.05 us avg) |
+| DNSSEC sign (Ed25519 / P-256) | 21,821.07 / 4,056.35 rrsets/s (45.83 / 246.53 us avg) |
+| TSIG-signed streaming AXFR (10,000 records) | 114,541.47 rec/s, 87.30 ms, single-process 21,602 KiB PSS / 24,832 KiB peak RSS |
+| Live atomic DoT cert reload under load | 1,026.18 us reload latency, 2,368 in-flight OK, 0 failed, new cert served |
+
+Single-process `signed_axfr` PSS/RSS reflects the combined client and server binary after prior benchmark workloads rather than an isolated server process.
+
+BIND migration auditor scale benchmark ([coverage/evidence/r4-migration-scale.json](coverage/evidence/r4-migration-scale.json), merged sorted disjoint intervals on `df54346`):
+
+| Tier | Views | CIDRs | Total ms | Peak RSS (KiB) | Probes | Assurance | Namespace matrix |
+|---|---:|---:|---:|---:|---:|---|---|
+| Small organization | 10 | 100 | 0.66 | 3,604 | 113 | probe verified | true |
+| University | 100 | 10,000 | 59.87 | 15,280 | 4,000 | translated | true |
+| Large government | 500 | 50,000 | 1,012.35 | 61,228 | 4,000 | translated | true |
+| Stress qualification | 1,000 | 100,000 | 2,823.78 | 121,244 | 4,000 | translated | true |
+
+At 100 to 1,000 views, namespace-matrix verification passes while selector equivalence fails closed to translated when the 4,000-probe budget cap is reached.
 
 Operational qualification ([coverage/evidence/r4-operational-soak.json](coverage/evidence/r4-operational-soak.json)):
 

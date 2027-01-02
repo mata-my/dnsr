@@ -1,0 +1,52 @@
+{
+  "schema_version": 1,
+  "kind": "migration_auditor_scale_benchmark",
+  "commit": "df54346",
+  "timestamp_utc": "2027-01-02T08:01:40Z",
+  "tiers": [
+    {
+      "tier": "small_org",
+      "views": 10,
+      "cidrs": 100,
+      "total_ms": 0.66,
+      "peak_rss_kib": 3604,
+      "probes_evaluated": 113,
+      "assurance_level": "probe_verified",
+      "selector_equivalence_verified": true,
+      "namespace_matrix_verified": true
+    },
+    {
+      "tier": "university",
+      "views": 100,
+      "cidrs": 10000,
+      "total_ms": 59.87,
+      "peak_rss_kib": 15280,
+      "probes_evaluated": 4000,
+      "assurance_level": "translated",
+      "selector_equivalence_verified": false,
+      "namespace_matrix_verified": true
+    },
+    {
+      "tier": "large_gov",
+      "views": 500,
+      "cidrs": 50000,
+      "total_ms": 1012.35,
+      "peak_rss_kib": 61228,
+      "probes_evaluated": 4000,
+      "assurance_level": "translated",
+      "selector_equivalence_verified": false,
+      "namespace_matrix_verified": true
+    },
+    {
+      "tier": "stress_qual",
+      "views": 1000,
+      "cidrs": 100000,
+      "total_ms": 2823.78,
+      "peak_rss_kib": 121244,
+      "probes_evaluated": 4000,
+      "assurance_level": "translated",
+      "selector_equivalence_verified": false,
+      "namespace_matrix_verified": true
+    }
+  ]
+}

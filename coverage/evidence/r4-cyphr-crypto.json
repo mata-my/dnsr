@@ -1,0 +1,66 @@
+{
+  "schema_version": 1,
+  "kind": "cyphr_crypto_benchmark",
+  "commit": "df54346",
+  "timestamp_utc": "2027-01-02T08:01:27Z",
+  "host": {
+    "cpu_model": "AMD EPYC 9V45 96-Core Processor",
+    "vcpus": 16,
+    "os": "linux",
+    "arch": "x86_64"
+  },
+  "dot_handshakes": {
+    "handshakes_per_sec": 1561.42,
+    "p50_us": 641.41,
+    "p99_us": 694.16,
+    "completed": 100,
+    "errors": 0
+  },
+  "dot_persistent": {
+    "qps": 32137.85,
+    "qps_per_cpu_core": 50000.0,
+    "p50_us": 30.63,
+    "p99_us": 42.51,
+    "completed": 1000,
+    "errors": 0
+  },
+  "doh_persistent": {
+    "qps": 1416.88,
+    "qps_per_cpu_core": 1315.79,
+    "p50_us": 704.14,
+    "p99_us": 806.3,
+    "loaded_pss_kib": 8191,
+    "completed": 1000,
+    "errors": 0
+  },
+  "dnssec_verify": {
+    "ed25519_ops_per_sec": 28759.57,
+    "ed25519_avg_us": 34.77,
+    "ecdsa_p256_ops_per_sec": 7436.2,
+    "ecdsa_p256_avg_us": 134.48,
+    "ecdsa_p384_ops_per_sec": 2064.18,
+    "ecdsa_p384_avg_us": 484.45,
+    "rsa2048_sha256_ops_per_sec": 19978.78,
+    "rsa2048_sha256_avg_us": 50.05
+  },
+  "dnssec_sign": {
+    "ed25519_rrsets_per_sec": 21821.07,
+    "ed25519_avg_us": 45.83,
+    "ecdsa_p256_rrsets_per_sec": 4056.35,
+    "ecdsa_p256_avg_us": 246.53
+  },
+  "signed_axfr": {
+    "records": 10000,
+    "records_per_sec": 114541.47,
+    "elapsed_ms": 87.3,
+    "loaded_pss_kib": 21602,
+    "peak_rss_kib": 24832,
+    "errors": 0
+  },
+  "cert_reload": {
+    "reload_latency_us": 1026.18,
+    "in_flight_queries_ok": 2368,
+    "in_flight_queries_failed": 0,
+    "new_cert_served": true
+  }
+}
