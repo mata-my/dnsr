@@ -12,17 +12,15 @@ use std::net::Ipv4Addr;
 
 use dnsr::authoritative::{AuthoritativeConfig, AuthoritativeEngine};
 use dnsr::dnssec::{
-    DigestType, DnssecAlgorithm, TrustAnchor, TrustAnchorStore, ValidationStatus,
+    DigestType, SigningKeyPair, TrustAnchor, TrustAnchorStore, ValidationStatus,
     build_rrsig_signed_data, compute_ds_digest, compute_key_tag, validate_rrset,
 };
 use dnsr::proto::{
-    DNSKEY_FLAG_SEP, DNSKEY_FLAG_ZONE_KEY, DNSKEY_PROTOCOL_DNSSEC, Dnskey, Ds, HeaderFlags,
-    MessageBuilder, MessageView, Name, Nsec, OptRecord, Question, RData, RecordClass, RecordType,
-    ResourceLimits, ResourceRecord, ResponseCode, Rrsig, Serial, Soa, Ttl, TypeBitmap, WireWriter,
+    Ds, HeaderFlags, MessageBuilder, MessageView, Name, Nsec, OptRecord, Question, RData,
+    RecordClass, RecordType, ResourceLimits, ResourceRecord, ResponseCode, Rrsig, Serial, Soa, Ttl,
+    TypeBitmap, WireWriter,
 };
 use dnsr::zone::{ZoneCatalog, ZoneGeneration, ZoneLimits, compile_snapshot, parse_zone};
-use ring::rand::SystemRandom;
-use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
 
 fn n(s: &str) -> Name {
     Name::from_presentation(s).unwrap()
@@ -30,9 +28,9 @@ fn n(s: &str) -> Name {
 
 #[allow(clippy::too_many_arguments)]
 fn sign_rrset(
-    rng: &SystemRandom,
-    kp: &EcdsaKeyPair,
-    dk: &Dnskey,
+    _rng: &(),
+    kp: &SigningKeyPair,
+    dk: &dnsr::proto::Dnskey,
     zone: &Name,
     owner: &Name,
     rtype: RecordType,
@@ -52,7 +50,7 @@ fn sign_rrset(
         signature: Box::from(&[][..]),
     };
     let input = build_rrsig_signed_data(&sig, owner, RecordClass::IN, rdatas).unwrap();
-    sig.signature = Box::from(kp.sign(rng, &input).unwrap().as_ref());
+    sig.signature = Box::from(kp.sign_bytes(&input).unwrap().as_slice());
     ResourceRecord::new(
         owner.clone(),
         RecordClass::IN,
@@ -81,7 +79,7 @@ fn build_do_query(qname: &str, qtype: RecordType) -> Vec<u8> {
 
 fn verify_section_rrsets(
     records: &[ResourceRecord],
-    dnskey: &Dnskey,
+    dnskey: &dnsr::proto::Dnskey,
     anchors: &TrustAnchorStore,
     now: u32,
     required_type: RecordType,
@@ -149,16 +147,9 @@ fn verify_section_rrsets(
 fn signed_authoritative_responses_validate_end_to_end() {
     let now = 1_700_000_500u32;
     let zone = n("signed.my.");
-    let rng = SystemRandom::new();
-    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
-    let kp =
-        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng).unwrap();
-    let dk = Dnskey::new(
-        DNSKEY_FLAG_ZONE_KEY | DNSKEY_FLAG_SEP,
-        DNSKEY_PROTOCOL_DNSSEC,
-        DnssecAlgorithm::ECDSAP256SHA256.to_u8(),
-        Box::from(&kp.public_key().as_ref()[1..]),
-    );
+    let rng = ();
+    let kp = SigningKeyPair::generate_p256(true).unwrap();
+    let dk = kp.dnskey().clone();
     let ds_digest = compute_ds_digest(&zone, &dk, DigestType::SHA256).unwrap();
     let mut anchors = TrustAnchorStore::new();
     anchors.add(TrustAnchor::new(

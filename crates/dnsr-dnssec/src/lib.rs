@@ -1,6 +1,6 @@
 //! DNSSEC validation (RFC 4034, RFC 4035) and RFC 8945 TSIG authentication primitives (`L4`).
 //!
-//! Uses established cryptographic crates (`ring`, `hmac`, `sha2`, `subtle`) with constant-time
+//! Uses `cyphr-dnssec`, `cyphr-keys`, and `cyphr-core` with constant-time
 //! verification, redacted key `Debug` output, and caller-supplied deterministic timestamps.
 
 pub mod error;

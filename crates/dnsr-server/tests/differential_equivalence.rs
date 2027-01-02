@@ -372,9 +372,28 @@ async fn six_path_cross_transport_differential_equivalence() {
     let zone_text = build_signed_diff_zone_text();
     std::fs::write(dir.0.join("diff.example.zone"), zone_text).unwrap();
 
-    let ck = rcgen::generate_simple_self_signed(vec![String::from("diff.dns.local")]).unwrap();
-    let cert_pem = ck.cert.pem();
-    let key_pem = ck.signing_key.serialize_pem();
+    let rng = cyphr_core::OsCsprng;
+    let ca = cyphr_pki::ClusterCa::generate(
+        "dnsr test CA",
+        cyphr_keys::KeyAlgorithm::EcdsaP256,
+        1_700_000_000,
+        2_524_521_600,
+        &rng,
+    )
+    .unwrap();
+    let req = cyphr_pki::LeafCertRequest::new("diff.dns.local", 1_700_000_000, 2_524_521_600)
+        .with_dns_san("diff.dns.local")
+        .with_server_auth(true);
+    let issued = ca
+        .issue_leaf(&req, cyphr_keys::KeyAlgorithm::EcdsaP256, &rng)
+        .unwrap();
+    let ca_pem = ca.ca_cert().pem().unwrap();
+    let cert_pem = format!("{}{ca_pem}", issued.cert.pem().unwrap());
+    let key_pem = issued
+        .key_pkcs8_der
+        .unwrap()
+        .expose(|der| cyphr_keys::encode_pem("PRIVATE KEY", der))
+        .unwrap();
     std::fs::write(dir.0.join("dot.crt"), cert_pem.as_bytes()).unwrap();
     std::fs::write(dir.0.join("dot.key"), key_pem.as_bytes()).unwrap();
 
@@ -437,7 +456,7 @@ file = "diff.example.zone"
     let async_tcp = async_rt.local_tcp_addrs()[0];
 
     let mut tls_cfg = TlsClientConfig::new("diff.dns.local");
-    tls_cfg.custom_ca_pem = Some(cert_pem.into_bytes());
+    tls_cfg.custom_ca_pem = Some(ca_pem.into_bytes());
     let dot_client = TlsTransport::new(&tls_cfg).unwrap();
 
     let corpus = [

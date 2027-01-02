@@ -1,11 +1,11 @@
 //! RFC 8976 zone message digest (`ZONEMD`, type `63`) computation and verification using
 //! scheme `SIMPLE` (`1`) and hash algorithm `SHA-384` (`1`).
 
+use cyphr_core::ct_eq;
+use cyphr_dnssec::digests::compute_zonemd_sha384 as cyphr_zonemd_sha384;
 use dnsr_proto::{
     Name, RData, RecordType, ResourceLimits, ResourceRecord, UnknownRData, WireWriter,
 };
-use ring::digest::{Context, SHA384};
-use subtle::ConstantTimeEq;
 
 use crate::error::DnssecError;
 use crate::trust::canonical_lowercase_wire;
@@ -123,11 +123,11 @@ pub fn compute_zonemd_sha384(
             .then_with(|| a.rclass.cmp(&b.rclass))
             .then_with(|| a.rdata.cmp(&b.rdata))
     });
-    let mut ctx = Context::new(&SHA384);
+    let mut canonical_bytes = Vec::new();
     for entry in canonical_rrs {
-        ctx.update(&entry.wire);
+        canonical_bytes.extend_from_slice(&entry.wire);
     }
-    Ok(ctx.finish().as_ref().to_vec())
+    Ok(cyphr_zonemd_sha384(&canonical_bytes).to_vec())
 }
 
 /// Verifies that at least one apex `ZONEMD` record (`SIMPLE` + `SHA-384`) matches the computed
@@ -169,7 +169,7 @@ pub fn verify_zonemd_sha384(
     let expected = compute_zonemd_sha384(records, origin)?;
     Ok(candidates
         .iter()
-        .any(|digest| bool::from(expected.as_slice().ct_eq(*digest))))
+        .any(|digest| ct_eq(expected.as_slice(), digest)))
 }
 
 #[cfg(test)]
@@ -269,10 +269,9 @@ mod tests {
             out.extend_from_slice(&scratch[..n]);
             out
         };
-        let mut ctx = Context::new(&SHA384);
-        ctx.update(&encode_rr(&za_rr));
-        ctx.update(&encode_rr(&b_rr));
-        assert_eq!(digest, ctx.finish().as_ref());
+        let mut manual = encode_rr(&za_rr);
+        manual.extend_from_slice(&encode_rr(&b_rr));
+        assert_eq!(digest, cyphr_zonemd_sha384(&manual).as_slice());
 
         // Apex RRSIG(ZONEMD) must be excluded from digest calculation; include matching apex SOA
         // (`serial = 1`) per RFC 8976 §3.4.

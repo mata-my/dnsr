@@ -41,8 +41,10 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["net", "time", "io-util", "sync", "rt", "macros"] }
 
 [dev-dependencies]
+cyphr-core = { workspace = true }
+cyphr-keys = { workspace = true }
+cyphr-pki = { workspace = true }
 dnsr-net = { workspace = true, features = ["tokio", "tls"] }
-rcgen = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]

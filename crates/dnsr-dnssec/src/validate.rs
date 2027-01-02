@@ -2,12 +2,11 @@
 
 use std::cmp::Ordering;
 
+use cyphr_dnssec::algorithms::{
+    DnssecAlgorithm as CyphrDnssecAlgorithm, DnssecPolicy, dnssec_verify,
+};
 use dnsr_proto::{
     Dnskey, Name, RData, RecordClass, RecordType, ResourceLimits, Rrsig, Serial, WireWriter,
-};
-use ring::signature::{
-    ECDSA_P256_SHA256_FIXED, ECDSA_P384_SHA384_FIXED, ED25519, RSA_PKCS1_2048_8192_SHA256,
-    RSA_PKCS1_2048_8192_SHA512, RsaPublicKeyComponents, UnparsedPublicKey,
 };
 
 use crate::error::DnssecError;
@@ -231,126 +230,35 @@ pub(crate) fn verify_raw_signature(
     message: &[u8],
     signature: &[u8],
 ) -> ValidationStatus {
-    match algo {
-        DnssecAlgorithm::ECDSAP256SHA256 => {
-            if public_key.len() != 64 {
-                return ValidationStatus::Bogus("invalid ECDSA P-256 public key length");
-            }
-            let mut uncompressed = [0u8; 65];
-            if let Some(first) = uncompressed.first_mut() {
-                *first = 0x04;
-            }
-            if let Some(tail) = uncompressed.get_mut(1..) {
-                tail.copy_from_slice(public_key);
-            }
-            let key = UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, uncompressed);
-            if key.verify(message, signature).is_ok() {
-                ValidationStatus::Secure
-            } else {
-                ValidationStatus::Bogus("ECDSA P-256 signature verification failed")
-            }
-        }
-        DnssecAlgorithm::ECDSAP384SHA384 => {
-            if public_key.len() != 96 {
-                return ValidationStatus::Bogus("invalid ECDSA P-384 public key length");
-            }
-            let mut uncompressed = [0u8; 97];
-            if let Some(first) = uncompressed.first_mut() {
-                *first = 0x04;
-            }
-            if let Some(tail) = uncompressed.get_mut(1..) {
-                tail.copy_from_slice(public_key);
-            }
-            let key = UnparsedPublicKey::new(&ECDSA_P384_SHA384_FIXED, uncompressed);
-            if key.verify(message, signature).is_ok() {
-                ValidationStatus::Secure
-            } else {
-                ValidationStatus::Bogus("ECDSA P-384 signature verification failed")
-            }
-        }
-        DnssecAlgorithm::ED25519 => {
-            if public_key.len() != 32 {
-                return ValidationStatus::Bogus("invalid Ed25519 public key length");
-            }
-            let key = UnparsedPublicKey::new(&ED25519, public_key);
-            if key.verify(message, signature).is_ok() {
-                ValidationStatus::Secure
-            } else {
-                ValidationStatus::Bogus("Ed25519 signature verification failed")
-            }
-        }
-        DnssecAlgorithm::RSASHA256 => match parse_rsa_dnskey(public_key) {
-            Ok((modulus, exponent)) => {
-                let key = RsaPublicKeyComponents {
-                    n: modulus,
-                    e: exponent,
-                };
-                if key
-                    .verify(&RSA_PKCS1_2048_8192_SHA256, message, signature)
-                    .is_ok()
-                {
-                    ValidationStatus::Secure
-                } else {
-                    ValidationStatus::Bogus("RSA-SHA256 signature verification failed")
-                }
-            }
-            Err(_) => ValidationStatus::Bogus("malformed RSA-SHA256 DNSKEY"),
-        },
-        DnssecAlgorithm::RSASHA512 => match parse_rsa_dnskey(public_key) {
-            Ok((modulus, exponent)) => {
-                let key = RsaPublicKeyComponents {
-                    n: modulus,
-                    e: exponent,
-                };
-                if key
-                    .verify(&RSA_PKCS1_2048_8192_SHA512, message, signature)
-                    .is_ok()
-                {
-                    ValidationStatus::Secure
-                } else {
-                    ValidationStatus::Bogus("RSA-SHA512 signature verification failed")
-                }
-            }
-            Err(_) => ValidationStatus::Bogus("malformed RSA-SHA512 DNSKEY"),
-        },
-        _ => ValidationStatus::Indeterminate("unsupported DNSSEC algorithm"),
-    }
-}
-
-/// Parses RFC 3110 section 2 RSA public key wire format into `(modulus, exponent)`.
-fn parse_rsa_dnskey(key: &[u8]) -> Result<(&[u8], &[u8]), DnssecError> {
-    let &first = key
-        .first()
-        .ok_or(DnssecError::InvalidDnskey("empty RSA public key"))?;
-    let (exp_len, exp_start) = if first == 0 {
-        let b1 = key
-            .get(1)
-            .copied()
-            .ok_or(DnssecError::InvalidDnskey("truncated RSA exponent length"))?;
-        let b2 = key
-            .get(2)
-            .copied()
-            .ok_or(DnssecError::InvalidDnskey("truncated RSA exponent length"))?;
-        (usize::from(u16::from_be_bytes([b1, b2])), 3usize)
-    } else {
-        (usize::from(first), 1usize)
+    let policy = DnssecPolicy::modern();
+    let (cyphr_alg, err_msg) = match algo {
+        DnssecAlgorithm::ECDSAP256SHA256 => (
+            CyphrDnssecAlgorithm::EcdsaP256Sha256,
+            "ECDSA P-256 signature verification failed",
+        ),
+        DnssecAlgorithm::ECDSAP384SHA384 => (
+            CyphrDnssecAlgorithm::EcdsaP384Sha384,
+            "ECDSA P-384 signature verification failed",
+        ),
+        DnssecAlgorithm::ED25519 => (
+            CyphrDnssecAlgorithm::Ed25519,
+            "Ed25519 signature verification failed",
+        ),
+        DnssecAlgorithm::RSASHA256 => (
+            CyphrDnssecAlgorithm::RsaSha256,
+            "RSA-SHA256 signature verification failed",
+        ),
+        DnssecAlgorithm::RSASHA512 => (
+            CyphrDnssecAlgorithm::RsaSha512,
+            "RSA-SHA512 signature verification failed",
+        ),
+        _ => return ValidationStatus::Indeterminate("unsupported DNSSEC algorithm"),
     };
-    if exp_len == 0 {
-        return Err(DnssecError::InvalidDnskey("zero-length RSA exponent"));
+    if dnssec_verify(cyphr_alg, public_key, &policy, message, signature).is_ok() {
+        ValidationStatus::Secure
+    } else {
+        ValidationStatus::Bogus(err_msg)
     }
-    let exp_end = exp_start
-        .checked_add(exp_len)
-        .ok_or(DnssecError::InvalidDnskey("RSA exponent length overflow"))?;
-    let exponent = key
-        .get(exp_start..exp_end)
-        .ok_or(DnssecError::InvalidDnskey("truncated RSA exponent"))?;
-    let modulus = key
-        .get(exp_end..)
-        .ok_or(DnssecError::InvalidDnskey("missing RSA modulus"))?;
-    if modulus.is_empty() {
-        return Err(DnssecError::InvalidDnskey("empty RSA modulus"));
-    }
-    Ok((modulus, exponent))
 }
 
 /// Validates an RRset against `rrsigs`, `dnskeys`, and `trust_anchors` at `now_epoch_secs`.
@@ -572,12 +480,10 @@ pub fn validate_rrset_with_expiration(
 mod tests {
     use std::net::Ipv4Addr;
 
+    use cyphr_core::OsCsprng;
+    use cyphr_dnssec::algorithms::dnskey_public_key_bytes;
+    use cyphr_keys::{KeyAlgorithm, PrivateKeyMaterial};
     use dnsr_proto::{DNSKEY_FLAG_SEP, DNSKEY_FLAG_ZONE_KEY, DNSKEY_PROTOCOL_DNSSEC, Ds};
-    use ring::rand::SystemRandom;
-    use ring::signature::{
-        ECDSA_P256_SHA256_FIXED_SIGNING, ECDSA_P384_SHA384_FIXED_SIGNING, EcdsaKeyPair,
-        Ed25519KeyPair, KeyPair,
-    };
 
     use super::*;
     use crate::trust::{DigestType, TrustAnchor, compute_ds_digest};
@@ -586,54 +492,49 @@ mod tests {
         Name::from_presentation(s).unwrap()
     }
 
-    fn gen_p256() -> (Dnskey, EcdsaKeyPair) {
-        let rng = SystemRandom::new();
-        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
-        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
-            .unwrap();
-        let raw_pub = kp.public_key().as_ref();
-        assert_eq!(raw_pub.len(), 65);
+    fn gen_key(
+        alg: KeyAlgorithm,
+        flags: u16,
+        dnssec_alg: DnssecAlgorithm,
+    ) -> (Dnskey, PrivateKeyMaterial) {
+        let mat = PrivateKeyMaterial::generate(alg, &OsCsprng).unwrap();
+        let (_, wire_pk) = dnskey_public_key_bytes(&mat.public_key().unwrap()).unwrap();
         let dnskey = Dnskey::new(
+            flags,
+            DNSKEY_PROTOCOL_DNSSEC,
+            dnssec_alg.to_u8(),
+            Box::from(wire_pk.as_slice()),
+        );
+        (dnskey, mat)
+    }
+
+    fn gen_p256() -> (Dnskey, PrivateKeyMaterial) {
+        gen_key(
+            KeyAlgorithm::EcdsaP256,
             DNSKEY_FLAG_ZONE_KEY | DNSKEY_FLAG_SEP,
-            DNSKEY_PROTOCOL_DNSSEC,
-            DnssecAlgorithm::ECDSAP256SHA256.to_u8(),
-            Box::from(&raw_pub[1..]),
-        );
-        (dnskey, kp)
+            DnssecAlgorithm::ECDSAP256SHA256,
+        )
     }
 
-    fn gen_p384() -> (Dnskey, EcdsaKeyPair) {
-        let rng = SystemRandom::new();
-        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P384_SHA384_FIXED_SIGNING, &rng).unwrap();
-        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P384_SHA384_FIXED_SIGNING, pkcs8.as_ref(), &rng)
-            .unwrap();
-        let raw_pub = kp.public_key().as_ref();
-        assert_eq!(raw_pub.len(), 97);
-        let dnskey = Dnskey::new(
+    fn gen_p384() -> (Dnskey, PrivateKeyMaterial) {
+        gen_key(
+            KeyAlgorithm::EcdsaP384,
             DNSKEY_FLAG_ZONE_KEY,
-            DNSKEY_PROTOCOL_DNSSEC,
-            DnssecAlgorithm::ECDSAP384SHA384.to_u8(),
-            Box::from(&raw_pub[1..]),
-        );
-        (dnskey, kp)
+            DnssecAlgorithm::ECDSAP384SHA384,
+        )
     }
 
-    fn gen_ed25519() -> (Dnskey, Ed25519KeyPair) {
-        let rng = SystemRandom::new();
-        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
-        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
-        let dnskey = Dnskey::new(
+    fn gen_ed25519() -> (Dnskey, PrivateKeyMaterial) {
+        gen_key(
+            KeyAlgorithm::Ed25519,
             DNSKEY_FLAG_ZONE_KEY,
-            DNSKEY_PROTOCOL_DNSSEC,
-            DnssecAlgorithm::ED25519.to_u8(),
-            Box::from(kp.public_key().as_ref()),
-        );
-        (dnskey, kp)
+            DnssecAlgorithm::ED25519,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     fn sign_ecdsa(
-        kp: &EcdsaKeyPair,
+        kp: &PrivateKeyMaterial,
         dnskey: &Dnskey,
         signer: &Name,
         owner: &Name,
@@ -643,7 +544,6 @@ mod tests {
         inception: u32,
         expiration: u32,
     ) -> Rrsig {
-        let rng = SystemRandom::new();
         let mut rrsig = Rrsig {
             type_covered: rtype,
             algorithm: dnskey.algorithm,
@@ -656,8 +556,8 @@ mod tests {
             signature: Box::from(&[][..]),
         };
         let input = build_rrsig_signed_data(&rrsig, owner, RecordClass::IN, rdatas).unwrap();
-        let sig = kp.sign(&rng, &input).unwrap();
-        rrsig.signature = Box::from(sig.as_ref());
+        let sig = kp.sign(&input).unwrap();
+        rrsig.signature = Box::from(sig.as_slice());
         rrsig
     }
 
@@ -816,7 +716,7 @@ mod tests {
         };
         let input =
             build_rrsig_signed_data(&sig_ed, &owner, RecordClass::IN, &rdatas_sorted).unwrap();
-        sig_ed.signature = Box::from(kp_ed.sign(&input).as_ref());
+        sig_ed.signature = Box::from(kp_ed.sign(&input).unwrap().as_slice());
         assert_eq!(
             verify_rrsig(
                 &sig_ed,
@@ -1018,8 +918,7 @@ mod tests {
         forged_msg.extend_from_slice(&forged.original_ttl.to_be_bytes());
         forged_msg.extend_from_slice(&4u16.to_be_bytes());
         forged_msg.extend_from_slice(&[192, 0, 2, 66]);
-        let rng = SystemRandom::new();
-        forged.signature = Box::from(kp.sign(&rng, &forged_msg).unwrap().as_ref());
+        forged.signature = Box::from(kp.sign(&forged_msg).unwrap().as_slice());
 
         assert!(matches!(
             verify_rrsig(&forged, &dk, &owner, RecordClass::IN, &rdatas, now),

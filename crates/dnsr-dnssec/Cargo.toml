@@ -12,11 +12,10 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
+cyphr-core = { workspace = true }
+cyphr-dnssec = { workspace = true }
+cyphr-keys = { workspace = true }
 dnsr-proto = { workspace = true, features = ["std"] }
-hmac = { workspace = true }
-ring = { workspace = true }
-sha2 = { workspace = true }
-subtle = { workspace = true }
 thiserror = { workspace = true }
 zeroize = { workspace = true }
 

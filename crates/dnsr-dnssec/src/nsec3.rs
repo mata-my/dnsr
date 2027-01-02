@@ -1,8 +1,9 @@
 //! RFC 5155 `NSEC3` hashing, RFC 4648 base32hex encoding, RFC 9276 iteration policy, and
 //! bounded denial-of-existence proof verification.
 
+use cyphr_core::{CryptoPolicy, LegacySha1Usage};
+use cyphr_dnssec::digests::compute_nsec3_hash as cyphr_nsec3_hash;
 use dnsr_proto::{Name, Nsec3, RData, RecordClass, RecordType, Rrsig};
-use ring::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY};
 
 use crate::error::DnssecError;
 use crate::proof::{
@@ -156,19 +157,12 @@ pub fn nsec3_hash(
         return Err(DnssecError::UnsupportedDigestType(algorithm));
     }
     let wire = canonical_lowercase_wire(name);
-    let mut ctx = Context::new(&SHA1_FOR_LEGACY_USE_ONLY);
-    ctx.update(&wire);
-    ctx.update(salt);
-    let mut digest = [0u8; NSEC3_SHA1_LEN];
-    digest.copy_from_slice(ctx.finish().as_ref());
-
-    for _ in 0..iterations {
-        let mut round = Context::new(&SHA1_FOR_LEGACY_USE_ONLY);
-        round.update(&digest);
-        round.update(salt);
-        digest.copy_from_slice(round.finish().as_ref());
-    }
-    Ok(digest)
+    let policy = CryptoPolicy::builder()
+        .allow_legacy_sha1(LegacySha1Usage::Nsec3)
+        .build()
+        .map_err(|_| DnssecError::InvalidRrsig("failed to build NSEC3 crypto policy"))?;
+    cyphr_nsec3_hash(&wire, salt, iterations, &policy)
+        .map_err(|_| DnssecError::InvalidRrsig("NSEC3 hash rejected by policy or iteration limit"))
 }
 
 /// Constructs the hashed `NSEC3` owner name `<base32hex(digest)>.<zone>`.

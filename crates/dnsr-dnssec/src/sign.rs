@@ -1,15 +1,16 @@
 //! Automated DNSSEC inline zone signing (`NSEC` and RFC 9276 `NSEC3`), RFC 6781 KSK/ZSK key
-//! rollover state machine, and BIND v1.3 `.key`/`.private` key importer backed by `ring`.
+//! rollover state machine, and BIND v1.3 `.key`/`.private` key importer backed by `cyphr`.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
+use cyphr_core::OsCsprng;
+use cyphr_dnssec::algorithms::dnskey_public_key_bytes;
+use cyphr_keys::{KeyAlgorithm, PrivateKeyMaterial};
 use dnsr_proto::{
     DNSKEY_FLAG_SEP, DNSKEY_FLAG_ZONE_KEY, DNSKEY_PROTOCOL_DNSSEC, Dnskey, Ds, Name, Nsec, Nsec3,
     Nsec3Param, RData, RecordClass, RecordType, ResourceRecord, Rrsig, Serial, Ttl, TypeBitmap,
 };
-use ring::rand::SystemRandom;
-use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, Ed25519KeyPair, KeyPair};
 
 use crate::error::DnssecError;
 use crate::nsec3::{NSEC3_HASH_SHA1, Nsec3Params, nsec3_hash, nsec3_owner_name};
@@ -106,17 +107,12 @@ pub fn decode_base64_strict(input: &str) -> Result<Vec<u8>, DnssecError> {
     Ok(out)
 }
 
-enum InnerKey {
-    EcdsaP256(EcdsaKeyPair),
-    Ed25519(Ed25519KeyPair),
-}
-
-/// DNSSEC signing key pair backed by `ring` (ECDSA P-256 alg `13` or Ed25519 alg `15`).
+/// DNSSEC signing key pair backed by `cyphr` (ECDSA P-256 alg `13` or Ed25519 alg `15`).
 pub struct SigningKeyPair {
     dnskey: Dnskey,
     key_tag: u16,
     pkcs8_der: Option<zeroize::Zeroizing<Vec<u8>>>,
-    inner: InnerKey,
+    inner: PrivateKeyMaterial,
 }
 
 impl std::fmt::Debug for SigningKeyPair {
@@ -133,15 +129,18 @@ impl std::fmt::Debug for SigningKeyPair {
 impl SigningKeyPair {
     /// Generates a new ECDSA P-256 (`alg 13`) signing key pair.
     pub fn generate_p256(is_ksk: bool) -> Result<Self, DnssecError> {
-        let rng = SystemRandom::new();
-        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
+        let material = PrivateKeyMaterial::generate(KeyAlgorithm::EcdsaP256, &OsCsprng)
             .map_err(|_| DnssecError::InvalidDnskey("failed to generate P-256 key pair"))?;
-        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
-            .map_err(|_| DnssecError::InvalidDnskey("failed to load generated P-256 key"))?;
-        let raw_pub = kp.public_key().as_ref();
-        let Some(pub_xy) = raw_pub.get(1..) else {
-            return Err(DnssecError::InvalidDnskey("invalid P-256 public key bytes"));
-        };
+        let pub_key = material
+            .public_key()
+            .map_err(|_| DnssecError::InvalidDnskey("failed to derive P-256 public key"))?;
+        let (_, wire_pk) = dnskey_public_key_bytes(&pub_key)
+            .map_err(|_| DnssecError::InvalidDnskey("invalid P-256 public key bytes"))?;
+        let pkcs8 = material
+            .to_pkcs8_der()
+            .map_err(|_| DnssecError::InvalidDnskey("failed to encode P-256 PKCS#8"))?;
+        let mut exported = Vec::new();
+        pkcs8.expose(|bytes| exported.extend_from_slice(bytes));
         let flags = if is_ksk {
             DNSKEY_FLAG_ZONE_KEY | DNSKEY_FLAG_SEP
         } else {
@@ -151,24 +150,31 @@ impl SigningKeyPair {
             flags,
             DNSKEY_PROTOCOL_DNSSEC,
             DnssecAlgorithm::ECDSAP256SHA256.to_u8(),
-            Box::from(pub_xy),
+            Box::from(wire_pk.as_slice()),
         );
         let key_tag = compute_key_tag(&dnskey);
         Ok(Self {
             dnskey,
             key_tag,
-            pkcs8_der: Some(zeroize::Zeroizing::new(pkcs8.as_ref().to_vec())),
-            inner: InnerKey::EcdsaP256(kp),
+            pkcs8_der: Some(zeroize::Zeroizing::new(exported)),
+            inner: material,
         })
     }
 
     /// Generates a new Ed25519 (`alg 15`) signing key pair.
     pub fn generate_ed25519(is_ksk: bool) -> Result<Self, DnssecError> {
-        let rng = SystemRandom::new();
-        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng)
+        let material = PrivateKeyMaterial::generate(KeyAlgorithm::Ed25519, &OsCsprng)
             .map_err(|_| DnssecError::InvalidDnskey("failed to generate Ed25519 key pair"))?;
-        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
-            .map_err(|_| DnssecError::InvalidDnskey("failed to load generated Ed25519 key"))?;
+        let pub_key = material
+            .public_key()
+            .map_err(|_| DnssecError::InvalidDnskey("failed to derive Ed25519 public key"))?;
+        let (_, wire_pk) = dnskey_public_key_bytes(&pub_key)
+            .map_err(|_| DnssecError::InvalidDnskey("invalid Ed25519 public key bytes"))?;
+        let pkcs8 = material
+            .to_pkcs8_der()
+            .map_err(|_| DnssecError::InvalidDnskey("failed to encode Ed25519 PKCS#8"))?;
+        let mut exported = Vec::new();
+        pkcs8.expose(|bytes| exported.extend_from_slice(bytes));
         let flags = if is_ksk {
             DNSKEY_FLAG_ZONE_KEY | DNSKEY_FLAG_SEP
         } else {
@@ -178,14 +184,14 @@ impl SigningKeyPair {
             flags,
             DNSKEY_PROTOCOL_DNSSEC,
             DnssecAlgorithm::ED25519.to_u8(),
-            Box::from(kp.public_key().as_ref()),
+            Box::from(wire_pk.as_slice()),
         );
         let key_tag = compute_key_tag(&dnskey);
         Ok(Self {
             dnskey,
             key_tag,
-            pkcs8_der: Some(zeroize::Zeroizing::new(pkcs8.as_ref().to_vec())),
-            inner: InnerKey::Ed25519(kp),
+            pkcs8_der: Some(zeroize::Zeroizing::new(exported)),
+            inner: material,
         })
     }
 
@@ -207,7 +213,7 @@ impl SigningKeyPair {
         DnssecAlgorithm::from_u8(self.dnskey.algorithm)
     }
 
-    /// Returns the exported PKCS#8 DER bytes when generated with `ring`.
+    /// Returns the exported PKCS#8 DER bytes when generated with `cyphr-keys`.
     #[must_use]
     pub fn pkcs8_der(&self) -> Option<&[u8]> {
         self.pkcs8_der.as_deref().map(Vec::as_slice)
@@ -226,15 +232,9 @@ impl SigningKeyPair {
 
     /// Signs raw canonical `message` bytes.
     pub fn sign_bytes(&self, message: &[u8]) -> Result<Vec<u8>, DnssecError> {
-        match &self.inner {
-            InnerKey::EcdsaP256(kp) => {
-                let rng = SystemRandom::new();
-                kp.sign(&rng, message)
-                    .map(|sig| sig.as_ref().to_vec())
-                    .map_err(|_| DnssecError::InvalidRrsig("ECDSA P-256 signing failed"))
-            }
-            InnerKey::Ed25519(kp) => Ok(kp.sign(message).as_ref().to_vec()),
-        }
+        self.inner
+            .sign(message)
+            .map_err(|_| DnssecError::InvalidRrsig("DNSSEC signing failed"))
     }
 }
 
@@ -684,32 +684,52 @@ pub fn import_bind_key(key_text: &str, private_text: &str) -> Result<SigningKeyP
 
     let inner = match DnssecAlgorithm::from_u8(key_alg) {
         DnssecAlgorithm::ECDSAP256SHA256 => {
-            if pub_bytes.len() != 64 {
+            if pub_bytes.len() != 64 || priv_bytes.len() != 32 {
                 return Err(DnssecError::InvalidDnskey(
-                    "ECDSA P-256 BIND public key must be 64 bytes",
+                    "ECDSA P-256 BIND key requires 32-byte scalar and 64-byte public key",
                 ));
             }
-            let mut uncompressed = [0u8; 65];
-            if let Some(first) = uncompressed.first_mut() {
-                *first = 0x04;
-            }
-            if let Some(tail) = uncompressed.get_mut(1..) {
-                tail.copy_from_slice(&pub_bytes);
-            }
-            let rng = SystemRandom::new();
-            let kp = EcdsaKeyPair::from_private_key_and_public_key(
-                &ECDSA_P256_SHA256_FIXED_SIGNING,
-                &priv_bytes,
-                &uncompressed,
-                &rng,
-            )
-            .map_err(|_| DnssecError::InvalidDnskey("invalid ECDSA P-256 BIND private key"))?;
-            InnerKey::EcdsaP256(kp)
+            // RFC 5208 + RFC 5915 PKCS#8 DER wrapper for SEC1 P-256 private key.
+            let mut der = zeroize::Zeroizing::new(Vec::with_capacity(138));
+            der.extend_from_slice(&[
+                0x30, 0x81, 0x87, 0x02, 0x01, 0x00, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce,
+                0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x04,
+                0x6d, 0x30, 0x6b, 0x02, 0x01, 0x01, 0x04, 0x20,
+            ]);
+            der.extend_from_slice(&priv_bytes);
+            der.extend_from_slice(&[0xa1, 0x44, 0x03, 0x42, 0x00, 0x04]);
+            der.extend_from_slice(&pub_bytes);
+            PrivateKeyMaterial::from_pkcs8_der(KeyAlgorithm::EcdsaP256, &der)
+                .map_err(|_| DnssecError::InvalidDnskey("invalid ECDSA P-256 BIND private key"))?
         }
         DnssecAlgorithm::ED25519 => {
-            let kp = Ed25519KeyPair::from_seed_and_public_key(&priv_bytes, &pub_bytes)
+            if pub_bytes.len() != 32 || priv_bytes.len() != 32 {
+                return Err(DnssecError::InvalidDnskey(
+                    "Ed25519 BIND key requires 32-byte seed and 32-byte public key",
+                ));
+            }
+            // RFC 8410 PKCS#8 DER wrapper for Ed25519 private key seed.
+            let mut der = zeroize::Zeroizing::new(Vec::with_capacity(48));
+            der.extend_from_slice(&[
+                0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
+                0x04, 0x20,
+            ]);
+            der.extend_from_slice(&priv_bytes);
+            let mat = PrivateKeyMaterial::from_pkcs8_der(KeyAlgorithm::Ed25519, &der)
                 .map_err(|_| DnssecError::InvalidDnskey("invalid Ed25519 BIND private key"))?;
-            InnerKey::Ed25519(kp)
+            let derived = mat
+                .public_key()
+                .ok()
+                .and_then(|pk| dnskey_public_key_bytes(&pk).ok());
+            if derived
+                .as_ref()
+                .is_none_or(|(_, pk)| pk.as_slice() != pub_bytes.as_slice())
+            {
+                return Err(DnssecError::InvalidDnskey(
+                    "Ed25519 BIND public key does not match private seed",
+                ));
+            }
+            mat
         }
         other => return Err(DnssecError::UnsupportedAlgorithm(other.to_u8())),
     };

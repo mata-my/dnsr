@@ -46,12 +46,31 @@ impl Drop for TempDirGuard {
 }
 
 fn write_cert_pair(dir: &Path, stem: &str, san: &str) -> Vec<u8> {
-    let ck = rcgen::generate_simple_self_signed(vec![san.to_owned()]).unwrap();
-    let cert_pem = ck.cert.pem();
-    let key_pem = ck.signing_key.serialize_pem();
+    let rng = cyphr_core::OsCsprng;
+    let ca = cyphr_pki::ClusterCa::generate(
+        "dnsr test CA",
+        cyphr_keys::KeyAlgorithm::EcdsaP256,
+        1_700_000_000,
+        2_524_521_600,
+        &rng,
+    )
+    .unwrap();
+    let req = cyphr_pki::LeafCertRequest::new(san, 1_700_000_000, 2_524_521_600)
+        .with_dns_san(san)
+        .with_server_auth(true);
+    let issued = ca
+        .issue_leaf(&req, cyphr_keys::KeyAlgorithm::EcdsaP256, &rng)
+        .unwrap();
+    let ca_pem = ca.ca_cert().pem().unwrap();
+    let cert_pem = format!("{}{ca_pem}", issued.cert.pem().unwrap());
+    let key_pem = issued
+        .key_pkcs8_der
+        .unwrap()
+        .expose(|der| cyphr_keys::encode_pem("PRIVATE KEY", der))
+        .unwrap();
     std::fs::write(dir.join(format!("{stem}.crt")), cert_pem.as_bytes()).unwrap();
     std::fs::write(dir.join(format!("{stem}.key")), key_pem.as_bytes()).unwrap();
-    cert_pem.into_bytes()
+    ca_pem.into_bytes()
 }
 
 fn build_query(id: u16, qname: &str) -> Vec<u8> {

@@ -14,9 +14,11 @@ categories.workspace = true
 [features]
 default = ["tokio"]
 tokio = ["dep:tokio", "dep:socket2", "dep:nix"]
-tls = ["tokio", "dep:rustls", "dep:tokio-rustls", "dep:rustls-pki-types", "dep:webpki-roots"]
+tls = ["tokio", "dep:cyphr-core", "dep:cyphr-tls", "dep:rustls", "dep:tokio-rustls", "dep:rustls-pki-types", "dep:webpki-roots"]
 
 [dependencies]
+cyphr-core = { workspace = true, optional = true }
+cyphr-tls = { workspace = true, optional = true }
 dnsr-proto = { workspace = true, features = ["std"] }
 getrandom = { workspace = true }
 siphasher = { workspace = true }
@@ -33,7 +35,9 @@ webpki-roots = { workspace = true, optional = true }
 nix = { workspace = true, optional = true }
 
 [dev-dependencies]
-rcgen = { workspace = true }
+cyphr-core = { workspace = true }
+cyphr-keys = { workspace = true }
+cyphr-pki = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]

@@ -169,10 +169,29 @@ async fn srv_02_unauthenticated_diagnostics_returns_403_and_admin_https_works() 
 
     rt_no_tok.shutdown().await;
 
-    // 2. Native HTTPS admin_http with self-signed rcgen cert.
-    let cert = rcgen::generate_simple_self_signed(vec![String::from("localhost")]).unwrap();
-    let cert_pem = cert.cert.pem();
-    let key_pem = cert.signing_key.serialize_pem();
+    // 2. Native HTTPS admin_http with cyphr-pki test cert.
+    let rng = cyphr_core::OsCsprng;
+    let ca = cyphr_pki::ClusterCa::generate(
+        "dnsr test CA",
+        cyphr_keys::KeyAlgorithm::EcdsaP256,
+        1_700_000_000,
+        2_524_521_600,
+        &rng,
+    )
+    .unwrap();
+    let req = cyphr_pki::LeafCertRequest::new("localhost", 1_700_000_000, 2_524_521_600)
+        .with_dns_san("localhost")
+        .with_server_auth(true);
+    let issued = ca
+        .issue_leaf(&req, cyphr_keys::KeyAlgorithm::EcdsaP256, &rng)
+        .unwrap();
+    let ca_pem = ca.ca_cert().pem().unwrap();
+    let cert_pem = format!("{}{ca_pem}", issued.cert.pem().unwrap());
+    let key_pem = issued
+        .key_pkcs8_der
+        .unwrap()
+        .expose(|der| cyphr_keys::encode_pem("PRIVATE KEY", der))
+        .unwrap();
     let cert_path = dir.write("admin.crt", &cert_pem);
     let key_path = dir.write("admin.key", &key_pem);
 
@@ -204,7 +223,7 @@ async fn srv_02_unauthenticated_diagnostics_returns_403_and_admin_https_works() 
     let tls_addr = rt_tls.admin_http_addr().unwrap();
 
     let mut client_cfg = TlsClientConfig::new("localhost");
-    client_cfg.custom_ca_pem = Some(cert_pem.into_bytes());
+    client_cfg.custom_ca_pem = Some(ca_pem.into_bytes());
     let tls_client = TlsTransport::new(&client_cfg).unwrap();
     let mut tls_stream = tls_client
         .connect_tls(tls_addr, Duration::from_secs(2))

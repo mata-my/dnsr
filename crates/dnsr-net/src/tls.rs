@@ -111,8 +111,18 @@ impl std::fmt::Debug for TlsTransport {
     }
 }
 
+fn cyphr_rustls_provider() -> Result<Arc<rustls::crypto::CryptoProvider>, TlsError> {
+    let policy = cyphr_core::CryptoPolicy::from_profile(cyphr_core::PqProfile::HybridPreferred)
+        .tls_versions([cyphr_core::TlsVersion::Tls13, cyphr_core::TlsVersion::Tls12])
+        .build()
+        .map_err(|err| TlsError::Rustls(rustls::Error::General(err.to_string())))?;
+    cyphr_tls::provider::provider_for_policy(&policy)
+        .map_err(|err| TlsError::Rustls(rustls::Error::General(err.to_string())))
+}
+
 impl TlsTransport {
-    /// Constructs a [`TlsTransport`] using `ring` and strict certificate verification.
+    /// Constructs a [`TlsTransport`] using `cyphr-tls` (TLS 1.3 + hybrid `X25519MLKEM768` and
+    /// TLS 1.2 compatibility) with strict certificate verification.
     pub fn new(cfg: &TlsClientConfig) -> Result<Self, TlsError> {
         let server_name = ServerName::try_from(cfg.server_name.clone())
             .map_err(|_| TlsError::InvalidServerName(cfg.server_name.clone()))?;
@@ -131,8 +141,7 @@ impl TlsTransport {
                 )));
             }
         }
-        #[allow(deprecated)]
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = cyphr_rustls_provider()?;
         let client_cfg = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()?
             .with_root_certificates(root_store)
@@ -302,8 +311,7 @@ fn build_tls_acceptor(cert: &TlsServerCertConfig) -> Result<TlsAcceptor, TlsErro
     }
     let key = PrivateKeyDer::from_pem_slice(&cert.private_key_pem)
         .map_err(|err| TlsError::InvalidPrivateKey(err.to_string()))?;
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = cyphr_rustls_provider()?;
     let server_cfg = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()
@@ -740,12 +748,36 @@ mod tests {
         }
     }
 
-    fn gen_self_signed(san: &str) -> TlsServerCertConfig {
-        let ck = rcgen::generate_simple_self_signed(vec![san.to_owned()]).unwrap();
-        TlsServerCertConfig {
-            cert_chain_pem: ck.cert.pem().into_bytes(),
-            private_key_pem: ck.signing_key.serialize_pem().into_bytes(),
-        }
+    fn gen_self_signed(san: &str) -> (TlsServerCertConfig, Vec<u8>) {
+        let rng = cyphr_core::OsCsprng;
+        let ca = cyphr_pki::ClusterCa::generate(
+            "dnsr test CA",
+            cyphr_keys::KeyAlgorithm::EcdsaP256,
+            1_700_000_000,
+            2_524_521_600,
+            &rng,
+        )
+        .unwrap();
+        let req = cyphr_pki::LeafCertRequest::new(san, 1_700_000_000, 2_524_521_600)
+            .with_dns_san(san)
+            .with_server_auth(true);
+        let issued = ca
+            .issue_leaf(&req, cyphr_keys::KeyAlgorithm::EcdsaP256, &rng)
+            .unwrap();
+        let ca_pem = ca.ca_cert().pem().unwrap();
+        let leaf_pem = issued.cert.pem().unwrap();
+        let key_pem = issued
+            .key_pkcs8_der
+            .unwrap()
+            .expose(|der| cyphr_keys::encode_pem("PRIVATE KEY", der))
+            .unwrap();
+        (
+            TlsServerCertConfig {
+                cert_chain_pem: format!("{leaf_pem}{ca_pem}").into_bytes(),
+                private_key_pem: key_pem.into_bytes(),
+            },
+            ca_pem.into_bytes(),
+        )
     }
 
     fn build_query(id: u16, qname: &str) -> Vec<u8> {
@@ -769,7 +801,7 @@ mod tests {
 
     #[tokio::test]
     async fn dot_roundtrip_sni_rejection_and_atomic_cert_reload() {
-        let cert1 = gen_self_signed("dns.corp.example");
+        let (cert1, ca1_pem) = gen_self_signed("dns.corp.example");
         let server = BoundDotServer::bind(
             DotListenerConfig::new(
                 vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0))],
@@ -785,7 +817,7 @@ mod tests {
 
         // 1. Valid SNI + trusted self-signed cert succeeds.
         let mut ccfg = TlsClientConfig::new("dns.corp.example");
-        ccfg.custom_ca_pem = Some(cert1.cert_chain_pem.clone());
+        ccfg.custom_ca_pem = Some(ca1_pem.clone());
         let client = TlsTransport::new(&ccfg).unwrap();
         let resp = client
             .exchange_tls(addr, &query, Duration::from_secs(2))
@@ -797,7 +829,7 @@ mod tests {
 
         // 2. Wrong SNI hostname fails strict TLS verification.
         let mut wrong_sni = TlsClientConfig::new("wrong.example");
-        wrong_sni.custom_ca_pem = Some(cert1.cert_chain_pem.clone());
+        wrong_sni.custom_ca_pem = Some(ca1_pem);
         let bad_client = TlsTransport::new(&wrong_sni).unwrap();
         assert!(
             bad_client
@@ -807,10 +839,10 @@ mod tests {
         );
 
         // 3. Atomic cert reload swaps to cert2 for new connections.
-        let cert2 = gen_self_signed("dns2.corp.example");
+        let (cert2, ca2_pem) = gen_self_signed("dns2.corp.example");
         server.reload_cert(&cert2).unwrap();
         let mut ccfg2 = TlsClientConfig::new("dns2.corp.example");
-        ccfg2.custom_ca_pem = Some(cert2.cert_chain_pem.clone());
+        ccfg2.custom_ca_pem = Some(ca2_pem);
         let client2 = TlsTransport::new(&ccfg2).unwrap();
         let resp2 = client2
             .exchange_tls(addr, &query, Duration::from_secs(2))

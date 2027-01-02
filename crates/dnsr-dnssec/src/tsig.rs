@@ -2,14 +2,15 @@
 
 use std::fmt;
 
+use cyphr_core::ct_eq;
+use cyphr_dnssec::tsig::{
+    TsigAlgorithm as CyphrTsigAlgorithm, TsigKey as CyphrTsigKey, tsig_sign as cyphr_tsig_sign,
+};
 use dnsr_proto::{
     DecodeError, EncodeError, HEADER_LEN, Header, MAX_TSIG_TIME_SIGNED, Name, ParsedRecord,
     QuestionRef, RData, RDataRef, RecordClass, RecordType, ResourceLimits, ResourceRecord, Tsig,
     Ttl, WireCursor, WireWriter,
 };
-use hmac::{Hmac, Mac};
-use sha2::{Sha256, Sha384, Sha512};
-use subtle::ConstantTimeEq;
 
 use crate::error::TsigError;
 
@@ -119,34 +120,23 @@ impl TsigKey {
         self.algorithm
     }
 
-    /// Computes a full-length HMAC digest over `data` using this key.
+    /// Computes a full-length HMAC digest over `chunks` using `cyphr-dnssec`.
     pub(crate) fn compute_raw_mac(&self, chunks: &[&[u8]]) -> Result<Vec<u8>, TsigError> {
-        match self.algorithm {
-            TsigAlgorithm::HmacSha256 => {
-                let mut mac = Hmac::<Sha256>::new_from_slice(&self.secret)
-                    .map_err(|_| TsigError::EmptySecret)?;
-                for chunk in chunks {
-                    mac.update(chunk);
-                }
-                Ok(mac.finalize().into_bytes().as_slice().to_vec())
-            }
-            TsigAlgorithm::HmacSha384 => {
-                let mut mac = Hmac::<Sha384>::new_from_slice(&self.secret)
-                    .map_err(|_| TsigError::EmptySecret)?;
-                for chunk in chunks {
-                    mac.update(chunk);
-                }
-                Ok(mac.finalize().into_bytes().as_slice().to_vec())
-            }
-            TsigAlgorithm::HmacSha512 => {
-                let mut mac = Hmac::<Sha512>::new_from_slice(&self.secret)
-                    .map_err(|_| TsigError::EmptySecret)?;
-                for chunk in chunks {
-                    mac.update(chunk);
-                }
-                Ok(mac.finalize().into_bytes().as_slice().to_vec())
-            }
+        let total = chunks
+            .iter()
+            .fold(0usize, |acc, c| acc.saturating_add(c.len()));
+        let mut message = Vec::with_capacity(total);
+        for chunk in chunks {
+            message.extend_from_slice(chunk);
         }
+        let alg = match self.algorithm {
+            TsigAlgorithm::HmacSha256 => CyphrTsigAlgorithm::HmacSha256,
+            TsigAlgorithm::HmacSha384 => CyphrTsigAlgorithm::HmacSha384,
+            TsigAlgorithm::HmacSha512 => CyphrTsigAlgorithm::HmacSha512,
+        };
+        let key = CyphrTsigKey::new(self.name.to_string(), &self.secret)
+            .map_err(|_| TsigError::EmptySecret)?;
+        cyphr_tsig_sign(&key, alg, &message).map_err(|_| TsigError::EmptySecret)
     }
 }
 
@@ -408,7 +398,7 @@ pub fn verify_message_with_max_fudge(
         .ok_or(TsigError::BadTrunc)?;
 
     // RFC 8945 §5.2: verify MAC in constant time BEFORE checking timestamp window.
-    if !bool::from(expected_slice.ct_eq(received_mac)) {
+    if !ct_eq(expected_slice, received_mac) {
         return Err(TsigError::BadSig);
     }
 

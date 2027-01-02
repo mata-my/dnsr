@@ -21,7 +21,6 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 dnsr-net = { workspace = true, features = ["tokio"] }
-ring = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }
 
 [lints]

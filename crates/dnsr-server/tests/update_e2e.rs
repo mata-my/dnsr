@@ -742,13 +742,30 @@ async fn rejected_reload_with_newer_seed_preserves_persisted_dynamic_file() {
          ns1 IN A 127.0.0.1\n",
     )
     .unwrap();
-    let ck = rcgen::generate_simple_self_signed(vec![String::from("dot.dyn.example")]).unwrap();
-    std::fs::write(dir.0.join("dot.crt"), ck.cert.pem().as_bytes()).unwrap();
-    std::fs::write(
-        dir.0.join("dot.key"),
-        ck.signing_key.serialize_pem().as_bytes(),
+    let rng = cyphr_core::OsCsprng;
+    let ca = cyphr_pki::ClusterCa::generate(
+        "dnsr test CA",
+        cyphr_keys::KeyAlgorithm::EcdsaP256,
+        1_700_000_000,
+        2_524_521_600,
+        &rng,
     )
     .unwrap();
+    let req = cyphr_pki::LeafCertRequest::new("dot.dyn.example", 1_700_000_000, 2_524_521_600)
+        .with_dns_san("dot.dyn.example")
+        .with_server_auth(true);
+    let issued = ca
+        .issue_leaf(&req, cyphr_keys::KeyAlgorithm::EcdsaP256, &rng)
+        .unwrap();
+    let ca_pem = ca.ca_cert().pem().unwrap();
+    let cert_pem = format!("{}{ca_pem}", issued.cert.pem().unwrap());
+    let key_pem = issued
+        .key_pkcs8_der
+        .unwrap()
+        .expose(|der| cyphr_keys::encode_pem("PRIVATE KEY", der))
+        .unwrap();
+    std::fs::write(dir.0.join("dot.crt"), cert_pem.as_bytes()).unwrap();
+    std::fs::write(dir.0.join("dot.key"), key_pem.as_bytes()).unwrap();
 
     let toml = r#"
 schema_version = 1

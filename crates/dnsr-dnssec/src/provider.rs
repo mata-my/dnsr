@@ -1,7 +1,7 @@
-//! Algorithm-independent DNSSEC cryptographic provider trait and `ring` implementation.
+//! Algorithm-independent DNSSEC cryptographic provider trait and `cyphr` implementation.
 
+use cyphr_core::ct_eq;
 use dnsr_proto::{Dnskey, Ds, Name};
-use subtle::ConstantTimeEq;
 
 use crate::error::DnssecError;
 use crate::trust::{DigestType, DnssecAlgorithm, compute_ds_digest};
@@ -46,8 +46,8 @@ pub trait DnssecCryptoProvider: Send + Sync {
     ) -> Result<Vec<u8>, DnssecError>;
 }
 
-/// Default [`DnssecCryptoProvider`] backed by `ring` (RSA-SHA256/512, ECDSA P-256/P-384, Ed25519)
-/// and `sha2` (SHA-256, SHA-384).
+/// Default [`DnssecCryptoProvider`] backed by `cyphr-dnssec` (RSA-SHA256/512, ECDSA P-256/P-384,
+/// Ed25519, SHA-256, and SHA-384).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RingCryptoProvider;
 
@@ -105,5 +105,5 @@ pub fn verify_ds_matches_dnskey_with_provider(
     if computed.len() != ds.digest.len() {
         return false;
     }
-    computed.as_slice().ct_eq(&ds.digest).into()
+    ct_eq(computed.as_slice(), &ds.digest)
 }

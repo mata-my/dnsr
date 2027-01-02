@@ -64,6 +64,10 @@ struct DepKindInfo {
 
 const GLOBAL_FORBIDDEN_EXTERNAL_DEPS: &[&str] = &["serde_json", "rmp-serde", "rmpv"];
 
+/// C/native crypto crates forbidden from all non-dev (normal and build) workspace dependencies.
+const NON_DEV_FORBIDDEN_EXTERNAL_DEPS: &[&str] =
+    &["ring", "openssl", "openssl-sys", "aws-lc-rs", "aws-lc-sys"];
+
 struct CratePolicy {
     allowed_internal: &'static [&'static str],
     forbidden_external_prefixes: &'static [&'static str],
@@ -360,6 +364,12 @@ fn validate_metadata(metadata: &CargoMetadata) -> Result<usize, String> {
                     pkg.name, dep_name
                 ));
             }
+            if NON_DEV_FORBIDDEN_EXTERNAL_DEPS.contains(&dep_name) {
+                violations.push(format!(
+                    "forbidden non-dev native crypto dependency: '{}' -> '{}'",
+                    pkg.name, dep_name
+                ));
+            }
 
             for prefix in policy.forbidden_external_prefixes {
                 if dep_name.starts_with(prefix) {
@@ -418,6 +428,63 @@ fn validate_metadata(metadata: &CargoMetadata) -> Result<usize, String> {
     }
 }
 
+fn find_forbidden_native_crypto_crates(tree_output: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut seen = HashSet::new();
+    for line in tree_output.lines() {
+        let Some(name) = line.split_whitespace().next() else {
+            continue;
+        };
+        if NON_DEV_FORBIDDEN_EXTERNAL_DEPS.contains(&name) && seen.insert(name) {
+            found.push(name.to_owned());
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Checks activated transitive normal and build dependencies across the workspace for forbidden
+/// native crypto crates (skipping unactivated optional feature edges from `cargo metadata` and
+/// excluding test-only `dnsr-conformance`).
+fn check_activated_native_crypto_deps(repo_root: &Path) -> Result<(), String> {
+    let output = Command::new("cargo")
+        .args([
+            "tree",
+            "--locked",
+            "--workspace",
+            "--exclude",
+            "dnsr-conformance",
+            "--all-features",
+            "-e",
+            "normal,build",
+            "--target",
+            "all",
+            "--prefix",
+            "none",
+            "--format",
+            "{p}",
+        ])
+        .current_dir(repo_root)
+        .output()
+        .map_err(|err| format!("failed to run `cargo tree`: {err}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("`cargo tree` exited with failure:\n{stderr}"));
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let found = find_forbidden_native_crypto_crates(&stdout);
+    if found.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "activated non-dev native crypto dependency check failed: found {}",
+            found.join(", ")
+        ))
+    }
+}
+
 /// Checks every workspace crate's direct and transitive dependencies against the binding matrix.
 pub fn check_workspace_dependencies(repo_root: &Path) -> Result<usize, String> {
     let output = Command::new("cargo")
@@ -434,7 +501,9 @@ pub fn check_workspace_dependencies(repo_root: &Path) -> Result<usize, String> {
     let metadata: CargoMetadata = sonic_rs::from_slice(&output.stdout)
         .map_err(|err| format!("failed to parse `cargo metadata` JSON: {err}"))?;
 
-    validate_metadata(&metadata)
+    let checked = validate_metadata(&metadata)?;
+    check_activated_native_crypto_deps(repo_root)?;
+    Ok(checked)
 }
 
 #[cfg(test)]
@@ -557,5 +626,96 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn rejects_non_dev_native_crypto_dependency() {
+        let metadata = CargoMetadata {
+            packages: vec![MetadataPackage {
+                id: "dnssec".into(),
+                name: "dnsr-dnssec".into(),
+                dependencies: vec![PackageDependency {
+                    name: "ring".into(),
+                    kind: None,
+                    optional: false,
+                    uses_default_features: true,
+                    features: vec![],
+                }],
+            }],
+            workspace_members: vec!["dnssec".into()],
+            resolve: MetadataResolve {
+                nodes: vec![ResolveNode {
+                    id: "dnssec".into(),
+                    deps: vec![],
+                }],
+            },
+        };
+        let result = validate_metadata(&metadata);
+        assert!(result.is_err());
+        if let Err(msg) = result {
+            assert!(msg.contains("ring"), "unexpected error: {msg}");
+        }
+    }
+
+    #[test]
+    fn finds_activated_native_crypto_crates_in_tree_output() {
+        let clean = "dnsr-net v0.1.0 (/repo/crates/dnsr-net)\nrustls-webpki v0.103.17\n";
+        assert!(find_forbidden_native_crypto_crates(clean).is_empty());
+
+        let dirty = "dnsr-net v0.1.0 (/repo/crates/dnsr-net)\n\
+                     ring v0.17.14\n\
+                     openssl-sys v0.9.100 (*)\n\
+                     ring v0.17.14 (*)\n";
+        assert_eq!(
+            find_forbidden_native_crypto_crates(dirty),
+            vec!["openssl-sys".to_owned(), "ring".to_owned()]
+        );
+    }
+
+    #[test]
+    fn allows_inactive_transitive_native_crypto_edge_in_metadata() {
+        let metadata = CargoMetadata {
+            packages: vec![
+                MetadataPackage {
+                    id: "net".into(),
+                    name: "dnsr-net".into(),
+                    dependencies: vec![],
+                },
+                MetadataPackage {
+                    id: "webpki".into(),
+                    name: "rustls-webpki".into(),
+                    dependencies: vec![],
+                },
+                MetadataPackage {
+                    id: "ring".into(),
+                    name: "ring".into(),
+                    dependencies: vec![],
+                },
+            ],
+            workspace_members: vec!["net".into()],
+            resolve: MetadataResolve {
+                nodes: vec![
+                    ResolveNode {
+                        id: "net".into(),
+                        deps: vec![NodeDep {
+                            pkg: "webpki".into(),
+                            dep_kinds: vec![DepKindInfo { kind: None }],
+                        }],
+                    },
+                    ResolveNode {
+                        id: "webpki".into(),
+                        deps: vec![NodeDep {
+                            pkg: "ring".into(),
+                            dep_kinds: vec![DepKindInfo { kind: None }],
+                        }],
+                    },
+                    ResolveNode {
+                        id: "ring".into(),
+                        deps: vec![],
+                    },
+                ],
+            },
+        };
+        assert_eq!(validate_metadata(&metadata), Ok(1));
     }
 }

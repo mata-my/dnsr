@@ -114,16 +114,38 @@ async fn send_https(client: &TlsTransport, addr: SocketAddr, req: &[u8]) -> (Str
     split_http_response(&raw)
 }
 
-fn write_self_signed(dir: &std::path::Path, san: &str) -> TlsServerCertConfig {
-    let ck = rcgen::generate_simple_self_signed(vec![san.to_owned()]).unwrap();
-    let cert_pem = ck.cert.pem();
-    let key_pem = ck.signing_key.serialize_pem();
+fn write_self_signed(dir: &std::path::Path, san: &str) -> (TlsServerCertConfig, Vec<u8>) {
+    let rng = cyphr_core::OsCsprng;
+    let ca = cyphr_pki::ClusterCa::generate(
+        "dnsr test CA",
+        cyphr_keys::KeyAlgorithm::EcdsaP256,
+        1_700_000_000,
+        2_524_521_600,
+        &rng,
+    )
+    .unwrap();
+    let req = cyphr_pki::LeafCertRequest::new(san, 1_700_000_000, 2_524_521_600)
+        .with_dns_san(san)
+        .with_server_auth(true);
+    let issued = ca
+        .issue_leaf(&req, cyphr_keys::KeyAlgorithm::EcdsaP256, &rng)
+        .unwrap();
+    let ca_pem = ca.ca_cert().pem().unwrap();
+    let cert_pem = format!("{}{ca_pem}", issued.cert.pem().unwrap());
+    let key_pem = issued
+        .key_pkcs8_der
+        .unwrap()
+        .expose(|der| cyphr_keys::encode_pem("PRIVATE KEY", der))
+        .unwrap();
     std::fs::write(dir.join("doh.crt"), cert_pem.as_bytes()).unwrap();
     std::fs::write(dir.join("doh.key"), key_pem.as_bytes()).unwrap();
-    TlsServerCertConfig {
-        cert_chain_pem: cert_pem.into_bytes(),
-        private_key_pem: key_pem.into_bytes(),
-    }
+    (
+        TlsServerCertConfig {
+            cert_chain_pem: cert_pem.into_bytes(),
+            private_key_pem: key_pem.into_bytes(),
+        },
+        ca_pem.into_bytes(),
+    )
 }
 
 #[tokio::test]
@@ -248,7 +270,7 @@ async fn doh_https_native_tls_and_atomic_cert_reload() {
          app IN A 198.51.100.42\n",
     )
     .unwrap();
-    let cert1 = write_self_signed(&dir.0, "doh1.example");
+    let (_cert1, ca1_pem) = write_self_signed(&dir.0, "doh1.example");
     let toml = r#"
 schema_version = 1
 
@@ -279,7 +301,7 @@ file = "doh.example.zone"
     let req = format!("GET /dns-query?dns={encoded} HTTP/1.1\r\nHost: doh1.example\r\n\r\n");
 
     let mut ccfg1 = TlsClientConfig::new("doh1.example");
-    ccfg1.custom_ca_pem = Some(cert1.cert_chain_pem.clone());
+    ccfg1.custom_ca_pem = Some(ca1_pem.clone());
     let client1 = TlsTransport::new(&ccfg1).unwrap();
     let (h1, b1) = send_https(&client1, addr, req.as_bytes()).await;
     assert!(h1.starts_with("HTTP/1.1 200 OK"));
@@ -288,7 +310,7 @@ file = "doh.example.zone"
 
     // Wrong SNI fails strict TLS verification.
     let mut bad_cfg = TlsClientConfig::new("wrong.example");
-    bad_cfg.custom_ca_pem = Some(cert1.cert_chain_pem.clone());
+    bad_cfg.custom_ca_pem = Some(ca1_pem);
     let bad_client = TlsTransport::new(&bad_cfg).unwrap();
     assert!(
         bad_client
@@ -298,10 +320,10 @@ file = "doh.example.zone"
     );
 
     // Atomic certificate reload swaps live HTTPS listener to cert2.
-    let cert2 = write_self_signed(&dir.0, "doh2.example");
+    let (cert2, ca2_pem) = write_self_signed(&dir.0, "doh2.example");
     runtime.reload_doh_cert(&cert2).unwrap();
     let mut ccfg2 = TlsClientConfig::new("doh2.example");
-    ccfg2.custom_ca_pem = Some(cert2.cert_chain_pem.clone());
+    ccfg2.custom_ca_pem = Some(ca2_pem);
     let client2 = TlsTransport::new(&ccfg2).unwrap();
     let req2 = format!("GET /dns-query?dns={encoded} HTTP/1.1\r\nHost: doh2.example\r\n\r\n");
     let (h2, b2) = send_https(&client2, addr, req2.as_bytes()).await;

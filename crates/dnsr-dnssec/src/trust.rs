@@ -1,9 +1,9 @@
 //! DNSSEC algorithm identifiers, key tags (RFC 4034 Appendix B), DS digests (RFC 4034 §5.1.4),
 //! and trust anchor storage.
 
+use cyphr_core::ct_eq;
+use cyphr_dnssec::digests::{DsDigestType, compute_ds_digest as cyphr_ds_digest};
 use dnsr_proto::{Dnskey, Ds, Name};
-use sha2::{Digest, Sha256, Sha384};
-use subtle::ConstantTimeEq;
 
 use crate::error::DnssecError;
 
@@ -97,26 +97,17 @@ pub fn compute_ds_digest(
     digest_type: DigestType,
 ) -> Result<Vec<u8>, DnssecError> {
     let owner_wire = canonical_lowercase_wire(owner);
-    let flags = dnskey.flags.to_be_bytes();
-    match digest_type {
-        DigestType::SHA256 => {
-            let mut hasher = Sha256::new();
-            hasher.update(&owner_wire);
-            hasher.update(flags);
-            hasher.update([dnskey.protocol, dnskey.algorithm]);
-            hasher.update(&dnskey.public_key);
-            Ok(hasher.finalize().to_vec())
-        }
-        DigestType::SHA384 => {
-            let mut hasher = Sha384::new();
-            hasher.update(&owner_wire);
-            hasher.update(flags);
-            hasher.update([dnskey.protocol, dnskey.algorithm]);
-            hasher.update(&dnskey.public_key);
-            Ok(hasher.finalize().to_vec())
-        }
-        other => Err(DnssecError::UnsupportedDigestType(other.to_u8())),
-    }
+    let [f0, f1] = dnskey.flags.to_be_bytes();
+    let mut rdata = Vec::with_capacity(4usize.saturating_add(dnskey.public_key.len()));
+    rdata.extend_from_slice(&[f0, f1, dnskey.protocol, dnskey.algorithm]);
+    rdata.extend_from_slice(&dnskey.public_key);
+    let dt = match digest_type {
+        DigestType::SHA256 => DsDigestType::Sha256,
+        DigestType::SHA384 => DsDigestType::Sha384,
+        other => return Err(DnssecError::UnsupportedDigestType(other.to_u8())),
+    };
+    cyphr_ds_digest(&owner_wire, &rdata, dt)
+        .map_err(|_| DnssecError::UnsupportedDigestType(digest_type.to_u8()))
 }
 
 /// Returns `true` when `ds` matches `dnskey` at `owner` using constant-time digest comparison.
@@ -137,7 +128,7 @@ pub fn verify_ds_matches_dnskey(owner: &Name, ds: &Ds, dnskey: &Dnskey) -> bool 
     if computed.len() != ds.digest.len() {
         return false;
     }
-    computed.as_slice().ct_eq(&ds.digest).into()
+    ct_eq(computed.as_slice(), &ds.digest)
 }
 
 /// Configured DNSSEC trust anchor binding a zone apex name to a `DS` record.

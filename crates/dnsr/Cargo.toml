@@ -72,7 +72,6 @@ dnsr-server = { workspace = true, optional = true }
 dnsr-axp = { workspace = true, optional = true }
 
 [dev-dependencies]
-ring = { workspace = true }
 
 [lints]
 workspace = true

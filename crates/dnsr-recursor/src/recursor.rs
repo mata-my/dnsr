@@ -1666,13 +1666,10 @@ mod tests {
 
     use dnsr_cache::ManualClock;
     use dnsr_dnssec::{
-        DigestType, DnssecAlgorithm, TrustAnchor, TrustAnchorStore, compute_ds_digest,
-        compute_key_tag,
+        DigestType, TrustAnchor, TrustAnchorStore, compute_ds_digest, compute_key_tag,
     };
     use dnsr_net::ExchangeResponse;
-    use dnsr_proto::{DNSKEY_FLAG_SEP, DNSKEY_FLAG_ZONE_KEY, DNSKEY_PROTOCOL_DNSSEC, Ds, Soa, Ttl};
-    use ring::rand::SystemRandom;
-    use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+    use dnsr_proto::{Ds, Soa, Ttl};
 
     use super::*;
     use crate::config::{RootHint, RootHints};
@@ -2153,16 +2150,8 @@ mod tests {
         let owner = name("app.example.my.");
         let rdatas = vec![RData::A(Ipv4Addr::new(198, 51, 100, 42))];
 
-        let rng = SystemRandom::new();
-        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
-        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
-            .unwrap();
-        let dk = Dnskey::new(
-            DNSKEY_FLAG_ZONE_KEY | DNSKEY_FLAG_SEP,
-            DNSKEY_PROTOCOL_DNSSEC,
-            DnssecAlgorithm::ECDSAP256SHA256.to_u8(),
-            Box::from(&kp.public_key().as_ref()[1..]),
-        );
+        let kp = dnsr_dnssec::SigningKeyPair::generate_p256(true).unwrap();
+        let dk = kp.dnskey().clone();
         let mut rrsig = Rrsig {
             type_covered: RecordType::A,
             algorithm: dk.algorithm,
@@ -2176,7 +2165,7 @@ mod tests {
         };
         let input =
             dnsr_dnssec::build_rrsig_signed_data(&rrsig, &owner, RecordClass::IN, &rdatas).unwrap();
-        rrsig.signature = Box::from(kp.sign(&rng, &input).unwrap().as_ref());
+        rrsig.signature = Box::from(kp.sign_bytes(&input).unwrap().as_slice());
 
         let digest = compute_ds_digest(&zone, &dk, DigestType::SHA256).unwrap();
         let mut anchors = TrustAnchorStore::new();
@@ -2191,7 +2180,7 @@ mod tests {
         ));
 
         let dk_sig = sign_with_key(
-            &rng,
+            &(),
             &kp,
             &dk,
             &zone,
@@ -2252,19 +2241,11 @@ mod tests {
         rtype: RecordType,
         rdatas: &[RData],
         sig_exp: u32,
-    ) -> (Dnskey, EcdsaKeyPair, Rrsig, TrustAnchorStore) {
-        let rng = SystemRandom::new();
-        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
-        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
-            .unwrap();
-        let dk = Dnskey::new(
-            DNSKEY_FLAG_ZONE_KEY | DNSKEY_FLAG_SEP,
-            DNSKEY_PROTOCOL_DNSSEC,
-            DnssecAlgorithm::ECDSAP256SHA256.to_u8(),
-            Box::from(&kp.public_key().as_ref()[1..]),
-        );
+    ) -> (Dnskey, dnsr_dnssec::SigningKeyPair, Rrsig, TrustAnchorStore) {
+        let kp = dnsr_dnssec::SigningKeyPair::generate_p256(true).unwrap();
+        let dk = kp.dnskey().clone();
         let rrsig = sign_with_key(
-            &rng,
+            &(),
             &kp,
             &dk,
             zone,
@@ -2290,8 +2271,8 @@ mod tests {
 
     #[allow(clippy::too_many_arguments)]
     fn sign_with_key(
-        rng: &SystemRandom,
-        kp: &EcdsaKeyPair,
+        _rng: &(),
+        kp: &dnsr_dnssec::SigningKeyPair,
         dk: &Dnskey,
         zone: &Name,
         owner: &Name,
@@ -2313,7 +2294,7 @@ mod tests {
         };
         let input =
             dnsr_dnssec::build_rrsig_signed_data(&rrsig, owner, RecordClass::IN, rdatas).unwrap();
-        rrsig.signature = Box::from(kp.sign(rng, &input).unwrap().as_ref());
+        rrsig.signature = Box::from(kp.sign_bytes(&input).unwrap().as_slice());
         rrsig
     }
 
@@ -2326,7 +2307,7 @@ mod tests {
         let (dk, kp, rrsig, anchors) =
             make_signed_fixture(now, &zone, &owner, RecordType::A, &rdatas, now + 300);
         let dk_sig = sign_with_key(
-            &SystemRandom::new(),
+            &(),
             &kp,
             &dk,
             &zone,
@@ -2389,7 +2370,7 @@ mod tests {
         let (dk, kp, rrsig, anchors) =
             make_signed_fixture(now, &zone, &owner, RecordType::A, &rdatas, now + 120);
         let dk_sig = sign_with_key(
-            &SystemRandom::new(),
+            &(),
             &kp,
             &dk,
             &zone,
@@ -2500,7 +2481,7 @@ mod tests {
             std::slice::from_ref(&soa.rdata),
             now + 200,
         );
-        let rng = SystemRandom::new();
+        let rng = ();
         let nsec_sig = sign_with_key(
             &rng,
             &kp,
@@ -2574,7 +2555,7 @@ mod tests {
                 ]
             };
             let dk_sig = sign_with_key(
-                &SystemRandom::new(),
+                &(),
                 &kp,
                 &dk,
                 &zone,
@@ -2717,7 +2698,7 @@ mod tests {
         let (dk, kp, rrsig, anchors) =
             make_signed_fixture(now, &zone, &owner, RecordType::A, &rdatas, now + 600);
         let dk_sig = sign_with_key(
-            &SystemRandom::new(),
+            &(),
             &kp,
             &dk,
             &zone,
@@ -2775,7 +2756,7 @@ mod tests {
             std::slice::from_ref(&soa.rdata),
             now + 200,
         );
-        let rng = SystemRandom::new();
+        let rng = ();
         let nsec_sig = sign_with_key(
             &rng,
             &kp,
@@ -2810,7 +2791,7 @@ mod tests {
         ];
 
         let dk_sig = sign_with_key(
-            &rng,
+            &(),
             &kp,
             &dk,
             &zone,

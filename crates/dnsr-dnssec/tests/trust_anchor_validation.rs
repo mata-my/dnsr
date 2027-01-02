@@ -8,38 +8,19 @@ use std::net::Ipv4Addr;
 use dnsr_dnssec::{
     AnchorState, DEFAULT_ADD_HOLD_DOWN_SECS, DNSKEY_FLAG_REVOKE, DelegationSecurity, DenialKind,
     DigestType, DnssecAlgorithm, DnssecError, InsecureReason, NegativeTrustAnchorStore,
-    Rfc5011Tracker, RingCryptoProvider, SignedNsecRrset, ValidationStatus, authenticate_dnskey_set,
-    build_rrsig_signed_data, classify_delegation_ds, compute_ds_digest, compute_key_tag,
-    nsec_covers, validate_nsec_denial, validate_rrset_with_keys,
+    Rfc5011Tracker, RingCryptoProvider, SignedNsecRrset, SigningKeyPair, ValidationStatus,
+    authenticate_dnskey_set, build_rrsig_signed_data, classify_delegation_ds, compute_ds_digest,
+    compute_key_tag, nsec_covers, validate_nsec_denial, validate_rrset_with_keys,
 };
-use dnsr_proto::{
-    DNSKEY_FLAG_SEP, DNSKEY_FLAG_ZONE_KEY, DNSKEY_PROTOCOL_DNSSEC, Dnskey, Ds, Name, Nsec, RData,
-    RecordClass, RecordType, Rrsig, TypeBitmap,
-};
-use ring::rand::SystemRandom;
-use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+use dnsr_proto::{Dnskey, Ds, Name, Nsec, RData, RecordClass, RecordType, Rrsig, TypeBitmap};
 
 fn name(s: &str) -> Name {
     Name::from_presentation(s).unwrap()
 }
 
-fn gen_p256(sep: bool) -> (Dnskey, EcdsaKeyPair) {
-    let rng = SystemRandom::new();
-    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
-    let kp =
-        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng).unwrap();
-    let raw_pub = kp.public_key().as_ref();
-    let flags = if sep {
-        DNSKEY_FLAG_ZONE_KEY | DNSKEY_FLAG_SEP
-    } else {
-        DNSKEY_FLAG_ZONE_KEY
-    };
-    let dk = Dnskey::new(
-        flags,
-        DNSKEY_PROTOCOL_DNSSEC,
-        DnssecAlgorithm::ECDSAP256SHA256.to_u8(),
-        Box::from(&raw_pub[1..]),
-    );
+fn gen_p256(sep: bool) -> (Dnskey, SigningKeyPair) {
+    let kp = SigningKeyPair::generate_p256(sep).unwrap();
+    let dk = kp.dnskey().clone();
     (dk, kp)
 }
 
@@ -55,7 +36,7 @@ fn make_ds(zone: &Name, dk: &Dnskey) -> Ds {
 
 #[allow(clippy::too_many_arguments)]
 fn sign_rrset(
-    kp: &EcdsaKeyPair,
+    kp: &SigningKeyPair,
     dk: &Dnskey,
     signer: &Name,
     owner: &Name,
@@ -65,7 +46,6 @@ fn sign_rrset(
     inception: u32,
     expiration: u32,
 ) -> Rrsig {
-    let rng = SystemRandom::new();
     let mut sig = Rrsig {
         type_covered: rtype,
         algorithm: dk.algorithm,
@@ -78,7 +58,7 @@ fn sign_rrset(
         signature: Box::from(&[][..]),
     };
     let input = build_rrsig_signed_data(&sig, owner, RecordClass::IN, rdatas).unwrap();
-    sig.signature = Box::from(kp.sign(&rng, &input).unwrap().as_ref());
+    sig.signature = Box::from(kp.sign_bytes(&input).unwrap().as_slice());
     sig
 }
 

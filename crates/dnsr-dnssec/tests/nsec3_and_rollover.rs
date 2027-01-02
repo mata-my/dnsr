@@ -16,7 +16,6 @@ use dnsr_proto::{
     DNSKEY_FLAG_ZONE_KEY, DNSKEY_PROTOCOL_DNSSEC, Name, Nsec3, RData, RecordClass, RecordType,
     ResourceRecord, Rrsig, Serial, Soa, Ttl, TypeBitmap,
 };
-use ring::signature::{Ed25519KeyPair, KeyPair};
 
 fn name(s: &str) -> Name {
     Name::from_presentation(s).unwrap()
@@ -313,7 +312,7 @@ fn zonesigner_nsec_and_nsec3_rfc9276_validation_and_limits() {
     ));
 
     // High iterations > max_iterations strictly rejected (never insecure).
-    let high_iter_digest = nsec3_hash(&www, NSEC3_HASH_SHA1, 200, &[]).unwrap();
+    let high_iter_digest = [0xABu8; 20];
     let high_owner = nsec3_owner_name(&origin, &high_iter_digest).unwrap();
     let high_rd = vec![RData::NSEC3(Nsec3 {
         hash_algorithm: NSEC3_HASH_SHA1,
@@ -475,13 +474,22 @@ fn bind_v13_key_import_p256_and_ed25519_roundtrip() {
     assert_eq!(imported_p256.dnskey().algorithm, 13);
     assert_eq!(imported_p256.sign_bytes(b"p256-test").unwrap().len(), 64);
 
-    // Deterministic Ed25519 seed round-trip.
+    // Deterministic Ed25519 seed round-trip (RFC 8032 seed `[0x07; 32]`).
     let ed_seed = [0x07u8; 32];
-    let ed_kp = Ed25519KeyPair::from_seed_unchecked(&ed_seed).unwrap();
-    let ed_pub = ed_kp.public_key().as_ref();
+    let mut ed_der = Vec::with_capacity(48);
+    ed_der.extend_from_slice(&[
+        0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04,
+        0x20,
+    ]);
+    ed_der.extend_from_slice(&ed_seed);
+    let ed_mat =
+        cyphr_keys::PrivateKeyMaterial::from_pkcs8_der(cyphr_keys::KeyAlgorithm::Ed25519, &ed_der)
+            .unwrap();
+    let (_, ed_pub) =
+        cyphr_dnssec::algorithms::dnskey_public_key_bytes(&ed_mat.public_key().unwrap()).unwrap();
     let ed_key_text = format!(
         "; BIND test key\nexample.org. IN DNSKEY 256 3 15 {}\n",
-        encode_base64_strict(ed_pub)
+        encode_base64_strict(&ed_pub)
     );
     let ed_priv_text = format!(
         "Private-key-format: v1.3\nAlgorithm: 15 (ED25519)\nPrivateKey: {}\n",
