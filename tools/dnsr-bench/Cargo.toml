@@ -18,14 +18,18 @@ path = "src/bin/proto_compare_bench.rs"
 required-features = ["compare-hickory"]
 
 [dependencies]
+cyphr-core = { workspace = true }
+cyphr-dnssec = { workspace = true }
+cyphr-keys = { workspace = true }
+cyphr-pki = { workspace = true }
 dnsr-proto = { workspace = true, features = ["std"] }
-dnsr-net = { workspace = true, features = ["tokio"] }
+dnsr-net = { workspace = true, features = ["tokio", "tls"] }
 dnsr-zone = { workspace = true }
 dnsr-cache = { workspace = true }
 dnsr-policy = { workspace = true }
-dnsr-authoritative = { workspace = true }
+dnsr-authoritative = { workspace = true, features = ["server"] }
 dnsr-dnssec = { workspace = true }
-dnsr-server = { workspace = true }
+dnsr-server = { workspace = true, features = ["bind-migration"] }
 hickory-proto = { version = "0.26", optional = true }
 serde = { workspace = true }
 sonic-rs = { workspace = true }

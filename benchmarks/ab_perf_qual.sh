@@ -8,7 +8,8 @@ set -euo pipefail
 #   1. revision_ab_udp & revision_ab_tcp: alternating [base_rev, head_rev] on identical
 #      authoritative 20-view [zone_sets] config (Admin HTTP + counters + histograms ON).
 #   2. observability_isolation_abc_udp: rotating [A_admin_only, B_counters_only,
-#      C_counters_and_histograms] on head_rev with Admin HTTP ON in all three modes.
+#      C_counters_and_histograms, D_global_hist_and_view_counters] on head_rev
+#      with Admin HTTP ON in all four modes.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -344,16 +345,18 @@ PORT_REV_HEAD_ADMIN=$((PORT_BASE + 3))
 PORT_OBS_A=$((PORT_BASE + 4))
 PORT_OBS_B=$((PORT_BASE + 5))
 PORT_OBS_C=$((PORT_BASE + 6))
-PORT_OBS_A_ADMIN=$((PORT_BASE + 7))
-PORT_OBS_B_ADMIN=$((PORT_BASE + 8))
-PORT_OBS_C_ADMIN=$((PORT_BASE + 9))
+PORT_OBS_D=$((PORT_BASE + 7))
+PORT_OBS_A_ADMIN=$((PORT_BASE + 8))
+PORT_OBS_B_ADMIN=$((PORT_BASE + 9))
+PORT_OBS_C_ADMIN=$((PORT_BASE + 10))
+PORT_OBS_D_ADMIN=$((PORT_BASE + 11))
 EXPECTED_IP="192.0.2.225"
 QUERY_FILE="${TMP_WORK}/queries.txt"
 
 python3 - "${TMP_WORK}/cfg" "${QUERY_FILE}" \
     "${PORT_REV_BASE}" "${PORT_REV_HEAD}" "${PORT_REV_BASE_ADMIN}" "${PORT_REV_HEAD_ADMIN}" \
-    "${PORT_OBS_A}" "${PORT_OBS_B}" "${PORT_OBS_C}" \
-    "${PORT_OBS_A_ADMIN}" "${PORT_OBS_B_ADMIN}" "${PORT_OBS_C_ADMIN}" \
+    "${PORT_OBS_A}" "${PORT_OBS_B}" "${PORT_OBS_C}" "${PORT_OBS_D}" \
+    "${PORT_OBS_A_ADMIN}" "${PORT_OBS_B_ADMIN}" "${PORT_OBS_C_ADMIN}" "${PORT_OBS_D_ADMIN}" \
     "${WORKERS}" "${TOTAL_VIEWS}" "${ACTIVE_VIEW_IDX}" "${MC_VIEWS}" \
     "${SHARED_ZONES}" "${RECORDS_PER_SHARED_ZONE}" "${EXPECTED_IP}" <<'PY'
 import os, sys
@@ -361,8 +364,8 @@ import os, sys
 (
     cfg_dir, query_path,
     port_rev_base, port_rev_head, port_rev_base_admin, port_rev_head_admin,
-    port_obs_a, port_obs_b, port_obs_c,
-    port_obs_a_admin, port_obs_b_admin, port_obs_c_admin,
+    port_obs_a, port_obs_b, port_obs_c, port_obs_d,
+    port_obs_a_admin, port_obs_b_admin, port_obs_c_admin, port_obs_d_admin,
     workers, total_views, active_idx, mc_views,
     shared_zones, recs_per_shared, expected_ip,
 ) = sys.argv[1:]
@@ -460,6 +463,7 @@ write_cfg("rev_head.toml", port_rev_head, port_rev_head_admin)
 write_cfg("obs_a.toml", port_obs_a, port_obs_a_admin, global_histograms=False, view_metrics=False, view_histograms=False)
 write_cfg("obs_b.toml", port_obs_b, port_obs_b_admin, global_histograms=False, view_metrics=True, view_histograms=False)
 write_cfg("obs_c.toml", port_obs_c, port_obs_c_admin, global_histograms=True, view_metrics=True, view_histograms=True)
+write_cfg("obs_d.toml", port_obs_d, port_obs_d_admin, global_histograms=True, view_metrics=True, view_histograms=False)
 PY
 
 wait_preflight() {
@@ -491,9 +495,16 @@ check_metrics_mode() {
     local port="$2"
     local expect_view_counters="$3"
     local expect_view_histograms="$4"
-    python3 - "${name}" "${port}" "${expect_view_counters}" "${expect_view_histograms}" <<'PY'
-import sys, time, urllib.request
-name, port, exp_c, exp_h = sys.argv[1], sys.argv[2], sys.argv[3] == "true", sys.argv[4] == "true"
+    local expect_global_histograms="$5"
+    python3 - "${name}" "${port}" "${expect_view_counters}" "${expect_view_histograms}" "${expect_global_histograms}" <<'PY'
+import re, sys, time, urllib.request
+name, port, exp_c, exp_h, exp_gh = (
+    sys.argv[1],
+    sys.argv[2],
+    sys.argv[3] == "true",
+    sys.argv[4] == "true",
+    sys.argv[5] == "true",
+)
 url = f"http://127.0.0.1:{port}/metrics"
 last_err = None
 for _ in range(20):
@@ -507,7 +518,15 @@ for _ in range(20):
             raise SystemExit(f"ERROR: {name} view histograms expected={exp_h} got={has_h} ({url})")
         if exp_h and ('le="2000"' not in body or 'le="10000"' not in body):
             raise SystemExit(f"ERROR: {name} missing 2ms/10ms histogram buckets ({url})")
-        print(f"Metrics pre-flight OK: {name} ({url}, counters={has_c}, histograms={has_h})")
+        m = re.search(r"^dnsr_query_latency_microseconds_count\s+([0-9]+)$", body, re.M)
+        if m is None:
+            raise SystemExit(f"ERROR: {name} missing dnsr_query_latency_microseconds_count ({url})")
+        gcount = int(m.group(1))
+        if exp_gh and gcount <= 0:
+            raise SystemExit(f"ERROR: {name} expected global histogram count > 0, got {gcount} ({url})")
+        if not exp_gh and gcount != 0:
+            raise SystemExit(f"ERROR: {name} expected global histogram count == 0, got {gcount} ({url})")
+        print(f"Metrics pre-flight OK: {name} ({url}, counters={has_c}, histograms={has_h}, global_hist_count={gcount})")
         sys.exit(0)
     except Exception as exc:
         last_err = exc
@@ -645,28 +664,32 @@ wait_preflight "rev_base" "${PORT_REV_BASE}" udp
 wait_preflight "rev_base" "${PORT_REV_BASE}" tcp
 wait_preflight "rev_head" "${PORT_REV_HEAD}" udp
 wait_preflight "rev_head" "${PORT_REV_HEAD}" tcp
-check_metrics_mode "rev_head" "${PORT_REV_HEAD_ADMIN}" true true
+check_metrics_mode "rev_head" "${PORT_REV_HEAD_ADMIN}" true true true
 
 run_rotating_experiment "revision_ab_udp" "udp" "rev_base" "rev_head"
 run_rotating_experiment "revision_ab_tcp" "tcp" "rev_base" "rev_head"
 stop_server "rev_base"
 stop_server "rev_head"
 
-# Experiment 2: 3-way observability isolation on head_rev (Admin HTTP ON in all three)
+# Experiment 2: 4-way observability isolation on head_rev (Admin HTTP ON in all four)
 start_dnsrd "obs_a" "${HEAD_BIN}" "${TMP_WORK}/cfg/obs_a.toml" "${PORT_OBS_A}"
 start_dnsrd "obs_b" "${HEAD_BIN}" "${TMP_WORK}/cfg/obs_b.toml" "${PORT_OBS_B}"
 start_dnsrd "obs_c" "${HEAD_BIN}" "${TMP_WORK}/cfg/obs_c.toml" "${PORT_OBS_C}"
+start_dnsrd "obs_d" "${HEAD_BIN}" "${TMP_WORK}/cfg/obs_d.toml" "${PORT_OBS_D}"
 wait_preflight "obs_a" "${PORT_OBS_A}" udp
 wait_preflight "obs_b" "${PORT_OBS_B}" udp
 wait_preflight "obs_c" "${PORT_OBS_C}" udp
-check_metrics_mode "A_admin_only" "${PORT_OBS_A_ADMIN}" false false
-check_metrics_mode "B_counters_only" "${PORT_OBS_B_ADMIN}" true false
-check_metrics_mode "C_counters_and_histograms" "${PORT_OBS_C_ADMIN}" true true
+wait_preflight "obs_d" "${PORT_OBS_D}" udp
+check_metrics_mode "A_admin_only" "${PORT_OBS_A_ADMIN}" false false false
+check_metrics_mode "B_counters_only" "${PORT_OBS_B_ADMIN}" true false false
+check_metrics_mode "C_counters_and_histograms" "${PORT_OBS_C_ADMIN}" true true true
+check_metrics_mode "D_global_hist_and_view_counters" "${PORT_OBS_D_ADMIN}" true false true
 
-run_rotating_experiment "observability_isolation_abc_udp" "udp" "obs_a" "obs_b" "obs_c"
+run_rotating_experiment "observability_isolation_abc_udp" "udp" "obs_a" "obs_b" "obs_c" "obs_d"
 stop_server "obs_a"
 stop_server "obs_b"
 stop_server "obs_c"
+stop_server "obs_d"
 
 CPU_MODEL="$(lscpu 2>/dev/null | awk -F: '/Model name:/ {gsub(/^[ \t]+/, "", $2); print $2; exit}' || echo "unknown")"
 VCPUS="$(nproc 2>/dev/null || echo 0)"
@@ -868,6 +891,7 @@ rev_tcp_head = summarize("revision_ab_tcp", "rev_head")
 obs_a = summarize("observability_isolation_abc_udp", "obs_a")
 obs_b = summarize("observability_isolation_abc_udp", "obs_b")
 obs_c = summarize("observability_isolation_abc_udp", "obs_c")
+obs_d = summarize("observability_isolation_abc_udp", "obs_d")
 
 report = {
     "schema_version": 1,
@@ -936,10 +960,17 @@ report = {
         "A_admin_only": obs_a,
         "B_counters_only": obs_b,
         "C_counters_and_histograms": obs_c,
+        "D_global_hist_and_view_counters": obs_d,
         "counter_delta_qps_pct": pct_delta(obs_b["median_qps"], obs_a["median_qps"]),
         "counter_delta_qps_per_core_pct": pct_delta(obs_b["qps_per_cpu_core"], obs_a["qps_per_cpu_core"]),
         "histogram_delta_qps_pct": pct_delta(obs_c["median_qps"], obs_b["median_qps"]),
         "histogram_delta_qps_per_core_pct": pct_delta(obs_c["qps_per_cpu_core"], obs_b["qps_per_cpu_core"]),
+        "global_hist_only_delta_qps_pct": pct_delta(obs_d["median_qps"], obs_b["median_qps"]),
+        "global_hist_only_delta_qps_per_core_pct": pct_delta(obs_d["qps_per_cpu_core"], obs_b["qps_per_cpu_core"]),
+        "view_hist_only_delta_qps_pct": pct_delta(obs_c["median_qps"], obs_d["median_qps"]),
+        "view_hist_only_delta_qps_per_core_pct": pct_delta(obs_c["qps_per_cpu_core"], obs_d["qps_per_cpu_core"]),
+        "global_hist_and_view_counters_delta_qps_pct": pct_delta(obs_d["median_qps"], obs_a["median_qps"]),
+        "global_hist_and_view_counters_delta_qps_per_core_pct": pct_delta(obs_d["qps_per_cpu_core"], obs_a["qps_per_cpu_core"]),
         "total_delta_qps_pct": pct_delta(obs_c["median_qps"], obs_a["median_qps"]),
         "total_delta_qps_per_core_pct": pct_delta(obs_c["qps_per_cpu_core"], obs_a["qps_per_cpu_core"]),
     },

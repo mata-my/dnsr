@@ -543,6 +543,10 @@ dependencies = [
 name = "dnsr-bench"
 version = "0.1.0"
 dependencies = [
+ "cyphr-core",
+ "cyphr-dnssec",
+ "cyphr-keys",
+ "cyphr-pki",
  "dnsr-authoritative",
  "dnsr-cache",
  "dnsr-dnssec",

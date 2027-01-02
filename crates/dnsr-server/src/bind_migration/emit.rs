@@ -451,55 +451,228 @@ pub(crate) fn emit_starter_toml(
     }
 }
 
-fn eval_bind_view(
-    bind_views: &[BindViewSummary],
+#[derive(Default)]
+struct MergedIntervals {
+    v4: Vec<(u32, u32)>,
+    v6: Vec<(u128, u128)>,
+    dirty: bool,
+}
+
+impl MergedIntervals {
+    fn push(&mut self, net: CidrNet) {
+        if let Some(r) = net.v4_range() {
+            self.v4.push(r);
+            self.dirty = true;
+        } else if let Some(r) = net.v6_range() {
+            self.v6.push(r);
+            self.dirty = true;
+        }
+    }
+
+    fn compact(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        self.dirty = false;
+        if self.v4.len() > 1 {
+            self.v4.sort_unstable_by_key(|&(s, e)| (s, e));
+            let mut out: Vec<(u32, u32)> = Vec::with_capacity(self.v4.len());
+            for (s, e) in self.v4.drain(..) {
+                if let Some(last) = out.last_mut()
+                    && s <= last.1.saturating_add(1)
+                {
+                    last.1 = last.1.max(e);
+                    continue;
+                }
+                out.push((s, e));
+            }
+            self.v4 = out;
+        }
+        if self.v6.len() > 1 {
+            self.v6.sort_unstable_by_key(|&(s, e)| (s, e));
+            let mut out: Vec<(u128, u128)> = Vec::with_capacity(self.v6.len());
+            for (s, e) in self.v6.drain(..) {
+                if let Some(last) = out.last_mut()
+                    && s <= last.1.saturating_add(1)
+                {
+                    last.1 = last.1.max(e);
+                    continue;
+                }
+                out.push((s, e));
+            }
+            self.v6 = out;
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.v4.is_empty() && self.v6.is_empty()
+    }
+
+    fn first_overlap_ip(&mut self, target: CidrNet) -> Option<IpAddr> {
+        self.compact();
+        if let Some((start, end)) = target.v4_range() {
+            let idx = self.v4.partition_point(|&(_, be)| be < start);
+            let &(bs, _) = self.v4.get(idx)?;
+            if bs <= end {
+                return Some(IpAddr::V4(std::net::Ipv4Addr::from_bits(start.max(bs))));
+            }
+            return None;
+        }
+        if let Some((start, end)) = target.v6_range() {
+            let idx = self.v6.partition_point(|&(_, be)| be < start);
+            let &(bs, _) = self.v6.get(idx)?;
+            if bs <= end {
+                return Some(IpAddr::V6(std::net::Ipv6Addr::from_bits(start.max(bs))));
+            }
+        }
+        None
+    }
+
+    fn first_uncovered_ip(&mut self, target: CidrNet) -> Option<IpAddr> {
+        self.compact();
+        if let Some((start, end)) = target.v4_range() {
+            let mut idx = self.v4.partition_point(|&(_, be)| be < start);
+            let mut cursor = start;
+            while let Some(&(bs, be)) = self.v4.get(idx) {
+                if bs > end {
+                    break;
+                }
+                if bs > cursor {
+                    let pick = if cursor == start && bs.saturating_sub(cursor) > 1 {
+                        cursor.saturating_add(1)
+                    } else {
+                        cursor
+                    };
+                    return Some(IpAddr::V4(std::net::Ipv4Addr::from_bits(pick)));
+                }
+                if be == u32::MAX {
+                    return None;
+                }
+                cursor = cursor.max(be.saturating_add(1));
+                if cursor > end {
+                    return None;
+                }
+                idx = idx.saturating_add(1);
+            }
+            let pick = if cursor == start && end.saturating_sub(cursor) > 1 {
+                cursor.saturating_add(1)
+            } else {
+                cursor
+            };
+            return Some(IpAddr::V4(std::net::Ipv4Addr::from_bits(pick)));
+        }
+        if let Some((start, end)) = target.v6_range() {
+            let mut idx = self.v6.partition_point(|&(_, be)| be < start);
+            let mut cursor = start;
+            while let Some(&(bs, be)) = self.v6.get(idx) {
+                if bs > end {
+                    break;
+                }
+                if bs > cursor {
+                    let pick = if cursor == start && bs.saturating_sub(cursor) > 1 {
+                        cursor.saturating_add(1)
+                    } else {
+                        cursor
+                    };
+                    return Some(IpAddr::V6(std::net::Ipv6Addr::from_bits(pick)));
+                }
+                if be == u128::MAX {
+                    return None;
+                }
+                cursor = cursor.max(be.saturating_add(1));
+                if cursor > end {
+                    return None;
+                }
+                idx = idx.saturating_add(1);
+            }
+            let pick = if cursor == start && end.saturating_sub(cursor) > 1 {
+                cursor.saturating_add(1)
+            } else {
+                cursor
+            };
+            return Some(IpAddr::V6(std::net::Ipv6Addr::from_bits(pick)));
+        }
+        None
+    }
+}
+
+struct ParsedBindView<'a> {
+    name: &'a str,
+    clients_empty_and_no_keys: bool,
+    clients_any: bool,
+    client_nets: Vec<CidrNet>,
+    tsig_keys: Vec<String>,
+    dests_empty_and_no_keys: bool,
+    dests_any: bool,
+    dest_nets: Vec<CidrNet>,
+    dest_keys: Vec<String>,
+    rd_only: bool,
+}
+
+impl<'a> ParsedBindView<'a> {
+    fn from_summary(v: &'a BindViewSummary) -> Self {
+        let clients_any = v.clients.iter().any(|c| c.eq_ignore_ascii_case("any"));
+        let client_nets = v
+            .clients
+            .iter()
+            .filter(|c| !c.eq_ignore_ascii_case("any") && !c.starts_with('!'))
+            .filter_map(|c| parse_ip_or_net(c))
+            .collect();
+        let tsig_keys: Vec<String> = v.tsig_keys.iter().map(|k| normalize_origin(k)).collect();
+        let dests_any = v.destinations.iter().any(|d| d.eq_ignore_ascii_case("any"));
+        let dest_nets = v
+            .destinations
+            .iter()
+            .filter(|d| !d.eq_ignore_ascii_case("any") && !d.starts_with('!'))
+            .filter_map(|d| parse_ip_or_net(d))
+            .collect();
+        let dest_keys: Vec<String> = v
+            .match_destination_keys
+            .iter()
+            .map(|k| normalize_origin(k))
+            .collect();
+        Self {
+            name: v.name.as_str(),
+            clients_empty_and_no_keys: v.clients.is_empty() && tsig_keys.is_empty(),
+            clients_any,
+            client_nets,
+            tsig_keys,
+            dests_empty_and_no_keys: v.destinations.is_empty() && dest_keys.is_empty(),
+            dests_any,
+            dest_nets,
+            dest_keys,
+            rd_only: v.match_recursive_only == Some(true),
+        }
+    }
+}
+
+fn eval_bind_view_parsed<'a>(
+    views: &[ParsedBindView<'a>],
     client_ip: IpAddr,
     dest_ip: Option<IpAddr>,
     tsig_key: Option<&str>,
     rd: bool,
-) -> Option<String> {
-    for v in bind_views {
-        let clients_ok = if v.clients.is_empty() && v.tsig_keys.is_empty() {
+) -> Option<&'a str> {
+    for v in views {
+        let clients_ok = if v.clients_empty_and_no_keys {
             true
         } else {
-            let addr_match = v.clients.iter().any(|entry| {
-                if entry.eq_ignore_ascii_case("any") {
-                    true
-                } else if entry.starts_with('!') {
-                    false
-                } else {
-                    parse_ip_or_net(entry).is_some_and(|net| net.contains(client_ip))
-                }
-            });
-            let key_match = tsig_key.is_some_and(|probe_key| {
-                v.tsig_keys.iter().any(|k| normalize_origin(k) == probe_key)
-            });
+            let addr_match =
+                v.clients_any || v.client_nets.iter().any(|net| net.contains(client_ip));
+            let key_match = tsig_key.is_some_and(|pk| v.tsig_keys.iter().any(|k| k == pk));
             addr_match || key_match
         };
-        let dests_ok = if v.destinations.is_empty() && v.match_destination_keys.is_empty() {
+        let dests_ok = if v.dests_empty_and_no_keys {
             true
         } else {
-            let addr_match = dest_ip.is_some_and(|dip| {
-                v.destinations.iter().any(|entry| {
-                    if entry.eq_ignore_ascii_case("any") {
-                        true
-                    } else if entry.starts_with('!') {
-                        false
-                    } else {
-                        parse_ip_or_net(entry).is_some_and(|net| net.contains(dip))
-                    }
-                })
-            });
-            let key_match = tsig_key.is_some_and(|probe_key| {
-                v.match_destination_keys
-                    .iter()
-                    .any(|k| normalize_origin(k) == probe_key)
-            });
+            let addr_match = dest_ip
+                .is_some_and(|dip| v.dests_any || v.dest_nets.iter().any(|net| net.contains(dip)));
+            let key_match = tsig_key.is_some_and(|pk| v.dest_keys.iter().any(|k| k == pk));
             addr_match || key_match
         };
-        let rd_ok = v.match_recursive_only != Some(true) || rd;
+        let rd_ok = !v.rd_only || rd;
         if clients_ok && dests_ok && rd_ok {
-            return Some(v.name.clone());
+            return Some(v.name);
         }
     }
     None
@@ -851,41 +1024,31 @@ fn verify_selector_equivalence_with_names(
         probe_set.insert((out_ip, None, None, true));
     }
 
-    let view_client_nets: Vec<Vec<CidrNet>> = bind_views
+    let parsed_views: Vec<ParsedBindView<'_>> = bind_views
         .iter()
-        .map(|v| {
-            v.clients
-                .iter()
-                .filter(|c| !c.starts_with('!'))
-                .filter_map(|c| parse_ip_or_net(c))
-                .collect()
-        })
+        .map(ParsedBindView::from_summary)
         .collect();
+    let mut plain_earlier = MergedIntervals::default();
+    let mut non_plain_earlier: Vec<usize> = Vec::new();
 
     let mut has_any_mixed = false;
     for (v_idx, v) in bind_views.iter().enumerate() {
         has_any_mixed |= v.has_mixed_or_tsig_selector;
-        let has_client_any = v.clients.iter().any(|c| c.eq_ignore_ascii_case("any"));
-        let client_nets: Vec<CidrNet> = v
-            .clients
-            .iter()
-            .filter(|c| !c.eq_ignore_ascii_case("any") && !c.starts_with('!'))
-            .filter_map(|c| parse_ip_or_net(c))
-            .collect();
-        let has_dest_any = v.destinations.iter().any(|d| d.eq_ignore_ascii_case("any"));
-        let dest_nets: Vec<CidrNet> = v
-            .destinations
-            .iter()
-            .filter(|d| !d.eq_ignore_ascii_case("any") && !d.starts_with('!'))
-            .filter_map(|d| parse_ip_or_net(d))
-            .collect();
-        let all_keys: Vec<String> = v
+        let pv = match parsed_views.get(v_idx) {
+            Some(p) => p,
+            None => continue,
+        };
+        let has_client_any = pv.clients_any;
+        let client_nets = &pv.client_nets;
+        let has_dest_any = pv.dests_any;
+        let dest_nets = &pv.dest_nets;
+        let all_keys: Vec<String> = pv
             .tsig_keys
             .iter()
-            .chain(v.match_destination_keys.iter())
-            .map(|k| normalize_origin(k))
+            .chain(pv.dest_keys.iter())
+            .cloned()
             .collect();
-        let rd_only = v.match_recursive_only == Some(true);
+        let rd_only = pv.rd_only;
 
         let client_samples: Vec<IpAddr> = if client_nets.is_empty() {
             vec![neutral_client_ip]
@@ -927,68 +1090,93 @@ fn verify_selector_equivalence_with_names(
             probe_set.insert((base_client, base_dest, base_key.clone(), true));
         }
 
-        // Compute residual uncovered IPs and overlap probes against earlier views sharing
-        // compatible dest/key/rd selectors so partial overlaps (including supernet-after-subnet)
-        // are accurately detected as partially shadowed AND proven reachable.
+        // Compute residual uncovered IPs and overlap probes using merged sorted disjoint
+        // intervals (O(log M) per target prefix instead of O(V * C * T)).
         let effective_targets: Vec<CidrNet> = if !client_nets.is_empty() {
             client_nets.clone()
         } else if has_client_any || (v.clients.is_empty() && all_keys.is_empty()) {
-            CidrNet::parse("0.0.0.0/0").into_iter().collect()
+            v4_all.into_iter().collect()
         } else {
             Vec::new()
         };
-        let mut earlier_blockers: Vec<CidrNet> = Vec::new();
-        for (e_idx, ev) in bind_views.iter().take(v_idx).enumerate() {
-            let ev_dest_covers = ev.destinations.is_empty()
-                || ev
-                    .destinations
-                    .iter()
-                    .any(|d| d.eq_ignore_ascii_case("any"))
-                || base_dest.is_some_and(|dip| {
-                    ev.destinations
-                        .iter()
-                        .filter(|d| !d.starts_with('!'))
-                        .filter_map(|d| parse_ip_or_net(d))
-                        .any(|dn| dn.contains(dip))
-                });
-            let ev_key_covers = ev.tsig_keys.is_empty() && ev.match_destination_keys.is_empty()
+        let mut extra_blockers = MergedIntervals::default();
+        for &e_idx in &non_plain_earlier {
+            let Some(ev) = parsed_views.get(e_idx) else {
+                continue;
+            };
+            let ev_dest_covers = ev.dests_empty_and_no_keys
+                || ev.dests_any
+                || base_dest.is_some_and(|dip| ev.dest_nets.iter().any(|dn| dn.contains(dip)));
+            let ev_key_covers = (ev.tsig_keys.is_empty() && ev.dest_keys.is_empty())
                 || base_key.as_deref().is_some_and(|bk| {
                     ev.tsig_keys
                         .iter()
-                        .chain(ev.match_destination_keys.iter())
-                        .any(|k| normalize_origin(k) == bk)
+                        .chain(ev.dest_keys.iter())
+                        .any(|k| k == bk)
                 });
-            let ev_rd_covers = ev.match_recursive_only != Some(true) || rd_only;
-            if ev_dest_covers
-                && ev_key_covers
-                && ev_rd_covers
-                && let Some(enets) = view_client_nets.get(e_idx)
-            {
-                for &enet in enets {
-                    for &tnet in &effective_targets {
-                        if tnet.overlaps(enet) {
-                            let overlap_ip = if enet.contains(tnet.sample_ip()) {
-                                tnet.sample_ip()
-                            } else {
-                                enet.sample_ip()
-                            };
-                            let op = (overlap_ip, base_dest, base_key.clone(), rd_only);
-                            probe_set.insert(op.clone());
-                            positive_owners.entry(op).or_default().push(v_idx);
-                        }
-                    }
-                    earlier_blockers.push(enet);
+            let ev_rd_covers = !ev.rd_only || rd_only;
+            if ev_dest_covers && ev_key_covers && ev_rd_covers {
+                for &enet in &ev.client_nets {
+                    extra_blockers.push(enet);
                 }
             }
         }
-        if !earlier_blockers.is_empty() {
-            for &tnet in &effective_targets {
-                if let Some(uncov_ip) = find_uncovered_ip(tnet, &earlier_blockers) {
-                    let rp = (uncov_ip, base_dest, base_key.clone(), rd_only);
-                    probe_set.insert(rp.clone());
-                    positive_owners.entry(rp).or_default().push(v_idx);
+        let has_plain = !plain_earlier.is_empty();
+        let has_extra = !extra_blockers.is_empty();
+        if has_plain || has_extra {
+            if !has_extra {
+                for &tnet in &effective_targets {
+                    if let Some(overlap_ip) = plain_earlier.first_overlap_ip(tnet) {
+                        let op = (overlap_ip, base_dest, base_key.clone(), rd_only);
+                        probe_set.insert(op.clone());
+                        positive_owners.entry(op).or_default().push(v_idx);
+                    }
+                    if let Some(uncov_ip) = plain_earlier.first_uncovered_ip(tnet) {
+                        let rp = (uncov_ip, base_dest, base_key.clone(), rd_only);
+                        probe_set.insert(rp.clone());
+                        positive_owners.entry(rp).or_default().push(v_idx);
+                    }
+                }
+            } else {
+                let mut combined = MergedIntervals::default();
+                plain_earlier.compact();
+                combined.v4.extend_from_slice(&plain_earlier.v4);
+                combined.v6.extend_from_slice(&plain_earlier.v6);
+                combined.v4.extend_from_slice(&extra_blockers.v4);
+                combined.v6.extend_from_slice(&extra_blockers.v6);
+                combined.dirty = true;
+                for &tnet in &effective_targets {
+                    if let Some(overlap_ip) = combined.first_overlap_ip(tnet) {
+                        let op = (overlap_ip, base_dest, base_key.clone(), rd_only);
+                        probe_set.insert(op.clone());
+                        positive_owners.entry(op).or_default().push(v_idx);
+                    }
+                    if let Some(uncov_ip) = combined.first_uncovered_ip(tnet) {
+                        let rp = (uncov_ip, base_dest, base_key.clone(), rd_only);
+                        probe_set.insert(rp.clone());
+                        positive_owners.entry(rp).or_default().push(v_idx);
+                    }
                 }
             }
+        }
+
+        // Advance cumulative earlier-view index.
+        let is_plain_client_only =
+            pv.dests_empty_and_no_keys && pv.tsig_keys.is_empty() && !pv.rd_only;
+        if is_plain_client_only {
+            for &cnet in &pv.client_nets {
+                plain_earlier.push(cnet);
+            }
+            if pv.clients_any {
+                if let Some(a4) = v4_all {
+                    plain_earlier.push(a4);
+                }
+                if let Some(a6) = v6_all {
+                    plain_earlier.push(a6);
+                }
+            }
+        } else {
+            non_plain_earlier.push(v_idx);
         }
 
         // Additional positive/mixed probes for OR-vs-AND mismatch detection.
@@ -1013,7 +1201,7 @@ fn verify_selector_equivalence_with_names(
         if let Some(preds) = active_predicates.get_mut(v_idx) {
             if active_client
                 && let Some(out_c) = global_outside_client.or_else(|| {
-                    pick_outside_ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 250)), &client_nets)
+                    pick_outside_ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 250)), client_nets)
                 })
             {
                 preds.push(PredKind::Client);
@@ -1026,7 +1214,7 @@ fn verify_selector_equivalence_with_names(
             }
             if active_dest
                 && let Some(out_d) = global_outside_dest.or_else(|| {
-                    pick_outside_ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 251)), &dest_nets)
+                    pick_outside_ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 251)), dest_nets)
                 })
             {
                 preds.push(PredKind::Destination);
@@ -1079,10 +1267,9 @@ fn verify_selector_equivalence_with_names(
         let tsig_name = key_opt
             .as_deref()
             .and_then(|k| Name::from_presentation(k).ok());
-        let bind_raw = eval_bind_view(bind_views, client_ip, dest_ip, key_opt.as_deref(), rd);
-        let selected_idx = bind_raw
-            .as_deref()
-            .and_then(|n| view_pos_by_name.get(n).copied());
+        let bind_raw =
+            eval_bind_view_parsed(&parsed_views, client_ip, dest_ip, key_opt.as_deref(), rd);
+        let selected_idx = bind_raw.and_then(|n| view_pos_by_name.get(n).copied());
         let lookup_key = (client_ip, dest_ip, key_opt.clone(), rd);
         if let Some(sel_idx) = selected_idx {
             if let Some(slot) = positively_exercised.get_mut(sel_idx) {
@@ -1108,7 +1295,7 @@ fn verify_selector_equivalence_with_names(
             }
         }
 
-        let bind_mapped = bind_raw.as_ref().map(|n| {
+        let bind_mapped = bind_raw.map(|n| {
             view_names
                 .get(n)
                 .cloned()
