@@ -334,7 +334,7 @@ async fn exchange_doh_post(addr: SocketAddr, query: &[u8]) -> Vec<u8> {
         .unwrap()
         .unwrap();
     let mut req = format!(
-        "POST /dns-query HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\n\r\n",
+        "POST /dns-query HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         query.len()
     )
     .into_bytes();
@@ -355,7 +355,9 @@ async fn exchange_doh_get(addr: SocketAddr, query: &[u8]) -> Vec<u8> {
         .unwrap()
         .unwrap();
     let b64 = encode_base64url_no_pad(query);
-    let req = format!("GET /dns-query?dns={b64} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let req = format!(
+        "GET /dns-query?dns={b64} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    );
     stream.write_all(req.as_bytes()).await.unwrap();
     stream.flush().await.unwrap();
     let mut raw = Vec::new();

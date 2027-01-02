@@ -351,7 +351,7 @@ async fn check_doh_sni(addr: SocketAddr, san: &str, ca_pem: &[u8]) -> bool {
     };
     let q = build_query(0x4412, "www.tls.example.");
     let req = format!(
-        "GET /dns-query?dns={} HTTP/1.1\r\nHost: {san}\r\n\r\n",
+        "GET /dns-query?dns={} HTTP/1.1\r\nHost: {san}\r\nConnection: close\r\n\r\n",
         encode_base64url_no_pad(&q)
     );
     if stream.write_all(req.as_bytes()).await.is_err() {

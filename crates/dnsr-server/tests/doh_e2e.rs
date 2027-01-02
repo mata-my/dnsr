@@ -8,7 +8,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use dnsr_net::{TlsClientConfig, TlsServerCertConfig, TlsTransport};
+use dnsr_net::{
+    DnsTransport, EncryptedProtocol, EncryptedUpstream, EncryptedUpstreamConfig, ExchangeRequest,
+    TlsClientConfig, TlsServerCertConfig, TlsTransport, TransportProtocol,
+};
 use dnsr_proto::{
     HeaderFlags, MessageBuilder, MessageView, Name, Question, RDataRef, RecordClass, RecordType,
     ResourceLimits, ResponseCode, WireWriter,
@@ -186,7 +189,7 @@ file = "doh.example.zone"
     // 1. POST with application/dns-message (case-insensitive + parameter).
     let query = build_query(0x1234, "www.doh.example.");
     let mut post_req = format!(
-        "POST /dns-query HTTP/1.1\r\nHost: localhost\r\nContent-Type: APPLICATION/DNS-MESSAGE; charset=binary\r\nContent-Length: {}\r\n\r\n",
+        "POST /dns-query HTTP/1.1\r\nHost: localhost\r\nContent-Type: APPLICATION/DNS-MESSAGE; charset=binary\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         query.len()
     )
     .into_bytes();
@@ -206,7 +209,9 @@ file = "doh.example.zone"
 
     // 2. GET ?dns=<base64url-no-pad>.
     let encoded = encode_base64url_no_pad(&query);
-    let get_req = format!("GET /dns-query?dns={encoded} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let get_req = format!(
+        "GET /dns-query?dns={encoded} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    );
     let (h2, b2) = send_http(addr, get_req.as_bytes()).await;
     assert!(h2.starts_with("HTTP/1.1 200 OK"));
     assert!(h2.contains("Cache-Control: max-age=120"));
@@ -216,7 +221,9 @@ file = "doh.example.zone"
     // 3. NXDOMAIN yields Cache-Control: max-age=0.
     let nx_query = build_query(0x1235, "nope.doh.example.");
     let nx_encoded = encode_base64url_no_pad(&nx_query);
-    let nx_req = format!("GET /dns-query?dns={nx_encoded} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let nx_req = format!(
+        "GET /dns-query?dns={nx_encoded} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    );
     let (h_nx, b_nx) = send_http(addr, nx_req.as_bytes()).await;
     assert!(h_nx.starts_with("HTTP/1.1 200 OK"));
     assert!(h_nx.contains("Cache-Control: max-age=0"));
@@ -298,7 +305,9 @@ file = "doh.example.zone"
 
     let query = build_query(0x9001, "app.doh.example.");
     let encoded = encode_base64url_no_pad(&query);
-    let req = format!("GET /dns-query?dns={encoded} HTTP/1.1\r\nHost: doh1.example\r\n\r\n");
+    let req = format!(
+        "GET /dns-query?dns={encoded} HTTP/1.1\r\nHost: doh1.example\r\nConnection: close\r\n\r\n"
+    );
 
     let mut ccfg1 = TlsClientConfig::new("doh1.example");
     ccfg1.custom_ca_pem = Some(ca1_pem.clone());
@@ -325,7 +334,9 @@ file = "doh.example.zone"
     let mut ccfg2 = TlsClientConfig::new("doh2.example");
     ccfg2.custom_ca_pem = Some(ca2_pem);
     let client2 = TlsTransport::new(&ccfg2).unwrap();
-    let req2 = format!("GET /dns-query?dns={encoded} HTTP/1.1\r\nHost: doh2.example\r\n\r\n");
+    let req2 = format!(
+        "GET /dns-query?dns={encoded} HTTP/1.1\r\nHost: doh2.example\r\nConnection: close\r\n\r\n"
+    );
     let (h2, b2) = send_https(&client2, addr, req2.as_bytes()).await;
     assert!(h2.starts_with("HTTP/1.1 200 OK"));
     let v2 = MessageView::parse(&b2, ResourceLimits::DEFAULT).unwrap();
@@ -334,6 +345,91 @@ file = "doh.example.zone"
         _ => None,
     });
     assert_eq!(ip2, Some(Ipv4Addr::new(198, 51, 100, 42)));
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn doh_http11_keepalive_reuses_single_tls_connection_for_50_requests() {
+    let dir = TempDirGuard::new("keepalive");
+    std::fs::write(
+        dir.0.join("doh.example.zone"),
+        "$TTL 120\n\
+         @ IN SOA ns1.doh.example. hm.doh.example. 1 60 15 3600 60\n\
+         @ IN NS ns1.doh.example.\n\
+         ns1 IN A 127.0.0.1\n\
+         app IN A 198.51.100.55\n",
+    )
+    .unwrap();
+    let (_cert, ca_pem) = write_self_signed(&dir.0, "doh-ka.example");
+    let toml = r#"
+schema_version = 1
+
+[listeners]
+udp = ["127.0.0.1:0"]
+tcp = ["127.0.0.1:0"]
+
+[listeners.doh]
+listen = "127.0.0.1:0"
+path = "/dns-query"
+cert_pem = "doh.crt"
+key_pem = "doh.key"
+
+[[views]]
+name = "default"
+default = true
+
+[[views.zones]]
+origin = "doh.example."
+file = "doh.example.zone"
+"#;
+    let runtime = DnsRuntime::start(parse_config_str(toml, &dir.0).unwrap())
+        .await
+        .unwrap();
+    let addr = runtime.local_doh_addr().unwrap();
+
+    let mut tls = TlsClientConfig::new("doh-ka.example");
+    tls.custom_ca_pem = Some(ca_pem.clone());
+    let mut ucfg = EncryptedUpstreamConfig::new(
+        EncryptedProtocol::Doh {
+            host: String::from("doh-ka.example"),
+            path: String::from("/dns-query"),
+        },
+        tls,
+    );
+    ucfg.idle_timeout = Duration::from_secs(30);
+    let client = EncryptedUpstream::new(&ucfg).unwrap();
+
+    for i in 1u16..=50 {
+        let q = build_query(i, "app.doh.example.");
+        let req = ExchangeRequest::new(q, addr, Duration::from_secs(5), TransportProtocol::Tcp);
+        let resp = client.exchange(&req).await.unwrap();
+        let v = MessageView::parse(&resp.wire, ResourceLimits::DEFAULT).unwrap();
+        assert_eq!(v.header().id, i);
+        assert_eq!(v.header().flags.rcode(), ResponseCode::NOERROR);
+        let ip = v.answers().find_map(|rr| match rr.rdata() {
+            RDataRef::A(ip) => Some(ip),
+            _ => None,
+        });
+        assert_eq!(ip, Some(Ipv4Addr::new(198, 51, 100, 55)));
+    }
+    assert_eq!(runtime.doh_accepted_connections(), Some(1));
+    assert_eq!(client.idle_connections_for(addr), 1);
+
+    // Explicit Connection: close emits Connection: close and shuts the socket after 1 response.
+    let mut close_tls = TlsClientConfig::new("doh-ka.example");
+    close_tls.custom_ca_pem = Some(ca_pem);
+    let close_client = TlsTransport::new(&close_tls).unwrap();
+    let encoded = encode_base64url_no_pad(&build_query(0x7777, "app.doh.example."));
+    let close_req = format!(
+        "GET /dns-query?dns={encoded} HTTP/1.1\r\nHost: doh-ka.example\r\nConnection: close\r\n\r\n"
+    );
+    let (head, body) = send_https(&close_client, addr, close_req.as_bytes()).await;
+    assert!(head.starts_with("HTTP/1.1 200 OK"), "got: {head}");
+    assert!(head.contains("Connection: close"), "got: {head}");
+    let v = MessageView::parse(&body, ResourceLimits::DEFAULT).unwrap();
+    assert_eq!(v.header().id, 0x7777);
+    assert_eq!(runtime.doh_accepted_connections(), Some(2));
 
     runtime.shutdown().await;
 }

@@ -1691,6 +1691,14 @@ impl DnsRuntime {
         self.doh_server.as_ref().map(RunningDohServer::local_addr)
     }
 
+    /// Returns the count of accepted DNS-over-HTTPS connections (`None` when DoH is disabled).
+    #[must_use]
+    pub fn doh_accepted_connections(&self) -> Option<u64> {
+        self.doh_server
+            .as_ref()
+            .map(RunningDohServer::accepted_connections)
+    }
+
     /// Atomically reloads the TLS certificate on the running DoH listener, if TLS is enabled.
     pub fn reload_doh_cert(&self, cert: &TlsServerCertConfig) -> Result<(), ServerError> {
         let Some(ref doh) = self.doh_server else {

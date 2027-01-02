@@ -5,6 +5,7 @@
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use dnsr_net::{
@@ -28,6 +29,12 @@ pub const MAX_DOH_BODY_BYTES: usize = 65_535;
 
 /// Per-connection header/body read and write timeout.
 pub const DOH_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Idle timeout waiting for the next HTTP/1.1 keep-alive request on an established DoH session.
+pub const DOH_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Default maximum HTTP requests served on one persistent DoH connection.
+pub const DEFAULT_MAX_DOH_REQUESTS_PER_CONNECTION: usize = 10_000;
 
 /// Maximum concurrent active DoH connections.
 pub const MAX_DOH_CONNECTIONS: usize = 64;
@@ -196,6 +203,7 @@ impl BoundDohServer {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let in_flight = Arc::new(Semaphore::new(self.max_in_flight));
         let conn_sem = Arc::new(Semaphore::new(MAX_DOH_CONNECTIONS));
+        let accepted_connections = Arc::new(AtomicU64::new(0));
         let handler = Arc::new(self.handler);
         let tls = self.tls.clone();
         let task = tokio::spawn(run_doh_accept_loop(
@@ -205,11 +213,13 @@ impl BoundDohServer {
             handler,
             in_flight,
             conn_sem,
+            Arc::clone(&accepted_connections),
             shutdown_rx,
         ));
         RunningDohServer {
             local_addr: self.local_addr,
             tls,
+            accepted_connections,
             shutdown_tx,
             task,
         }
@@ -220,6 +230,7 @@ impl BoundDohServer {
 pub struct RunningDohServer {
     local_addr: SocketAddr,
     tls: Option<ReloadableTlsAcceptor>,
+    accepted_connections: Arc<AtomicU64>,
     shutdown_tx: watch::Sender<bool>,
     task: JoinHandle<()>,
 }
@@ -229,6 +240,12 @@ impl RunningDohServer {
     #[must_use]
     pub const fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// Returns the total number of accepted DoH connections (post-TLS handshake when TLS is enabled).
+    #[must_use]
+    pub fn accepted_connections(&self) -> u64 {
+        self.accepted_connections.load(Ordering::Relaxed)
     }
 
     /// Returns `true` when this listener terminates TLS natively.
@@ -279,6 +296,7 @@ async fn run_doh_accept_loop(
     handler: Arc<DohDispatch>,
     in_flight: Arc<Semaphore>,
     conn_sem: Arc<Semaphore>,
+    accepted_connections: Arc<AtomicU64>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let mut conns: JoinSet<()> = JoinSet::new();
@@ -312,6 +330,7 @@ async fn run_doh_accept_loop(
         let tls = tls.clone();
         let handler = Arc::clone(&handler);
         let in_flight = Arc::clone(&in_flight);
+        let accepted_connections = Arc::clone(&accepted_connections);
         let conn_shutdown = shutdown_rx.clone();
         let dest_ip = stream
             .local_addr()
@@ -326,6 +345,7 @@ async fn run_doh_accept_loop(
                     else {
                         return;
                     };
+                    accepted_connections.fetch_add(1, Ordering::Relaxed);
                     handle_doh_stream(
                         tls_stream,
                         peer,
@@ -339,6 +359,7 @@ async fn run_doh_accept_loop(
                     .await;
                 }
                 None => {
+                    accepted_connections.fetch_add(1, Ordering::Relaxed);
                     handle_doh_stream(
                         stream,
                         peer,
@@ -358,18 +379,28 @@ async fn run_doh_accept_loop(
 }
 
 enum HeaderReadResult {
-    Complete { head: Vec<u8>, leftover: Vec<u8> },
+    Complete { head: Vec<u8> },
     TooLarge,
     Closed,
 }
 
 async fn read_http_head<S: AsyncRead + Unpin>(
     stream: &mut S,
+    pending: &mut Vec<u8>,
+    timeout: Duration,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> HeaderReadResult {
-    let mut buf = Vec::with_capacity(512);
+    if let Some(pos) = find_header_end(pending) {
+        let body_start = pos.saturating_add(4);
+        let head = pending.drain(..body_start).collect();
+        return HeaderReadResult::Complete { head };
+    }
+    if pending.len() > MAX_DOH_HEADER_BYTES {
+        return HeaderReadResult::TooLarge;
+    }
+
     let mut chunk = [0u8; 1024];
-    let deadline = tokio::time::Instant::now() + DOH_READ_TIMEOUT;
+    let deadline = tokio::time::Instant::now() + timeout;
 
     loop {
         if *shutdown_rx.borrow() {
@@ -391,32 +422,26 @@ async fn read_http_head<S: AsyncRead + Unpin>(
         let Some(slice) = chunk.get(..n) else {
             return HeaderReadResult::Closed;
         };
-        if buf.len().saturating_add(slice.len()) > MAX_DOH_HEADER_BYTES {
-            // Check if the header terminator actually landed within MAX_DOH_HEADER_BYTES.
-            let take = MAX_DOH_HEADER_BYTES.saturating_sub(buf.len());
+        if pending.len().saturating_add(slice.len()) > MAX_DOH_HEADER_BYTES {
+            let take = MAX_DOH_HEADER_BYTES.saturating_sub(pending.len());
             if let Some(prefix) = slice.get(..take) {
-                let mut probe = buf.clone();
-                probe.extend_from_slice(prefix);
-                if let Some(pos) = find_header_end(&probe) {
+                pending.extend_from_slice(prefix);
+                if let Some(pos) = find_header_end(pending) {
                     let body_start = pos.saturating_add(4);
-                    let head = probe.get(..body_start).unwrap_or(&[]).to_vec();
-                    let mut leftover = probe.get(body_start..).unwrap_or(&[]).to_vec();
+                    let head = pending.drain(..body_start).collect();
                     if let Some(rest) = slice.get(take..) {
-                        leftover.extend_from_slice(rest);
+                        pending.extend_from_slice(rest);
                     }
-                    return HeaderReadResult::Complete { head, leftover };
+                    return HeaderReadResult::Complete { head };
                 }
             }
             return HeaderReadResult::TooLarge;
         }
-        buf.extend_from_slice(slice);
-        if let Some(pos) = find_header_end(&buf) {
+        pending.extend_from_slice(slice);
+        if let Some(pos) = find_header_end(pending) {
             let body_start = pos.saturating_add(4);
-            let leftover = buf.split_off(body_start);
-            return HeaderReadResult::Complete {
-                head: buf,
-                leftover,
-            };
+            let head = pending.drain(..body_start).collect();
+            return HeaderReadResult::Complete { head };
         }
     }
 }
@@ -507,9 +532,15 @@ async fn write_dns_response<S: AsyncWrite + Unpin>(
     stream: &mut S,
     wire: &[u8],
     max_age: u32,
+    keep_alive: bool,
 ) -> io::Result<()> {
+    let conn_hdr = if keep_alive {
+        "Connection: keep-alive\r\nKeep-Alive: timeout=30\r\n"
+    } else {
+        "Connection: close\r\n"
+    };
     let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {DOH_MEDIA_TYPE}\r\nCache-Control: max-age={max_age}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: {DOH_MEDIA_TYPE}\r\nCache-Control: max-age={max_age}\r\nContent-Length: {}\r\n{conn_hdr}\r\n",
         wire.len()
     );
     tokio::time::timeout(DOH_READ_TIMEOUT, async {
@@ -519,6 +550,17 @@ async fn write_dns_response<S: AsyncWrite + Unpin>(
     })
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DoH response write timeout"))?
+}
+
+fn header_has_token(headers: &str, target: &str, token: &str) -> bool {
+    headers.lines().skip(1).any(|line| {
+        line.split_once(':').is_some_and(|(name, val)| {
+            name.trim().eq_ignore_ascii_case(target)
+                && val
+                    .split(',')
+                    .any(|tok| tok.trim().eq_ignore_ascii_case(token))
+        })
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -532,226 +574,268 @@ async fn handle_doh_stream<S: AsyncRead + AsyncWrite + Unpin>(
     _conn_permit: OwnedSemaphorePermit,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    let (head_bytes, leftover) = match read_http_head(&mut stream, &mut shutdown_rx).await {
-        HeaderReadResult::Complete { head, leftover } => (head, leftover),
-        HeaderReadResult::TooLarge => {
+    let mut pending: Vec<u8> = Vec::with_capacity(512);
+    let mut resp_buf = vec![0u8; u16::MAX as usize];
+    let mut requests_served = 0usize;
+
+    loop {
+        let head_timeout = if requests_served == 0 {
+            DOH_READ_TIMEOUT
+        } else {
+            DOH_IDLE_TIMEOUT
+        };
+        let head_bytes =
+            match read_http_head(&mut stream, &mut pending, head_timeout, &mut shutdown_rx).await {
+                HeaderReadResult::Complete { head } => head,
+                HeaderReadResult::TooLarge => {
+                    write_error_response(
+                        &mut stream,
+                        "413 Payload Too Large",
+                        "",
+                        "headers too large\n",
+                    )
+                    .await;
+                    break;
+                }
+                HeaderReadResult::Closed => break,
+            };
+        let Ok(head_str) = std::str::from_utf8(&head_bytes) else {
+            write_error_response(&mut stream, "400 Bad Request", "", "invalid HTTP headers\n")
+                .await;
+            break;
+        };
+        let Some(request_line) = head_str.lines().next() else {
+            write_error_response(&mut stream, "400 Bad Request", "", "missing request line\n")
+                .await;
+            break;
+        };
+        let mut parts = request_line.split_whitespace();
+        let (Some(method), Some(raw_target), Some(version)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
             write_error_response(
                 &mut stream,
-                "413 Payload Too Large",
+                "400 Bad Request",
                 "",
-                "headers too large\n",
+                "malformed request line\n",
             )
             .await;
-            return;
+            break;
+        };
+        if parts.next().is_some() || !version.starts_with("HTTP/1.") {
+            write_error_response(
+                &mut stream,
+                "400 Bad Request",
+                "",
+                "unsupported HTTP version\n",
+            )
+            .await;
+            break;
         }
-        HeaderReadResult::Closed => return,
-    };
-    let Ok(head_str) = std::str::from_utf8(&head_bytes) else {
-        write_error_response(&mut stream, "400 Bad Request", "", "invalid HTTP headers\n").await;
-        return;
-    };
-    let Some(request_line) = head_str.lines().next() else {
-        write_error_response(&mut stream, "400 Bad Request", "", "missing request line\n").await;
-        return;
-    };
-    let mut parts = request_line.split_whitespace();
-    let (Some(method), Some(raw_target), Some(version)) =
-        (parts.next(), parts.next(), parts.next())
-    else {
-        write_error_response(
-            &mut stream,
-            "400 Bad Request",
-            "",
-            "malformed request line\n",
-        )
-        .await;
-        return;
-    };
-    if parts.next().is_some() || !version.starts_with("HTTP/1.") {
-        write_error_response(
-            &mut stream,
-            "400 Bad Request",
-            "",
-            "unsupported HTTP version\n",
-        )
-        .await;
-        return;
-    }
 
-    let (path, query_opt) = raw_target
-        .split_once('?')
-        .map_or((raw_target, None), |(p, q)| (p, Some(q)));
-    if path != expected_path {
-        write_error_response(&mut stream, "404 Not Found", "", "not found\n").await;
-        return;
-    }
-
-    let query_wire = match method {
-        "POST" => {
-            if extract_header(head_str, "transfer-encoding").is_some() {
-                write_error_response(
-                    &mut stream,
-                    "400 Bad Request",
-                    "",
-                    "chunked transfer encoding not supported\n",
-                )
-                .await;
-                return;
-            }
-            if count_header(head_str, "content-length") > 1 {
-                write_error_response(
-                    &mut stream,
-                    "400 Bad Request",
-                    "",
-                    "duplicate Content-Length header\n",
-                )
-                .await;
-                return;
-            }
-            let Some(ct) = extract_header(head_str, "content-type") else {
-                write_error_response(
-                    &mut stream,
-                    "415 Unsupported Media Type",
-                    "",
-                    "missing Content-Type\n",
-                )
-                .await;
-                return;
-            };
-            if !is_dns_message_content_type(ct) {
-                write_error_response(
-                    &mut stream,
-                    "415 Unsupported Media Type",
-                    "",
-                    "Content-Type must be application/dns-message\n",
-                )
-                .await;
-                return;
-            }
-            let Some(cl_raw) = extract_header(head_str, "content-length") else {
-                write_error_response(
-                    &mut stream,
-                    "400 Bad Request",
-                    "",
-                    "missing Content-Length\n",
-                )
-                .await;
-                return;
-            };
-            let Ok(content_length) = cl_raw.parse::<usize>() else {
-                write_error_response(
-                    &mut stream,
-                    "400 Bad Request",
-                    "",
-                    "invalid Content-Length\n",
-                )
-                .await;
-                return;
-            };
-            if content_length > MAX_DOH_BODY_BYTES {
-                write_error_response(
-                    &mut stream,
-                    "413 Payload Too Large",
-                    "",
-                    "DNS query body too large\n",
-                )
-                .await;
-                return;
-            }
-            if content_length == 0 {
-                write_error_response(&mut stream, "400 Bad Request", "", "empty DNS query body\n")
-                    .await;
-                return;
-            }
-            let mut body = Vec::with_capacity(content_length);
-            let copy_len = leftover.len().min(content_length);
-            if let Some(prefix) = leftover.get(..copy_len) {
-                body.extend_from_slice(prefix);
-            }
-            let remaining = content_length.saturating_sub(body.len());
-            if remaining > 0 {
-                let mut tail = vec![0u8; remaining];
-                let Ok(Ok(_)) =
-                    tokio::time::timeout(DOH_READ_TIMEOUT, stream.read_exact(&mut tail)).await
-                else {
-                    return;
-                };
-                body.extend_from_slice(&tail);
-            }
-            body
+        let (path, query_opt) = raw_target
+            .split_once('?')
+            .map_or((raw_target, None), |(p, q)| (p, Some(q)));
+        if path != expected_path {
+            write_error_response(&mut stream, "404 Not Found", "", "not found\n").await;
+            break;
         }
-        "GET" => {
-            let Some(query_str) = query_opt else {
-                write_error_response(
-                    &mut stream,
-                    "400 Bad Request",
-                    "",
-                    "missing dns query parameter\n",
-                )
-                .await;
-                return;
-            };
-            let Some(dns_param) = extract_dns_query_param(query_str) else {
-                write_error_response(
-                    &mut stream,
-                    "400 Bad Request",
-                    "",
-                    "missing or duplicate dns parameter\n",
-                )
-                .await;
-                return;
-            };
-            match decode_base64url_no_pad(dns_param) {
-                Ok(bytes) => bytes,
-                Err(_) => {
+
+        let query_wire = match method {
+            "POST" => {
+                if extract_header(head_str, "transfer-encoding").is_some() {
                     write_error_response(
                         &mut stream,
                         "400 Bad Request",
                         "",
-                        "invalid base64url dns parameter\n",
+                        "chunked transfer encoding not supported\n",
                     )
                     .await;
-                    return;
+                    break;
+                }
+                if count_header(head_str, "content-length") > 1 {
+                    write_error_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "",
+                        "duplicate Content-Length header\n",
+                    )
+                    .await;
+                    break;
+                }
+                let Some(ct) = extract_header(head_str, "content-type") else {
+                    write_error_response(
+                        &mut stream,
+                        "415 Unsupported Media Type",
+                        "",
+                        "missing Content-Type\n",
+                    )
+                    .await;
+                    break;
+                };
+                if !is_dns_message_content_type(ct) {
+                    write_error_response(
+                        &mut stream,
+                        "415 Unsupported Media Type",
+                        "",
+                        "Content-Type must be application/dns-message\n",
+                    )
+                    .await;
+                    break;
+                }
+                let Some(cl_raw) = extract_header(head_str, "content-length") else {
+                    write_error_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "",
+                        "missing Content-Length\n",
+                    )
+                    .await;
+                    break;
+                };
+                let Ok(content_length) = cl_raw.parse::<usize>() else {
+                    write_error_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "",
+                        "invalid Content-Length\n",
+                    )
+                    .await;
+                    break;
+                };
+                if content_length > MAX_DOH_BODY_BYTES {
+                    write_error_response(
+                        &mut stream,
+                        "413 Payload Too Large",
+                        "",
+                        "DNS query body too large\n",
+                    )
+                    .await;
+                    break;
+                }
+                if content_length == 0 {
+                    write_error_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "",
+                        "empty DNS query body\n",
+                    )
+                    .await;
+                    break;
+                }
+                let take = pending.len().min(content_length);
+                let mut body: Vec<u8> = pending.drain(..take).collect();
+                let remaining = content_length.saturating_sub(body.len());
+                if remaining > 0 {
+                    let mut tail = vec![0u8; remaining];
+                    let Ok(Ok(_)) =
+                        tokio::time::timeout(DOH_READ_TIMEOUT, stream.read_exact(&mut tail)).await
+                    else {
+                        break;
+                    };
+                    body.extend_from_slice(&tail);
+                }
+                body
+            }
+            "GET" => {
+                let Some(query_str) = query_opt else {
+                    write_error_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "",
+                        "missing dns query parameter\n",
+                    )
+                    .await;
+                    break;
+                };
+                let Some(dns_param) = extract_dns_query_param(query_str) else {
+                    write_error_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "",
+                        "missing or duplicate dns parameter\n",
+                    )
+                    .await;
+                    break;
+                };
+                match decode_base64url_no_pad(dns_param) {
+                    Ok(bytes) => bytes,
+                    Err(_) => {
+                        write_error_response(
+                            &mut stream,
+                            "400 Bad Request",
+                            "",
+                            "invalid base64url dns parameter\n",
+                        )
+                        .await;
+                        break;
+                    }
                 }
             }
-        }
-        _ => {
-            write_error_response(
-                &mut stream,
-                "405 Method Not Allowed",
-                "Allow: GET, POST\r\n",
-                "method not allowed\n",
-            )
-            .await;
-            return;
-        }
-    };
+            _ => {
+                write_error_response(
+                    &mut stream,
+                    "405 Method Not Allowed",
+                    "Allow: GET, POST\r\n",
+                    "method not allowed\n",
+                )
+                .await;
+                break;
+            }
+        };
 
-    let Ok(_inflight_permit) = Arc::clone(&in_flight).try_acquire_owned() else {
-        write_error_response(&mut stream, "503 Service Unavailable", "", "server busy\n").await;
-        return;
-    };
+        let Ok(_inflight_permit) = Arc::clone(&in_flight).try_acquire_owned() else {
+            write_error_response(&mut stream, "503 Service Unavailable", "", "server busy\n").await;
+            break;
+        };
 
-    let mut resp_buf = vec![0u8; u16::MAX as usize];
-    let outcome = match handler {
-        DohDispatch::Sync(h) => h.handle_tcp_with_dest(peer, dest_ip, &query_wire, &mut resp_buf),
-        DohDispatch::Async(h) => {
-            h.handle_tcp_with_dest(peer, dest_ip, &query_wire, &mut resp_buf)
-                .await
-        }
-    };
-    match outcome {
-        TcpQueryOutcome::Single(rlen) => {
-            let Some(resp) = resp_buf.get(..rlen) else {
-                write_error_response(&mut stream, "400 Bad Request", "", "invalid DNS response\n")
+        requests_served = requests_served.saturating_add(1);
+        let client_keep_alive = if version == "HTTP/1.1" {
+            !header_has_token(head_str, "connection", "close")
+        } else {
+            header_has_token(head_str, "connection", "keep-alive")
+        };
+        let keep_alive = client_keep_alive
+            && requests_served < DEFAULT_MAX_DOH_REQUESTS_PER_CONNECTION
+            && !*shutdown_rx.borrow();
+
+        let outcome = match handler {
+            DohDispatch::Sync(h) => {
+                h.handle_tcp_with_dest(peer, dest_ip, &query_wire, &mut resp_buf)
+            }
+            DohDispatch::Async(h) => {
+                h.handle_tcp_with_dest(peer, dest_ip, &query_wire, &mut resp_buf)
+                    .await
+            }
+        };
+        match outcome {
+            TcpQueryOutcome::Single(rlen) => {
+                let Some(resp) = resp_buf.get(..rlen) else {
+                    write_error_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "",
+                        "invalid DNS response\n",
+                    )
                     .await;
-                return;
-            };
-            let max_age = compute_min_answer_ttl(resp);
-            let _ = write_dns_response(&mut stream, resp, max_age).await;
+                    break;
+                };
+                let max_age = compute_min_answer_ttl(resp);
+                if write_dns_response(&mut stream, resp, max_age, keep_alive)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            TcpQueryOutcome::Drop | TcpQueryOutcome::Close | TcpQueryOutcome::Stream(_) => {
+                write_error_response(&mut stream, "400 Bad Request", "", "invalid DNS query\n")
+                    .await;
+                break;
+            }
         }
-        TcpQueryOutcome::Drop | TcpQueryOutcome::Close | TcpQueryOutcome::Stream(_) => {
-            write_error_response(&mut stream, "400 Bad Request", "", "invalid DNS query\n").await;
+        if !keep_alive {
+            break;
         }
     }
     let _ = stream.shutdown().await;
