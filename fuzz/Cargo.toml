@@ -1,0 +1,66 @@
+[package]
+name = "dnsr-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+dnsr-proto = { path = "../crates/dnsr-proto" }
+dnsr-zone = { path = "../crates/dnsr-zone" }
+dnsr-policy = { path = "../crates/dnsr-policy" }
+dnsr-server = { path = "../crates/dnsr-server" }
+
+# Standalone workspace so the fuzz crate never joins the main build or lint gates.
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+debug-assertions = true
+overflow-checks = true
+
+[[bin]]
+name = "wire_message"
+path = "fuzz_targets/wire_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wire_question"
+path = "fuzz_targets/wire_question.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "edns_opt"
+path = "fuzz_targets/edns_opt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "zone_parser"
+path = "fuzz_targets/zone_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rpz_parser"
+path = "fuzz_targets/rpz_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "config_loader"
+path = "fuzz_targets/config_loader.rs"
+test = false
+doc = false
+bench = false
