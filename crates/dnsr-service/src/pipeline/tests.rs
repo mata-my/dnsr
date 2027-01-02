@@ -2003,3 +2003,81 @@ fn cached_wire_template_matches_full_encoder_byte_for_byte() {
     let view = MessageView::parse(&fast_buf[..rf.bytes_written], ResourceLimits::DEFAULT).unwrap();
     assert_eq!(view.additionals().count(), 0);
 }
+
+/// Regression: an RPZ local-data `A` rule (parsed with `qtype: None`) must not put an `A`
+/// record into the answer of an `AAAA` question; RPZ local data yields NODATA for types it
+/// has no data for. Checked on both the sync fast path and the async path.
+#[tokio::test]
+async fn policy_redirect_only_answers_matching_qtype_on_sync_and_async_paths() {
+    let policy = dnsr_policy::parse_rpz(
+        "portal.test.rpz.local. A 10.99.0.1\n",
+        &Name::from_presentation("rpz.local.").unwrap(),
+        1,
+        dnsr_policy::RpzLimits::DEFAULT,
+    )
+    .unwrap();
+    let profiles = vec![ClientProfile {
+        name: String::from("lan"),
+        networks: vec!["10.10.0.0/16".parse().unwrap()],
+        policy: Some(policy),
+        resolver_group: None,
+        cache_partition: None,
+        resolver_profile: None,
+    }];
+    let pipeline: DnsPipeline<dnsr_net::UdpTransport, dnsr_net::TcpTransport> = DnsPipeline::new(
+        PipelineConfig::default(),
+        make_local_router(),
+        None,
+        None,
+        profiles,
+        Arc::new(MetricsObserver::new(Arc::new(MetricsRegistry::new()))),
+    );
+    let ctx = QueryContext::new(
+        "10.10.1.2".parse().unwrap(),
+        TransportKind::Udp,
+        1_700_000_000_000_000,
+    );
+
+    let q_a = build_query("portal.test.", RecordType::A, Some(1232));
+    let mut out = [0u8; 4096];
+    let r_a = pipeline
+        .handle_async(&ctx, &q_a, &mut out, 5)
+        .await
+        .unwrap()
+        .unwrap();
+    let v_a = MessageView::parse(&out[..r_a.bytes_written], ResourceLimits::DEFAULT).unwrap();
+    assert_eq!(
+        v_a.answers().next().unwrap().rdata(),
+        RDataRef::A(Ipv4Addr::new(10, 99, 0, 1))
+    );
+
+    let q_aaaa = build_query("portal.test.", RecordType::AAAA, Some(1232));
+    let r_aaaa = pipeline
+        .handle_async(&ctx, &q_aaaa, &mut out, 5)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r_aaaa.rcode, ResponseCode::NOERROR);
+    let v_aaaa = MessageView::parse(&out[..r_aaaa.bytes_written], ResourceLimits::DEFAULT).unwrap();
+    assert_eq!(
+        v_aaaa.answers().count(),
+        0,
+        "AAAA query got a non-AAAA answer"
+    );
+
+    let mut sync_buf = [0u8; 4096];
+    let sr = pipeline.try_handle_sync(&ctx, &q_aaaa, &mut sync_buf);
+    assert!(
+        matches!(sr, SyncFastPath::Handled(Some(_))),
+        "redirect must be handled on the sync path, got {sr:?}"
+    );
+    let SyncFastPath::Handled(Some(sl)) = sr else {
+        return;
+    };
+    let v_sync = MessageView::parse(&sync_buf[..sl], ResourceLimits::DEFAULT).unwrap();
+    assert_eq!(
+        v_sync.answers().count(),
+        0,
+        "sync AAAA query got a non-AAAA answer"
+    );
+}
