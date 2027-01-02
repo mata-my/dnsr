@@ -197,3 +197,36 @@ fn proto07_message_builder_restores_section_on_non_truncation_error() {
     // Section must NOT have permanently advanced to Additionals (so an empty Authority check works).
     assert!(mb2.try_push_authority_rrset(&[]).unwrap());
 }
+
+/// Regression: a compressing `MessageBuilder` started at a non-zero writer offset (e.g. after a
+/// TCP length prefix) must not emit pointers relative to the buffer instead of the message.
+#[test]
+fn compressed_builder_at_nonzero_offset_keeps_names_intact() {
+    let owner = Name::from_presentation("a.example.").unwrap();
+    let mut buf = [0u8; 512];
+    let mut writer = WireWriter::new(&mut buf, ResourceLimits::DEFAULT);
+    writer.write_u16_be(0).unwrap(); // placeholder TCP length prefix
+    let mut b = MessageBuilder::new(writer, 7, HeaderFlags::query(true), true).unwrap();
+    b.push_question(&Question::new(
+        Name::from_presentation("example.").unwrap(),
+        RecordType::A,
+        RecordClass::IN,
+    ))
+    .unwrap();
+    assert!(
+        b.try_push_answer(&ResourceRecord::new(
+            owner.clone(),
+            RecordClass::IN,
+            Ttl::from_wire(60),
+            RData::A(Ipv4Addr::new(192, 0, 2, 1)),
+        ))
+        .unwrap()
+    );
+    let len = b.finish().unwrap();
+    let view = MessageView::parse(&buf[2..2 + len], ResourceLimits::DEFAULT).unwrap();
+    let got = view.answers().next().unwrap().to_owned_record().name;
+    assert_eq!(
+        got, owner,
+        "answer owner corrupted by mis-based compression pointer"
+    );
+}
