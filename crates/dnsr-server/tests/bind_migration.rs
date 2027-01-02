@@ -858,3 +858,88 @@ view "default" {
     assert!(report.selector_coverage.shadowed_views.is_empty());
     assert!(report.selector_coverage.unexercised_views.is_empty());
 }
+
+#[test]
+fn partial_overlap_view_is_reachable_and_marked_partially_shadowed() {
+    let conf_list = r#"
+view "Faculty" {
+    match-clients { 10.1.0.0/16; };
+    zone "faculty.example." IN { type primary; file "faculty.zone"; };
+};
+view "Research" {
+    match-clients { 10.1.0.0/16; 10.2.0.0/16; };
+    zone "research.example." IN { type primary; file "research.zone"; };
+};
+"#;
+    let r1 = audit_named_conf_text("named.conf", conf_list).unwrap();
+    let sc1 = &r1.selector_coverage;
+    assert_eq!(sc1.total_views, 2);
+    assert_eq!(sc1.reachable_views, 2);
+    assert_eq!(sc1.positively_exercised_views, 2);
+    assert!(sc1.fully_shadowed_views.is_empty());
+    assert_eq!(sc1.partially_shadowed_views, vec![String::from("Research")]);
+    assert!(sc1.unexercised_views.is_empty());
+
+    let conf_super = r#"
+view "Sub" {
+    match-clients { 10.1.1.0/24; };
+    zone "sub.example." IN { type primary; file "sub.zone"; };
+};
+view "Super" {
+    match-clients { 10.1.0.0/16; };
+    zone "super.example." IN { type primary; file "super.zone"; };
+};
+"#;
+    let r2 = audit_named_conf_text("named.conf", conf_super).unwrap();
+    let sc2 = &r2.selector_coverage;
+    assert_eq!(sc2.total_views, 2);
+    assert_eq!(sc2.reachable_views, 2);
+    assert_eq!(sc2.positively_exercised_views, 2);
+    assert!(sc2.fully_shadowed_views.is_empty());
+    assert_eq!(sc2.partially_shadowed_views, vec![String::from("Super")]);
+    assert!(sc2.unexercised_views.is_empty());
+}
+
+#[test]
+fn multi_predicate_view_tracks_each_predicate_negative_probe_independently() {
+    let conf = r#"
+key "ops-key." {
+    algorithm hmac-sha256;
+    secret "c2VjcmV0";
+};
+view "strict_ops" {
+    match-clients { 10.5.0.0/16; };
+    match-destinations { 192.0.2.53; };
+    match-clients { key "ops-key."; };
+    zone "ops.example." IN { type primary; file "ops.zone"; };
+};
+view "default" {
+    match-clients { any; };
+    zone "public.example." IN { type primary; file "public.zone"; };
+};
+"#;
+    // Also test a pure 3-predicate AND configuration (client CIDR + destination + recursion flag).
+    let conf_and = r#"
+view "strict_rec" {
+    match-clients { 10.5.0.0/16; };
+    match-destinations { 192.0.2.53; };
+    match-recursive-only yes;
+    zone "ops.example." IN { type primary; file "ops.zone"; };
+};
+view "default" {
+    match-clients { any; };
+    zone "public.example." IN { type primary; file "public.zone"; };
+};
+"#;
+    let report = audit_named_conf_text("named.conf", conf_and).unwrap();
+    let sc = &report.selector_coverage;
+    assert_eq!(sc.total_views, 2);
+    assert_eq!(sc.positively_exercised_views, 2);
+    assert_eq!(sc.negatively_exercised_views, 2);
+    assert!(sc.predicate_negative_coverage_complete);
+    assert!(sc.views_missing_predicate_negative_coverage.is_empty());
+    assert!(sc.unexercised_views.is_empty());
+    assert!(sc.fully_shadowed_views.is_empty());
+    assert_eq!(sc.mismatched_decisions, 0);
+    let _ = conf;
+}

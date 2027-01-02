@@ -420,7 +420,7 @@ queries.extend(["www.portal.corp.example. A\n"] * 20)
 with open(query_path, "w") as qf:
     qf.writelines(queries)
 
-def write_cfg(filename, port, admin_port, view_metrics=None, view_histograms=None):
+def write_cfg(filename, port, admin_port, global_histograms=None, view_metrics=None, view_histograms=None):
     lines = [
         "schema_version = 1\n\n",
         "[listeners]\n",
@@ -431,6 +431,8 @@ def write_cfg(filename, port, admin_port, view_metrics=None, view_histograms=Non
         "[observability]\n",
         "enabled = true\n",
     ]
+    if global_histograms is not None:
+        lines.append(f"global_histograms = {'true' if global_histograms else 'false'}\n")
     if view_metrics is not None:
         lines.append(f"view_metrics = {'true' if view_metrics else 'false'}\n")
     if view_histograms is not None:
@@ -455,9 +457,9 @@ def write_cfg(filename, port, admin_port, view_metrics=None, view_histograms=Non
 # Omit new keys on rev_base/rev_head so older base revisions (e.g. 79d0dac) accept identical config.
 write_cfg("rev_base.toml", port_rev_base, port_rev_base_admin)
 write_cfg("rev_head.toml", port_rev_head, port_rev_head_admin)
-write_cfg("obs_a.toml", port_obs_a, port_obs_a_admin, view_metrics=False, view_histograms=False)
-write_cfg("obs_b.toml", port_obs_b, port_obs_b_admin, view_metrics=True, view_histograms=False)
-write_cfg("obs_c.toml", port_obs_c, port_obs_c_admin, view_metrics=True, view_histograms=True)
+write_cfg("obs_a.toml", port_obs_a, port_obs_a_admin, global_histograms=False, view_metrics=False, view_histograms=False)
+write_cfg("obs_b.toml", port_obs_b, port_obs_b_admin, global_histograms=False, view_metrics=True, view_histograms=False)
+write_cfg("obs_c.toml", port_obs_c, port_obs_c_admin, global_histograms=True, view_metrics=True, view_histograms=True)
 PY
 
 wait_preflight() {
@@ -742,6 +744,26 @@ def parse_dnsperf(text, path):
     elapsed_s = grab(r"Run time \(s\):\s+([0-9.]+)", float)
     qps = grab(r"Queries per second:\s+([0-9.]+)", float)
     avg_lat_s = grab(r"Average Latency \(s\):\s+([0-9.]+)", float)
+
+    rcodes = {}
+    rc_section = re.search(r"Response codes:\s+(.*?)(?:\n\s*\n|\n\s*[A-Z][a-z]+ [a-z]+:|\Z)", text, re.S)
+    if rc_section:
+        for name, count in re.findall(r"([A-Z0-9_]+)\s+(\d+)\s+\(", rc_section.group(1)):
+            rcodes[name] = rcodes.get(name, 0) + int(count)
+    noerror = rcodes.get("NOERROR", 0)
+    nxdomain = rcodes.get("NXDOMAIN", 0)
+    servfail = rcodes.get("SERVFAIL", 0)
+    refused = rcodes.get("REFUSED", 0)
+    other_rcodes = sum(
+        cnt for code, cnt in rcodes.items()
+        if code not in ("NOERROR", "NXDOMAIN", "SERVFAIL", "REFUSED")
+    )
+    unexpected_rcodes = max(0, completed - noerror)
+    if unexpected_rcodes > 0:
+        raise RuntimeError(
+            f"Unexpected non-NOERROR responses ({unexpected_rcodes}) in {path}: {rcodes}"
+        )
+    successful_qps = (noerror / elapsed_s) if elapsed_s > 0.0 else 0.0
     return {
         "sent": sent,
         "completed": completed,
@@ -749,6 +771,13 @@ def parse_dnsperf(text, path):
         "elapsed_s": elapsed_s,
         "qps": qps,
         "avg_latency_us": avg_lat_s * 1_000_000.0,
+        "noerror": noerror,
+        "nxdomain": nxdomain,
+        "servfail": servfail,
+        "refused": refused,
+        "other_rcodes": other_rcodes,
+        "unexpected_rcodes": unexpected_rcodes,
+        "successful_qps": successful_qps,
     }
 
 def parse_opt_int(tok):
@@ -781,6 +810,13 @@ def summarize(exp, name):
             "cpu_util_cores": round(cpu_util_cores, 4) if cpu_util_cores is not None else None,
             "qps_per_cpu_core": round(qps_per_core, 2) if qps_per_core is not None else None,
             "avg_latency_us": round(dp["avg_latency_us"], 2),
+            "noerror": dp["noerror"],
+            "nxdomain": dp["nxdomain"],
+            "servfail": dp["servfail"],
+            "refused": dp["refused"],
+            "other_rcodes": dp["other_rcodes"],
+            "unexpected_rcodes": dp["unexpected_rcodes"],
+            "successful_qps": round(dp["successful_qps"], 2),
             "loaded_pss_kib": med_pss,
         })
     rss_path = os.path.join(raw_dir, f"{exp}__{name}__rss_kib.txt")
@@ -791,6 +827,8 @@ def summarize(exp, name):
     except OSError:
         pass
     qps_vals = [x["qps"] for x in rows]
+    succ_qps_vals = [x["successful_qps"] for x in rows]
+    noerror_vals = [x["noerror"] for x in rows]
     core_vals = [x["qps_per_cpu_core"] for x in rows if x["qps_per_cpu_core"] is not None]
     cpu_vals = [x["cpu_secs"] for x in rows]
     util_vals = [x["cpu_util_cores"] for x in rows if x["cpu_util_cores"] is not None]
@@ -799,6 +837,7 @@ def summarize(exp, name):
     pss_vals = [x["loaded_pss_kib"] for x in rows if x["loaded_pss_kib"] is not None]
     return {
         "median_qps": round(statistics.median(qps_vals), 2),
+        "median_successful_qps": round(statistics.median(succ_qps_vals), 2),
         "min_qps": round(min(qps_vals), 2),
         "max_qps": round(max(qps_vals), 2),
         "qps_per_cpu_core": round(statistics.median(core_vals), 2) if core_vals else None,
@@ -807,6 +846,11 @@ def summarize(exp, name):
         "avg_latency_us": round(statistics.median(lat_vals), 2),
         "median_lost": int(round(statistics.median(lost_vals))),
         "total_lost": sum(lost_vals),
+        "median_noerror": int(round(statistics.median(noerror_vals))),
+        "total_nxdomain": sum(x["nxdomain"] for x in rows),
+        "total_servfail": sum(x["servfail"] for x in rows),
+        "total_refused": sum(x["refused"] for x in rows),
+        "total_unexpected_rcodes": sum(x["unexpected_rcodes"] for x in rows),
         "loaded_pss_kib": int(round(statistics.median(pss_vals))) if pss_vals else None,
         "peak_rss_kib": peak_rss,
         "reps": rows,

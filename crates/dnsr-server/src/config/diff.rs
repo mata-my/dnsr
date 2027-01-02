@@ -203,6 +203,7 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
 
     let ObservabilityConfig {
         enabled: old_obs_enabled,
+        global_histograms: old_global_histograms,
         view_metrics: old_view_metrics,
         view_histograms: old_view_histograms,
         event_queue_capacity: old_obs_cap,
@@ -219,6 +220,7 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
     } = old_observability;
     let ObservabilityConfig {
         enabled: new_obs_enabled,
+        global_histograms: new_global_histograms,
         view_metrics: new_view_metrics,
         view_histograms: new_view_histograms,
         event_queue_capacity: new_obs_cap,
@@ -334,6 +336,10 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
     if obs_enabled_changed {
         restart_required_fields.push("observability.enabled");
     }
+    let global_histograms_changed = old_global_histograms != new_global_histograms;
+    if global_histograms_changed {
+        restart_required_fields.push("observability.global_histograms");
+    }
     let view_metrics_changed = old_view_metrics != new_view_metrics;
     if view_metrics_changed {
         restart_required_fields.push("observability.view_metrics");
@@ -381,6 +387,7 @@ pub fn diff_configs(old: &ResolvedConfig, new: &ResolvedConfig) -> ConfigDiff {
     let admin_tls_changed =
         old_admin_tls_cert != new_admin_tls_cert || old_admin_tls_key != new_admin_tls_key;
     let observability_changed = obs_enabled_changed
+        || global_histograms_changed
         || view_metrics_changed
         || view_histograms_changed
         || obs_cap_changed

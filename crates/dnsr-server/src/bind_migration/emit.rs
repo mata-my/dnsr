@@ -14,8 +14,8 @@ use dnsr_zone::ZoneCatalog;
 use serde::Serialize;
 
 use super::semantic::{
-    BindKeySummary, BindViewSummary, BindZoneSummary, NamespaceMatrix, normalize_origin,
-    parse_ip_or_net,
+    BindKeySummary, BindViewSummary, BindZoneSummary, CidrNet, NamespaceMatrix, find_uncovered_ip,
+    normalize_origin, parse_ip_or_net,
 };
 use crate::config::ServerFileConfig;
 
@@ -124,16 +124,24 @@ pub struct SelectorBehaviourDiff {
 pub struct SelectorCoverageSummary {
     /// Total BIND views inspected.
     pub total_views: usize,
-    /// Reachable views (`total_views - shadowed_views.len()`).
+    /// Reachable views (`total_views - fully_shadowed_views.len()`).
     pub reachable_views: usize,
     /// Views positively selected by at least one evaluated probe in BIND semantics.
     pub positively_exercised_views: usize,
-    /// Views rejected on at least one evaluated probe in BIND semantics.
+    /// Views whose every active predicate passed an independent single-predicate negative probe.
     pub negatively_exercised_views: usize,
-    /// Views whose own positive probe(s) were intercepted by an earlier view.
+    /// Views proven completely intercepted by earlier views across all selector alternatives.
+    pub fully_shadowed_views: Vec<String>,
+    /// Views with at least one selector alternative intercepted while still reachable.
+    pub partially_shadowed_views: Vec<String>,
+    /// Alias of `fully_shadowed_views` preserving backward compatibility.
     pub shadowed_views: Vec<String>,
-    /// Reachable non-shadowed views never positively selected by any evaluated probe.
+    /// Reachable non-fully-shadowed views never positively selected by any evaluated probe.
     pub unexercised_views: Vec<String>,
+    /// `true` when every view passed independent negative probes for every active predicate.
+    pub predicate_negative_coverage_complete: bool,
+    /// Views missing independent negative probe coverage for at least one active predicate.
+    pub views_missing_predicate_negative_coverage: Vec<String>,
     /// Total structural and probe decision mismatches (`selector_diffs.len()`).
     pub mismatched_decisions: usize,
 }
@@ -244,7 +252,10 @@ pub(crate) fn emit_starter_toml(
                 structural_equivalence_verified: namespace_matrix_verified,
                 probes_evaluated: 0,
                 selector_diffs: Vec::new(),
-                selector_coverage: SelectorCoverageSummary::default(),
+                selector_coverage: SelectorCoverageSummary {
+                    predicate_negative_coverage_complete: true,
+                    ..SelectorCoverageSummary::default()
+                },
             },
         };
     }
@@ -729,8 +740,15 @@ fn verify_selector_equivalence_with_names(
             reachable_views: bind_views.len(),
             positively_exercised_views: 0,
             negatively_exercised_views: 0,
+            fully_shadowed_views: Vec::new(),
+            partially_shadowed_views: Vec::new(),
             shadowed_views: Vec::new(),
             unexercised_views,
+            predicate_negative_coverage_complete: bind_views.is_empty(),
+            views_missing_predicate_negative_coverage: bind_views
+                .iter()
+                .map(|v| v.name.clone())
+                .collect(),
             mismatched_decisions: diffs.len(),
         };
         return SelectorEquivalenceReport {
@@ -757,8 +775,15 @@ fn verify_selector_equivalence_with_names(
             reachable_views: bind_views.len(),
             positively_exercised_views: 0,
             negatively_exercised_views: 0,
+            fully_shadowed_views: Vec::new(),
+            partially_shadowed_views: Vec::new(),
             shadowed_views: Vec::new(),
             unexercised_views,
+            predicate_negative_coverage_complete: bind_views.is_empty(),
+            views_missing_predicate_negative_coverage: bind_views
+                .iter()
+                .map(|v| v.name.clone())
+                .collect(),
             mismatched_decisions: diffs.len(),
         };
         return SelectorEquivalenceReport {
@@ -774,71 +799,220 @@ fn verify_selector_equivalence_with_names(
     let mut selector_diffs = check_structural_selector_equivalence(bind_views, view_names, &parsed);
     let structural_equivalence_verified = selector_diffs.is_empty() && !has_untranslatable;
 
-    // 2. Linear O(V) per-view targeted positive & negative probes for every selector type
-    //    (destination-only, TSIG-only, RD-only, client-only, combined, and default).
+    // 2. Targeted positive probes across EVERY selector alternative (plus residual uncovered
+    //    CIDR probes and overlap probes) and single-predicate-flip negative probes.
     let outside_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 250));
     let outside_dest = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 251));
     type ProbeKey = (IpAddr, Option<IpAddr>, Option<String>, bool);
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum PredKind {
+        Client,
+        Destination,
+        TsigKey,
+        RdOnly,
+    }
     let mut probe_set: BTreeSet<ProbeKey> = BTreeSet::new();
     let mut positive_owners: BTreeMap<ProbeKey, Vec<usize>> = BTreeMap::new();
+    let mut negative_requirements: BTreeMap<ProbeKey, Vec<(usize, PredKind)>> = BTreeMap::new();
+    let mut active_predicates: Vec<Vec<PredKind>> = vec![Vec::new(); bind_views.len()];
+    let mut satisfied_neg_preds: Vec<BTreeSet<PredKind>> = vec![BTreeSet::new(); bind_views.len()];
     probe_set.insert((outside_ip, None, None, false));
     probe_set.insert((outside_ip, None, None, true));
+
+    let view_client_nets: Vec<Vec<CidrNet>> = bind_views
+        .iter()
+        .map(|v| {
+            v.clients
+                .iter()
+                .filter(|c| !c.starts_with('!'))
+                .filter_map(|c| parse_ip_or_net(c))
+                .collect()
+        })
+        .collect();
 
     let mut has_any_mixed = false;
     for (v_idx, v) in bind_views.iter().enumerate() {
         has_any_mixed |= v.has_mixed_or_tsig_selector;
-        let in_ip = v
+        let has_client_any = v.clients.iter().any(|c| c.eq_ignore_ascii_case("any"));
+        let client_nets: Vec<CidrNet> = v
             .clients
             .iter()
             .filter(|c| !c.eq_ignore_ascii_case("any") && !c.starts_with('!'))
-            .find_map(|c| parse_ip_or_net(c).map(super::semantic::CidrNet::sample_ip));
-        let in_dest = v
+            .filter_map(|c| parse_ip_or_net(c))
+            .collect();
+        let has_dest_any = v.destinations.iter().any(|d| d.eq_ignore_ascii_case("any"));
+        let dest_nets: Vec<CidrNet> = v
             .destinations
             .iter()
             .filter(|d| !d.eq_ignore_ascii_case("any") && !d.starts_with('!'))
-            .find_map(|d| parse_ip_or_net(d).map(super::semantic::CidrNet::sample_ip));
-        let in_key = v
+            .filter_map(|d| parse_ip_or_net(d))
+            .collect();
+        let all_keys: Vec<String> = v
             .tsig_keys
-            .first()
-            .or_else(|| v.match_destination_keys.first())
-            .map(|k| normalize_origin(k));
+            .iter()
+            .chain(v.match_destination_keys.iter())
+            .map(|k| normalize_origin(k))
+            .collect();
         let rd_only = v.match_recursive_only == Some(true);
 
-        // Positive probe satisfying every active predicate on this view (covers destination-only,
-        // TSIG-only, RD-only, client-only, combined, and default views).
-        let pos_client = in_ip.unwrap_or(outside_ip);
-        let pos_probe = (pos_client, in_dest, in_key.clone(), rd_only);
-        probe_set.insert(pos_probe.clone());
-        positive_owners.entry(pos_probe).or_default().push(v_idx);
+        let client_samples: Vec<IpAddr> = if client_nets.is_empty() {
+            vec![outside_ip]
+        } else {
+            client_nets.iter().map(|n| n.sample_ip()).collect()
+        };
+        let dest_samples: Vec<Option<IpAddr>> = if dest_nets.is_empty() {
+            vec![None]
+        } else {
+            dest_nets.iter().map(|n| Some(n.sample_ip())).collect()
+        };
+        let key_samples: Vec<Option<String>> = if all_keys.is_empty() {
+            vec![None]
+        } else {
+            all_keys.iter().cloned().map(Some).collect()
+        };
+
+        let base_client = client_samples.first().copied().unwrap_or(outside_ip);
+        let base_dest = dest_samples.first().copied().flatten();
+        let base_key = key_samples.first().cloned().flatten();
+
+        // Register positive probe for every selector alternative.
+        for &cip in &client_samples {
+            let p = (cip, base_dest, base_key.clone(), rd_only);
+            probe_set.insert(p.clone());
+            positive_owners.entry(p).or_default().push(v_idx);
+        }
+        for &dip in &dest_samples {
+            let p = (base_client, dip, base_key.clone(), rd_only);
+            probe_set.insert(p.clone());
+            positive_owners.entry(p).or_default().push(v_idx);
+        }
+        for kopt in &key_samples {
+            let p = (base_client, base_dest, kopt.clone(), rd_only);
+            probe_set.insert(p.clone());
+            positive_owners.entry(p).or_default().push(v_idx);
+        }
         if !rd_only {
-            probe_set.insert((pos_client, in_dest, in_key.clone(), true));
+            probe_set.insert((base_client, base_dest, base_key.clone(), true));
         }
 
-        // Additional positive/mixed probes for OR-vs-AND mismatch detection.
-        if let Some(ip) = in_ip {
-            probe_set.insert((ip, in_dest, None, false));
-            probe_set.insert((ip, in_dest, None, true));
+        // Compute residual uncovered IPs and overlap probes against earlier views sharing
+        // compatible dest/key/rd selectors so partial overlaps (including supernet-after-subnet)
+        // are accurately detected as partially shadowed AND proven reachable.
+        let effective_targets: Vec<CidrNet> = if !client_nets.is_empty() {
+            client_nets.clone()
+        } else if has_client_any || (v.clients.is_empty() && all_keys.is_empty()) {
+            CidrNet::parse("0.0.0.0/0").into_iter().collect()
+        } else {
+            Vec::new()
+        };
+        let mut earlier_blockers: Vec<CidrNet> = Vec::new();
+        for (e_idx, ev) in bind_views.iter().take(v_idx).enumerate() {
+            let ev_dest_covers = ev.destinations.is_empty()
+                || ev
+                    .destinations
+                    .iter()
+                    .any(|d| d.eq_ignore_ascii_case("any"))
+                || base_dest.is_some_and(|dip| {
+                    ev.destinations
+                        .iter()
+                        .filter(|d| !d.starts_with('!'))
+                        .filter_map(|d| parse_ip_or_net(d))
+                        .any(|dn| dn.contains(dip))
+                });
+            let ev_key_covers = ev.tsig_keys.is_empty() && ev.match_destination_keys.is_empty()
+                || base_key.as_deref().is_some_and(|bk| {
+                    ev.tsig_keys
+                        .iter()
+                        .chain(ev.match_destination_keys.iter())
+                        .any(|k| normalize_origin(k) == bk)
+                });
+            let ev_rd_covers = ev.match_recursive_only != Some(true) || rd_only;
+            if ev_dest_covers
+                && ev_key_covers
+                && ev_rd_covers
+                && let Some(enets) = view_client_nets.get(e_idx)
+            {
+                for &enet in enets {
+                    for &tnet in &effective_targets {
+                        if tnet.overlaps(enet) {
+                            let overlap_ip = if enet.contains(tnet.sample_ip()) {
+                                tnet.sample_ip()
+                            } else {
+                                enet.sample_ip()
+                            };
+                            let op = (overlap_ip, base_dest, base_key.clone(), rd_only);
+                            probe_set.insert(op.clone());
+                            positive_owners.entry(op).or_default().push(v_idx);
+                        }
+                    }
+                    earlier_blockers.push(enet);
+                }
+            }
         }
-        if let Some(ref k) = in_key {
-            probe_set.insert((outside_ip, in_dest, Some(k.clone()), false));
-            probe_set.insert((outside_ip, in_dest, Some(k.clone()), true));
-            if let Some(ip) = in_ip {
-                probe_set.insert((ip, in_dest, Some(k.clone()), rd_only));
+        if !earlier_blockers.is_empty() {
+            for &tnet in &effective_targets {
+                if let Some(uncov_ip) = find_uncovered_ip(tnet, &earlier_blockers) {
+                    let rp = (uncov_ip, base_dest, base_key.clone(), rd_only);
+                    probe_set.insert(rp.clone());
+                    positive_owners.entry(rp).or_default().push(v_idx);
+                }
             }
         }
 
-        // Negative probes failing each active predicate on this view.
-        if in_ip.is_some() {
-            probe_set.insert((outside_ip, in_dest, None, rd_only));
+        // Additional positive/mixed probes for OR-vs-AND mismatch detection.
+        if !client_nets.is_empty() {
+            probe_set.insert((base_client, base_dest, None, false));
+            probe_set.insert((base_client, base_dest, None, true));
         }
-        if in_dest.is_some() {
-            probe_set.insert((pos_client, Some(outside_dest), in_key.clone(), rd_only));
+        if let Some(ref k) = base_key {
+            probe_set.insert((outside_ip, base_dest, Some(k.clone()), false));
+            probe_set.insert((outside_ip, base_dest, Some(k.clone()), true));
+            if !client_nets.is_empty() {
+                probe_set.insert((base_client, base_dest, Some(k.clone()), rd_only));
+            }
         }
-        if in_key.is_some() {
-            probe_set.insert((pos_client, in_dest, None, rd_only));
-        }
-        if rd_only {
-            probe_set.insert((pos_client, in_dest, in_key.clone(), false));
+
+        // Single-predicate-flip negative probes for every active falsifiable predicate.
+        let active_client = !client_nets.is_empty() && !has_client_any;
+        let active_dest = !dest_nets.is_empty() && !has_dest_any;
+        let active_key = !all_keys.is_empty();
+        if let Some(preds) = active_predicates.get_mut(v_idx) {
+            if active_client {
+                preds.push(PredKind::Client);
+                let np = (outside_ip, base_dest, base_key.clone(), rd_only);
+                probe_set.insert(np.clone());
+                negative_requirements
+                    .entry(np)
+                    .or_default()
+                    .push((v_idx, PredKind::Client));
+            }
+            if active_dest {
+                preds.push(PredKind::Destination);
+                let np = (base_client, Some(outside_dest), base_key.clone(), rd_only);
+                probe_set.insert(np.clone());
+                negative_requirements
+                    .entry(np)
+                    .or_default()
+                    .push((v_idx, PredKind::Destination));
+            }
+            if active_key {
+                preds.push(PredKind::TsigKey);
+                let np = (base_client, base_dest, None, rd_only);
+                probe_set.insert(np.clone());
+                negative_requirements
+                    .entry(np)
+                    .or_default()
+                    .push((v_idx, PredKind::TsigKey));
+            }
+            if rd_only {
+                preds.push(PredKind::RdOnly);
+                let np = (base_client, base_dest, base_key.clone(), false);
+                probe_set.insert(np.clone());
+                negative_requirements
+                    .entry(np)
+                    .or_default()
+                    .push((v_idx, PredKind::RdOnly));
+            }
         }
     }
 
@@ -848,7 +1022,6 @@ fn verify_selector_equivalence_with_names(
         .map(|(i, v)| (v.name.as_str(), i))
         .collect();
     let mut positively_exercised = vec![false; bind_views.len()];
-    let mut negatively_exercised = vec![false; bind_views.len()];
     let mut positive_intercepted = vec![false; bind_views.len()];
 
     const MAX_PROBES: usize = 4_000;
@@ -868,16 +1041,12 @@ fn verify_selector_equivalence_with_names(
         let selected_idx = bind_raw
             .as_deref()
             .and_then(|n| view_pos_by_name.get(n).copied());
+        let lookup_key = (client_ip, dest_ip, key_opt.clone(), rd);
         if let Some(sel_idx) = selected_idx {
             if let Some(slot) = positively_exercised.get_mut(sel_idx) {
                 *slot = true;
             }
-            for (idx, neg_slot) in negatively_exercised.iter_mut().enumerate() {
-                if idx != sel_idx {
-                    *neg_slot = true;
-                }
-            }
-            if let Some(owners) = positive_owners.get(&(client_ip, dest_ip, key_opt.clone(), rd)) {
+            if let Some(owners) = positive_owners.get(&lookup_key) {
                 for &owner_idx in owners {
                     if sel_idx < owner_idx
                         && let Some(slot) = positive_intercepted.get_mut(owner_idx)
@@ -886,8 +1055,15 @@ fn verify_selector_equivalence_with_names(
                     }
                 }
             }
-        } else {
-            negatively_exercised.fill(true);
+        }
+        if let Some(reqs) = negative_requirements.get(&lookup_key) {
+            for &(owner_idx, pred_kind) in reqs {
+                if selected_idx != Some(owner_idx)
+                    && let Some(sat) = satisfied_neg_preds.get_mut(owner_idx)
+                {
+                    sat.insert(pred_kind);
+                }
+            }
         }
 
         let bind_mapped = bind_raw.as_ref().map(|n| {
@@ -936,35 +1112,51 @@ fn verify_selector_equivalence_with_names(
         });
     }
 
-    let mut shadowed_views = Vec::new();
+    let mut fully_shadowed_views = Vec::new();
+    let mut partially_shadowed_views = Vec::new();
     let mut unexercised_views = Vec::new();
+    let mut views_missing_predicate_negative_coverage = Vec::new();
     let mut positively_exercised_views = 0usize;
     let mut negatively_exercised_views = 0usize;
     for (idx, v) in bind_views.iter().enumerate() {
         let pos = positively_exercised.get(idx).copied().unwrap_or(false);
-        let neg = negatively_exercised.get(idx).copied().unwrap_or(false);
         let intercepted = positive_intercepted.get(idx).copied().unwrap_or(false);
         if pos {
             positively_exercised_views = positively_exercised_views.saturating_add(1);
+            if intercepted {
+                partially_shadowed_views.push(v.name.clone());
+            }
         } else if intercepted {
-            shadowed_views.push(v.name.clone());
+            fully_shadowed_views.push(v.name.clone());
         } else {
             unexercised_views.push(v.name.clone());
         }
-        if neg {
+        let reqs = active_predicates.get(idx).map_or(&[][..], Vec::as_slice);
+        let sat_ok = satisfied_neg_preds
+            .get(idx)
+            .is_some_and(|sat| reqs.iter().all(|p| sat.contains(p)));
+        if sat_ok {
             negatively_exercised_views = negatively_exercised_views.saturating_add(1);
+        } else {
+            views_missing_predicate_negative_coverage.push(v.name.clone());
         }
     }
     let total_views = bind_views.len();
-    let reachable_views = total_views.saturating_sub(shadowed_views.len());
+    let reachable_views = total_views.saturating_sub(fully_shadowed_views.len());
+    let shadowed_views = fully_shadowed_views.clone();
     let unexercised_empty = unexercised_views.is_empty();
+    let predicate_negative_coverage_complete = views_missing_predicate_negative_coverage.is_empty();
     let selector_coverage = SelectorCoverageSummary {
         total_views,
         reachable_views,
         positively_exercised_views,
         negatively_exercised_views,
+        fully_shadowed_views,
+        partially_shadowed_views,
         shadowed_views,
         unexercised_views,
+        predicate_negative_coverage_complete,
+        views_missing_predicate_negative_coverage,
         mismatched_decisions: selector_diffs.len(),
     };
 

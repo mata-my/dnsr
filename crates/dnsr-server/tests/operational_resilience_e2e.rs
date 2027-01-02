@@ -849,10 +849,18 @@ async fn observability_modes_isolate_admin_counters_and_histograms() {
     let zone_path = dir.0.join("resilience.example.zone");
     std::fs::write(&zone_path, zone_text(1, 15)).unwrap();
 
-    for (mode, view_metrics, view_histograms, expect_view_q, expect_hist) in [
-        ("A_admin_only", false, false, false, false),
-        ("B_counters_only", true, false, true, false),
-        ("C_counters_and_histograms", true, true, true, true),
+    for (mode, global_hist, view_metrics, view_histograms, expect_view_q, expect_hist) in [
+        ("A_admin_only", false, false, false, false, false),
+        ("B_counters_only", false, true, false, true, false),
+        (
+            "B_global_hist_and_view_counters",
+            true,
+            true,
+            false,
+            true,
+            false,
+        ),
+        ("C_counters_and_histograms", true, true, true, true, true),
     ] {
         let toml = format!(
             r#"
@@ -864,6 +872,7 @@ admin_http = "127.0.0.1:0"
 
 [observability]
 enabled = true
+global_histograms = {global_hist}
 view_metrics = {view_metrics}
 view_histograms = {view_histograms}
 
@@ -917,7 +926,7 @@ file = "resilience.example.zone"
         assert!(body.contains("dnsr_queries_total 1"), "{mode}:\n{body}");
         assert_eq!(
             prom_value(&body, "dnsr_query_latency_microseconds_count"),
-            Some(u64::from(expect_hist)),
+            Some(u64::from(global_hist)),
             "{mode}:\n{body}"
         );
         assert_eq!(

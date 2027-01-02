@@ -981,6 +981,10 @@ pub struct ObservabilityConfig {
     /// Enables lock-free metrics collection when `true`.
     #[serde(default)]
     pub enabled: bool,
+    /// Enables global latency histogram timing and bucket updates when `enabled = true`
+    /// (default `true`).
+    #[serde(default = "default_true")]
+    pub global_histograms: bool,
     /// Enables per-view counters when `enabled = true` (default `true`).
     #[serde(default = "default_true")]
     pub view_metrics: bool,
@@ -1029,6 +1033,7 @@ impl std::fmt::Debug for ObservabilityConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ObservabilityConfig")
             .field("enabled", &self.enabled)
+            .field("global_histograms", &self.global_histograms)
             .field("view_metrics", &self.view_metrics)
             .field("view_histograms", &self.view_histograms)
             .field("event_queue_capacity", &self.event_queue_capacity)
@@ -1088,6 +1093,7 @@ impl Default for ObservabilityConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            global_histograms: true,
             view_metrics: true,
             view_histograms: true,
             event_queue_capacity: default_event_queue_capacity(),

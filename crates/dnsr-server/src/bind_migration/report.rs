@@ -296,17 +296,37 @@ pub fn format_bind_audit_human(report: &BindAuditReport) -> String {
     let sc = &report.selector_coverage;
     let _ = writeln!(
         out,
-        "  Selector coverage: views={} reachable={} pos={} neg={} shadowed={} unexercised={} mismatches={}",
+        "  Selector coverage: views={} reachable={} pos={} neg={} shadowed={} partial_shadowed={} unexercised={} neg_cov_complete={} mismatches={}",
         sc.total_views,
         sc.reachable_views,
         sc.positively_exercised_views,
         sc.negatively_exercised_views,
-        sc.shadowed_views.len(),
+        sc.fully_shadowed_views.len(),
+        sc.partially_shadowed_views.len(),
         sc.unexercised_views.len(),
+        sc.predicate_negative_coverage_complete,
         sc.mismatched_decisions
     );
-    if !sc.shadowed_views.is_empty() {
-        let _ = writeln!(out, "  Shadowed views: {}", sc.shadowed_views.join(", "));
+    if !sc.fully_shadowed_views.is_empty() {
+        let _ = writeln!(
+            out,
+            "  Fully shadowed views: {}",
+            sc.fully_shadowed_views.join(", ")
+        );
+    }
+    if !sc.partially_shadowed_views.is_empty() {
+        let _ = writeln!(
+            out,
+            "  Partially shadowed views: {}",
+            sc.partially_shadowed_views.join(", ")
+        );
+    }
+    if !sc.views_missing_predicate_negative_coverage.is_empty() {
+        let _ = writeln!(
+            out,
+            "  Missing predicate negative coverage: {}",
+            sc.views_missing_predicate_negative_coverage.join(", ")
+        );
     }
     if !sc.unexercised_views.is_empty() {
         let _ = writeln!(

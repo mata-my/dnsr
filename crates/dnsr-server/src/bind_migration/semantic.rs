@@ -128,6 +128,93 @@ impl CidrNet {
             }
         }
     }
+
+    /// Returns the inclusive `(start, end)` integer interval for IPv4 prefixes.
+    pub(crate) const fn v4_range(self) -> Option<(u32, u32)> {
+        match self {
+            Self::V4 { network, mask } => Some((network, network | !mask)),
+            Self::V6 { .. } => None,
+        }
+    }
+
+    /// Returns the inclusive `(start, end)` integer interval for IPv6 prefixes.
+    pub(crate) const fn v6_range(self) -> Option<(u128, u128)> {
+        match self {
+            Self::V6 { network, mask } => Some((network, network | !mask)),
+            Self::V4 { .. } => None,
+        }
+    }
+}
+
+/// Finds an IP address inside `target` not covered by any prefix in `blockers`.
+pub(crate) fn find_uncovered_ip(target: CidrNet, blockers: &[CidrNet]) -> Option<IpAddr> {
+    if let Some((start, end)) = target.v4_range() {
+        let mut cuts: Vec<(u32, u32)> = blockers
+            .iter()
+            .filter_map(|b| b.v4_range())
+            .filter(|&(bs, be)| be >= start && bs <= end)
+            .map(|(bs, be)| (bs.max(start), be.min(end)))
+            .collect();
+        cuts.sort_unstable_by_key(|&(s, e)| (s, e));
+        let mut cursor = start;
+        for (bs, be) in cuts {
+            if bs > cursor {
+                let pick = if cursor == start && bs.saturating_sub(cursor) > 1 {
+                    cursor.saturating_add(1)
+                } else {
+                    cursor
+                };
+                return Some(IpAddr::V4(Ipv4Addr::from_bits(pick)));
+            }
+            if be == u32::MAX {
+                return None;
+            }
+            cursor = cursor.max(be.saturating_add(1));
+            if cursor > end {
+                return None;
+            }
+        }
+        let pick = if cursor == start && end.saturating_sub(cursor) > 1 {
+            cursor.saturating_add(1)
+        } else {
+            cursor
+        };
+        return Some(IpAddr::V4(Ipv4Addr::from_bits(pick)));
+    }
+    if let Some((start, end)) = target.v6_range() {
+        let mut cuts: Vec<(u128, u128)> = blockers
+            .iter()
+            .filter_map(|b| b.v6_range())
+            .filter(|&(bs, be)| be >= start && bs <= end)
+            .map(|(bs, be)| (bs.max(start), be.min(end)))
+            .collect();
+        cuts.sort_unstable_by_key(|&(s, e)| (s, e));
+        let mut cursor = start;
+        for (bs, be) in cuts {
+            if bs > cursor {
+                let pick = if cursor == start && bs.saturating_sub(cursor) > 1 {
+                    cursor.saturating_add(1)
+                } else {
+                    cursor
+                };
+                return Some(IpAddr::V6(Ipv6Addr::from_bits(pick)));
+            }
+            if be == u128::MAX {
+                return None;
+            }
+            cursor = cursor.max(be.saturating_add(1));
+            if cursor > end {
+                return None;
+            }
+        }
+        let pick = if cursor == start && end.saturating_sub(cursor) > 1 {
+            cursor.saturating_add(1)
+        } else {
+            cursor
+        };
+        return Some(IpAddr::V6(Ipv6Addr::from_bits(pick)));
+    }
+    None
 }
 
 impl std::fmt::Display for CidrNet {

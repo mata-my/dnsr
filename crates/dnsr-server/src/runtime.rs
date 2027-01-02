@@ -480,6 +480,7 @@ impl DnsRuntime {
             Arc::new(candidate.env.with_router(Arc::clone(&initial_router)))
         };
         let observability_enabled = cfg.observability.enabled;
+        let global_histograms_enabled = cfg.observability.global_histograms;
         let view_histograms_enabled = cfg.observability.view_histograms;
         let initial_view_metrics =
             build_view_metrics(&initial_env.router, &cfg.observability, None);
@@ -573,6 +574,7 @@ impl DnsRuntime {
                 decision_log: Arc::clone(&decision_log),
                 metrics: Arc::clone(&metrics),
                 observability_enabled,
+                global_histograms_enabled,
                 view_histograms_enabled,
                 axfr_policy,
                 cookies,
@@ -653,6 +655,7 @@ impl DnsRuntime {
                 decision_log: Arc::clone(&decision_log),
                 metrics: Arc::clone(&metrics),
                 observability_enabled,
+                global_histograms_enabled,
                 view_histograms_enabled,
                 axfr_policy,
                 cookies,

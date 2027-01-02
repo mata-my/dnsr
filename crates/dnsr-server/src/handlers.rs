@@ -76,6 +76,7 @@ pub(crate) struct RuntimeHandler {
     pub(crate) decision_log: Arc<DecisionLog>,
     pub(crate) metrics: Arc<MetricsRegistry>,
     pub(crate) observability_enabled: bool,
+    pub(crate) global_histograms_enabled: bool,
     pub(crate) view_histograms_enabled: bool,
     pub(crate) axfr_policy: Option<Arc<AxfrServePolicy>>,
     pub(crate) cookies: Option<Arc<CookieEngine>>,
@@ -196,8 +197,9 @@ impl RuntimeHandler {
         ) {
             return Some(len);
         }
-        let started =
-            (self.observability_enabled && self.view_histograms_enabled).then(Instant::now);
+        let started = (self.observability_enabled
+            && (self.global_histograms_enabled || self.view_histograms_enabled))
+            .then(Instant::now);
         let result = with_current_snapshot(
             self.runtime_id,
             self.publisher.snapshot_epoch(),
@@ -292,10 +294,15 @@ impl RuntimeHandler {
                             latency_us,
                             response_bytes: len,
                         },
-                        started.is_some(),
+                        self.global_histograms_enabled && started.is_some(),
                     );
                     if let (Some(vm), Some(idx)) = (view_metrics, view_idx) {
-                        vm.record(idx, latency_us, None, None);
+                        let view_lat = if self.view_histograms_enabled {
+                            latency_us
+                        } else {
+                            0
+                        };
+                        vm.record(idx, view_lat, None, None);
                     }
                 }
                 Some(len)
@@ -337,8 +344,9 @@ impl RuntimeHandler {
         ) {
             return TcpQueryOutcome::Single(len);
         }
-        let started =
-            (self.observability_enabled && self.view_histograms_enabled).then(Instant::now);
+        let started = (self.observability_enabled
+            && (self.global_histograms_enabled || self.view_histograms_enabled))
+            .then(Instant::now);
         enum TcpDispatch {
             Axfr(ResponseCode, dnsr_net::TcpFrameStream),
             Query(
@@ -435,7 +443,7 @@ impl RuntimeHandler {
                             latency_us,
                             response_bytes: 0,
                         },
-                        started.is_some(),
+                        self.global_histograms_enabled && started.is_some(),
                     );
                 }
                 TcpQueryOutcome::Stream(frames)
@@ -454,10 +462,15 @@ impl RuntimeHandler {
                             latency_us,
                             response_bytes: meta.len,
                         },
-                        started.is_some(),
+                        self.global_histograms_enabled && started.is_some(),
                     );
                     if let (Some(vm), Some(idx)) = (view_metrics, view_idx) {
-                        vm.record(idx, latency_us, None, None);
+                        let view_lat = if self.view_histograms_enabled {
+                            latency_us
+                        } else {
+                            0
+                        };
+                        vm.record(idx, view_lat, None, None);
                     }
                 }
                 TcpQueryOutcome::Single(meta.len)
@@ -477,6 +490,7 @@ pub(crate) struct AsyncRuntimeHandler {
     pub(crate) decision_log: Arc<DecisionLog>,
     pub(crate) metrics: Arc<MetricsRegistry>,
     pub(crate) observability_enabled: bool,
+    pub(crate) global_histograms_enabled: bool,
     pub(crate) view_histograms_enabled: bool,
     pub(crate) axfr_policy: Option<Arc<AxfrServePolicy>>,
     pub(crate) cookies: Option<Arc<CookieEngine>>,
@@ -586,8 +600,9 @@ impl AsyncRuntimeHandler {
         {
             return SyncFastPath::NeedsAsync;
         }
-        let started =
-            (self.observability_enabled && self.view_histograms_enabled).then(Instant::now);
+        let started = (self.observability_enabled
+            && (self.global_histograms_enabled || self.view_histograms_enabled))
+            .then(Instant::now);
         let outcome = with_current_snapshot(
             self.runtime_id,
             self.publisher.snapshot_epoch(),
@@ -700,7 +715,7 @@ impl AsyncRuntimeHandler {
                             latency_us,
                             response_bytes: len,
                         },
-                        started.is_some(),
+                        self.global_histograms_enabled && started.is_some(),
                     );
                 }
                 SyncFastPath::Handled(Some(len))
@@ -751,8 +766,9 @@ impl AsyncRuntimeHandler {
                 return None;
             }
             let snap = self.current_snapshot();
-            let started =
-                (self.observability_enabled && self.view_histograms_enabled).then(Instant::now);
+            let started = (self.observability_enabled
+                && (self.global_histograms_enabled || self.view_histograms_enabled))
+                .then(Instant::now);
             if let Some(len) =
                 maybe_build_expired_secondary_servfail(&snap, peer.ip(), query, resp_buf)
             {
@@ -769,7 +785,7 @@ impl AsyncRuntimeHandler {
                             latency_us,
                             response_bytes: len,
                         },
-                        started.is_some(),
+                        self.global_histograms_enabled && started.is_some(),
                     );
                 }
                 return Some(len);
@@ -817,7 +833,7 @@ impl AsyncRuntimeHandler {
                                     latency_us,
                                     response_bytes: len,
                                 },
-                                started.is_some(),
+                                self.global_histograms_enabled && started.is_some(),
                             );
                         }
                         Some(len)
@@ -856,7 +872,7 @@ impl AsyncRuntimeHandler {
                                     latency_us,
                                     response_bytes: len,
                                 },
-                                started.is_some(),
+                                self.global_histograms_enabled && started.is_some(),
                             );
                         }
                         Some(len)
@@ -927,8 +943,9 @@ impl AsyncRuntimeHandler {
                 };
             }
             let snap = self.current_snapshot();
-            let started =
-                (self.observability_enabled && self.view_histograms_enabled).then(Instant::now);
+            let started = (self.observability_enabled
+                && (self.global_histograms_enabled || self.view_histograms_enabled))
+                .then(Instant::now);
             if let Some(len) =
                 maybe_build_expired_secondary_servfail(&snap, peer.ip(), query, resp_buf)
             {
@@ -945,7 +962,7 @@ impl AsyncRuntimeHandler {
                             latency_us,
                             response_bytes: len,
                         },
-                        started.is_some(),
+                        self.global_histograms_enabled && started.is_some(),
                     );
                 }
                 return TcpQueryOutcome::Single(len);
@@ -966,7 +983,7 @@ impl AsyncRuntimeHandler {
                             latency_us,
                             response_bytes: 0,
                         },
-                        started.is_some(),
+                        self.global_histograms_enabled && started.is_some(),
                     );
                 }
                 return TcpQueryOutcome::Stream(axfr.into_frames());
@@ -1006,7 +1023,7 @@ impl AsyncRuntimeHandler {
                                     latency_us,
                                     response_bytes: resp.bytes_written,
                                 },
-                                started.is_some(),
+                                self.global_histograms_enabled && started.is_some(),
                             );
                         }
                         TcpQueryOutcome::Single(resp.bytes_written)
@@ -1036,7 +1053,7 @@ impl AsyncRuntimeHandler {
                                     latency_us,
                                     response_bytes: meta.len,
                                 },
-                                started.is_some(),
+                                self.global_histograms_enabled && started.is_some(),
                             );
                         }
                         TcpQueryOutcome::Single(meta.len)
