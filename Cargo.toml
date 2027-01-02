@@ -56,11 +56,11 @@ dnsr-conformance = { version = "0.1.0", path = "tools/dnsr-conformance" }
 
 # Tooling dependencies (never imported by dnsr-proto)
 ahash = "0.8"
-cyphr-core = "0.1"
-cyphr-dnssec = { version = "0.1", default-features = false, features = ["std", "rsa", "legacy-sha1"] }
-cyphr-keys = { version = "0.1", default-features = false, features = ["std", "rsa"] }
-cyphr-pki = "0.1"
-cyphr-tls = { version = "0.1", default-features = false, features = ["std", "rsa", "tls12"] }
+cyphr-core = "0.1.1"
+cyphr-dnssec = { version = "0.1.1", default-features = false, features = ["std", "rsa", "legacy-sha1"] }
+cyphr-keys = { version = "0.1.1", default-features = false, features = ["std", "rsa"] }
+cyphr-pki = "0.1.1"
+cyphr-tls = { version = "0.1.1", default-features = false, features = ["std", "rsa", "tls12"] }
 getrandom = "0.4"
 nix = { version = "0.32", default-features = false, features = ["net", "uio", "time"] }
 rustc-hash = "2"
