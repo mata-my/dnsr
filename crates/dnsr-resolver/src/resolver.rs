@@ -830,6 +830,14 @@ where
                     }
                     ResolveStatus::Refused
                 }
+                // why: FORMERR/NOTIMP mean "this server can't handle the query" (commonly EDNS),
+                // not an answer about the name; another upstream may well answer it.
+                ResponseCode::FORMERR | ResponseCode::NOTIMP
+                    if self.config.failover_on_servfail =>
+                {
+                    last_retryable_status = Some(ResolveStatus::ServFail);
+                    continue;
+                }
                 _ => ResolveStatus::ServFail,
             };
 
@@ -1211,6 +1219,60 @@ mod tests {
         assert!(r2.is_stale);
         assert_eq!(r2.trace.cache_status, CacheTraceStatus::StaleHit);
         assert_eq!(r2.records[0].ttl.as_seconds(), 10);
+    }
+
+    /// Regression: an upstream answering FORMERR/NOTIMP (e.g. one that rejects EDNS) must not end
+    /// resolution with SERVFAIL while a later upstream can still answer.
+    #[test]
+    fn formerr_and_notimp_fail_over_to_next_upstream() {
+        let u1: SocketAddr = "192.0.2.1:53".parse().unwrap();
+        let u2: SocketAddr = "192.0.2.2:53".parse().unwrap();
+        #[derive(Clone)]
+        struct RcodeTransport {
+            bad: SocketAddr,
+            rcode: ResponseCode,
+        }
+        impl DnsTransport for RcodeTransport {
+            fn exchange<'a>(
+                &'a self,
+                req: &'a ExchangeRequest,
+            ) -> impl Future<Output = Result<ExchangeResponse, TransportError>> + Send + 'a
+            {
+                let (rcode, answers) = if req.server == self.bad {
+                    (self.rcode, Vec::new())
+                } else {
+                    (
+                        ResponseCode::NOERROR,
+                        vec![a_rr("fe.example.my.", Ipv4Addr::new(198, 51, 100, 8), 30)],
+                    )
+                };
+                std::future::ready(Ok(ExchangeResponse {
+                    wire: build_response(&req.query_wire, rcode, &answers, &[]),
+                    protocol: req.protocol,
+                    elapsed: std::time::Duration::ZERO,
+                }))
+            }
+        }
+        let name = Name::from_presentation("fe.example.my.").unwrap();
+        for rcode in [ResponseCode::FORMERR, ResponseCode::NOTIMP] {
+            let transport = RcodeTransport { bad: u1, rcode };
+            let mut cfg = ResolverConfig::new(vec![u1, u2]);
+            cfg.coalesce_in_flight = false;
+            let resolver = EmbeddedResolver::with_transports(
+                cfg,
+                transport.clone(),
+                transport,
+                Arc::new(ManualClock::new(0)),
+            )
+            .unwrap();
+            let out = block_on_ready(resolver.resolve("default", &name, RecordType::A)).unwrap();
+            assert_eq!(
+                out.status,
+                ResolveStatus::Answer,
+                "{rcode:?} did not fail over"
+            );
+            assert_eq!(out.trace.upstreams_tried, vec![u1, u2]);
+        }
     }
 
     #[test]
