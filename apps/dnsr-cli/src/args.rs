@@ -384,6 +384,11 @@ where
             other => return Err(format!("unknown option `{other}` for `bind-audit`")),
         }
     }
+    if full && max_probes.is_some() {
+        return Err(String::from(
+            "`bind-audit` accepts either --full or --max-probes, not both",
+        ));
+    }
     let named_conf =
         named_conf.ok_or_else(|| String::from("`bind-audit` requires --named-conf <FILE>"))?;
     Ok(CliCommand::BindAudit(BindAuditArgs {

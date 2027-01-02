@@ -1358,8 +1358,17 @@ fn bootstrap_resolve_host(
         };
         let _ = sock.set_read_timeout(Some(timeout));
         let _ = sock.set_write_timeout(Some(timeout));
-        for (idx, qtype) in [RecordType::A, RecordType::AAAA].into_iter().enumerate() {
-            let txid = 0xB000u16.wrapping_add(u16::try_from(idx).unwrap_or(0));
+        if let Err(e) = sock.connect(resolver) {
+            last_err = format!("connect bootstrap socket to `{resolver}`: {e}");
+            continue;
+        }
+        for qtype in [RecordType::A, RecordType::AAAA] {
+            let mut txid_bytes = [0u8; 2];
+            if getrandom::fill(&mut txid_bytes).is_err() {
+                last_err = String::from("CSPRNG failure generating bootstrap TXID");
+                continue;
+            }
+            let txid = u16::from_be_bytes(txid_bytes);
             let mut qbuf = [0u8; 512];
             let Ok(mut builder) = MessageBuilder::new(
                 WireWriter::new(&mut qbuf, ResourceLimits::DEFAULT),
@@ -1381,18 +1390,22 @@ fn bootstrap_resolve_host(
             let Some(qslice) = qbuf.get(..qlen) else {
                 continue;
             };
-            if let Err(e) = sock.send_to(qslice, resolver) {
+            if let Err(e) = sock.send(qslice) {
                 last_err = format!("send bootstrap query to `{resolver}`: {e}");
                 continue;
             }
             let mut rbuf = [0u8; 2048];
-            let (n, _) = match sock.recv_from(&mut rbuf) {
+            let (n, src) = match sock.recv_from(&mut rbuf) {
                 Ok(v) => v,
                 Err(e) => {
                     last_err = format!("bootstrap query to `{resolver}` failed: {e}");
                     continue;
                 }
             };
+            if src != resolver {
+                last_err = format!("bootstrap reply from unexpected source `{src}`");
+                continue;
+            }
             let Some(rslice) = rbuf.get(..n) else {
                 continue;
             };
