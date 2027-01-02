@@ -13,7 +13,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::Instant;
 
-use dnsr_server::bind_migration::{MigrationAssuranceLevel, audit_named_conf_text};
+use dnsr_server::bind_migration::{
+    BindAuditOptions, DEFAULT_MAX_SELECTOR_PROBES, MigrationAssuranceLevel,
+    audit_named_conf_text_with_options,
+};
 use serde::Serialize;
 
 #[derive(Debug, Serialize)]
@@ -26,16 +29,22 @@ struct MigrationScaleReport {
 }
 
 #[derive(Debug, Serialize)]
-struct TierReport {
-    tier: &'static str,
-    views: usize,
-    cidrs: usize,
+struct ModeResult {
     total_ms: f64,
     peak_rss_kib: Option<u64>,
     probes_evaluated: usize,
     assurance_level: MigrationAssuranceLevel,
     selector_equivalence_verified: bool,
     namespace_matrix_verified: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct TierReport {
+    tier: &'static str,
+    views: usize,
+    cidrs: usize,
+    interactive: ModeResult,
+    full_qualification: ModeResult,
 }
 
 fn round2(v: f64) -> f64 {
@@ -175,33 +184,75 @@ fn main() -> ExitCode {
     let mut tiers = Vec::with_capacity(configs.len());
     for &(tier, views, cidrs) in configs {
         let conf = generate_named_conf(views, cidrs);
-        let t0 = Instant::now();
-        let report = match audit_named_conf_text("named.conf", &conf) {
+        let t_int = Instant::now();
+        let int_report = match audit_named_conf_text_with_options(
+            "named.conf",
+            &conf,
+            BindAuditOptions {
+                max_probes: Some(DEFAULT_MAX_SELECTOR_PROBES),
+                ..Default::default()
+            },
+        ) {
             Ok(r) => r,
             Err(e) => {
-                eprintln!("error auditing tier `{tier}` ({views} views, {cidrs} CIDRs): {e}");
+                eprintln!(
+                    "error auditing interactive tier `{tier}` ({views} views, {cidrs} CIDRs): {e}"
+                );
                 return ExitCode::FAILURE;
             }
         };
-        let total_ms = t0.elapsed().as_secs_f64() * 1_000.0;
-        let peak_rss_kib = read_self_peak_rss_kib();
+        let int_ms = t_int.elapsed().as_secs_f64() * 1_000.0;
+        let int_rss = read_self_peak_rss_kib();
+
+        let t_full = Instant::now();
+        let full_report = match audit_named_conf_text_with_options(
+            "named.conf",
+            &conf,
+            BindAuditOptions {
+                max_probes: None,
+                ..Default::default()
+            },
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("error auditing full tier `{tier}` ({views} views, {cidrs} CIDRs): {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let full_ms = t_full.elapsed().as_secs_f64() * 1_000.0;
+        let full_rss = read_self_peak_rss_kib();
+
         println!(
-            "tier={tier} views={views} cidrs={cidrs} total_ms={total_ms:.2} probes={} assurance={:?} sel_eq={} ns_eq={}",
-            report.completeness.selector_probes_evaluated,
-            report.assurance_level,
-            report.completeness.selector_equivalence_verified,
-            report.completeness.namespace_matrix_verified,
+            "tier={tier} views={views} cidrs={cidrs} interactive={int_ms:.2}ms/{}probes/{:?} full={full_ms:.2}ms/{}probes/{:?}",
+            int_report.completeness.selector_probes_evaluated,
+            int_report.assurance_level,
+            full_report.completeness.selector_probes_evaluated,
+            full_report.assurance_level,
         );
         tiers.push(TierReport {
             tier,
             views,
             cidrs,
-            total_ms: round2(total_ms),
-            peak_rss_kib,
-            probes_evaluated: report.completeness.selector_probes_evaluated,
-            assurance_level: report.assurance_level,
-            selector_equivalence_verified: report.completeness.selector_equivalence_verified,
-            namespace_matrix_verified: report.completeness.namespace_matrix_verified,
+            interactive: ModeResult {
+                total_ms: round2(int_ms),
+                peak_rss_kib: int_rss,
+                probes_evaluated: int_report.completeness.selector_probes_evaluated,
+                assurance_level: int_report.assurance_level,
+                selector_equivalence_verified: int_report
+                    .completeness
+                    .selector_equivalence_verified,
+                namespace_matrix_verified: int_report.completeness.namespace_matrix_verified,
+            },
+            full_qualification: ModeResult {
+                total_ms: round2(full_ms),
+                peak_rss_kib: full_rss,
+                probes_evaluated: full_report.completeness.selector_probes_evaluated,
+                assurance_level: full_report.assurance_level,
+                selector_equivalence_verified: full_report
+                    .completeness
+                    .selector_equivalence_verified,
+                namespace_matrix_verified: full_report.completeness.namespace_matrix_verified,
+            },
         });
     }
 

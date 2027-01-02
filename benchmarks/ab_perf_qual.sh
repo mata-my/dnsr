@@ -858,6 +858,15 @@ def summarize(exp, name):
     lat_vals = [x["avg_latency_us"] for x in rows]
     lost_vals = [x["lost"] for x in rows]
     pss_vals = [x["loaded_pss_kib"] for x in rows if x["loaded_pss_kib"] is not None]
+    med_util = statistics.median(util_vals) if util_vals else None
+    total_lost = sum(lost_vals)
+    total_unexpected_rcodes = sum(x["unexpected_rcodes"] for x in rows)
+    if total_lost > 0 or total_unexpected_rcodes > 0:
+        validity_classification = "invalid"
+    elif med_util is not None and med_util >= 0.5 * workers:
+        validity_classification = "capacity"
+    else:
+        validity_classification = "comparative_throttled"
     return {
         "median_qps": round(statistics.median(qps_vals), 2),
         "median_successful_qps": round(statistics.median(succ_qps_vals), 2),
@@ -865,15 +874,16 @@ def summarize(exp, name):
         "max_qps": round(max(qps_vals), 2),
         "qps_per_cpu_core": round(statistics.median(core_vals), 2) if core_vals else None,
         "cpu_secs": round(statistics.median(cpu_vals), 4),
-        "cpu_util_cores": round(statistics.median(util_vals), 4) if util_vals else None,
+        "cpu_util_cores": round(med_util, 4) if med_util is not None else None,
+        "validity_classification": validity_classification,
         "avg_latency_us": round(statistics.median(lat_vals), 2),
         "median_lost": int(round(statistics.median(lost_vals))),
-        "total_lost": sum(lost_vals),
+        "total_lost": total_lost,
         "median_noerror": int(round(statistics.median(noerror_vals))),
         "total_nxdomain": sum(x["nxdomain"] for x in rows),
         "total_servfail": sum(x["servfail"] for x in rows),
         "total_refused": sum(x["refused"] for x in rows),
-        "total_unexpected_rcodes": sum(x["unexpected_rcodes"] for x in rows),
+        "total_unexpected_rcodes": total_unexpected_rcodes,
         "loaded_pss_kib": int(round(statistics.median(pss_vals))) if pss_vals else None,
         "peak_rss_kib": peak_rss,
         "reps": rows,

@@ -88,12 +88,14 @@ impl Drop for TempDirGuard {
 struct CryptoBenchReport {
     schema_version: u32,
     kind: &'static str,
+    cyphr_version: &'static str,
     commit: String,
     timestamp_utc: String,
     host: HostInfo,
-    dot_handshakes: HandshakeReport,
+    dot_fresh: HandshakeReport,
     dot_persistent: ThroughputReport,
-    doh_persistent: DohThroughputReport,
+    doh_fresh: HandshakeReport,
+    doh_keepalive: DohThroughputReport,
     dnssec_verify: DnssecVerifyReport,
     dnssec_sign: DnssecSignReport,
     signed_axfr: SignedAxfrReport,
@@ -110,32 +112,35 @@ struct HostInfo {
 
 #[derive(Debug, Serialize)]
 struct HandshakeReport {
+    accepted_connections: u64,
+    completed: usize,
+    errors: usize,
     handshakes_per_sec: f64,
     p50_us: f64,
     p99_us: f64,
-    completed: usize,
-    errors: usize,
 }
 
 #[derive(Debug, Serialize)]
 struct ThroughputReport {
+    accepted_connections: u64,
+    completed: usize,
+    errors: usize,
     qps: f64,
     qps_per_cpu_core: Option<f64>,
     p50_us: f64,
     p99_us: f64,
-    completed: usize,
-    errors: usize,
 }
 
 #[derive(Debug, Serialize)]
 struct DohThroughputReport {
+    accepted_connections: u64,
+    completed: usize,
+    errors: usize,
     qps: f64,
     qps_per_cpu_core: Option<f64>,
     p50_us: f64,
     p99_us: f64,
     loaded_pss_kib: Option<u64>,
-    completed: usize,
-    errors: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -416,7 +421,7 @@ async fn bench_dot_and_reload(
         .ok_or_else(|| String::from("DoT listener bound zero addresses"))?;
     let query_wire = build_query_wire(0x1001, "bench.crypto.example.")?;
 
-    // 1. Fresh DoT TLS 1.3 handshakes (zero idle pooling so every exchange performs full handshake).
+    // 1. Fresh DoT TLS 1.3 handshakes (strictly verify accepted_connections == completed).
     let hs_client = build_dot_upstream(SAN_ONE, &ca1_pem, Duration::ZERO)?;
     for i in 0..5usize {
         let req = ExchangeRequest::new(
@@ -430,6 +435,7 @@ async fn bench_dot_and_reload(
             .await
             .map_err(|e| format!("DoT handshake warmup: {e}"))?;
     }
+    let dot_fresh_before = server.accepted_connections();
     let mut hs_samples = Vec::with_capacity(dot_handshakes_n);
     let mut hs_ok = 0usize;
     let mut hs_err = 0usize;
@@ -448,15 +454,25 @@ async fn bench_dot_and_reload(
         }
     }
     let hs_elapsed = hs_start.elapsed().as_secs_f64().max(1e-9);
+    let dot_fresh_accepted = server
+        .accepted_connections()
+        .saturating_sub(dot_fresh_before);
+    if dot_fresh_accepted != u64::try_from(hs_ok).unwrap_or(u64::MAX) {
+        return Err(format!(
+            "dot_fresh lifecycle violation: accepted_connections={dot_fresh_accepted} != completed={hs_ok}"
+        ));
+    }
     let handshake_report = HandshakeReport {
+        accepted_connections: dot_fresh_accepted,
+        completed: hs_ok,
+        errors: hs_err,
         handshakes_per_sec: round2((hs_ok as f64) / hs_elapsed),
         p50_us: round2(percentile_us(&mut hs_samples, 0.50)),
         p99_us: round2(percentile_us(&mut hs_samples, 0.99)),
-        completed: hs_ok,
-        errors: hs_err,
     };
 
-    // 2. Persistent DoT query throughput (reuses one pooled TLS 1.3 connection).
+    // 2. Persistent DoT query throughput (strictly verify accepted_connections == 1).
+    let dot_persist_before = server.accepted_connections();
     let persist_client = build_dot_upstream(SAN_ONE, &ca1_pem, Duration::from_secs(60))?;
     let warm_req = ExchangeRequest::new(
         query_wire.clone(),
@@ -493,17 +509,26 @@ async fn bench_dot_and_reload(
     }
     let q_elapsed = q_start.elapsed().as_secs_f64().max(1e-9);
     let cpu_after = read_self_cpu_secs();
+    let dot_persist_accepted = server
+        .accepted_connections()
+        .saturating_sub(dot_persist_before);
+    if dot_persist_accepted != 1 {
+        return Err(format!(
+            "dot_persistent lifecycle violation: accepted_connections={dot_persist_accepted} != 1"
+        ));
+    }
     let qps_per_core = match (cpu_before, cpu_after) {
         (Some(b), Some(a)) if a > b => Some(round2((q_ok as f64) / (a - b))),
         _ => None,
     };
     let dot_persistent_report = ThroughputReport {
+        accepted_connections: dot_persist_accepted,
+        completed: q_ok,
+        errors: q_err,
         qps: round2((q_ok as f64) / q_elapsed),
         qps_per_cpu_core: qps_per_core,
         p50_us: round2(percentile_us(&mut q_samples, 0.50)),
         p99_us: round2(percentile_us(&mut q_samples, 0.99)),
-        completed: q_ok,
-        errors: q_err,
     };
 
     // 7. Atomic TLS certificate reload under active DoT traffic.
@@ -566,7 +591,10 @@ async fn bench_dot_and_reload(
     Ok((handshake_report, dot_persistent_report, reload_report))
 }
 
-async fn bench_doh_persistent(doh_queries_n: usize) -> Result<DohThroughputReport, String> {
+async fn bench_doh_fresh_and_keepalive(
+    doh_fresh_n: usize,
+    doh_queries_n: usize,
+) -> Result<(HandshakeReport, DohThroughputReport), String> {
     let dir = TempDirGuard::new("doh")?;
     dir.write(
         "doh.example.zone",
@@ -610,7 +638,64 @@ file = "doh.example.zone"
     let doh_addr = runtime
         .local_doh_addr()
         .ok_or_else(|| String::from("DoH listener missing local address"))?;
+    let query_wire = build_query_wire(0x2001, "www.doh.example.")?;
 
+    // 3. Fresh DoH TLS 1.3 handshakes (strictly verify accepted_connections == completed).
+    let mut fresh_tls = TlsClientConfig::new(DOH_SAN);
+    fresh_tls.custom_ca_pem = Some(ca_pem.clone());
+    let mut fresh_ucfg = EncryptedUpstreamConfig::new(
+        EncryptedProtocol::Doh {
+            host: DOH_SAN.to_owned(),
+            path: String::from("/dns-query"),
+        },
+        fresh_tls,
+    );
+    fresh_ucfg.idle_timeout = Duration::ZERO;
+    let fresh_client =
+        EncryptedUpstream::new(&fresh_ucfg).map_err(|e| format!("build fresh DoH client: {e}"))?;
+    let fresh_before = runtime.doh_accepted_connections().unwrap_or(0);
+    let mut fresh_samples = Vec::with_capacity(doh_fresh_n);
+    let mut fresh_ok = 0usize;
+    let mut fresh_err = 0usize;
+    let fresh_start = Instant::now();
+    for i in 0..doh_fresh_n {
+        let id = u16::try_from((i.saturating_add(1)) & 0xFFFF).unwrap_or(1);
+        let mut q = query_wire.clone();
+        let bytes = id.to_be_bytes();
+        if let Some(hdr) = q.get_mut(..2) {
+            hdr.copy_from_slice(&bytes);
+        }
+        let req = ExchangeRequest::new(q, doh_addr, Duration::from_secs(5), TransportProtocol::Tcp);
+        let t0 = Instant::now();
+        match fresh_client.exchange(&req).await {
+            Ok(_) => {
+                fresh_samples.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+                fresh_ok = fresh_ok.saturating_add(1);
+            }
+            Err(_) => fresh_err = fresh_err.saturating_add(1),
+        }
+    }
+    let fresh_elapsed = fresh_start.elapsed().as_secs_f64().max(1e-9);
+    let fresh_accepted = runtime
+        .doh_accepted_connections()
+        .unwrap_or(0)
+        .saturating_sub(fresh_before);
+    if fresh_accepted != u64::try_from(fresh_ok).unwrap_or(u64::MAX) {
+        runtime.shutdown().await;
+        return Err(format!(
+            "doh_fresh lifecycle violation: accepted_connections={fresh_accepted} != completed={fresh_ok}"
+        ));
+    }
+    let doh_fresh_report = HandshakeReport {
+        accepted_connections: fresh_accepted,
+        completed: fresh_ok,
+        errors: fresh_err,
+        handshakes_per_sec: round2((fresh_ok as f64) / fresh_elapsed),
+        p50_us: round2(percentile_us(&mut fresh_samples, 0.50)),
+        p99_us: round2(percentile_us(&mut fresh_samples, 0.99)),
+    };
+
+    // 4. Persistent HTTP/1.1 Keep-Alive DoH (strictly verify accepted_connections == 1).
     let mut tls = TlsClientConfig::new(DOH_SAN);
     tls.custom_ca_pem = Some(ca_pem);
     let mut ucfg = EncryptedUpstreamConfig::new(
@@ -623,8 +708,8 @@ file = "doh.example.zone"
     ucfg.idle_timeout = Duration::from_secs(60);
     let client =
         EncryptedUpstream::new(&ucfg).map_err(|e| format!("build DoH upstream client: {e}"))?;
-    let query_wire = build_query_wire(0x2001, "www.doh.example.")?;
 
+    let ka_before = runtime.doh_accepted_connections().unwrap_or(0);
     let warm_req = ExchangeRequest::new(
         query_wire.clone(),
         doh_addr,
@@ -661,21 +746,32 @@ file = "doh.example.zone"
     let elapsed = t_start.elapsed().as_secs_f64().max(1e-9);
     let cpu_after = read_self_cpu_secs();
     let loaded_pss_kib = read_self_pss_kib();
+    let ka_accepted = runtime
+        .doh_accepted_connections()
+        .unwrap_or(0)
+        .saturating_sub(ka_before);
     runtime.shutdown().await;
+    if ka_accepted != 1 {
+        return Err(format!(
+            "doh_keepalive lifecycle violation: accepted_connections={ka_accepted} != 1"
+        ));
+    }
 
     let qps_per_core = match (cpu_before, cpu_after) {
         (Some(b), Some(a)) if a > b => Some(round2((ok as f64) / (a - b))),
         _ => None,
     };
-    Ok(DohThroughputReport {
+    let doh_keepalive_report = DohThroughputReport {
+        accepted_connections: ka_accepted,
+        completed: ok,
+        errors: err,
         qps: round2((ok as f64) / elapsed),
         qps_per_cpu_core: qps_per_core,
         p50_us: round2(percentile_us(&mut samples, 0.50)),
         p99_us: round2(percentile_us(&mut samples, 0.99)),
         loaded_pss_kib,
-        completed: ok,
-        errors: err,
-    })
+    };
+    Ok((doh_fresh_report, doh_keepalive_report))
 }
 
 fn bench_verify_alg(
@@ -975,15 +1071,14 @@ async fn main() -> ExitCode {
         }
     };
 
-    let (dot_handshakes, dot_persistent, cert_reload) = match bench_dot_and_reload(100, 1_000).await
-    {
+    let (dot_fresh, dot_persistent, cert_reload) = match bench_dot_and_reload(100, 1_000).await {
         Ok(v) => v,
         Err(e) => {
             eprintln!("error (dot/reload): {e}");
             return ExitCode::FAILURE;
         }
     };
-    let doh_persistent = match bench_doh_persistent(1_000).await {
+    let (doh_fresh, doh_keepalive) = match bench_doh_fresh_and_keepalive(100, 1_000).await {
         Ok(v) => v,
         Err(e) => {
             eprintln!("error (doh): {e}");
@@ -1008,12 +1103,14 @@ async fn main() -> ExitCode {
     let report = CryptoBenchReport {
         schema_version: 1,
         kind: "cyphr_crypto_benchmark",
+        cyphr_version: "0.1.1",
         commit: git_head_short(),
         timestamp_utc: timestamp_utc(),
         host: read_host_info(),
-        dot_handshakes,
+        dot_fresh,
         dot_persistent,
-        doh_persistent,
+        doh_fresh,
+        doh_keepalive,
         dnssec_verify,
         dnssec_sign,
         signed_axfr,

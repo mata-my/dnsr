@@ -3,6 +3,7 @@
 
 use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -400,6 +401,7 @@ impl BoundDotServer {
         let in_flight = Arc::new(Semaphore::new(self.cfg.max_in_flight.max(1)));
         let conn_sem = Arc::new(Semaphore::new(self.cfg.max_tcp_connections.max(1)));
         let per_ip = Arc::new(PerIpConnLimiter::new(self.cfg.max_connections_per_ip));
+        let accepted_connections = Arc::new(AtomicU64::new(0));
         let handler = Arc::new(self.handler);
         let mut tasks = Vec::with_capacity(self.listeners.len());
 
@@ -408,6 +410,7 @@ impl BoundDotServer {
             let in_flight = Arc::clone(&in_flight);
             let conn_sem = Arc::clone(&conn_sem);
             let per_ip = Arc::clone(&per_ip);
+            let accepted_connections = Arc::clone(&accepted_connections);
             let handler = Arc::clone(&handler);
             let idle_timeout = self.cfg.tcp_idle_timeout;
             let read_timeout = self.cfg.tcp_read_timeout;
@@ -422,6 +425,7 @@ impl BoundDotServer {
                 in_flight,
                 conn_sem,
                 per_ip,
+                accepted_connections,
                 max_queries_per_conn,
                 idle_timeout,
                 read_timeout,
@@ -433,6 +437,7 @@ impl BoundDotServer {
         RunningDotServer {
             local_addrs: self.local_addrs,
             acceptor: self.acceptor,
+            accepted_connections,
             shutdown_tx,
             tasks,
         }
@@ -443,6 +448,7 @@ impl BoundDotServer {
 pub struct RunningDotServer {
     local_addrs: Vec<SocketAddr>,
     acceptor: Arc<RwLock<Arc<TlsAcceptor>>>,
+    accepted_connections: Arc<AtomicU64>,
     shutdown_tx: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
 }
@@ -505,6 +511,12 @@ impl RunningDotServer {
         &self.local_addrs
     }
 
+    /// Returns the total number of completed TLS handshakes accepted by this listener.
+    #[must_use]
+    pub fn accepted_connections(&self) -> u64 {
+        self.accepted_connections.load(Ordering::Relaxed)
+    }
+
     /// Validates `new_cert` and builds a [`PreparedTlsConfig`] without modifying this listener.
     pub fn prepare_cert(new_cert: &TlsServerCertConfig) -> Result<PreparedTlsConfig, TlsError> {
         ReloadableTlsAcceptor::prepare_cert(new_cert)
@@ -541,6 +553,7 @@ async fn run_dot_listener(
     in_flight: Arc<Semaphore>,
     conn_sem: Arc<Semaphore>,
     per_ip: Arc<PerIpConnLimiter>,
+    accepted_connections: Arc<AtomicU64>,
     max_queries_per_conn: usize,
     idle_timeout: Duration,
     read_timeout: Duration,
@@ -580,6 +593,7 @@ async fn run_dot_listener(
                 let active_acceptor = Arc::clone(&acceptor.read().unwrap_or_else(|err| err.into_inner()));
                 let handler = Arc::clone(&handler);
                 let in_flight = Arc::clone(&in_flight);
+                let accepted_connections = Arc::clone(&accepted_connections);
                 let conn_shutdown = shutdown_rx.clone();
                 conns.spawn(handle_dot_conn(
                     stream,
@@ -589,6 +603,7 @@ async fn run_dot_listener(
                     in_flight,
                     permit,
                     per_ip_guard,
+                    accepted_connections,
                     max_queries_per_conn,
                     idle_timeout,
                     read_timeout,
@@ -610,6 +625,7 @@ async fn handle_dot_conn(
     in_flight: Arc<Semaphore>,
     _conn_permit: OwnedSemaphorePermit,
     _per_ip_guard: PerIpConnGuard,
+    accepted_connections: Arc<AtomicU64>,
     max_queries_per_conn: usize,
     idle_timeout: Duration,
     read_timeout: Duration,
@@ -619,6 +635,7 @@ async fn handle_dot_conn(
     let Ok(Ok(mut stream)) = tokio::time::timeout(read_timeout, acceptor.accept(tcp)).await else {
         return;
     };
+    accepted_connections.fetch_add(1, Ordering::Relaxed);
 
     let mut len_buf = [0u8; TCP_LEN_PREFIX_BYTES];
     let mut query_buf: Vec<u8> = Vec::with_capacity(4096);
