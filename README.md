@@ -116,48 +116,51 @@ Controlled 2x2x2 UDP scaling matrix (20,000 queries per cell, 3 repetitions, 0.0
 
 Raising client concurrency from 16 to 64 increased median QPS across every pair (5% to 18%). Doubling workers from 4 to 8 stayed near or below parity (0.88x to 0.99x), spreading across 4 loopback addresses did not improve throughput over 1 address, and client CPU matched or exceeded server CPU in 7 of 8 cells. Isolating multi-worker server scaling beyond 4 cores requires a separate multi-core load generator process on dedicated cores.
 
-Controlled separate-process alternating A/B and 4-way observability isolation reproducibility ([coverage/evidence/r4-perf-reproducibility.json](coverage/evidence/r4-perf-reproducibility.json), clean detached worktrees, working tree clean, rustc 1.100.0, AMD EPYC 9V45, 16 vCPUs, virtualized CPU governor, 4 pinned server cores vs 12 pinned dnsperf cores, 3 rotating repetitions, RCODE-validated with 0 lost queries, 0 unexpected RCODEs, and matching successful QPS across every workload):
+Controlled separate-process alternating A/B and 4-way observability isolation reproducibility ([coverage/evidence/r4-perf-reproducibility.json](coverage/evidence/r4-perf-reproducibility.json), clean detached worktrees, working tree clean, rustc 1.100.0, AMD EPYC 9V45, 16 vCPUs, virtualized CPU governor, 4 pinned server cores vs 12 pinned dnsperf cores, 3 rotating repetitions, RCODE-validated with 0 unexpected RCODEs):
 
-| Experiment | Baseline (ring-backed) | Candidate (pure-Rust cyphr 0.1.0) | Delta QPS | Delta QPS / core | Delta latency |
+| Experiment | Baseline (ring-backed) | Candidate (pure-Rust cyphr 0.1.1) | Delta QPS | Delta QPS / core | Delta latency |
 |---|---|---|---:|---:|---:|
-| Revision A/B UDP (15 s) | `79d0dac`: 74,867 QPS (136,196/core, 0.55 cores, 1,148.0 us, 8,980 KiB PSS) | `df54346`: 74,936 QPS (139,146/core, 0.54 cores, 1,149.0 us, 9,471 KiB PSS) | +0.09% | +2.17% | +0.09% |
-| Revision A/B TCP (10 s) | `79d0dac`: 55,465 QPS (306,586/core, 0.18 cores, 1,590.0 us, 10,178 KiB PSS) | `df54346`: 51,902 QPS (316,529/core, 0.16 cores, 1,734.0 us, 10,703 KiB PSS) | -6.42% | +3.24% | +9.06% |
+| Revision A/B UDP (15 s) | `79d0dac`: 171,416 QPS (135,474/core, 1.27 cores, 450.0 us, 9,397 KiB PSS, 0 lost, comparative throttled) | `0b4668d`: 171,981 QPS (133,697/core, 1.28 cores, 435.0 us, 9,395 KiB PSS, 0 lost, comparative throttled) | +0.33% | -1.31% | -3.33% |
+| Revision A/B TCP (10 s) | `79d0dac`: 193,899 QPS (178,392/core, 1.09 cores, 228.0 us, 11,402 KiB PSS, 171 lost, invalid) | `0b4668d`: 223,077 QPS (208,296/core, 1.08 cores, 242.0 us, 10,275 KiB PSS, 0 lost, comparative throttled) | +15.05% | +16.76% | +6.14% |
 
-4-way observability isolation on `df54346` (15 s UDP, 3 rotating repetitions, Admin HTTP enabled in all four modes, 0 lost and 0 unexpected RCODEs across every mode):
+All runs except the baseline TCP run are classified as comparative throttled (0 lost queries under a virtualized CPU governor). The baseline TCP run on `79d0dac` lost 171 queries across 3 repetitions (median 54 lost) and is classified as invalid, so the TCP deltas are informational only.
 
-| Mode | Median QPS | QPS / core | CPU cores | Avg Lat (us) | Loaded PSS (KiB) |
-|---|---:|---:|---:|---:|---:|
-| Admin HTTP only (all histograms and view counters off) | 275,729 | 140,469 | 2.01 | 317.0 | 6,164 |
-| Counters only (view counters on, all histograms off) | 151,300 | 136,356 | 1.17 | 459.0 | 6,353 |
-| Global histograms + view counters (view histograms off) | 247,081 | 130,800 | 1.98 | 360.0 | 6,299 |
-| Counters + global and per-view histograms | 264,381 | 132,507 | 2.03 | 298.0 | 6,271 |
+4-way observability isolation on `0b4668d` (15 s UDP, 3 rotating repetitions, Admin HTTP enabled in all four modes, all classified comparative throttled, 0 lost and 0 unexpected RCODEs across every mode):
 
-CPU-normalized QPS/core deltas (preferred under virtualized CPU throttling where raw QPS tracks allocated vCPU time): view counters vs Admin-only -2.93%, global histograms + view counters vs counters-only -4.07%, all histograms vs counters-only -2.82%, all histograms vs global-only +1.31%, global histograms + view counters vs Admin-only -6.88%, and all histograms vs Admin-only -5.67%. Counters-only and Admin-only skip per-query latency clock reads and global latency histogram updates so no fabricated zero-microsecond samples are recorded.
+| Mode | Median QPS | QPS / core | CPU cores | Avg Lat (us) | Loaded PSS (KiB) | Validity |
+|---|---:|---:|---:|---:|---:|---|
+| Admin HTTP only (all histograms and view counters off) | 121,150 | 135,827 | 0.89 | 643.0 | 6,321 | comparative throttled |
+| Counters only (view counters on, all histograms off) | 213,687 | 129,821 | 1.62 | 254.0 | 6,255 | comparative throttled |
+| Global histograms + view counters (view histograms off) | 187,377 | 133,849 | 1.40 | 355.0 | 6,348 | comparative throttled |
+| Counters + global and per-view histograms | 206,077 | 128,761 | 1.60 | 284.0 | 6,319 | comparative throttled |
 
-Dedicated pure-Rust cyphr cryptography benchmark ([coverage/evidence/r4-cyphr-crypto.json](coverage/evidence/r4-cyphr-crypto.json), zero errors across all 7 workloads on `df54346`):
+CPU-normalized QPS/core deltas (preferred under virtualized CPU throttling where raw QPS tracks allocated vCPU time): view counters vs Admin-only -4.42%, global histograms + view counters vs counters-only +3.10%, all histograms vs counters-only -0.82%, all histograms vs global-only -3.80%, global histograms + view counters vs Admin-only -1.46%, and all histograms vs Admin-only -5.20%. Counters-only and Admin-only skip per-query latency clock reads and global latency histogram updates so no fabricated zero-microsecond samples are recorded.
 
-| Workload | Measured result |
-|---|---|
-| DoT TLS 1.3 hybrid handshakes (100 completed) | 1,561.42 hs/s, p50 641.41 us, p99 694.16 us |
-| DoT persistent queries (1,000 completed) | 32,137.85 QPS, p50 30.63 us, p99 42.51 us |
-| DoH persistent queries (1,000 completed) | 1,416.88 QPS (1,315.79 QPS/core), p50 704.14 us, p99 806.30 us, 8,191 KiB PSS |
-| DNSSEC verify (Ed25519 / P-256 / P-384 / RSA-2048 SHA-256) | 28,759.57 / 7,436.20 / 2,064.18 / 19,978.78 ops/s (34.77 / 134.48 / 484.45 / 50.05 us avg) |
-| DNSSEC sign (Ed25519 / P-256) | 21,821.07 / 4,056.35 rrsets/s (45.83 / 246.53 us avg) |
-| TSIG-signed streaming AXFR (10,000 records) | 114,541.47 rec/s, 87.30 ms, single-process 21,602 KiB PSS / 24,832 KiB peak RSS |
-| Live atomic DoT cert reload under load | 1,026.18 us reload latency, 2,368 in-flight OK, 0 failed, new cert served |
+Dedicated pure-Rust cyphr 0.1.1 cryptography benchmark ([coverage/evidence/r4-cyphr-crypto.json](coverage/evidence/r4-cyphr-crypto.json), zero errors across all 8 lifecycle-verified workloads on `0b4668d`):
 
-Single-process `signed_axfr` PSS/RSS reflects the combined client and server binary after prior benchmark workloads rather than an isolated server process.
+| Workload | Accepted / Completed | Measured result |
+|---|---|---|
+| DoT fresh TLS 1.3 hybrid handshakes | 100 / 100 | 1,025.62 hs/s, p50 958.87 us, p99 1,666.34 us |
+| DoT persistent queries | 1 / 1,000 | 24,455.83 QPS (33,333.33 QPS/core), p50 38.87 us, p99 59.45 us |
+| DoH fresh TLS 1.3 hybrid handshakes | 100 / 100 | 991.83 hs/s, p50 983.76 us, p99 1,817.58 us |
+| DoH HTTP/1.1 keep-alive queries | 1 / 1,000 | 15,667.11 QPS (14,285.71 QPS/core), p50 59.88 us, p99 95.63 us, 8,059 KiB PSS |
+| DNSSEC verify (Ed25519 / P-256 / P-384 / RSA-2048 SHA-256) | — | 23,512.19 / 5,146.35 / 1,418.95 / 14,068.55 ops/s (42.53 / 194.31 / 704.75 / 71.08 us avg) |
+| DNSSEC sign (Ed25519 / P-256) | — | 26,085.22 / 2,947.46 rrsets/s (38.34 / 339.27 us avg) |
+| TSIG-signed streaming AXFR (10,000 records) | — | 73,382.57 rec/s, 136.27 ms, single-process 21,358 KiB PSS / 24,684 KiB peak RSS |
+| Live atomic DoT cert reload under load | — | 1,504.55 us reload latency, 1,672 in-flight OK, 0 failed, new cert served |
 
-BIND migration auditor scale benchmark ([coverage/evidence/r4-migration-scale.json](coverage/evidence/r4-migration-scale.json), merged sorted disjoint intervals on `df54346`):
+Server-side DoH HTTP/1.1 keep-alive reuses a single TLS connection across all 1,000 queries (11.1x the earlier single-request-per-connection baseline of 1,416.88 QPS). Single-process `signed_axfr` PSS/RSS reflects the combined client and server binary after prior benchmark workloads rather than an isolated server process.
 
-| Tier | Views | CIDRs | Total ms | Peak RSS (KiB) | Probes | Assurance | Namespace matrix |
-|---|---:|---:|---:|---:|---:|---|---|
-| Small organization | 10 | 100 | 0.66 | 3,604 | 113 | probe verified | true |
-| University | 100 | 10,000 | 59.87 | 15,280 | 4,000 | translated | true |
-| Large government | 500 | 50,000 | 1,012.35 | 61,228 | 4,000 | translated | true |
-| Stress qualification | 1,000 | 100,000 | 2,823.78 | 121,244 | 4,000 | translated | true |
+BIND migration auditor scale benchmark ([coverage/evidence/r4-migration-scale.json](coverage/evidence/r4-migration-scale.json), merged sorted disjoint intervals on `0b4668d`, interactive 4,000-probe cap vs full qualification):
 
-At 100 to 1,000 views, namespace-matrix verification passes while selector equivalence fails closed to translated when the 4,000-probe budget cap is reached.
+| Tier | Views | CIDRs | Interactive (ms / RSS / probes / assurance) | Full qualification (ms / RSS / probes / assurance) | Namespace matrix |
+|---|---:|---:|---|---|---|
+| Small organization | 10 | 100 | 0.72 / 3,652 KiB / 113 / probe verified | 3.61 / 3,728 KiB / 113 / probe verified | true |
+| University | 100 | 10,000 | 130.65 / 15,020 KiB / 4,000 / translated | 200.28 / 16,696 KiB / 10,103 / probe verified | true |
+| Large government | 500 | 50,000 | 1,667.72 / 61,144 KiB / 4,000 / translated | 2,920.37 / 68,964 KiB / 50,503 / probe verified | true |
+| Stress qualification | 1,000 | 100,000 | 5,703.17 / 121,776 KiB / 4,000 / translated | 11,997.13 / 134,388 KiB / 101,003 / probe verified | true |
+
+Interactive mode caps selector probes at 4,000 and fails closed to translated above 10 views. Full qualification (`--full` or `--max-probes`) evaluates every generated probe and reaches probe verified across all four tiers up to 1,000 views and 100,000 CIDRs.
 
 Operational qualification ([coverage/evidence/r4-operational-soak.json](coverage/evidence/r4-operational-soak.json)):
 
@@ -196,10 +199,10 @@ See [benchmarks/README.md](benchmarks/README.md) for methodology.
 
 | Area | Capabilities | Standards |
 |---|---|---|
-| **Full DNS Views** | Match source IP, Linux wildcard UDP PKTINFO destination IP (batched), verified TSIG key, or recursion flag via flat-arena compressed IPv4/IPv6 CIDR trie, share zone sets, compose ordered policy sets, isolate per-view caches by default, audit multi-file BIND `named.conf` bundles read-only (`dnsr bind-audit --root`, optional `bind-migration` feature excluded from `dnsrd`) with exact IPv4/IPv6 interval-subtraction coverage, full vs partial shadowing classification, independent single-predicate-flip negative coverage checks, live BIND differential migration interop, scope-aware directive classification, and redacted secrets, detect shadowed or overlapping views, and simulate queries with dual-mode view comparison (namespaces and effective) | RFC 1035, 8945 |
+| **Full DNS Views** | Match source IP, Linux wildcard UDP PKTINFO destination IP (batched), verified TSIG key, or recursion flag via flat-arena compressed IPv4/IPv6 CIDR trie, share zone sets, compose ordered policy sets, isolate per-view caches by default, audit multi-file BIND `named.conf` bundles read-only (`dnsr bind-audit --root`, optional `bind-migration` feature excluded from `dnsrd`) with exact IPv4/IPv6 interval-subtraction coverage, full vs partial shadowing classification, independent single-predicate-flip negative coverage checks, interactive and full (`--full` / `--max-probes`) selector qualification, live BIND differential migration interop, scope-aware directive classification, and redacted secrets, detect shadowed or overlapping views, and simulate queries with dual-mode view comparison (namespaces and effective) | RFC 1035, 8945 |
 | **Authoritative DNS** | Streaming AXFR and IXFR, automated secondary replication with NOTIFY, dynamic updates with TSIG access lists, ZONEMD, catalog zones, NSID, CHAOS identity hiding | RFC 1035, 1995, 1996, 2136, 4592, 5001, 5936, 8945, 8976, 9432 |
 | **DNSSEC** | Pure-Rust `cyphr` cryptography (zero C/native crypto dependencies such as `ring`, `openssl`, or `aws-lc`), typed trust chains, NSEC and NSEC3 proofs with modern defaults, inline signing, ZSK/KSK rollover, BIND key import, automated trust anchors, negative trust anchors | RFC 4034, 4035, 5011, 5155, 6840, 7646, 9276 |
-| **Encrypted & fast transport** | `SO_REUSEPORT` multi-worker UDP, pipelined TCP, pure-Rust `cyphr-tls` DoT and DoH listeners (TLS 1.3 with hybrid post-quantum key exchange and TLS 1.2 compatibility) with atomic certificate reload | RFC 7766, 7858, 8484, 9715 |
+| **Encrypted & fast transport** | `SO_REUSEPORT` multi-worker UDP, pipelined TCP, pure-Rust `cyphr-tls` DoT and HTTP/1.1 keep-alive DoH listeners (TLS 1.3 with hybrid post-quantum key exchange and TLS 1.2 compatibility), per-endpoint pooled encrypted upstreams with explicit bootstrap modes (`pinned`, `bootstrap`, `system`, `lkg`), and atomic certificate reload | RFC 7766, 7858, 8484, 9715 |
 | **Protective DNS & filtering** | Client admission control, conditional forwarding, named upstream groups with failover and serve-stale, response-phase RPZ for IP, NSIP, NSDNAME, and CNAME, truncate and mirror actions, hit counters, DNS64 | RFC 6147, 8767, 8914, 9520 |
 | **Abuse & rebinding defense** | Sharded per-subnet rate limiting with TCP slip, per-IP TCP and DoT connection limits, interoperable DNS Cookies, case randomization, selective EDNS Client Subnet, DNS rebinding guard covering private, loopback, transition, and special-use IPv4/IPv6 ranges plus HTTPS and SVCB hints | RFC 7871, 7873, 9018, 9460 |
 | **Operations & privacy** | Zero-drop hot reloads, compare-and-swap, instant rollback, fail-fast listener startup with worker-health `/healthz` and `/readyz`, sharded lock-free cache-line-aligned per-view Prometheus metrics with independent global and per-view counter and latency histogram toggles, secret-free recovery bundles written with private permissions, zeroized key material, server-side role-bound admin tokens (`DNSR_ADMIN_AUTH_TOKEN`, `DNSR_ADMIN_OPERATOR_TOKEN`, `DNSR_ADMIN_READONLY_TOKEN`), optional native admin HTTPS, fail-closed access and redaction defaults | — |

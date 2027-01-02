@@ -1,65 +1,77 @@
 {
   "schema_version": 1,
   "kind": "cyphr_crypto_benchmark",
-  "commit": "df54346",
-  "timestamp_utc": "2027-01-02T08:01:27Z",
+  "cyphr_version": "0.1.1",
+  "commit": "0b4668d",
+  "timestamp_utc": "2027-01-02T08:48:50Z",
   "host": {
     "cpu_model": "AMD EPYC 9V45 96-Core Processor",
     "vcpus": 16,
     "os": "linux",
     "arch": "x86_64"
   },
-  "dot_handshakes": {
-    "handshakes_per_sec": 1561.42,
-    "p50_us": 641.41,
-    "p99_us": 694.16,
+  "dot_fresh": {
+    "accepted_connections": 100,
     "completed": 100,
-    "errors": 0
+    "errors": 0,
+    "handshakes_per_sec": 1025.62,
+    "p50_us": 958.87,
+    "p99_us": 1666.34
   },
   "dot_persistent": {
-    "qps": 32137.85,
-    "qps_per_cpu_core": 50000.0,
-    "p50_us": 30.63,
-    "p99_us": 42.51,
+    "accepted_connections": 1,
     "completed": 1000,
-    "errors": 0
+    "errors": 0,
+    "qps": 24455.83,
+    "qps_per_cpu_core": 33333.33,
+    "p50_us": 38.87,
+    "p99_us": 59.45
   },
-  "doh_persistent": {
-    "qps": 1416.88,
-    "qps_per_cpu_core": 1315.79,
-    "p50_us": 704.14,
-    "p99_us": 806.3,
-    "loaded_pss_kib": 8191,
+  "doh_fresh": {
+    "accepted_connections": 100,
+    "completed": 100,
+    "errors": 0,
+    "handshakes_per_sec": 991.83,
+    "p50_us": 983.76,
+    "p99_us": 1817.58
+  },
+  "doh_keepalive": {
+    "accepted_connections": 1,
     "completed": 1000,
-    "errors": 0
+    "errors": 0,
+    "qps": 15667.11,
+    "qps_per_cpu_core": 14285.71,
+    "p50_us": 59.88,
+    "p99_us": 95.63,
+    "loaded_pss_kib": 8059
   },
   "dnssec_verify": {
-    "ed25519_ops_per_sec": 28759.57,
-    "ed25519_avg_us": 34.77,
-    "ecdsa_p256_ops_per_sec": 7436.2,
-    "ecdsa_p256_avg_us": 134.48,
-    "ecdsa_p384_ops_per_sec": 2064.18,
-    "ecdsa_p384_avg_us": 484.45,
-    "rsa2048_sha256_ops_per_sec": 19978.78,
-    "rsa2048_sha256_avg_us": 50.05
+    "ed25519_ops_per_sec": 23512.19,
+    "ed25519_avg_us": 42.53,
+    "ecdsa_p256_ops_per_sec": 5146.35,
+    "ecdsa_p256_avg_us": 194.31,
+    "ecdsa_p384_ops_per_sec": 1418.95,
+    "ecdsa_p384_avg_us": 704.75,
+    "rsa2048_sha256_ops_per_sec": 14068.55,
+    "rsa2048_sha256_avg_us": 71.08
   },
   "dnssec_sign": {
-    "ed25519_rrsets_per_sec": 21821.07,
-    "ed25519_avg_us": 45.83,
-    "ecdsa_p256_rrsets_per_sec": 4056.35,
-    "ecdsa_p256_avg_us": 246.53
+    "ed25519_rrsets_per_sec": 26085.22,
+    "ed25519_avg_us": 38.34,
+    "ecdsa_p256_rrsets_per_sec": 2947.46,
+    "ecdsa_p256_avg_us": 339.27
   },
   "signed_axfr": {
     "records": 10000,
-    "records_per_sec": 114541.47,
-    "elapsed_ms": 87.3,
-    "loaded_pss_kib": 21602,
-    "peak_rss_kib": 24832,
+    "records_per_sec": 73382.57,
+    "elapsed_ms": 136.27,
+    "loaded_pss_kib": 21358,
+    "peak_rss_kib": 24684,
     "errors": 0
   },
   "cert_reload": {
-    "reload_latency_us": 1026.18,
-    "in_flight_queries_ok": 2368,
+    "reload_latency_us": 1504.55,
+    "in_flight_queries_ok": 1672,
     "in_flight_queries_failed": 0,
     "new_cert_served": true
   }

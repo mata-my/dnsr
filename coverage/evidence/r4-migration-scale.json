@@ -1,52 +1,92 @@
 {
   "schema_version": 1,
   "kind": "migration_auditor_scale_benchmark",
-  "commit": "df54346",
-  "timestamp_utc": "2027-01-02T08:01:40Z",
+  "commit": "0b4668d",
+  "timestamp_utc": "2027-01-02T08:49:26Z",
   "tiers": [
     {
       "tier": "small_org",
       "views": 10,
       "cidrs": 100,
-      "total_ms": 0.66,
-      "peak_rss_kib": 3604,
-      "probes_evaluated": 113,
-      "assurance_level": "probe_verified",
-      "selector_equivalence_verified": true,
-      "namespace_matrix_verified": true
+      "interactive": {
+        "total_ms": 0.72,
+        "peak_rss_kib": 3652,
+        "probes_evaluated": 113,
+        "assurance_level": "probe_verified",
+        "selector_equivalence_verified": true,
+        "namespace_matrix_verified": true
+      },
+      "full_qualification": {
+        "total_ms": 3.61,
+        "peak_rss_kib": 3728,
+        "probes_evaluated": 113,
+        "assurance_level": "probe_verified",
+        "selector_equivalence_verified": true,
+        "namespace_matrix_verified": true
+      }
     },
     {
       "tier": "university",
       "views": 100,
       "cidrs": 10000,
-      "total_ms": 59.87,
-      "peak_rss_kib": 15280,
-      "probes_evaluated": 4000,
-      "assurance_level": "translated",
-      "selector_equivalence_verified": false,
-      "namespace_matrix_verified": true
+      "interactive": {
+        "total_ms": 130.65,
+        "peak_rss_kib": 15020,
+        "probes_evaluated": 4000,
+        "assurance_level": "translated",
+        "selector_equivalence_verified": false,
+        "namespace_matrix_verified": true
+      },
+      "full_qualification": {
+        "total_ms": 200.28,
+        "peak_rss_kib": 16696,
+        "probes_evaluated": 10103,
+        "assurance_level": "probe_verified",
+        "selector_equivalence_verified": true,
+        "namespace_matrix_verified": true
+      }
     },
     {
       "tier": "large_gov",
       "views": 500,
       "cidrs": 50000,
-      "total_ms": 1012.35,
-      "peak_rss_kib": 61228,
-      "probes_evaluated": 4000,
-      "assurance_level": "translated",
-      "selector_equivalence_verified": false,
-      "namespace_matrix_verified": true
+      "interactive": {
+        "total_ms": 1667.72,
+        "peak_rss_kib": 61144,
+        "probes_evaluated": 4000,
+        "assurance_level": "translated",
+        "selector_equivalence_verified": false,
+        "namespace_matrix_verified": true
+      },
+      "full_qualification": {
+        "total_ms": 2920.37,
+        "peak_rss_kib": 68964,
+        "probes_evaluated": 50503,
+        "assurance_level": "probe_verified",
+        "selector_equivalence_verified": true,
+        "namespace_matrix_verified": true
+      }
     },
     {
       "tier": "stress_qual",
       "views": 1000,
       "cidrs": 100000,
-      "total_ms": 2823.78,
-      "peak_rss_kib": 121244,
-      "probes_evaluated": 4000,
-      "assurance_level": "translated",
-      "selector_equivalence_verified": false,
-      "namespace_matrix_verified": true
+      "interactive": {
+        "total_ms": 5703.17,
+        "peak_rss_kib": 121776,
+        "probes_evaluated": 4000,
+        "assurance_level": "translated",
+        "selector_equivalence_verified": false,
+        "namespace_matrix_verified": true
+      },
+      "full_qualification": {
+        "total_ms": 11997.13,
+        "peak_rss_kib": 134388,
+        "probes_evaluated": 101003,
+        "assurance_level": "probe_verified",
+        "selector_equivalence_verified": true,
+        "namespace_matrix_verified": true
+      }
     }
   ]
 }
