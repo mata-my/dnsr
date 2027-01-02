@@ -6,13 +6,17 @@
 set -euo pipefail
 
 VERSION="${1:?usage: stamp_version.sh <version>}"
+if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+    echo "::error::Invalid semver version: $VERSION" >&2
+    exit 1
+fi
 
 CURRENT=$(cargo metadata --no-deps --format-version=1 \
     | jq -r '.packages[] | select(.name == "dnsr") | .version')
 
 if [[ "$VERSION" != "$CURRENT" ]]; then
-    perl -i -pe 'if (!$done && /^version = "/) { s/^version = ".*"/version = "'"$VERSION"'"/; $done=1 }' Cargo.toml
-    perl -i -pe 's/(^dnsr(?:-[a-z0-9-]+)? = \{ version = ")[^"]*(")/$1'"$VERSION"'$2/g' Cargo.toml
+    STAMP_VERSION="$VERSION" perl -i -pe 'if (!$done && /^version = "/) { s/^version = ".*"/version = "$ENV{STAMP_VERSION}"/; $done=1 }' Cargo.toml
+    STAMP_VERSION="$VERSION" perl -i -pe 's/(^dnsr(?:-[a-z0-9-]+)? = \{ version = ")[^"]*(")/${1}$ENV{STAMP_VERSION}${2}/g' Cargo.toml
     echo "Stamped dnsr workspace: $CURRENT -> $VERSION"
 else
     echo "Version already $VERSION, verifying internal pins."

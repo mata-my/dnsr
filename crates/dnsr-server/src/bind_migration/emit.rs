@@ -801,8 +801,38 @@ fn verify_selector_equivalence_with_names(
 
     // 2. Targeted positive probes across EVERY selector alternative (plus residual uncovered
     //    CIDR probes and overlap probes) and single-predicate-flip negative probes.
-    let outside_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 250));
-    let outside_dest = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 251));
+    let v4_all = CidrNet::parse("0.0.0.0/0");
+    let v6_all = CidrNet::parse("::/0");
+    let pick_outside_ip = |preferred: IpAddr, nets: &[CidrNet]| -> Option<IpAddr> {
+        if !nets.iter().any(|n| n.contains(preferred)) {
+            return Some(preferred);
+        }
+        v4_all
+            .and_then(|t| find_uncovered_ip(t, nets))
+            .or_else(|| v6_all.and_then(|t| find_uncovered_ip(t, nets)))
+    };
+
+    let all_client_nets: Vec<CidrNet> = bind_views
+        .iter()
+        .flat_map(|v| v.clients.iter())
+        .filter(|c| !c.eq_ignore_ascii_case("any") && !c.starts_with('!'))
+        .filter_map(|c| parse_ip_or_net(c))
+        .collect();
+    let all_dest_nets: Vec<CidrNet> = bind_views
+        .iter()
+        .flat_map(|v| v.destinations.iter())
+        .filter(|d| !d.eq_ignore_ascii_case("any") && !d.starts_with('!'))
+        .filter_map(|d| parse_ip_or_net(d))
+        .collect();
+    let global_outside_client = pick_outside_ip(
+        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 250)),
+        &all_client_nets,
+    );
+    let global_outside_dest =
+        pick_outside_ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 251)), &all_dest_nets);
+    let neutral_client_ip =
+        global_outside_client.unwrap_or(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 250)));
+
     type ProbeKey = (IpAddr, Option<IpAddr>, Option<String>, bool);
     #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
     enum PredKind {
@@ -816,8 +846,10 @@ fn verify_selector_equivalence_with_names(
     let mut negative_requirements: BTreeMap<ProbeKey, Vec<(usize, PredKind)>> = BTreeMap::new();
     let mut active_predicates: Vec<Vec<PredKind>> = vec![Vec::new(); bind_views.len()];
     let mut satisfied_neg_preds: Vec<BTreeSet<PredKind>> = vec![BTreeSet::new(); bind_views.len()];
-    probe_set.insert((outside_ip, None, None, false));
-    probe_set.insert((outside_ip, None, None, true));
+    if let Some(out_ip) = global_outside_client {
+        probe_set.insert((out_ip, None, None, false));
+        probe_set.insert((out_ip, None, None, true));
+    }
 
     let view_client_nets: Vec<Vec<CidrNet>> = bind_views
         .iter()
@@ -856,7 +888,7 @@ fn verify_selector_equivalence_with_names(
         let rd_only = v.match_recursive_only == Some(true);
 
         let client_samples: Vec<IpAddr> = if client_nets.is_empty() {
-            vec![outside_ip]
+            vec![neutral_client_ip]
         } else {
             client_nets.iter().map(|n| n.sample_ip()).collect()
         };
@@ -871,7 +903,7 @@ fn verify_selector_equivalence_with_names(
             all_keys.iter().cloned().map(Some).collect()
         };
 
-        let base_client = client_samples.first().copied().unwrap_or(outside_ip);
+        let base_client = client_samples.first().copied().unwrap_or(neutral_client_ip);
         let base_dest = dest_samples.first().copied().flatten();
         let base_key = key_samples.first().cloned().flatten();
 
@@ -965,8 +997,10 @@ fn verify_selector_equivalence_with_names(
             probe_set.insert((base_client, base_dest, None, true));
         }
         if let Some(ref k) = base_key {
-            probe_set.insert((outside_ip, base_dest, Some(k.clone()), false));
-            probe_set.insert((outside_ip, base_dest, Some(k.clone()), true));
+            if let Some(out_ip) = global_outside_client {
+                probe_set.insert((out_ip, base_dest, Some(k.clone()), false));
+                probe_set.insert((out_ip, base_dest, Some(k.clone()), true));
+            }
             if !client_nets.is_empty() {
                 probe_set.insert((base_client, base_dest, Some(k.clone()), rd_only));
             }
@@ -977,18 +1011,26 @@ fn verify_selector_equivalence_with_names(
         let active_dest = !dest_nets.is_empty() && !has_dest_any;
         let active_key = !all_keys.is_empty();
         if let Some(preds) = active_predicates.get_mut(v_idx) {
-            if active_client {
+            if active_client
+                && let Some(out_c) = global_outside_client.or_else(|| {
+                    pick_outside_ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 250)), &client_nets)
+                })
+            {
                 preds.push(PredKind::Client);
-                let np = (outside_ip, base_dest, base_key.clone(), rd_only);
+                let np = (out_c, base_dest, base_key.clone(), rd_only);
                 probe_set.insert(np.clone());
                 negative_requirements
                     .entry(np)
                     .or_default()
                     .push((v_idx, PredKind::Client));
             }
-            if active_dest {
+            if active_dest
+                && let Some(out_d) = global_outside_dest.or_else(|| {
+                    pick_outside_ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 251)), &dest_nets)
+                })
+            {
                 preds.push(PredKind::Destination);
-                let np = (base_client, Some(outside_dest), base_key.clone(), rd_only);
+                let np = (base_client, Some(out_d), base_key.clone(), rd_only);
                 probe_set.insert(np.clone());
                 negative_requirements
                     .entry(np)
@@ -1164,6 +1206,7 @@ fn verify_selector_equivalence_with_names(
         selector_equivalence_verified: selector_diffs.is_empty()
             && structural_equivalence_verified
             && unexercised_empty
+            && predicate_negative_coverage_complete
             && !has_untranslatable
             && !truncated,
         structural_equivalence_verified,

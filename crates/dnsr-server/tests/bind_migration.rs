@@ -943,3 +943,60 @@ view "default" {
     assert_eq!(sc.mismatched_decisions, 0);
     let _ = conf;
 }
+
+#[test]
+fn outside_probe_avoids_configured_198_51_100_cidr() {
+    let conf = r#"
+view "testnet" {
+    match-clients { 198.51.100.0/24; };
+    match-destinations { 198.51.100.0/24; };
+    zone "testnet.example." IN { type primary; file "testnet.zone"; };
+};
+view "default" {
+    match-clients { any; };
+    zone "public.example." IN { type primary; file "public.zone"; };
+};
+"#;
+    let report = audit_named_conf_text("named.conf", conf).unwrap();
+    let sc = &report.selector_coverage;
+    assert_eq!(sc.total_views, 2);
+    assert_eq!(sc.positively_exercised_views, 2);
+    assert_eq!(sc.negatively_exercised_views, 2);
+    assert!(sc.predicate_negative_coverage_complete);
+    assert!(sc.views_missing_predicate_negative_coverage.is_empty());
+    assert!(report.completeness.selector_equivalence_verified);
+    assert_eq!(
+        report.assurance_level,
+        MigrationAssuranceLevel::ProbeVerified
+    );
+}
+
+#[test]
+fn incomplete_negative_coverage_blocks_probe_verified() {
+    let conf = r#"
+key "ops-key." {
+    algorithm hmac-sha256;
+    secret "c2VjcmV0";
+};
+view "mixed" {
+    match-clients { 10.5.0.0/16; key "ops-key."; };
+    zone "ops.example." IN { type primary; file "ops.zone"; };
+};
+view "default" {
+    match-clients { any; };
+    zone "public.example." IN { type primary; file "public.zone"; };
+};
+"#;
+    let report = audit_named_conf_text("named.conf", conf).unwrap();
+    let sc = &report.selector_coverage;
+    assert!(!sc.predicate_negative_coverage_complete);
+    assert_eq!(
+        sc.views_missing_predicate_negative_coverage,
+        vec![String::from("mixed")]
+    );
+    assert!(!report.completeness.selector_equivalence_verified);
+    assert_ne!(
+        report.assurance_level,
+        MigrationAssuranceLevel::ProbeVerified
+    );
+}

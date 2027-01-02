@@ -1,6 +1,8 @@
 //! Workspace governance CLI (`cargo xtask <command>`).
 
 mod deps;
+#[cfg(all(test, unix))]
+mod stamp_version_test;
 
 use std::env;
 use std::path::{Path, PathBuf};
