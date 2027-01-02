@@ -1237,7 +1237,7 @@ fn build_upstream_routes(
                     build_encrypted_upstream(target)
                         .map_err(|e| invalid(format!("upstream `{spec}`: {e}")))?,
                 );
-                for addr in encrypted_target_addrs(target).map_err(&invalid)? {
+                for addr in encrypted_target_addrs(target).map_err(invalid)? {
                     if routes.contains_key(&addr) || addrs.contains(&addr) {
                         return Err(invalid(format!(
                             "upstream `{spec}` resolves to `{addr}`, which another upstream already uses"

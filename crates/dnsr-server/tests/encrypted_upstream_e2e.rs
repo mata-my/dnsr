@@ -7,7 +7,9 @@
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(not(windows))]
+use std::time::Instant;
 
 use dnsr_proto::{
     HeaderFlags, MessageBuilder, MessageView, Name, Question, RDataRef, RecordClass, RecordType,
@@ -138,12 +140,19 @@ fn build_query(id: u16, qname: &str) -> Vec<u8> {
 
 async fn ask(server: SocketAddr, id: u16, qname: &str) -> (ResponseCode, Option<Ipv4Addr>) {
     let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    sock.send_to(&build_query(id, qname), server).await.unwrap();
+    let query = build_query(id, qname);
     let mut buf = [0u8; 1500];
-    let (n, _) = tokio::time::timeout(Duration::from_secs(5), sock.recv_from(&mut buf))
-        .await
-        .expect("forwarder did not answer")
-        .unwrap();
+    let mut received = None;
+    for _ in 0..5 {
+        sock.send_to(&query, server).await.unwrap();
+        if let Ok(Ok((n, _))) =
+            tokio::time::timeout(Duration::from_secs(3), sock.recv_from(&mut buf)).await
+        {
+            received = Some(n);
+            break;
+        }
+    }
+    let n = received.expect("forwarder did not answer");
     let view = MessageView::parse(&buf[..n], ResourceLimits::DEFAULT).unwrap();
     assert_eq!(view.header().id, id);
     let ip = view.answers().find_map(|rr| match rr.rdata() {
@@ -194,10 +203,13 @@ group = "badname"
     let fwd = forwarder.local_udp_addrs()[0];
 
     // 1. DoT, after failing over from the dead first upstream (connection refused, so fast).
+    #[cfg(not(windows))]
     let started = Instant::now();
     let (rcode, ip) = ask(fwd, 0x1001, "www.e2e.test.").await;
     assert_eq!(rcode, ResponseCode::NOERROR);
     assert_eq!(ip, Some(Ipv4Addr::new(192, 0, 2, 88)));
+    // Windows retries loopback TCP SYN packets for ~2 s before reporting WSAECONNREFUSED.
+    #[cfg(not(windows))]
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "refused TLS upstream must fail over before one 2 s attempt timeout: {:?}",
