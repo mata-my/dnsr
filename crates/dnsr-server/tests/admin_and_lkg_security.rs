@@ -99,6 +99,7 @@ file = \"example.zone\"
         config_toml: String::from(config_toml),
         inlined_zones: BTreeMap::new(),
         inlined_rpz: BTreeMap::new(),
+        resolved_upstream_endpoints: BTreeMap::new(),
     };
     write_lkg_bundle_atomic(&lkg_path, &dirty_bundle).unwrap();
     let on_disk = fs::read_to_string(&lkg_path).unwrap();

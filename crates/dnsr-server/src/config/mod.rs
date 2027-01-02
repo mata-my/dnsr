@@ -20,7 +20,7 @@ pub use compile::{
     dry_run_validate_with_state, normalize_bundle_key,
 };
 pub(crate) use compile::{
-    DynamicSeedMap, ResolverCacheMap, build_resolvers_with_cache, compile_candidate_for_reload,
+    DynamicSeedMap, ResolverCacheMap, build_resolvers_with_lkg, compile_candidate_for_reload,
     current_epoch_secs, read_bounded_utf8,
 };
 pub use diagnostics::{ViewDiagnostic, ViewDiagnosticKind, diagnose_view_conflicts};
@@ -42,4 +42,7 @@ pub use schema::{
     UpdateAclConfig, UpstreamGroupConfig, ViewConfig, ViewResolutionConfig, ZoneEntry,
     ZoneOwnership,
 };
-pub use upstream::{EncryptedScheme, EncryptedTarget, UpstreamSpec, UpstreamTarget};
+pub use upstream::{
+    EncryptedScheme, EncryptedTarget, UpstreamBootstrapMode, UpstreamBootstrapStatus, UpstreamSpec,
+    UpstreamTarget,
+};

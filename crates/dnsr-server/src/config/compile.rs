@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::Read;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -20,7 +20,10 @@ use dnsr_policy::{
     ClientCidr, DEFAULT_RPZ_MAX_FILE_BYTES, DomainMatch, PolicyAction, PolicyRule, PolicySnapshot,
     RpzLimits, parse_rpz,
 };
-use dnsr_proto::{ExtendedDnsErrorCode, Name, RData, RecordClass, RecordType, Serial};
+use dnsr_proto::{
+    ExtendedDnsErrorCode, HeaderFlags, MessageBuilder, MessageView, Name, Question, RData,
+    RDataRef, RecordClass, RecordType, ResourceLimits, ResponseCode, Serial, WireWriter,
+};
 use dnsr_resolver::{EmbeddedResolver, ResolverConfig};
 use dnsr_service::{
     AccessControl, ClientProfile, ConditionalForwardRule, ResolutionEnvironment, ViewContext,
@@ -37,7 +40,10 @@ use super::schema::{
     ReloadSerialPolicy, ResolvedConfig, ResolvedViewConfig, ResolvedZoneEntry, TomlDecisionLogMode,
     ZoneOwnership,
 };
-use super::upstream::{EncryptedScheme, EncryptedTarget, UpstreamSpec, UpstreamTarget};
+use super::upstream::{
+    EncryptedScheme, EncryptedTarget, UpstreamBootstrapMode, UpstreamBootstrapStatus, UpstreamSpec,
+    UpstreamTarget,
+};
 use crate::error::ServerError;
 
 /// Per-zone generation tracking map keyed by `(view_name, origin, class)`.
@@ -143,6 +149,7 @@ pub struct ValidatedDeployment {
     initial_content_revision: u64,
     recovered_from_lkg: bool,
     fallback_reason: Option<String>,
+    lkg_resolved_endpoints: BTreeMap<String, Vec<SocketAddr>>,
 }
 
 impl ValidatedDeployment {
@@ -162,7 +169,17 @@ impl ValidatedDeployment {
             initial_content_revision,
             recovered_from_lkg,
             fallback_reason,
+            lkg_resolved_endpoints: BTreeMap::new(),
         }
+    }
+
+    /// Attaches previously persisted LKG upstream endpoints used by `lkg` bootstrap mode.
+    pub(crate) fn with_lkg_resolved_endpoints(
+        mut self,
+        endpoints: BTreeMap<String, Vec<SocketAddr>>,
+    ) -> Self {
+        self.lkg_resolved_endpoints = endpoints;
+        self
     }
 
     /// Returns the validated server configuration.
@@ -207,16 +224,7 @@ impl ValidatedDeployment {
     }
 
     /// Unwraps the deployment into its validated components for [`crate::DnsRuntime`] startup.
-    pub(crate) fn into_parts(
-        self,
-    ) -> (
-        ResolvedConfig,
-        CompiledCandidate,
-        u64,
-        u64,
-        bool,
-        Option<String>,
-    ) {
+    pub(crate) fn into_parts(self) -> DeploymentParts {
         (
             self.config,
             self.candidate,
@@ -224,9 +232,20 @@ impl ValidatedDeployment {
             self.initial_content_revision,
             self.recovered_from_lkg,
             self.fallback_reason,
+            self.lkg_resolved_endpoints,
         )
     }
 }
+
+pub(crate) type DeploymentParts = (
+    ResolvedConfig,
+    CompiledCandidate,
+    u64,
+    u64,
+    bool,
+    Option<String>,
+    BTreeMap<String, Vec<SocketAddr>>,
+);
 
 pub(super) struct CandidateParts {
     router: Arc<ViewRouter>,
@@ -1218,10 +1237,20 @@ const MAX_RESOLVED_UPSTREAM_ADDRS: usize = 4;
 fn build_upstream_routes(
     specs: &[UpstreamSpec],
     label: &str,
-) -> Result<(Vec<SocketAddr>, EncryptedRoutes), ServerError> {
+    lkg_endpoints: &BTreeMap<String, Vec<SocketAddr>>,
+) -> Result<
+    (
+        Vec<SocketAddr>,
+        EncryptedRoutes,
+        Vec<UpstreamBootstrapStatus>,
+    ),
+    ServerError,
+> {
     let invalid = |msg: String| ServerError::ConfigValidation(format!("{label}: {msg}"));
     let mut addrs = Vec::with_capacity(specs.len());
     let mut routes = EncryptedRoutes::new();
+    let mut statuses = Vec::new();
+    let now = current_epoch_secs();
     for spec in specs {
         match spec.target() {
             UpstreamTarget::Plain(addr) => {
@@ -1237,7 +1266,9 @@ fn build_upstream_routes(
                     build_encrypted_upstream(target)
                         .map_err(|e| invalid(format!("upstream `{spec}`: {e}")))?,
                 );
-                for addr in encrypted_target_addrs(target).map_err(invalid)? {
+                let (resolved_addrs, status) =
+                    resolve_encrypted_target(target, lkg_endpoints, now).map_err(invalid)?;
+                for addr in resolved_addrs {
                     if routes.contains_key(&addr) || addrs.contains(&addr) {
                         return Err(invalid(format!(
                             "upstream `{spec}` resolves to `{addr}`, which another upstream already uses"
@@ -1246,10 +1277,11 @@ fn build_upstream_routes(
                     addrs.push(addr);
                     routes.insert(addr, Arc::clone(&client));
                 }
+                statuses.push(status);
             }
         }
     }
-    Ok((addrs, routes))
+    Ok((addrs, routes, statuses))
 }
 
 const MAX_CA_FILE_BYTES: usize = 1024 * 1024;
@@ -1284,22 +1316,121 @@ fn build_encrypted_upstream(target: &EncryptedTarget) -> Result<EncryptedUpstrea
     EncryptedUpstream::new(&EncryptedUpstreamConfig::new(protocol, tls)).map_err(|e| e.to_string())
 }
 
-fn encrypted_target_addrs(target: &EncryptedTarget) -> Result<Vec<SocketAddr>, String> {
-    if !target.addresses.is_empty() {
-        return Ok(target
-            .addresses
-            .iter()
-            .map(|ip| SocketAddr::new(*ip, target.port))
-            .collect());
+fn bootstrap_resolve_host(
+    host: &str,
+    port: u16,
+    bootstrap_resolvers: &[String],
+    timeout: Duration,
+) -> Result<Vec<SocketAddr>, String> {
+    let qname_str = if host.ends_with('.') {
+        host.to_owned()
+    } else {
+        format!("{host}.")
+    };
+    let qname = Name::from_presentation(&qname_str)
+        .map_err(|e| format!("invalid bootstrap hostname `{host}`: {e}"))?;
+    let mut resolvers = Vec::with_capacity(bootstrap_resolvers.len());
+    for raw in bootstrap_resolvers {
+        let addr: SocketAddr = raw
+            .parse()
+            .map_err(|e| format!("invalid bootstrap resolver `{raw}`: {e}"))?;
+        resolvers.push(addr);
     }
+    let mut out: Vec<SocketAddr> = Vec::new();
+    let mut last_err = String::from("no bootstrap resolvers configured");
+
+    for resolver in resolvers {
+        let bind_addr: SocketAddr = if resolver.is_ipv6() {
+            "[::]:0"
+                .parse()
+                .map_err(|_| String::from("internal bind error"))?
+        } else {
+            "0.0.0.0:0"
+                .parse()
+                .map_err(|_| String::from("internal bind error"))?
+        };
+        let sock = match UdpSocket::bind(bind_addr) {
+            Ok(s) => s,
+            Err(e) => {
+                last_err = format!("bind bootstrap socket for `{resolver}`: {e}");
+                continue;
+            }
+        };
+        let _ = sock.set_read_timeout(Some(timeout));
+        let _ = sock.set_write_timeout(Some(timeout));
+        for (idx, qtype) in [RecordType::A, RecordType::AAAA].into_iter().enumerate() {
+            let txid = 0xB000u16.wrapping_add(u16::try_from(idx).unwrap_or(0));
+            let mut qbuf = [0u8; 512];
+            let Ok(mut builder) = MessageBuilder::new(
+                WireWriter::new(&mut qbuf, ResourceLimits::DEFAULT),
+                txid,
+                HeaderFlags::query(true),
+                false,
+            ) else {
+                continue;
+            };
+            if builder
+                .push_question(&Question::new(qname.clone(), qtype, RecordClass::IN))
+                .is_err()
+            {
+                continue;
+            }
+            let Ok(qlen) = builder.finish() else {
+                continue;
+            };
+            let Some(qslice) = qbuf.get(..qlen) else {
+                continue;
+            };
+            if let Err(e) = sock.send_to(qslice, resolver) {
+                last_err = format!("send bootstrap query to `{resolver}`: {e}");
+                continue;
+            }
+            let mut rbuf = [0u8; 2048];
+            let (n, _) = match sock.recv_from(&mut rbuf) {
+                Ok(v) => v,
+                Err(e) => {
+                    last_err = format!("bootstrap query to `{resolver}` failed: {e}");
+                    continue;
+                }
+            };
+            let Some(rslice) = rbuf.get(..n) else {
+                continue;
+            };
+            let Ok(view) = MessageView::parse(rslice, ResourceLimits::DEFAULT) else {
+                continue;
+            };
+            if view.header().id != txid || view.header().flags.rcode() != ResponseCode::NOERROR {
+                continue;
+            }
+            for rr in view.answers() {
+                let ip = match rr.rdata() {
+                    RDataRef::A(v4) => IpAddr::V4(v4),
+                    RDataRef::AAAA(v6) => IpAddr::V6(v6),
+                    _ => continue,
+                };
+                let sa = SocketAddr::new(ip, port);
+                if !out.contains(&sa) {
+                    out.push(sa);
+                    if out.len() == MAX_RESOLVED_UPSTREAM_ADDRS {
+                        return Ok(out);
+                    }
+                }
+            }
+        }
+        if !out.is_empty() {
+            return Ok(out);
+        }
+    }
+    Err(format!(
+        "bootstrap resolution of `{host}` failed ({last_err})"
+    ))
+}
+
+fn system_resolve_host(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
     // why: a hostname without pinned `addresses` is looked up once per load/reload. If the
     // system resolver is this daemon, that lookup cannot succeed at boot, hence the hint.
-    let resolved = std::net::ToSocketAddrs::to_socket_addrs(&(target.host.as_str(), target.port))
-        .map_err(|e| {
-        format!(
-            "cannot resolve `{}` ({e}); pin its addresses with `addresses = [...]`",
-            target.host
-        )
+    let resolved = std::net::ToSocketAddrs::to_socket_addrs(&(host, port)).map_err(|e| {
+        format!("cannot resolve `{host}` ({e}); pin its addresses with `addresses = [...]`")
     })?;
     let mut out: Vec<SocketAddr> = Vec::new();
     for addr in resolved {
@@ -1311,9 +1442,92 @@ fn encrypted_target_addrs(target: &EncryptedTarget) -> Result<Vec<SocketAddr>, S
         }
     }
     if out.is_empty() {
-        return Err(format!("`{}` resolved to no addresses", target.host));
+        return Err(format!("`{host}` resolved to no addresses"));
     }
     Ok(out)
+}
+
+fn resolve_encrypted_target(
+    target: &EncryptedTarget,
+    lkg_endpoints: &BTreeMap<String, Vec<SocketAddr>>,
+    now_epoch_secs: u64,
+) -> Result<(Vec<SocketAddr>, UpstreamBootstrapStatus), String> {
+    let mode = target.effective_bootstrap_mode();
+    let key = target.bootstrap_key();
+    let pinned_addrs = || -> Vec<SocketAddr> {
+        target
+            .addresses
+            .iter()
+            .map(|ip| SocketAddr::new(*ip, target.port))
+            .collect()
+    };
+
+    let addrs = match mode {
+        UpstreamBootstrapMode::Pinned => {
+            if target.addresses.is_empty() {
+                return Err(format!(
+                    "upstream `{}`: bootstrap_mode = \"pinned\" requires non-empty `addresses`",
+                    target.host
+                ));
+            }
+            pinned_addrs()
+        }
+        UpstreamBootstrapMode::Bootstrap => {
+            if !target.addresses.is_empty() {
+                pinned_addrs()
+            } else {
+                bootstrap_resolve_host(
+                    &target.host,
+                    target.port,
+                    &target.bootstrap_resolvers,
+                    Duration::from_secs(2),
+                )?
+            }
+        }
+        UpstreamBootstrapMode::System => {
+            if !target.addresses.is_empty() {
+                pinned_addrs()
+            } else {
+                system_resolve_host(&target.host, target.port)?
+            }
+        }
+        UpstreamBootstrapMode::Lkg => {
+            if !target.addresses.is_empty() {
+                pinned_addrs()
+            } else {
+                let primary = if !target.bootstrap_resolvers.is_empty() {
+                    bootstrap_resolve_host(
+                        &target.host,
+                        target.port,
+                        &target.bootstrap_resolvers,
+                        Duration::from_secs(2),
+                    )
+                } else {
+                    system_resolve_host(&target.host, target.port)
+                };
+                match primary {
+                    Ok(v) => v,
+                    Err(primary_err) => lkg_endpoints
+                        .get(&key)
+                        .filter(|v| !v.is_empty())
+                        .cloned()
+                        .ok_or_else(|| {
+                            format!(
+                                "{primary_err}; no persisted LKG endpoints available for `{key}`"
+                            )
+                        })?,
+                }
+            }
+        }
+    };
+
+    let status = UpstreamBootstrapStatus {
+        upstream: key,
+        mode,
+        resolved_addresses: addrs.clone(),
+        last_resolved_epoch_secs: now_epoch_secs,
+    };
+    Ok((addrs, status))
 }
 
 fn build_forwarding_resolver(
@@ -1337,23 +1551,34 @@ pub(super) type BuiltResolvers = (
     HashMap<String, Arc<ForwardingResolver>>,
     Vec<ConditionalForwardRule>,
     ResolverCacheMap,
+    Vec<UpstreamBootstrapStatus>,
 );
 
 /// Builds the default resolver, all named upstream resolver groups, and conditional suffix rules
 /// while preserving warm [`DnsCache`] instances for every group whose [`ForwardingCacheKey`]
 /// still matches.
-pub(crate) fn build_resolvers_with_cache(
+pub(crate) fn build_resolvers_with_lkg(
     cfg: &ResolvedConfig,
     prev_caches: &ResolverCacheMap,
+    lkg_endpoints: &BTreeMap<String, Vec<SocketAddr>>,
 ) -> Result<BuiltResolvers, ServerError> {
     let Some(ref fwd) = cfg.forwarding else {
-        return Ok((None, HashMap::new(), Vec::new(), BTreeMap::new()));
+        return Ok((
+            None,
+            HashMap::new(),
+            Vec::new(),
+            BTreeMap::new(),
+            Vec::new(),
+        ));
     };
 
     let mut next_caches = ResolverCacheMap::new();
+    let mut bootstrap_statuses = Vec::new();
     let default_resolver = if !fwd.upstreams.is_empty() {
         let key = ForwardingCacheKey::from_config(fwd);
-        let (upstream_addrs, routes) = build_upstream_routes(&fwd.upstreams, "forwarding")?;
+        let (upstream_addrs, routes, statuses) =
+            build_upstream_routes(&fwd.upstreams, "forwarding", lkg_endpoints)?;
+        bootstrap_statuses.extend(statuses);
         let mut rcfg = ResolverConfig::new(upstream_addrs);
         rcfg.timeout = Duration::from_millis(fwd.timeout_ms);
         rcfg.failover_on_servfail = fwd.failover_on_servfail;
@@ -1397,8 +1622,12 @@ pub(crate) fn build_resolvers_with_cache(
             serve_stale,
             serve_stale_max_secs: if serve_stale { serve_stale_max_secs } else { 0 },
         };
-        let (upstream_addrs, routes) =
-            build_upstream_routes(&gcfg.upstreams, &format!("forwarding.groups.{gname}"))?;
+        let (upstream_addrs, routes, statuses) = build_upstream_routes(
+            &gcfg.upstreams,
+            &format!("forwarding.groups.{gname}"),
+            lkg_endpoints,
+        )?;
+        bootstrap_statuses.extend(statuses);
         let mut rcfg = ResolverConfig::new(upstream_addrs);
         rcfg.timeout = Duration::from_millis(timeout_ms);
         rcfg.failover_on_servfail = failover_on_servfail;
@@ -1436,6 +1665,7 @@ pub(crate) fn build_resolvers_with_cache(
         named_resolvers,
         conditional_rules,
         next_caches,
+        bootstrap_statuses,
     ))
 }
 

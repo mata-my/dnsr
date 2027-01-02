@@ -23,10 +23,10 @@ use dnsr_zone::{ZoneDocument, ZoneGeneration, ZoneLimits, format_zone, parse_zon
 
 use crate::config::{
     CompilationSource, CompiledZoneState, DynamicSeedMap, ResolvedConfig,
-    ResolvedSecondaryZoneConfig, ResolverCacheMap, RollbackSerialPolicy, ValidatedDeployment,
-    ViewPolicyMap, ZoneGenMap, ZoneOwnership, ZoneStateMap, build_resolvers_with_cache,
-    compile_candidate_for_reload, compile_candidate_from_source, compile_deployment,
-    current_epoch_secs, diff_configs, normalize_bundle_key,
+    ResolvedSecondaryZoneConfig, ResolverCacheMap, RollbackSerialPolicy, UpstreamBootstrapStatus,
+    ValidatedDeployment, ViewPolicyMap, ZoneGenMap, ZoneOwnership, ZoneStateMap,
+    build_resolvers_with_lkg, compile_candidate_for_reload, compile_candidate_from_source,
+    compile_deployment, current_epoch_secs, diff_configs, normalize_bundle_key,
 };
 #[cfg(test)]
 use crate::config::{ReloadSerialPolicy, compile_candidate, compile_profiles};
@@ -94,6 +94,8 @@ pub struct ServingSnapshot {
     pub(crate) inlined_zones: Arc<BTreeMap<String, String>>,
     /// Inlined RPZ file contents captured for self-contained LKG bundle persistence.
     pub(crate) inlined_rpz: Arc<BTreeMap<String, String>>,
+    /// Effective bootstrap policy and resolved addresses for encrypted forwarding upstreams.
+    pub upstream_bootstrap: Arc<[UpstreamBootstrapStatus]>,
 }
 
 impl std::fmt::Debug for ServingSnapshot {
@@ -158,24 +160,26 @@ pub(crate) fn build_view_metrics(
 }
 
 #[allow(clippy::type_complexity)]
-pub(crate) fn build_pipeline(
+pub(crate) fn build_pipeline_with_bootstrap(
     cfg: &ResolvedConfig,
     env: Arc<ResolutionEnvironment>,
     decisions: Arc<DecisionLog>,
     prev_caches: &ResolverCacheMap,
     view_metrics: Option<Arc<ViewMetricsRegistry>>,
+    lkg_endpoints: &BTreeMap<String, Vec<SocketAddr>>,
 ) -> Result<
     (
         Option<Arc<DnsPipeline<UpstreamUdpTransport, UpstreamTcpTransport>>>,
         ResolverCacheMap,
+        Arc<[UpstreamBootstrapStatus]>,
     ),
     ServerError,
 > {
     if !cfg.uses_async_pipeline() {
-        return Ok((None, BTreeMap::new()));
+        return Ok((None, BTreeMap::new(), Arc::from([])));
     }
-    let (default_resolver, named_resolvers, _conditional_rules, next_caches) =
-        build_resolvers_with_cache(cfg, prev_caches)?;
+    let (default_resolver, named_resolvers, _conditional_rules, next_caches, statuses) =
+        build_resolvers_with_lkg(cfg, prev_caches, lkg_endpoints)?;
     let ecs = cfg
         .security
         .ecs
@@ -192,7 +196,32 @@ pub(crate) fn build_pipeline(
         decisions,
     )
     .with_view_metrics(view_metrics);
-    Ok((Some(Arc::new(pipeline)), next_caches))
+    Ok((Some(Arc::new(pipeline)), next_caches, Arc::from(statuses)))
+}
+
+#[allow(clippy::type_complexity)]
+pub(crate) fn build_pipeline(
+    cfg: &ResolvedConfig,
+    env: Arc<ResolutionEnvironment>,
+    decisions: Arc<DecisionLog>,
+    prev_caches: &ResolverCacheMap,
+    view_metrics: Option<Arc<ViewMetricsRegistry>>,
+) -> Result<
+    (
+        Option<Arc<DnsPipeline<UpstreamUdpTransport, UpstreamTcpTransport>>>,
+        ResolverCacheMap,
+    ),
+    ServerError,
+> {
+    let (pipeline, caches, _) = build_pipeline_with_bootstrap(
+        cfg,
+        env,
+        decisions,
+        prev_caches,
+        view_metrics,
+        &BTreeMap::new(),
+    )?;
+    Ok((pipeline, caches))
 }
 
 static NEXT_RUNTIME_EPOCH: AtomicU64 = AtomicU64::new(1);
@@ -278,10 +307,16 @@ pub(crate) fn persist_lkg_snapshot(
     let Some(ref lkg_path) = snap.config.lkg_state_path else {
         return;
     };
+    let resolved_endpoints: BTreeMap<String, Vec<SocketAddr>> = snap
+        .upstream_bootstrap
+        .iter()
+        .map(|s| (s.upstream.clone(), s.resolved_addresses.clone()))
+        .collect();
     let res = LkgBundle::from_parts(
         &snap.config,
         &snap.inlined_zones,
         &snap.inlined_rpz,
+        &resolved_endpoints,
         snap.publication_revision,
         snap.content_revision,
         now,
@@ -413,6 +448,7 @@ impl DnsRuntime {
             initial_content_revision,
             recovered_from_lkg,
             _fallback_reason,
+            lkg_resolved_endpoints,
         ) = deployment.into_parts();
         let readiness = Arc::new(AtomicU8::new(ReadinessState::Starting as u8));
         let metrics = Arc::new(MetricsRegistry::new());
@@ -484,12 +520,13 @@ impl DnsRuntime {
         let view_histograms_enabled = cfg.observability.view_histograms;
         let initial_view_metrics =
             build_view_metrics(&initial_env.router, &cfg.observability, None);
-        let (pipeline, initial_caches) = build_pipeline(
+        let (pipeline, initial_caches, upstream_bootstrap) = build_pipeline_with_bootstrap(
             &cfg,
             Arc::clone(&initial_env),
             Arc::clone(&decision_log),
             &empty_caches,
             initial_view_metrics.clone(),
+            &lkg_resolved_endpoints,
         )?;
         let zone_count = initial_gens.len();
         let admin_http_cfg = cfg.listeners.admin_http;
@@ -543,6 +580,7 @@ impl DnsRuntime {
                 env: initial_env,
                 inlined_zones: Arc::new(initial_inlined_zones),
                 inlined_rpz: Arc::new(candidate.inlined_rpz),
+                upstream_bootstrap,
             },
             Arc::clone(&metrics),
             Arc::clone(&events),
@@ -989,12 +1027,18 @@ impl DnsRuntime {
             &cfg.observability,
             current.view_metrics.as_deref(),
         );
-        let (pipeline, next_caches) = match build_pipeline(
+        let lkg_endpoints: BTreeMap<String, Vec<SocketAddr>> = current
+            .upstream_bootstrap
+            .iter()
+            .map(|s| (s.upstream.clone(), s.resolved_addresses.clone()))
+            .collect();
+        let (pipeline, next_caches, upstream_bootstrap) = match build_pipeline_with_bootstrap(
             cfg,
             Arc::clone(&effective_env),
             Arc::clone(&self.decision_log),
             &current.resolver_caches,
             next_view_metrics.clone(),
+            &lkg_endpoints,
         ) {
             Ok(p) => p,
             Err(err) => {
@@ -1116,6 +1160,7 @@ impl DnsRuntime {
                 env: effective_env,
                 inlined_zones: Arc::new(effective_inlined),
                 inlined_rpz: Arc::new(candidate.inlined_rpz),
+                upstream_bootstrap,
                 event_message: format!("reloaded {zone_count} zone(s)"),
             },
             now,

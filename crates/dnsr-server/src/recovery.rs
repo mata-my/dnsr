@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
+use std::net::SocketAddr;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
@@ -43,6 +44,9 @@ pub struct LkgBundle {
     /// Inlined RPZ file contents keyed by normalized resolved path string.
     #[serde(default)]
     pub inlined_rpz: BTreeMap<String, String>,
+    /// Last validated resolved encrypted upstream endpoints keyed by canonical upstream key.
+    #[serde(default)]
+    pub resolved_upstream_endpoints: BTreeMap<String, Vec<SocketAddr>>,
 }
 
 impl LkgBundle {
@@ -59,6 +63,7 @@ impl LkgBundle {
             cfg,
             &candidate.inlined_zones,
             &candidate.inlined_rpz,
+            &BTreeMap::new(),
             publication_revision,
             content_revision,
             saved_at_epoch_secs,
@@ -69,6 +74,7 @@ impl LkgBundle {
         cfg: &ResolvedConfig,
         inlined_zones: &BTreeMap<String, String>,
         inlined_rpz: &BTreeMap<String, String>,
+        resolved_upstream_endpoints: &BTreeMap<String, Vec<SocketAddr>>,
         publication_revision: u64,
         content_revision: u64,
         saved_at_epoch_secs: u64,
@@ -93,6 +99,7 @@ impl LkgBundle {
             config_toml,
             inlined_zones: inlined_zones.clone(),
             inlined_rpz: inlined_rpz.clone(),
+            resolved_upstream_endpoints: resolved_upstream_endpoints.clone(),
         })
     }
 }
@@ -294,7 +301,8 @@ pub fn load_and_compile_with_lkg_fallback(
                     bundle.content_revision.max(1),
                     true,
                     Some(primary_err.to_string()),
-                )),
+                )
+                .with_lkg_resolved_endpoints(bundle.resolved_upstream_endpoints)),
                 Err(_) => Err(primary_err),
             }
         }

@@ -31,6 +31,33 @@ pub enum EncryptedScheme {
     },
 }
 
+/// Explicit upstream address-resolution policy for encrypted forwarding upstreams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpstreamBootstrapMode {
+    /// Use explicit pinned `addresses` only; never invoke OS or bootstrap resolvers.
+    Pinned,
+    /// Resolve `host` via designated `bootstrap_resolvers` (UDP/TCP DNS, zero OS resolver).
+    Bootstrap,
+    /// Resolve `host` via the operating system resolver.
+    System,
+    /// Resolve via bootstrap/system resolver, falling back to persisted LKG endpoints on error.
+    Lkg,
+}
+
+/// Runtime status snapshot recorded for each configured encrypted upstream endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpstreamBootstrapStatus {
+    /// Canonical upstream identifier (`host:port:tls_name`).
+    pub upstream: String,
+    /// Effective bootstrap resolution mode applied.
+    pub mode: UpstreamBootstrapMode,
+    /// Resolved socket addresses currently active for this upstream.
+    pub resolved_addresses: Vec<SocketAddr>,
+    /// Unix epoch timestamp when these addresses were last resolved.
+    pub last_resolved_epoch_secs: u64,
+}
+
 /// A parsed encrypted upstream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncryptedTarget {
@@ -42,10 +69,37 @@ pub struct EncryptedTarget {
     pub port: u16,
     /// Name verified against the server certificate (and sent as SNI and the HTTP `Host`).
     pub tls_name: String,
-    /// Pinned addresses. Empty means `host` is resolved with the system resolver at load time.
+    /// Pinned addresses. Empty means `host` is resolved per [`Self::effective_bootstrap_mode`].
     pub addresses: Vec<IpAddr>,
+    /// Optional explicit bootstrap policy overriding backward-compatible defaults.
+    pub bootstrap_mode: Option<UpstreamBootstrapMode>,
+    /// Optional explicit `ip:port` bootstrap DNS resolvers (used in `bootstrap` / `lkg` modes).
+    pub bootstrap_resolvers: Vec<String>,
     /// Optional PEM file with extra trusted CA certificates (absolute after config load).
     pub ca_file: Option<PathBuf>,
+}
+
+impl EncryptedTarget {
+    /// Returns the effective [`UpstreamBootstrapMode`], applying backward-compatible defaults
+    /// when `bootstrap_mode` is omitted.
+    #[must_use]
+    pub const fn effective_bootstrap_mode(&self) -> UpstreamBootstrapMode {
+        if let Some(mode) = self.bootstrap_mode {
+            mode
+        } else if !self.addresses.is_empty() {
+            UpstreamBootstrapMode::Pinned
+        } else if !self.bootstrap_resolvers.is_empty() {
+            UpstreamBootstrapMode::Bootstrap
+        } else {
+            UpstreamBootstrapMode::System
+        }
+    }
+
+    /// Returns the canonical key used to correlate resolved endpoints across reloads and LKG.
+    #[must_use]
+    pub fn bootstrap_key(&self) -> String {
+        format!("{}:{}:{}", self.host, self.port, self.tls_name)
+    }
 }
 
 /// Where one configured upstream sends queries.
@@ -63,6 +117,8 @@ pub struct UpstreamSpec {
     url: String,
     tls_name: Option<String>,
     addresses: Vec<IpAddr>,
+    bootstrap_mode: Option<UpstreamBootstrapMode>,
+    bootstrap_resolvers: Vec<String>,
     ca_file: Option<PathBuf>,
     target: UpstreamTarget,
 }
@@ -75,11 +131,32 @@ impl UpstreamSpec {
         addresses: Vec<IpAddr>,
         ca_file: Option<PathBuf>,
     ) -> Result<Self, String> {
-        let target = parse_target(url, tls_name.as_deref(), &addresses, ca_file.as_deref())?;
+        Self::parse_with_bootstrap(url, tls_name, addresses, None, Vec::new(), ca_file)
+    }
+
+    /// Parses one upstream entry including explicit bootstrap policy fields.
+    pub fn parse_with_bootstrap(
+        url: &str,
+        tls_name: Option<String>,
+        addresses: Vec<IpAddr>,
+        bootstrap_mode: Option<UpstreamBootstrapMode>,
+        bootstrap_resolvers: Vec<String>,
+        ca_file: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        let target = parse_target(
+            url,
+            tls_name.as_deref(),
+            &addresses,
+            bootstrap_mode,
+            &bootstrap_resolvers,
+            ca_file.as_deref(),
+        )?;
         Ok(Self {
             url: url.to_owned(),
             tls_name,
             addresses,
+            bootstrap_mode,
+            bootstrap_resolvers,
             ca_file,
             target,
         })
@@ -115,6 +192,8 @@ impl From<SocketAddr> for UpstreamSpec {
             url: addr.to_string(),
             tls_name: None,
             addresses: Vec::new(),
+            bootstrap_mode: None,
+            bootstrap_resolvers: Vec::new(),
             ca_file: None,
             target: UpstreamTarget::Plain(addr),
         }
@@ -131,12 +210,19 @@ fn parse_target(
     url: &str,
     tls_name: Option<&str>,
     addresses: &[IpAddr],
+    bootstrap_mode: Option<UpstreamBootstrapMode>,
+    bootstrap_resolvers: &[String],
     ca_file: Option<&Path>,
 ) -> Result<UpstreamTarget, String> {
     if let Ok(addr) = url.parse::<SocketAddr>() {
-        if tls_name.is_some() || !addresses.is_empty() || ca_file.is_some() {
+        if tls_name.is_some()
+            || !addresses.is_empty()
+            || bootstrap_mode.is_some()
+            || !bootstrap_resolvers.is_empty()
+            || ca_file.is_some()
+        {
             return Err(format!(
-                "upstream `{url}`: tls_name, addresses and ca_file only apply to tls:// and https:// upstreams"
+                "upstream `{url}`: tls_name, addresses, bootstrap_mode, bootstrap_resolvers and ca_file only apply to tls:// and https:// upstreams"
             ));
         }
         return Ok(UpstreamTarget::Plain(addr));
@@ -209,12 +295,32 @@ fn parse_target(
         None => addresses.to_vec(),
     };
 
+    for resolver in bootstrap_resolvers {
+        if resolver.parse::<SocketAddr>().is_err() {
+            return Err(format!(
+                "upstream `{url}`: invalid bootstrap resolver `{resolver}` (expected ip:port)"
+            ));
+        }
+    }
+    if bootstrap_mode == Some(UpstreamBootstrapMode::Pinned) && pinned.is_empty() {
+        return Err(format!(
+            "upstream `{url}`: bootstrap_mode = \"pinned\" requires non-empty `addresses`"
+        ));
+    }
+    if bootstrap_mode == Some(UpstreamBootstrapMode::Bootstrap) && bootstrap_resolvers.is_empty() {
+        return Err(format!(
+            "upstream `{url}`: bootstrap_mode = \"bootstrap\" requires non-empty `bootstrap_resolvers`"
+        ));
+    }
+
     Ok(UpstreamTarget::Encrypted(EncryptedTarget {
         scheme,
         host,
         port,
         tls_name: name,
         addresses: pinned,
+        bootstrap_mode,
+        bootstrap_resolvers: bootstrap_resolvers.to_vec(),
         ca_file: ca_file.map(Path::to_path_buf),
     }))
 }
@@ -259,6 +365,10 @@ struct UpstreamTable {
     #[serde(default)]
     addresses: Vec<IpAddr>,
     #[serde(default)]
+    bootstrap_mode: Option<UpstreamBootstrapMode>,
+    #[serde(default)]
+    bootstrap_resolvers: Vec<String>,
+    #[serde(default)]
     ca_file: Option<PathBuf>,
 }
 
@@ -279,8 +389,15 @@ impl<'de> Deserialize<'de> for UpstreamSpec {
 
             fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
                 let t = UpstreamTable::deserialize(de::value::MapAccessDeserializer::new(map))?;
-                UpstreamSpec::parse(&t.url, t.tls_name, t.addresses, t.ca_file)
-                    .map_err(de::Error::custom)
+                UpstreamSpec::parse_with_bootstrap(
+                    &t.url,
+                    t.tls_name,
+                    t.addresses,
+                    t.bootstrap_mode,
+                    t.bootstrap_resolvers,
+                    t.ca_file,
+                )
+                .map_err(de::Error::custom)
             }
         }
 
@@ -298,15 +415,26 @@ impl Serialize for UpstreamSpec {
             #[serde(skip_serializing_if = "<[IpAddr]>::is_empty")]
             addresses: &'a [IpAddr],
             #[serde(skip_serializing_if = "Option::is_none")]
+            bootstrap_mode: Option<UpstreamBootstrapMode>,
+            #[serde(skip_serializing_if = "<[String]>::is_empty")]
+            bootstrap_resolvers: &'a [String],
+            #[serde(skip_serializing_if = "Option::is_none")]
             ca_file: Option<&'a Path>,
         }
-        if self.tls_name.is_none() && self.addresses.is_empty() && self.ca_file.is_none() {
+        if self.tls_name.is_none()
+            && self.addresses.is_empty()
+            && self.bootstrap_mode.is_none()
+            && self.bootstrap_resolvers.is_empty()
+            && self.ca_file.is_none()
+        {
             return serializer.serialize_str(&self.url);
         }
         Table {
             url: &self.url,
             tls_name: self.tls_name.as_deref(),
             addresses: &self.addresses,
+            bootstrap_mode: self.bootstrap_mode,
+            bootstrap_resolvers: &self.bootstrap_resolvers,
             ca_file: self.ca_file.as_deref(),
         }
         .serialize(serializer)

@@ -13,7 +13,8 @@ use dnsr_observe::{
 use dnsr_service::{ClientProfile, DnsPipeline, ResolutionEnvironment};
 
 use crate::config::{
-    DynamicSeedMap, ResolvedConfig, ResolverCacheMap, ViewPolicyMap, ZoneGenMap, ZoneStateMap,
+    DynamicSeedMap, ResolvedConfig, ResolverCacheMap, UpstreamBootstrapStatus, ViewPolicyMap,
+    ZoneGenMap, ZoneStateMap,
 };
 use crate::config::{UpstreamTcpTransport, UpstreamUdpTransport};
 use crate::runtime::{ServingSnapshot, persist_lkg_snapshot};
@@ -44,6 +45,7 @@ pub(crate) enum PublicationChange {
         env: Arc<ResolutionEnvironment>,
         inlined_zones: Arc<BTreeMap<String, String>>,
         inlined_rpz: Arc<BTreeMap<String, String>>,
+        upstream_bootstrap: Arc<[UpstreamBootstrapStatus]>,
         event_message: String,
     },
     /// RFC 2136 dynamic primary zone mutation.
@@ -155,6 +157,7 @@ pub(crate) struct InitialSnapshotParts {
     pub env: Arc<ResolutionEnvironment>,
     pub inlined_zones: Arc<BTreeMap<String, String>>,
     pub inlined_rpz: Arc<BTreeMap<String, String>>,
+    pub upstream_bootstrap: Arc<[UpstreamBootstrapStatus]>,
 }
 
 /// Single authoritative owner of all [`ServingSnapshot`] constructions, transitions, and
@@ -202,6 +205,7 @@ impl PublicationCoordinator {
             env: parts.env,
             inlined_zones: parts.inlined_zones,
             inlined_rpz: parts.inlined_rpz,
+            upstream_bootstrap: parts.upstream_bootstrap,
         });
         let next_content_rev = initial_snapshot.content_revision.saturating_add(1);
         metrics.set_view_metrics(parts.view_metrics);
@@ -332,6 +336,7 @@ impl PublicationCoordinator {
                 env,
                 inlined_zones,
                 inlined_rpz,
+                upstream_bootstrap,
                 event_message: msg,
             } => {
                 update_prev_deployment = true;
@@ -361,6 +366,7 @@ impl PublicationCoordinator {
                     env,
                     inlined_zones,
                     inlined_rpz,
+                    upstream_bootstrap,
                 }
             }
             PublicationChange::DynamicUpdate {
@@ -400,6 +406,7 @@ impl PublicationCoordinator {
                     env,
                     inlined_zones,
                     inlined_rpz: Arc::clone(&current.inlined_rpz),
+                    upstream_bootstrap: Arc::clone(&current.upstream_bootstrap),
                 }
             }
             PublicationChange::SecondaryRefresh {
@@ -448,6 +455,7 @@ impl PublicationCoordinator {
                     env,
                     inlined_zones: Arc::clone(&current.inlined_zones),
                     inlined_rpz: Arc::clone(&current.inlined_rpz),
+                    upstream_bootstrap: Arc::clone(&current.upstream_bootstrap),
                 }
             }
             PublicationChange::RollbackLast {
@@ -497,6 +505,7 @@ impl PublicationCoordinator {
                     env,
                     inlined_zones,
                     inlined_rpz,
+                    upstream_bootstrap: Arc::clone(&current.upstream_bootstrap),
                 }
             }
             PublicationChange::DeploymentRollback {
@@ -551,6 +560,7 @@ impl PublicationCoordinator {
                     env,
                     inlined_zones,
                     inlined_rpz,
+                    upstream_bootstrap: Arc::clone(&current.upstream_bootstrap),
                 }
             }
         };

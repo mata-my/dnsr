@@ -21,11 +21,12 @@ mod update;
 #[cfg(feature = "bind-migration")]
 pub use bind_migration::{
     BindAuditOptions, BindAuditReport, BindKeySummary, BindViewSummary, BindZoneSummary,
-    ClassificationBreakdown, ClassifiedDirective, DirectiveCategory, DirectiveScope,
-    MigrationAssuranceLevel, MigrationCompleteness, MigrationItem, NamespaceMatrix,
+    ClassificationBreakdown, ClassifiedDirective, DEFAULT_MAX_SELECTOR_PROBES, DirectiveCategory,
+    DirectiveScope, MigrationAssuranceLevel, MigrationCompleteness, MigrationItem, NamespaceMatrix,
     SelectorBehaviourDiff, SelectorCoverageSummary, SelectorEquivalenceReport, SharedZoneCandidate,
     SourceLocation, UnresolvedDependency, audit_bind_bundle, audit_named_conf_text,
-    format_bind_audit_human, verify_namespace_matrix, verify_selector_equivalence,
+    audit_named_conf_text_with_options, format_bind_audit_human, verify_namespace_matrix,
+    verify_selector_equivalence,
 };
 pub use config::{
     AccessControlConfig, CONFIG_SCHEMA_VERSION, CompilationSource, CompiledCandidate,
@@ -37,13 +38,14 @@ pub use config::{
     ResolvedViewConfig, ResolvedZoneEntry, RollbackSerialPolicy, SecondaryZoneConfig,
     SecurityConfig, SerialPolicy, ServerFileConfig, TomlClientRedaction, TomlCookieConfig,
     TomlDecisionLogMode, TomlDohConfig, TomlEcsConfig, TomlRebindingConfig, TomlRrlConfig,
-    TomlUnmatchedClientPolicy, UpdateAclConfig, UpstreamGroupConfig, ValidatedDeployment,
-    ViewConfig, ViewDiagnostic, ViewDiagnosticKind, ViewPolicyMap, ViewResolutionConfig, ZoneEntry,
-    ZoneGenMap, ZoneOwnership, ZoneStateMap, compile_candidate, compile_candidate_from_source,
-    compile_candidate_with_inlined, compile_deployment, compile_view_policy_sets,
-    diagnose_view_conflicts, diff_configs, dry_run_validate, dry_run_validate_with_history,
-    dry_run_validate_with_state, load_config, load_config_with_lkg_fallback,
-    load_config_with_token_override, normalize_bundle_key, parse_config_str, write_lkg_atomic,
+    TomlUnmatchedClientPolicy, UpdateAclConfig, UpstreamBootstrapMode, UpstreamBootstrapStatus,
+    UpstreamGroupConfig, ValidatedDeployment, ViewConfig, ViewDiagnostic, ViewDiagnosticKind,
+    ViewPolicyMap, ViewResolutionConfig, ZoneEntry, ZoneGenMap, ZoneOwnership, ZoneStateMap,
+    compile_candidate, compile_candidate_from_source, compile_candidate_with_inlined,
+    compile_deployment, compile_view_policy_sets, diagnose_view_conflicts, diff_configs,
+    dry_run_validate, dry_run_validate_with_history, dry_run_validate_with_state, load_config,
+    load_config_with_lkg_fallback, load_config_with_token_override, normalize_bundle_key,
+    parse_config_str, write_lkg_atomic,
 };
 pub use doh::{
     BoundDohServer, DOH_MEDIA_TYPE, DOH_READ_TIMEOUT, DohListenerConfig, MAX_DOH_BODY_BYTES,

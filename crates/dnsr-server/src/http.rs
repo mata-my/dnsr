@@ -611,12 +611,13 @@ fn route_request(
             let tcp_running = state.worker_health.tcp_running();
             let listeners_healthy = state.listeners_healthy();
             let status_str = if listeners_healthy { "ok" } else { "degraded" };
+            let bootstrap_json = format_upstream_bootstrap_json(&snap.upstream_bootstrap);
             (
                 "200 OK",
                 "application/json",
                 "",
                 format!(
-                    "{{\"status\":\"{status_str}\",\"runtime_epoch_id\":\"{}\",\"revision\":{},\"publication_revision\":{},\"content_revision\":{},\"recovered_from_lkg\":{},\"published_at_epoch_secs\":{},\"configured_udp_workers\":{configured_udp},\"running_udp_workers\":{running_udp},\"tcp_configured\":{tcp_configured},\"tcp_running\":{tcp_running},\"listeners_healthy\":{listeners_healthy}}}",
+                    "{{\"status\":\"{status_str}\",\"runtime_epoch_id\":\"{}\",\"revision\":{},\"publication_revision\":{},\"content_revision\":{},\"recovered_from_lkg\":{},\"published_at_epoch_secs\":{},\"configured_udp_workers\":{configured_udp},\"running_udp_workers\":{running_udp},\"tcp_configured\":{tcp_configured},\"tcp_running\":{tcp_running},\"listeners_healthy\":{listeners_healthy},\"upstream_bootstrap\":{bootstrap_json}}}",
                     state.runtime_epoch_id,
                     snap.revision,
                     snap.publication_revision,
@@ -667,6 +668,59 @@ fn route_request(
     }
 }
 
+fn push_json_escaped(out: &mut String, raw: &str) {
+    use std::fmt::Write as _;
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn format_upstream_bootstrap_json(statuses: &[crate::config::UpstreamBootstrapStatus]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::from("[");
+    for (idx, status) in statuses.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"upstream\":");
+        push_json_escaped(&mut out, &status.upstream);
+        let mode_str = match status.mode {
+            crate::config::UpstreamBootstrapMode::Pinned => "pinned",
+            crate::config::UpstreamBootstrapMode::Bootstrap => "bootstrap",
+            crate::config::UpstreamBootstrapMode::System => "system",
+            crate::config::UpstreamBootstrapMode::Lkg => "lkg",
+        };
+        out.push_str(",\"mode\":\"");
+        out.push_str(mode_str);
+        out.push_str("\",\"resolved_addresses\":[");
+        for (aidx, addr) in status.resolved_addresses.iter().enumerate() {
+            if aidx > 0 {
+                out.push(',');
+            }
+            push_json_escaped(&mut out, &addr.to_string());
+        }
+        let _ = write!(
+            out,
+            "],\"last_resolved_epoch_secs\":{}}}",
+            status.last_resolved_epoch_secs
+        );
+    }
+    out.push(']');
+    out
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -697,7 +751,7 @@ file = "h.zone"
 "#;
         let cfg = crate::config::parse_config_str(cfg_text, &dir).unwrap();
         let dep = crate::config::compile_deployment(cfg, 0).unwrap();
-        let (cfg, cand, pub_rev, content_rev, _, _) = dep.into_parts();
+        let (cfg, cand, pub_rev, content_rev, _, _, _) = dep.into_parts();
         let metrics = Arc::new(MetricsRegistry::new());
         let events = Arc::new(dnsr_observe::BoundedEventQueue::new(16));
         let (_publisher, snap) = crate::publish::PublicationCoordinator::from_initial(
@@ -719,6 +773,7 @@ file = "h.zone"
                 env: cand.env,
                 inlined_zones: Arc::new(cand.inlined_zones),
                 inlined_rpz: Arc::new(cand.inlined_rpz),
+                upstream_bootstrap: Arc::from([]),
             },
             Arc::clone(&metrics),
             events,

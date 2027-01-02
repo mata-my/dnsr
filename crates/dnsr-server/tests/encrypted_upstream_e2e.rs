@@ -474,3 +474,212 @@ file = "e2e.test.zone"
     up_a.shutdown().await;
     up_b.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn encrypted_upstream_bootstrap_modes_pinned_bootstrap_system_and_lkg() {
+    use dnsr_proto::{RData, ResourceRecord, Ttl};
+    use dnsr_server::{
+        LkgBundle, UpstreamBootstrapMode, load_and_compile_with_lkg_fallback,
+        write_lkg_bundle_atomic,
+    };
+
+    let dir = TempDirGuard::new("bootstrap-modes");
+    let upstream = start_upstream(&dir.0).await;
+    let dot = upstream.local_dot_addrs()[0];
+
+    // Spin up a local loopback UDP mock DNS server answering A for `upstream.test.` -> 127.0.0.1.
+    let mock_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mock_addr = mock_sock.local_addr().unwrap();
+    let mock_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_bg = std::sync::Arc::clone(&mock_stop);
+    let _ = mock_sock.set_read_timeout(Some(Duration::from_millis(100)));
+    let mock_handle = std::thread::spawn(move || {
+        let mut buf = [0u8; 512];
+        while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+            let Ok((n, peer)) = mock_sock.recv_from(&mut buf) else {
+                continue;
+            };
+            let Ok(view) = MessageView::parse(&buf[..n], ResourceLimits::DEFAULT) else {
+                continue;
+            };
+            let Some(q) = view.questions().next() else {
+                continue;
+            };
+            let mut out = [0u8; 512];
+            let Ok(mut b) = MessageBuilder::new(
+                WireWriter::new(&mut out, ResourceLimits::DEFAULT),
+                view.header().id,
+                HeaderFlags::response_from(view.header().flags, ResponseCode::NOERROR),
+                false,
+            ) else {
+                continue;
+            };
+            let owned_q = q.to_owned_question();
+            let _ = b.push_question(&owned_q);
+            if owned_q.qtype == RecordType::A {
+                let rr = ResourceRecord::new(
+                    owned_q.qname.clone(),
+                    RecordClass::IN,
+                    Ttl::from_wire(60),
+                    RData::A(Ipv4Addr::LOCALHOST),
+                );
+                let _ = b.push_answer_ref(rr.name.as_name_ref(), rr.rclass, rr.ttl, &rr.rdata);
+            }
+            if let Ok(len) = b.finish() {
+                let _ = mock_sock.send_to(&out[..len], peer);
+            }
+        }
+    });
+
+    // 1. `pinned` mode: zero OS resolver calls, exact address active.
+    let pinned_toml = format!(
+        r#"
+schema_version = 1
+[listeners]
+udp = ["127.0.0.1:0"]
+admin_http = "127.0.0.1:0"
+[observability]
+enabled = true
+[access_control]
+permitted_recursive_clients = ["127.0.0.0/8"]
+[forwarding]
+upstreams = [{{ url = "tls://{UPSTREAM_NAME}:{}", bootstrap_mode = "pinned", addresses = ["127.0.0.1"], ca_file = "ca.pem" }}]
+"#,
+        dot.port()
+    );
+    let pinned_rt = DnsRuntime::start(parse_config_str(&pinned_toml, &dir.0).unwrap())
+        .await
+        .unwrap();
+    let snap = pinned_rt.active_snapshot();
+    assert_eq!(snap.upstream_bootstrap.len(), 1);
+    assert_eq!(
+        snap.upstream_bootstrap[0].mode,
+        UpstreamBootstrapMode::Pinned
+    );
+    assert_eq!(snap.upstream_bootstrap[0].resolved_addresses, vec![dot]);
+    let (rc, ip) = ask(pinned_rt.local_udp_addrs()[0], 0x4101, "www.e2e.test.").await;
+    assert_eq!(rc, ResponseCode::NOERROR);
+    assert_eq!(ip, Some(Ipv4Addr::new(192, 0, 2, 88)));
+    pinned_rt.shutdown().await;
+
+    // 2. `bootstrap` mode: resolves `upstream.test` via our loopback mock UDP DNS server.
+    let boot_toml = format!(
+        r#"
+schema_version = 1
+[listeners]
+udp = ["127.0.0.1:0"]
+admin_http = "127.0.0.1:0"
+[observability]
+enabled = true
+[access_control]
+permitted_recursive_clients = ["127.0.0.0/8"]
+[forwarding]
+upstreams = [{{ url = "tls://{UPSTREAM_NAME}:{}", bootstrap_mode = "bootstrap", bootstrap_resolvers = ["{mock_addr}"], ca_file = "ca.pem" }}]
+"#,
+        dot.port()
+    );
+    let boot_rt = DnsRuntime::start(parse_config_str(&boot_toml, &dir.0).unwrap())
+        .await
+        .unwrap();
+    let boot_snap = boot_rt.active_snapshot();
+    assert_eq!(boot_snap.upstream_bootstrap.len(), 1);
+    assert_eq!(
+        boot_snap.upstream_bootstrap[0].mode,
+        UpstreamBootstrapMode::Bootstrap
+    );
+    assert_eq!(
+        boot_snap.upstream_bootstrap[0].resolved_addresses,
+        vec![dot]
+    );
+    let (rc, ip) = ask(boot_rt.local_udp_addrs()[0], 0x4102, "www.e2e.test.").await;
+    assert_eq!(rc, ResponseCode::NOERROR);
+    assert_eq!(ip, Some(Ipv4Addr::new(192, 0, 2, 88)));
+    let admin_addr = boot_rt.admin_http_addr().unwrap();
+    let mut http_stream = tokio::net::TcpStream::connect(admin_addr).await.unwrap();
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    http_stream
+        .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut hbuf = String::new();
+    let _ = http_stream.read_to_string(&mut hbuf).await.unwrap();
+    assert!(hbuf.contains("\"upstream_bootstrap\":"), "got: {hbuf}");
+    assert!(hbuf.contains("\"mode\":\"bootstrap\""), "got: {hbuf}");
+    boot_rt.shutdown().await;
+
+    // 3. `system` mode: explicit mode parses cleanly for `localhost`.
+    let sys_toml = format!(
+        r#"
+schema_version = 1
+[listeners]
+udp = ["127.0.0.1:0"]
+[forwarding]
+upstreams = [{{ url = "tls://localhost:{}", bootstrap_mode = "system", ca_file = "ca.pem" }}]
+"#,
+        dot.port()
+    );
+    let sys_cfg = parse_config_str(&sys_toml, &dir.0).unwrap();
+    let sys_rt = DnsRuntime::start(sys_cfg).await.unwrap();
+    assert_eq!(
+        sys_rt.active_snapshot().upstream_bootstrap[0].mode,
+        UpstreamBootstrapMode::System
+    );
+    sys_rt.shutdown().await;
+
+    // 4. `lkg` mode: persists resolved endpoint in LkgBundle and recovers when bootstrap fails.
+    let dead = dead_port();
+    let lkg_path = dir.0.join("bundle.lkg");
+    let primary_path = dir.0.join("broken.toml");
+    std::fs::write(&primary_path, "INVALID TOML").unwrap();
+    let lkg_toml = format!(
+        r#"
+schema_version = 1
+[listeners]
+udp = ["127.0.0.1:0"]
+[access_control]
+permitted_recursive_clients = ["127.0.0.0/8"]
+[forwarding]
+upstreams = [{{ url = "tls://{UPSTREAM_NAME}:{}", bootstrap_mode = "lkg", bootstrap_resolvers = ["127.0.0.1:{dead}"], ca_file = "{}" }}]
+"#,
+        dot.port(),
+        dir.0
+            .join("ca.pem")
+            .display()
+            .to_string()
+            .replace('\\', "/")
+    );
+    let mut bundle = LkgBundle {
+        schema_version: dnsr_server::LKG_BUNDLE_SCHEMA_VERSION,
+        publication_revision: 7,
+        content_revision: 5,
+        saved_at_epoch_secs: 1_700_000_000,
+        config_toml: lkg_toml,
+        inlined_zones: Default::default(),
+        inlined_rpz: Default::default(),
+        resolved_upstream_endpoints: Default::default(),
+    };
+    bundle.resolved_upstream_endpoints.insert(
+        format!("{UPSTREAM_NAME}:{}:{UPSTREAM_NAME}", dot.port()),
+        vec![dot],
+    );
+    write_lkg_bundle_atomic(&lkg_path, &bundle).unwrap();
+    let dep =
+        load_and_compile_with_lkg_fallback(&primary_path, &lkg_path, None, 1_700_000_001).unwrap();
+    let lkg_rt = DnsRuntime::start_from_deployment(dep, None).await.unwrap();
+    assert_eq!(
+        lkg_rt.active_snapshot().upstream_bootstrap[0].mode,
+        UpstreamBootstrapMode::Lkg
+    );
+    assert_eq!(
+        lkg_rt.active_snapshot().upstream_bootstrap[0].resolved_addresses,
+        vec![dot]
+    );
+    let (rc, ip) = ask(lkg_rt.local_udp_addrs()[0], 0x4103, "www.e2e.test.").await;
+    assert_eq!(rc, ResponseCode::NOERROR);
+    assert_eq!(ip, Some(Ipv4Addr::new(192, 0, 2, 88)));
+    lkg_rt.shutdown().await;
+
+    mock_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = mock_handle.join();
+    upstream.shutdown().await;
+}
