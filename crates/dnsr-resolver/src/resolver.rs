@@ -695,6 +695,7 @@ where
     ) -> Result<ResolveOutcome, ResolverError> {
         let mut upstreams_tried = Vec::with_capacity(self.config.upstreams.len());
         let mut saw_timeout = false;
+        let mut saw_upstream_error = false;
         let mut last_retryable_status: Option<ResolveStatus> = None;
         let deadline = started.checked_add(self.config.overall_timeout);
 
@@ -745,7 +746,13 @@ where
                     saw_timeout = true;
                     continue;
                 }
-                Err(_) => continue,
+                // why: QueueFull is local back-pressure; no upstream was contacted, so it says
+                // nothing about the name and must not be cached as an upstream failure.
+                Err(TransportError::QueueFull) => continue,
+                Err(_) => {
+                    saw_upstream_error = true;
+                    continue;
+                }
             };
 
             let view = MessageView::parse(&resp.wire, ResourceLimits::DEFAULT)?;
@@ -902,7 +909,7 @@ where
         } else {
             FailureKind::UpstreamUnavailable
         };
-        if !wire_opts.no_cache {
+        if !wire_opts.no_cache && (saw_timeout || saw_upstream_error) {
             let _ = self.cache.insert_failure(
                 key.clone(),
                 failure_kind,
@@ -1273,6 +1280,50 @@ mod tests {
             );
             assert_eq!(out.trace.upstreams_tried, vec![u1, u2]);
         }
+    }
+
+    /// Regression: local back-pressure (`QueueFull`, no upstream was contacted) must not be
+    /// cached as an upstream failure; otherwise a burst of misses makes every name caught in it
+    /// SERVFAIL for the whole failure TTL after the burst is gone.
+    #[test]
+    fn local_queue_full_is_not_cached_as_upstream_failure() {
+        use std::sync::atomic::AtomicBool;
+        let overloaded = Arc::new(AtomicBool::new(true));
+        let flag = Arc::clone(&overloaded);
+        let transport = InMemoryTransport::from_handler(move |q| {
+            if flag.load(Ordering::SeqCst) {
+                return Err(TransportError::QueueFull);
+            }
+            Ok(build_response(
+                q,
+                ResponseCode::NOERROR,
+                &[a_rr(
+                    "burst.example.my.",
+                    Ipv4Addr::new(198, 51, 100, 3),
+                    30,
+                )],
+                &[],
+            ))
+        });
+        let mut cfg = ResolverConfig::new(vec!["192.0.2.53:53".parse().unwrap()]);
+        cfg.coalesce_in_flight = false;
+        let resolver = EmbeddedResolver::with_transports(
+            cfg,
+            transport.clone(),
+            transport,
+            Arc::new(ManualClock::new(0)),
+        )
+        .unwrap();
+        let name = Name::from_presentation("burst.example.my.").unwrap();
+        assert!(block_on_ready(resolver.resolve("default", &name, RecordType::A)).is_err());
+
+        overloaded.store(false, Ordering::SeqCst);
+        let out = block_on_ready(resolver.resolve("default", &name, RecordType::A)).unwrap();
+        assert_eq!(
+            out.status,
+            ResolveStatus::Answer,
+            "a transient local QueueFull was served back as a cached failure"
+        );
     }
 
     #[test]
