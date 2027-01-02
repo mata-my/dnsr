@@ -38,7 +38,7 @@ Options:
 /// Usage text printed for `dnsr bind-audit --help`.
 pub const BIND_AUDIT_USAGE_TEXT: &str = "\
 Usage:
-  dnsr bind-audit --named-conf <FILE> [--root <DIR>] [--json] [--emit-toml <FILE>]
+  dnsr bind-audit --named-conf <FILE> [--root <DIR>] [--json] [--emit-toml <FILE>] [--full | --max-probes <N>]
 
 Options:
   --named-conf <FILE>  Path to BIND named.conf file to audit read-only (required)
@@ -154,6 +154,10 @@ pub struct BindAuditArgs {
     pub json: bool,
     /// Optional output path for the generated starter `dnsrd.toml`.
     pub emit_toml: Option<PathBuf>,
+    /// Run full unbounded selector qualification (`max_probes = None`).
+    pub full: bool,
+    /// Optional explicit selector probe budget (`0` means unbounded).
+    pub max_probes: Option<usize>,
 }
 
 /// Validated arguments for `dnsr simulate`.
@@ -343,6 +347,8 @@ where
     let mut root: Option<PathBuf> = None;
     let mut emit_toml: Option<PathBuf> = None;
     let mut json = false;
+    let mut full = false;
+    let mut max_probes: Option<usize> = None;
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "-h" | "--help" => return Ok(CliCommand::BindAuditHelp),
@@ -364,6 +370,16 @@ where
                     .ok_or_else(|| String::from("--emit-toml requires an output path"))?;
                 emit_toml = Some(PathBuf::from(val));
             }
+            "--full" => full = true,
+            "--max-probes" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| String::from("--max-probes requires an integer"))?;
+                let parsed: usize = raw
+                    .parse()
+                    .map_err(|_| format!("invalid --max-probes value `{raw}`"))?;
+                max_probes = Some(parsed);
+            }
             "--json" => json = true,
             other => return Err(format!("unknown option `{other}` for `bind-audit`")),
         }
@@ -375,6 +391,8 @@ where
         root,
         json,
         emit_toml,
+        full,
+        max_probes,
     }))
 }
 

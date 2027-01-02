@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use dnsr_authoritative::{
     AuthoritativeConfig, AuthoritativeEngine, DnsView, IpNet, ViewMatch, ViewRouter,
@@ -119,6 +120,9 @@ pub struct SelectorBehaviourDiff {
     pub reason: String,
 }
 
+/// Default interactive selector probe budget evaluated during `dnsr bind-audit`.
+pub const DEFAULT_MAX_SELECTOR_PROBES: usize = 4_000;
+
 /// Per-view positive/negative probe coverage and shadowing ledger.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct SelectorCoverageSummary {
@@ -144,6 +148,8 @@ pub struct SelectorCoverageSummary {
     pub views_missing_predicate_negative_coverage: Vec<String>,
     /// Total structural and probe decision mismatches (`selector_diffs.len()`).
     pub mismatched_decisions: usize,
+    /// `true` when cooperative cancellation stopped probe evaluation before completion.
+    pub cancelled: bool,
 }
 
 /// Behavioural selector equivalence check comparing BIND match-list order against emitted TOML.
@@ -178,6 +184,8 @@ pub(crate) fn emit_starter_toml(
     top_level_zones: &[BindZoneSummary],
     original_matrix: &NamespaceMatrix,
     global_recursion: Option<bool>,
+    max_probes: Option<usize>,
+    cancel: Option<&AtomicBool>,
 ) -> EmittedConfig {
     let mut out = String::new();
     let _ = writeln!(
@@ -441,7 +449,8 @@ pub(crate) fn emit_starter_toml(
         .collect();
     let emitted_global_recursion = global_recursion.is_some();
     let namespace_matrix_verified = verify_namespace_matrix(&expected_mapped, &out);
-    let selector_equivalence = verify_selector_equivalence_with_names(views, &view_names, &out);
+    let selector_equivalence =
+        verify_selector_equivalence_with_names(views, &view_names, &out, max_probes, cancel);
     EmittedConfig {
         toml: out,
         zone_set_count,
@@ -893,6 +902,8 @@ fn verify_selector_equivalence_with_names(
     bind_views: &[BindViewSummary],
     view_names: &BTreeMap<String, String>,
     emitted_toml: &str,
+    max_probes: Option<usize>,
+    cancel: Option<&AtomicBool>,
 ) -> SelectorEquivalenceReport {
     let has_untranslatable = bind_views
         .iter()
@@ -923,6 +934,7 @@ fn verify_selector_equivalence_with_names(
                 .map(|v| v.name.clone())
                 .collect(),
             mismatched_decisions: diffs.len(),
+            cancelled: false,
         };
         return SelectorEquivalenceReport {
             selector_equivalence_verified: false,
@@ -958,6 +970,7 @@ fn verify_selector_equivalence_with_names(
                 .map(|v| v.name.clone())
                 .collect(),
             mismatched_decisions: diffs.len(),
+            cancelled: false,
         };
         return SelectorEquivalenceReport {
             selector_equivalence_verified: false,
@@ -1254,11 +1267,18 @@ fn verify_selector_equivalence_with_names(
     let mut positively_exercised = vec![false; bind_views.len()];
     let mut positive_intercepted = vec![false; bind_views.len()];
 
-    const MAX_PROBES: usize = 4_000;
+    let effective_limit = max_probes.filter(|&n| n > 0);
     let mut probes_evaluated = 0usize;
     let mut truncated = false;
+    let mut cancelled = false;
     for probe in probe_set {
-        if probes_evaluated >= MAX_PROBES {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            cancelled = true;
+            break;
+        }
+        if let Some(limit) = effective_limit
+            && probes_evaluated >= limit
+        {
             truncated = true;
             break;
         }
@@ -1327,7 +1347,20 @@ fn verify_selector_equivalence_with_names(
         }
     }
 
-    if truncated {
+    if cancelled {
+        selector_diffs.push(SelectorBehaviourDiff {
+            client_ip: String::from("*"),
+            destination_ip: None,
+            tsig_key: None,
+            rd: false,
+            bind_view: None,
+            dnsr_view: None,
+            reason: String::from(
+                "selector verification cancelled cooperatively before completion; manual review required",
+            ),
+        });
+    } else if truncated {
+        let limit_label = effective_limit.unwrap_or(DEFAULT_MAX_SELECTOR_PROBES);
         selector_diffs.push(SelectorBehaviourDiff {
             client_ip: String::from("*"),
             destination_ip: None,
@@ -1336,7 +1369,7 @@ fn verify_selector_equivalence_with_names(
             bind_view: None,
             dnsr_view: None,
             reason: format!(
-                "selector probe budget exceeded ({MAX_PROBES} probes); verification incomplete — manual review required"
+                "selector probe budget exceeded ({limit_label} probes); verification incomplete — manual review required"
             ),
         });
     }
@@ -1387,6 +1420,7 @@ fn verify_selector_equivalence_with_names(
         predicate_negative_coverage_complete,
         views_missing_predicate_negative_coverage,
         mismatched_decisions: selector_diffs.len(),
+        cancelled,
     };
 
     SelectorEquivalenceReport {
@@ -1395,7 +1429,8 @@ fn verify_selector_equivalence_with_names(
             && unexercised_empty
             && predicate_negative_coverage_complete
             && !has_untranslatable
-            && !truncated,
+            && !truncated
+            && !cancelled,
         structural_equivalence_verified,
         probes_evaluated,
         selector_diffs,
@@ -1411,7 +1446,13 @@ pub fn verify_selector_equivalence(
     emitted_toml: &str,
 ) -> SelectorEquivalenceReport {
     let view_names = unique_view_names(bind_views);
-    verify_selector_equivalence_with_names(bind_views, &view_names, emitted_toml)
+    verify_selector_equivalence_with_names(
+        bind_views,
+        &view_names,
+        emitted_toml,
+        Some(DEFAULT_MAX_SELECTOR_PROBES),
+        None,
+    )
 }
 
 /// Parses `emitted_toml` with [`ServerFileConfig`], reconstructs every view's effective

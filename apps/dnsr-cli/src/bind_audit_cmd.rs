@@ -2,17 +2,26 @@
 
 use std::fs;
 
-use dnsr_server::bind_migration::{BindAuditOptions, audit_bind_bundle, format_bind_audit_human};
+use dnsr_server::bind_migration::{
+    BindAuditOptions, DEFAULT_MAX_SELECTOR_PROBES, audit_bind_bundle, format_bind_audit_human,
+};
 
 use crate::args::BindAuditArgs;
 use crate::run::{EXIT_OK, QueryOutcome};
 
 /// Executes `dnsr bind-audit` read-only (writing only `--emit-toml` when supplied).
 pub fn execute_bind_audit(args: &BindAuditArgs) -> Result<QueryOutcome, String> {
+    let max_probes = if args.full {
+        None
+    } else {
+        args.max_probes.or(Some(DEFAULT_MAX_SELECTOR_PROBES))
+    };
     let report = audit_bind_bundle(
         &args.named_conf,
         BindAuditOptions {
             root: args.root.as_deref(),
+            max_probes,
+            cancel: None,
         },
     )?;
     if let Some(ref emit_path) = args.emit_toml {
@@ -79,6 +88,8 @@ mod tests {
             root: Some(dir.0.clone()),
             json: true,
             emit_toml: Some(out_toml.clone()),
+            full: false,
+            max_probes: None,
         };
         let outcome = execute_bind_audit(&args).unwrap();
         assert_eq!(outcome.exit_code, EXIT_OK);

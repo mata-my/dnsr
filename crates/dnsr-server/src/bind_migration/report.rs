@@ -3,11 +3,15 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use serde::Serialize;
 
 use super::bundle::{UnresolvedDependency, load_bundle};
-use super::emit::{SelectorBehaviourDiff, SelectorCoverageSummary, emit_starter_toml};
+use super::emit::{
+    DEFAULT_MAX_SELECTOR_PROBES, SelectorBehaviourDiff, SelectorCoverageSummary, emit_starter_toml,
+};
 use super::lexer::{SourceLocation, tokenize};
 use super::migration::{
     ClassificationBreakdown, ClassificationContext, ClassifiedDirective, DirectiveCategory,
@@ -33,10 +37,25 @@ pub enum MigrationAssuranceLevel {
 }
 
 /// Options controlling read-only BIND configuration bundle auditing.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct BindAuditOptions<'a> {
     /// Optional root directory bounding recursive `include` resolution.
     pub root: Option<&'a Path>,
+    /// Maximum deterministic selector probes to evaluate (`None` or `Some(0)` runs full
+    /// unbounded qualification; defaults to `Some(DEFAULT_MAX_SELECTOR_PROBES)`).
+    pub max_probes: Option<usize>,
+    /// Optional cooperative cancellation flag checked inside the selector probe loop.
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
+impl Default for BindAuditOptions<'_> {
+    fn default() -> Self {
+        Self {
+            root: None,
+            max_probes: Some(DEFAULT_MAX_SELECTOR_PROBES),
+            cancel: None,
+        }
+    }
 }
 
 /// One classified item inside [`MigrationCompleteness`].
@@ -121,6 +140,7 @@ fn build_report(
     model: super::semantic::SemanticModel,
     included_files: Vec<String>,
     includes_followed: bool,
+    options: &BindAuditOptions<'_>,
 ) -> BindAuditReport {
     let emitted = emit_starter_toml(
         &model.keys,
@@ -128,6 +148,8 @@ fn build_report(
         &model.top_level_zones,
         &model.namespace_matrix,
         model.global_recursion,
+        options.max_probes,
+        options.cancel.as_deref(),
     );
     let class_ctx = ClassificationContext {
         views: &model.views,
@@ -221,8 +243,19 @@ fn build_report(
     }
 }
 
-/// Audits a single in-memory BIND `named.conf` string without following `include` directives.
+/// Audits a single in-memory BIND `named.conf` string without following `include` directives,
+/// using default [`BindAuditOptions`].
 pub fn audit_named_conf_text(source_path: &str, text: &str) -> Result<BindAuditReport, String> {
+    audit_named_conf_text_with_options(source_path, text, BindAuditOptions::default())
+}
+
+/// Audits a single in-memory BIND `named.conf` string with explicit [`BindAuditOptions`]
+/// (including `max_probes` qualification budget and cooperative `cancel` flag).
+pub fn audit_named_conf_text_with_options(
+    source_path: &str,
+    text: &str,
+    options: BindAuditOptions<'_>,
+) -> Result<BindAuditReport, String> {
     let tokens = tokenize(text)?;
     let mut parser = Parser::new(&tokens, source_path);
     let statements = parser.parse_statements(false)?;
@@ -232,6 +265,7 @@ pub fn audit_named_conf_text(source_path: &str, text: &str) -> Result<BindAuditR
         model,
         vec![source_path.to_owned()],
         false,
+        &options,
     ))
 }
 
@@ -252,6 +286,7 @@ pub fn audit_bind_bundle(
         model,
         bundle.included_files,
         true,
+        &options,
     ))
 }
 

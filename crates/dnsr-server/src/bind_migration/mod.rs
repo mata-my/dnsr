@@ -10,8 +10,8 @@ mod semantic;
 
 pub use bundle::UnresolvedDependency;
 pub use emit::{
-    SelectorBehaviourDiff, SelectorCoverageSummary, SelectorEquivalenceReport,
-    verify_namespace_matrix, verify_selector_equivalence,
+    DEFAULT_MAX_SELECTOR_PROBES, SelectorBehaviourDiff, SelectorCoverageSummary,
+    SelectorEquivalenceReport, verify_namespace_matrix, verify_selector_equivalence,
 };
 pub use lexer::SourceLocation;
 pub use migration::{
@@ -19,7 +19,8 @@ pub use migration::{
 };
 pub use report::{
     BindAuditOptions, BindAuditReport, MigrationAssuranceLevel, MigrationCompleteness,
-    MigrationItem, audit_bind_bundle, audit_named_conf_text, format_bind_audit_human,
+    MigrationItem, audit_bind_bundle, audit_named_conf_text, audit_named_conf_text_with_options,
+    format_bind_audit_human,
 };
 pub use semantic::{
     BindKeySummary, BindViewSummary, BindZoneSummary, NamespaceMatrix, SharedZoneCandidate,

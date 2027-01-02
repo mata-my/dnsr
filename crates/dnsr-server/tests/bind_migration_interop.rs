@@ -309,6 +309,7 @@ async fn live_bind9_and_emitted_dnsrd_toml_match_across_multi_view_bundle() {
         &audit_conf,
         BindAuditOptions {
             root: Some(&dir.path),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -464,6 +465,7 @@ fn tsig_only_match_destinations_fails_selector_equivalence_and_loads_in_bind9() 
         &audit_conf,
         BindAuditOptions {
             root: Some(&dir.path),
+            ..Default::default()
         },
     )
     .unwrap();

@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use dnsr_server::{
     BindAuditOptions, DirectiveCategory, DirectiveScope, MigrationAssuranceLevel, SourceLocation,
-    audit_bind_bundle, audit_named_conf_text, format_bind_audit_human, parse_config_str,
+    audit_bind_bundle, audit_named_conf_text, audit_named_conf_text_with_options,
+    format_bind_audit_human, parse_config_str,
 };
 
 struct TempDirGuard(PathBuf);
@@ -195,7 +196,10 @@ fn multi_file_bundle_resolves_cross_file_acls_redacts_secrets_and_tracks_provena
 
     let report = audit_bind_bundle(
         &dir.0.join("named.conf"),
-        BindAuditOptions { root: Some(&dir.0) },
+        BindAuditOptions {
+            root: Some(&dir.0),
+            ..Default::default()
+        },
     )
     .unwrap();
     assert_eq!(report.completeness.included_files.len(), 5);
@@ -266,6 +270,7 @@ fn include_cycles_path_traversal_and_symlink_escape_are_rejected() {
         &root.0.join("named.conf"),
         BindAuditOptions {
             root: Some(&root.0),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -387,6 +392,7 @@ fn non_regular_and_oversized_includes_are_rejected_without_hanging() {
         &root.0.join("named.conf"),
         BindAuditOptions {
             root: Some(&root.0),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -994,6 +1000,87 @@ view "default" {
         sc.views_missing_predicate_negative_coverage,
         vec![String::from("mixed")]
     );
+    assert!(!report.completeness.selector_equivalence_verified);
+    assert_ne!(
+        report.assurance_level,
+        MigrationAssuranceLevel::ProbeVerified
+    );
+}
+
+fn generate_multi_view_conf(views: usize, total_cidrs: usize) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let named = views.saturating_sub(1);
+    let mut cursor = 0x0a00_0000u32;
+    let mut rem = total_cidrs;
+    for v in 0..named {
+        let left = named.saturating_sub(v);
+        let quota = rem.div_ceil(left);
+        rem = rem.saturating_sub(quota);
+        let _ = writeln!(out, "view \"v{v}\" {{");
+        let _ = write!(out, "  match-clients {{");
+        for _ in 0..quota {
+            let _ = write!(
+                out,
+                " {}.{}.{}.{}/30;",
+                (cursor >> 24) & 0xFF,
+                (cursor >> 16) & 0xFF,
+                (cursor >> 8) & 0xFF,
+                cursor & 0xFF
+            );
+            cursor = cursor.wrapping_add(4);
+        }
+        let _ = writeln!(out, " }};");
+        let _ = writeln!(
+            out,
+            "  zone \"z{v}.corp.example.\" IN {{ type primary; file \"z{v}.zone\"; }};"
+        );
+        let _ = writeln!(out, "}};");
+    }
+    out.push_str(
+        "view \"default\" {\n  match-clients { any; };\n  zone \"pub.example.\" IN { type primary; file \"pub.zone\"; };\n};\n",
+    );
+    out
+}
+
+#[test]
+fn full_qualification_mode_probe_verifies_100_view_10000_cidr_config() {
+    let conf = generate_multi_view_conf(100, 10_000);
+    let report = audit_named_conf_text_with_options(
+        "named.conf",
+        &conf,
+        BindAuditOptions {
+            max_probes: None,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(report.completeness.namespace_matrix_verified);
+    assert!(report.completeness.selector_equivalence_verified);
+    assert!(report.completeness.selector_probes_evaluated > 4_000);
+    assert!(!report.selector_coverage.cancelled);
+    assert_eq!(
+        report.assurance_level,
+        MigrationAssuranceLevel::ProbeVerified
+    );
+}
+
+#[test]
+fn cooperative_cancellation_stops_qualification_cleanly() {
+    let conf = generate_multi_view_conf(10, 100);
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let report = audit_named_conf_text_with_options(
+        "named.conf",
+        &conf,
+        BindAuditOptions {
+            max_probes: None,
+            cancel: Some(cancel),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(report.selector_coverage.cancelled);
+    assert_eq!(report.completeness.selector_probes_evaluated, 0);
     assert!(!report.completeness.selector_equivalence_verified);
     assert_ne!(
         report.assurance_level,
