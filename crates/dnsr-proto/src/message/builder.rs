@@ -62,7 +62,9 @@ impl<'a> MessageBuilder<'a> {
             arcount: 0,
             section: Section::Questions,
             edns_set: false,
-            table: if compress {
+            // why: compression offsets are absolute writer positions, so they are only valid
+            // message offsets when the message starts at 0 (e.g. not after a TCP length prefix).
+            table: if compress && base_offset == 0 {
                 Some(CompressionTable::new())
             } else {
                 None

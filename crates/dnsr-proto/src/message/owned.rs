@@ -62,7 +62,8 @@ impl Message {
         }
 
         let start_pos = writer.position();
-        let mut table = if compress {
+        // why: compression offsets are absolute writer positions; only valid when start_pos == 0.
+        let mut table = if compress && start_pos == 0 {
             Some(CompressionTable::new())
         } else {
             None
