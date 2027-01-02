@@ -31,6 +31,14 @@ cache_max_entries = 10000
 
 [forwarding.groups.external_upstreams]
 upstreams = ["192.0.2.53:53", "198.51.100.53:53"]
+# Encrypted upstreams use the same list and fail over in order, e.g.:
+# upstreams = [
+#   "tls://192.0.2.53:853#dns.example",          # DoT, address pinned, certificate name after '#'
+#   "https://198.51.100.53/dns-query#dns.example", # DoH (RFC 8484 POST)
+#   { url = "tls://dns.example", addresses = ["192.0.2.54"], ca_file = "internal-ca.pem" },
+# ]
+# A hostname without pinned addresses is resolved with the system resolver when the config
+# loads, so pin addresses when this server is its own host's resolver.
 
 [forwarding.groups.internal_directory]
 upstreams = ["10.2.0.53:53"]

@@ -12,7 +12,10 @@ use dnsr_authoritative::{
     AuthoritativeConfig, AuthoritativeEngine, ChaosIdentity, DnsView, ViewMatch, ViewRouter,
 };
 use dnsr_cache::{DnsCache, MonotonicSystemClock};
-use dnsr_net::{TcpTransport, UdpTransport};
+use dnsr_net::{
+    EncryptedProtocol, EncryptedUpstream, EncryptedUpstreamConfig, RoutedTransport, TcpTransport,
+    TlsClientConfig, TransportLimits, UdpTransport,
+};
 use dnsr_policy::{
     ClientCidr, DEFAULT_RPZ_MAX_FILE_BYTES, DomainMatch, PolicyAction, PolicyRule, PolicySnapshot,
     RpzLimits, parse_rpz,
@@ -34,6 +37,7 @@ use super::schema::{
     ReloadSerialPolicy, ResolvedConfig, ResolvedViewConfig, ResolvedZoneEntry, TomlDecisionLogMode,
     ZoneOwnership,
 };
+use super::upstream::{EncryptedScheme, EncryptedTarget, UpstreamSpec, UpstreamTarget};
 use crate::error::ServerError;
 
 /// Per-zone generation tracking map keyed by `(view_name, origin, class)`.
@@ -63,7 +67,7 @@ type CompiledPolicySetOutput = (Option<Arc<PolicySnapshot>>, BTreeMap<String, St
 /// Compatibility key governing whether a warm [`DnsCache`] survives a hot reload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ForwardingCacheKey {
-    pub upstreams: Vec<SocketAddr>,
+    pub upstreams: Vec<UpstreamSpec>,
     pub cache_max_entries: usize,
     pub serve_stale: bool,
     pub serve_stale_max_secs: u32,
@@ -1197,9 +1201,140 @@ pub(crate) type ResolverCacheMap = BTreeMap<String, (ForwardingCacheKey, Arc<Dns
 
 pub(super) const DEFAULT_RESOLVER_CACHE_KEY: &str = "";
 
+/// UDP slot of a forwarding resolver: plain UDP, or DoT/DoH for encrypted upstream addresses.
+pub type UpstreamUdpTransport = RoutedTransport<UdpTransport>;
+/// TCP slot of a forwarding resolver: plain TCP, or DoT/DoH for encrypted upstream addresses.
+pub type UpstreamTcpTransport = RoutedTransport<TcpTransport>;
+/// Forwarding resolver type built from `[forwarding]`.
+pub type ForwardingResolver = EmbeddedResolver<UpstreamUdpTransport, UpstreamTcpTransport>;
+
+type EncryptedRoutes = HashMap<SocketAddr, Arc<EncryptedUpstream>>;
+
+/// Maximum addresses used from a system-resolver lookup of an encrypted upstream's hostname.
+const MAX_RESOLVED_UPSTREAM_ADDRS: usize = 4;
+
+/// Expands `specs` into the ordered resolver upstream address list plus the encrypted clients
+/// keyed by address.
+fn build_upstream_routes(
+    specs: &[UpstreamSpec],
+    label: &str,
+) -> Result<(Vec<SocketAddr>, EncryptedRoutes), ServerError> {
+    let invalid = |msg: String| ServerError::ConfigValidation(format!("{label}: {msg}"));
+    let mut addrs = Vec::with_capacity(specs.len());
+    let mut routes = EncryptedRoutes::new();
+    for spec in specs {
+        match spec.target() {
+            UpstreamTarget::Plain(addr) => {
+                if routes.contains_key(addr) {
+                    return Err(invalid(format!(
+                        "`{addr}` is configured both as a plain and as an encrypted upstream"
+                    )));
+                }
+                addrs.push(*addr);
+            }
+            UpstreamTarget::Encrypted(target) => {
+                let client = Arc::new(
+                    build_encrypted_upstream(target)
+                        .map_err(|e| invalid(format!("upstream `{spec}`: {e}")))?,
+                );
+                for addr in encrypted_target_addrs(target).map_err(&invalid)? {
+                    if routes.contains_key(&addr) || addrs.contains(&addr) {
+                        return Err(invalid(format!(
+                            "upstream `{spec}` resolves to `{addr}`, which another upstream already uses"
+                        )));
+                    }
+                    addrs.push(addr);
+                    routes.insert(addr, Arc::clone(&client));
+                }
+            }
+        }
+    }
+    Ok((addrs, routes))
+}
+
+const MAX_CA_FILE_BYTES: usize = 1024 * 1024;
+
+fn format_doh_host_header(tls_name: &str, port: u16) -> String {
+    let authority_host = if tls_name.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{tls_name}]")
+    } else {
+        tls_name.to_owned()
+    };
+    if port == 443 {
+        authority_host
+    } else {
+        format!("{authority_host}:{port}")
+    }
+}
+
+fn build_encrypted_upstream(target: &EncryptedTarget) -> Result<EncryptedUpstream, String> {
+    let mut tls = TlsClientConfig::new(target.tls_name.clone());
+    if let Some(ref path) = target.ca_file {
+        let ca_pem = read_bounded_utf8(path, MAX_CA_FILE_BYTES)
+            .map_err(|e| format!("cannot read ca_file `{}`: {e}", path.display()))?;
+        tls.custom_ca_pem = Some(ca_pem.into_bytes());
+    }
+    let protocol = match target.scheme {
+        EncryptedScheme::Tls => EncryptedProtocol::Dot,
+        EncryptedScheme::Https { ref path } => EncryptedProtocol::Doh {
+            host: format_doh_host_header(&target.tls_name, target.port),
+            path: path.clone(),
+        },
+    };
+    EncryptedUpstream::new(&EncryptedUpstreamConfig::new(protocol, tls)).map_err(|e| e.to_string())
+}
+
+fn encrypted_target_addrs(target: &EncryptedTarget) -> Result<Vec<SocketAddr>, String> {
+    if !target.addresses.is_empty() {
+        return Ok(target
+            .addresses
+            .iter()
+            .map(|ip| SocketAddr::new(*ip, target.port))
+            .collect());
+    }
+    // why: a hostname without pinned `addresses` is looked up once per load/reload. If the
+    // system resolver is this daemon, that lookup cannot succeed at boot, hence the hint.
+    let resolved = std::net::ToSocketAddrs::to_socket_addrs(&(target.host.as_str(), target.port))
+        .map_err(|e| {
+        format!(
+            "cannot resolve `{}` ({e}); pin its addresses with `addresses = [...]`",
+            target.host
+        )
+    })?;
+    let mut out: Vec<SocketAddr> = Vec::new();
+    for addr in resolved {
+        if !out.contains(&addr) {
+            out.push(addr);
+        }
+        if out.len() == MAX_RESOLVED_UPSTREAM_ADDRS {
+            break;
+        }
+    }
+    if out.is_empty() {
+        return Err(format!("`{}` resolved to no addresses", target.host));
+    }
+    Ok(out)
+}
+
+fn build_forwarding_resolver(
+    rcfg: ResolverConfig,
+    cache: Arc<DnsCache>,
+    routes: EncryptedRoutes,
+) -> Result<ForwardingResolver, ServerError> {
+    let limits = TransportLimits::DEFAULT;
+    let routes = Arc::new(routes);
+    EmbeddedResolver::with_shared_cache(
+        rcfg,
+        cache,
+        RoutedTransport::new(UdpTransport::new(limits), Arc::clone(&routes)),
+        RoutedTransport::new(TcpTransport::new(limits), routes),
+    )
+    .map_err(|err| ServerError::ConfigValidation(err.to_string()))
+}
+
 pub(super) type BuiltResolvers = (
-    Option<Arc<EmbeddedResolver<UdpTransport, TcpTransport>>>,
-    HashMap<String, Arc<EmbeddedResolver<UdpTransport, TcpTransport>>>,
+    Option<Arc<ForwardingResolver>>,
+    HashMap<String, Arc<ForwardingResolver>>,
     Vec<ConditionalForwardRule>,
     ResolverCacheMap,
 );
@@ -1218,7 +1353,8 @@ pub(crate) fn build_resolvers_with_cache(
     let mut next_caches = ResolverCacheMap::new();
     let default_resolver = if !fwd.upstreams.is_empty() {
         let key = ForwardingCacheKey::from_config(fwd);
-        let mut rcfg = ResolverConfig::new(fwd.upstreams.clone());
+        let (upstream_addrs, routes) = build_upstream_routes(&fwd.upstreams, "forwarding")?;
+        let mut rcfg = ResolverConfig::new(upstream_addrs);
         rcfg.timeout = Duration::from_millis(fwd.timeout_ms);
         rcfg.failover_on_servfail = fwd.failover_on_servfail;
         rcfg.allow_stale_on_error = fwd.serve_stale;
@@ -1237,8 +1373,7 @@ pub(crate) fn build_resolvers_with_cache(
                 Arc::new(MonotonicSystemClock::new()),
             )),
         };
-        let resolver = EmbeddedResolver::new_with_shared_cache(rcfg, Arc::clone(&cache))
-            .map_err(|err| ServerError::ConfigValidation(err.to_string()))?;
+        let resolver = build_forwarding_resolver(rcfg, Arc::clone(&cache), routes)?;
         next_caches.insert(String::from(DEFAULT_RESOLVER_CACHE_KEY), (key, cache));
         Some(Arc::new(resolver))
     } else {
@@ -1262,7 +1397,9 @@ pub(crate) fn build_resolvers_with_cache(
             serve_stale,
             serve_stale_max_secs: if serve_stale { serve_stale_max_secs } else { 0 },
         };
-        let mut rcfg = ResolverConfig::new(gcfg.upstreams.clone());
+        let (upstream_addrs, routes) =
+            build_upstream_routes(&gcfg.upstreams, &format!("forwarding.groups.{gname}"))?;
+        let mut rcfg = ResolverConfig::new(upstream_addrs);
         rcfg.timeout = Duration::from_millis(timeout_ms);
         rcfg.failover_on_servfail = failover_on_servfail;
         rcfg.allow_stale_on_error = serve_stale;
@@ -1277,8 +1414,7 @@ pub(crate) fn build_resolvers_with_cache(
                 Arc::new(MonotonicSystemClock::new()),
             )),
         };
-        let resolver = EmbeddedResolver::new_with_shared_cache(rcfg, Arc::clone(&cache))
-            .map_err(|err| ServerError::ConfigValidation(err.to_string()))?;
+        let resolver = build_forwarding_resolver(rcfg, Arc::clone(&cache), routes)?;
         named_resolvers.insert(gname.clone(), Arc::new(resolver));
         next_caches.insert(gname.clone(), (key, cache));
     }
@@ -1345,4 +1481,29 @@ pub(super) fn extract_soa_serial(doc: &ZoneDocument) -> Option<Serial> {
             None
         }
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod encrypted_host_header_tests {
+    use super::format_doh_host_header;
+
+    #[test]
+    fn brackets_ipv6_literals_for_doh_host_header() {
+        assert_eq!(format_doh_host_header("2001:db8::1", 443), "[2001:db8::1]");
+        assert_eq!(
+            format_doh_host_header("2001:db8::1", 8443),
+            "[2001:db8::1]:8443"
+        );
+        assert_eq!(format_doh_host_header("192.0.2.53", 443), "192.0.2.53");
+        assert_eq!(
+            format_doh_host_header("192.0.2.53", 8443),
+            "192.0.2.53:8443"
+        );
+        assert_eq!(format_doh_host_header("dns.example", 443), "dns.example");
+        assert_eq!(
+            format_doh_host_header("dns.example", 8443),
+            "dns.example:8443"
+        );
+    }
 }

@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use dnsr_authoritative::ViewRouter;
-use dnsr_net::{TcpTransport, UdpTransport};
 use dnsr_observe::{
     BoundedEventQueue, EventLevel, MetricsRegistry, OperationalEvent, ViewMetricsRegistry,
 };
@@ -16,6 +15,7 @@ use dnsr_service::{ClientProfile, DnsPipeline, ResolutionEnvironment};
 use crate::config::{
     DynamicSeedMap, ResolvedConfig, ResolverCacheMap, ViewPolicyMap, ZoneGenMap, ZoneStateMap,
 };
+use crate::config::{UpstreamTcpTransport, UpstreamUdpTransport};
 use crate::runtime::{ServingSnapshot, persist_lkg_snapshot};
 use crate::secondary::{ExpiredSecondarySet, SecondarySnapshotMap};
 use crate::update::DynamicSnapshotMap;
@@ -33,7 +33,7 @@ pub(crate) enum PublicationChange {
         router: Arc<ViewRouter>,
         zone_generations: Arc<ZoneGenMap>,
         zone_states: Arc<ZoneStateMap>,
-        pipeline: Option<Arc<DnsPipeline<UdpTransport, TcpTransport>>>,
+        pipeline: Option<Arc<DnsPipeline<UpstreamUdpTransport, UpstreamTcpTransport>>>,
         view_metrics: Option<Arc<ViewMetricsRegistry>>,
         resolver_caches: ResolverCacheMap,
         dynamic_snapshots: Arc<DynamicSnapshotMap>,
@@ -55,7 +55,7 @@ pub(crate) enum PublicationChange {
         zone_generations: Arc<ZoneGenMap>,
         zone_states: Arc<ZoneStateMap>,
         dynamic_snapshots: Arc<DynamicSnapshotMap>,
-        pipeline: Option<Arc<DnsPipeline<UdpTransport, TcpTransport>>>,
+        pipeline: Option<Arc<DnsPipeline<UpstreamUdpTransport, UpstreamTcpTransport>>>,
         view_metrics: Option<Arc<ViewMetricsRegistry>>,
         resolver_caches: ResolverCacheMap,
         inlined_zones: Arc<BTreeMap<String, String>>,
@@ -70,7 +70,7 @@ pub(crate) enum PublicationChange {
         zone_generations: Arc<ZoneGenMap>,
         secondary_snapshots: Arc<SecondarySnapshotMap>,
         expired_secondary_zones: Arc<ExpiredSecondarySet>,
-        pipeline: Option<Arc<DnsPipeline<UdpTransport, TcpTransport>>>,
+        pipeline: Option<Arc<DnsPipeline<UpstreamUdpTransport, UpstreamTcpTransport>>>,
         view_metrics: Option<Arc<ViewMetricsRegistry>>,
         resolver_caches: ResolverCacheMap,
         event_message: String,
@@ -84,7 +84,7 @@ pub(crate) enum PublicationChange {
         zone_generations: Arc<ZoneGenMap>,
         secondary_snapshots: Arc<SecondarySnapshotMap>,
         expired_secondary_zones: Arc<ExpiredSecondarySet>,
-        pipeline: Option<Arc<DnsPipeline<UdpTransport, TcpTransport>>>,
+        pipeline: Option<Arc<DnsPipeline<UpstreamUdpTransport, UpstreamTcpTransport>>>,
         view_metrics: Option<Arc<ViewMetricsRegistry>>,
         resolver_caches: ResolverCacheMap,
         event_message: String,
@@ -96,7 +96,7 @@ pub(crate) enum PublicationChange {
         env: Arc<ResolutionEnvironment>,
         zone_generations: Arc<ZoneGenMap>,
         zone_states: Arc<ZoneStateMap>,
-        pipeline: Option<Arc<DnsPipeline<UdpTransport, TcpTransport>>>,
+        pipeline: Option<Arc<DnsPipeline<UpstreamUdpTransport, UpstreamTcpTransport>>>,
         view_metrics: Option<Arc<ViewMetricsRegistry>>,
         resolver_caches: ResolverCacheMap,
         dynamic_snapshots: Arc<DynamicSnapshotMap>,
@@ -117,7 +117,7 @@ pub(crate) enum PublicationChange {
         env: Arc<ResolutionEnvironment>,
         zone_generations: Arc<ZoneGenMap>,
         zone_states: Arc<ZoneStateMap>,
-        pipeline: Option<Arc<DnsPipeline<UdpTransport, TcpTransport>>>,
+        pipeline: Option<Arc<DnsPipeline<UpstreamUdpTransport, UpstreamTcpTransport>>>,
         view_metrics: Option<Arc<ViewMetricsRegistry>>,
         resolver_caches: ResolverCacheMap,
         dynamic_snapshots: Arc<DynamicSnapshotMap>,
@@ -145,7 +145,7 @@ pub(crate) struct InitialSnapshotParts {
     pub router: Arc<ViewRouter>,
     pub zone_generations: Arc<ZoneGenMap>,
     pub zone_states: Arc<ZoneStateMap>,
-    pub pipeline: Option<Arc<DnsPipeline<UdpTransport, TcpTransport>>>,
+    pub pipeline: Option<Arc<DnsPipeline<UpstreamUdpTransport, UpstreamTcpTransport>>>,
     pub view_metrics: Option<Arc<ViewMetricsRegistry>>,
     pub resolver_caches: ResolverCacheMap,
     pub dynamic_snapshots: Arc<DynamicSnapshotMap>,

@@ -434,6 +434,15 @@ pub(super) fn resolve_config(
         });
     }
 
+    if let Some(ref mut fwd) = raw.forwarding {
+        for spec in fwd
+            .upstreams
+            .iter_mut()
+            .chain(fwd.groups.values_mut().flat_map(|g| g.upstreams.iter_mut()))
+        {
+            spec.resolve_relative_paths(base_dir);
+        }
+    }
     if let Some(ref fwd) = raw.forwarding {
         if fwd.upstreams.is_empty() && fwd.groups.is_empty() {
             return Err(ServerError::ConfigValidation(String::from(

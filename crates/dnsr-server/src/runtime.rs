@@ -9,8 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use dnsr_authoritative::{AxfrServePolicy, ViewRouter};
 use dnsr_net::{
     BoundDnsServer, BoundDotServer, CookieEngine, DEFAULT_UDP_BUF_BYTES, DotListenerConfig,
-    RunningDnsServer, RunningDotServer, ServerListenerConfig, TcpTransport, TlsServerCertConfig,
-    TransportLimits, UdpTransport,
+    RunningDnsServer, RunningDotServer, ServerListenerConfig, TlsServerCertConfig, TransportLimits,
 };
 use dnsr_observe::{
     BoundedEventQueue, EventLevel, MetricsRegistry, MetricsSnapshot, NoopObserver,
@@ -31,6 +30,7 @@ use crate::config::{
 };
 #[cfg(test)]
 use crate::config::{ReloadSerialPolicy, compile_candidate, compile_profiles};
+use crate::config::{UpstreamTcpTransport, UpstreamUdpTransport};
 use crate::doh::{BoundDohServer, DohListenerConfig, RunningDohServer};
 use crate::error::ServerError;
 use crate::handlers::{AsyncRuntimeHandler, RuntimeHandler};
@@ -71,7 +71,7 @@ pub struct ServingSnapshot {
     /// Per-zone compiled snapshot cache enabling unchanged zone reuse across reloads.
     pub zone_states: Arc<ZoneStateMap>,
     /// Strictly immutable L7 async pipeline active when forwarding or profiles are configured.
-    pub pipeline: Option<Arc<DnsPipeline<UdpTransport, TcpTransport>>>,
+    pub pipeline: Option<Arc<DnsPipeline<UpstreamUdpTransport, UpstreamTcpTransport>>>,
     /// Immutable-index per-view metric slots aligned with `router.views()` + `router.default_view()`.
     pub view_metrics: Option<Arc<ViewMetricsRegistry>>,
     /// Snapshot-scoped warm forwarding caches per group, restored automatically on rollback.
@@ -166,7 +166,7 @@ pub(crate) fn build_pipeline(
     view_metrics: Option<Arc<ViewMetricsRegistry>>,
 ) -> Result<
     (
-        Option<Arc<DnsPipeline<UdpTransport, TcpTransport>>>,
+        Option<Arc<DnsPipeline<UpstreamUdpTransport, UpstreamTcpTransport>>>,
         ResolverCacheMap,
     ),
     ServerError,

@@ -1,0 +1,274 @@
+//! End-to-end loopback tests for encrypted forwarding upstreams: a forwarding `DnsRuntime`
+//! resolving through another `DnsRuntime`'s DoT and DoH listeners, with failover from a dead TLS
+//! upstream and rejection of a certificate issued for another name.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use dnsr_proto::{
+    HeaderFlags, MessageBuilder, MessageView, Name, Question, RDataRef, RecordClass, RecordType,
+    ResourceLimits, ResponseCode, WireWriter,
+};
+use dnsr_server::{DnsRuntime, parse_config_str};
+use tokio::net::UdpSocket;
+
+const UPSTREAM_NAME: &str = "upstream.test";
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(tag: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let base = std::env::var_os("TMPDIR")
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(std::env::temp_dir);
+        let dir = base.join(format!(
+            "dnsr-enc-upstream-e2e-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Starts an authoritative runtime for `e2e.test.` serving DoT and DoH with a self-signed
+/// certificate for [`UPSTREAM_NAME`]; writes the certificate to `ca.pem` for the forwarder.
+async fn start_upstream(dir: &std::path::Path) -> DnsRuntime {
+    std::fs::write(
+        dir.join("e2e.test.zone"),
+        "$TTL 300\n\
+         @ IN SOA ns1.e2e.test. hm.e2e.test. 1 60 15 3600 60\n\
+         @ IN NS ns1.e2e.test.\n\
+         ns1 IN A 192.0.2.1\n\
+         www IN A 192.0.2.88\n\
+         www.doh IN A 192.0.2.99\n\
+         www.bad IN A 192.0.2.66\n",
+    )
+    .unwrap();
+    let rng = cyphr_core::OsCsprng;
+    let ca = cyphr_pki::ClusterCa::generate(
+        "dnsr test CA",
+        cyphr_keys::KeyAlgorithm::EcdsaP256,
+        1_700_000_000,
+        2_524_521_600,
+        &rng,
+    )
+    .unwrap();
+    let req = cyphr_pki::LeafCertRequest::new(UPSTREAM_NAME, 1_700_000_000, 2_524_521_600)
+        .with_dns_san(UPSTREAM_NAME)
+        .with_server_auth(true);
+    let issued = ca
+        .issue_leaf(&req, cyphr_keys::KeyAlgorithm::EcdsaP256, &rng)
+        .unwrap();
+    let ca_pem = ca.ca_cert().pem().unwrap();
+    let cert_pem = format!("{}{ca_pem}", issued.cert.pem().unwrap());
+    let key_pem = issued
+        .key_pkcs8_der
+        .unwrap()
+        .expose(|der| cyphr_keys::encode_pem("PRIVATE KEY", der))
+        .unwrap();
+    std::fs::write(dir.join("server.crt"), cert_pem).unwrap();
+    std::fs::write(dir.join("server.key"), key_pem).unwrap();
+    std::fs::write(dir.join("ca.pem"), ca_pem).unwrap();
+    let toml = r#"
+schema_version = 1
+
+[listeners]
+udp = ["127.0.0.1:0"]
+tcp = ["127.0.0.1:0"]
+dot = ["127.0.0.1:0"]
+dot_cert_file = "server.crt"
+dot_key_file = "server.key"
+
+[listeners.doh]
+listen = "127.0.0.1:0"
+path = "/dns-query"
+cert_pem = "server.crt"
+key_pem = "server.key"
+
+[[views]]
+name = "default"
+default = true
+
+[[views.zones]]
+origin = "e2e.test."
+file = "e2e.test.zone"
+"#;
+    DnsRuntime::start(parse_config_str(toml, dir).unwrap())
+        .await
+        .unwrap()
+}
+
+/// A loopback port with nothing listening (connections are refused).
+fn dead_port() -> u16 {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    l.local_addr().unwrap().port()
+}
+
+fn build_query(id: u16, qname: &str) -> Vec<u8> {
+    let mut buf = [0u8; 256];
+    let mut b = MessageBuilder::new(
+        WireWriter::new(&mut buf, ResourceLimits::DEFAULT),
+        id,
+        HeaderFlags::query(true),
+        false,
+    )
+    .unwrap();
+    b.push_question(&Question::new(
+        Name::from_presentation(qname).unwrap(),
+        RecordType::A,
+        RecordClass::IN,
+    ))
+    .unwrap();
+    let len = b.finish().unwrap();
+    buf[..len].to_vec()
+}
+
+async fn ask(server: SocketAddr, id: u16, qname: &str) -> (ResponseCode, Option<Ipv4Addr>) {
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    sock.send_to(&build_query(id, qname), server).await.unwrap();
+    let mut buf = [0u8; 1500];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(5), sock.recv_from(&mut buf))
+        .await
+        .expect("forwarder did not answer")
+        .unwrap();
+    let view = MessageView::parse(&buf[..n], ResourceLimits::DEFAULT).unwrap();
+    assert_eq!(view.header().id, id);
+    let ip = view.answers().find_map(|rr| match rr.rdata() {
+        RDataRef::A(ip) => Some(ip),
+        _ => None,
+    });
+    (view.header().flags.rcode(), ip)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forwarder_resolves_over_dot_and_doh_with_failover_and_strict_names() {
+    let dir = TempDirGuard::new("main");
+    let upstream = start_upstream(&dir.0).await;
+    let dot = upstream.local_dot_addrs()[0];
+    let doh = upstream.local_doh_addr().unwrap();
+    let dead = dead_port();
+
+    let toml = format!(
+        r#"
+schema_version = 1
+
+[listeners]
+udp = ["127.0.0.1:0"]
+tcp = ["127.0.0.1:0"]
+
+[access_control]
+permitted_recursive_clients = ["127.0.0.0/8"]
+
+[forwarding]
+timeout_ms = 2000
+upstreams = [
+  {{ url = "tls://127.0.0.1:{dead}#{UPSTREAM_NAME}", ca_file = "ca.pem" }},
+  {{ url = "tls://127.0.0.1:{dot_port}#{UPSTREAM_NAME}", ca_file = "ca.pem" }},
+]
+
+[forwarding.groups.badname]
+upstreams = [{{ url = "tls://127.0.0.1:{dot_port}#other.test", ca_file = "ca.pem" }}]
+
+[[forwarding.rules]]
+suffix = "bad.e2e.test."
+group = "badname"
+"#,
+        dot_port = dot.port(),
+    );
+    let forwarder = DnsRuntime::start(parse_config_str(&toml, &dir.0).unwrap())
+        .await
+        .unwrap();
+    let fwd = forwarder.local_udp_addrs()[0];
+
+    // 1. DoT, after failing over from the dead first upstream (connection refused, so fast).
+    let started = Instant::now();
+    let (rcode, ip) = ask(fwd, 0x1001, "www.e2e.test.").await;
+    assert_eq!(rcode, ResponseCode::NOERROR);
+    assert_eq!(ip, Some(Ipv4Addr::new(192, 0, 2, 88)));
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "refused TLS upstream must fail over before one 2 s attempt timeout: {:?}",
+        started.elapsed()
+    );
+
+    // 2. DoH (RFC 8484 POST): a second forwarder whose only upstream is the DoH listener.
+    let doh_toml = format!(
+        r#"
+schema_version = 1
+
+[listeners]
+udp = ["127.0.0.1:0"]
+
+[access_control]
+permitted_recursive_clients = ["127.0.0.0/8"]
+
+[forwarding]
+timeout_ms = 1000
+upstreams = [{{ url = "https://127.0.0.1:{doh_port}/dns-query#{UPSTREAM_NAME}", ca_file = "ca.pem" }}]
+"#,
+        doh_port = doh.port(),
+    );
+    let doh_forwarder = DnsRuntime::start(parse_config_str(&doh_toml, &dir.0).unwrap())
+        .await
+        .unwrap();
+    let doh_fwd = doh_forwarder.local_udp_addrs()[0];
+    for (id, name, want) in [
+        (0x2001, "www.doh.e2e.test.", Ipv4Addr::new(192, 0, 2, 99)),
+        (0x2002, "www.e2e.test.", Ipv4Addr::new(192, 0, 2, 88)),
+    ] {
+        let (rcode, ip) = ask(doh_fwd, id, name).await;
+        assert_eq!(rcode, ResponseCode::NOERROR, "{name}");
+        assert_eq!(ip, Some(want), "{name}");
+    }
+
+    // 3. A certificate that is valid but issued for another name is rejected: no answer leaks.
+    let (rcode, ip) = ask(fwd, 0x1003, "www.bad.e2e.test.").await;
+    assert_eq!(rcode, ResponseCode::SERVFAIL);
+    assert_eq!(ip, None);
+
+    // 4. A second, uncached name over DoT reuses the pooled connection and still answers.
+    let (rcode, _) = ask(fwd, 0x1004, "ns1.e2e.test.").await;
+    assert_eq!(rcode, ResponseCode::NOERROR);
+}
+
+#[test]
+fn old_plain_and_new_encrypted_upstream_syntax_both_load() {
+    let dir = TempDirGuard::new("syntax");
+    std::fs::write(dir.0.join("ca.pem"), "unused").unwrap();
+    let toml = r#"
+schema_version = 1
+
+[listeners]
+udp = ["127.0.0.1:0"]
+
+[forwarding]
+upstreams = [
+  "192.0.2.1:53",
+  "[2001:db8::1]:53",
+  "tls://192.0.2.2:853#dns.example",
+  "https://192.0.2.3/dns-query#dns.example",
+  { url = "tls://dns.example", addresses = ["192.0.2.4"], ca_file = "ca.pem" },
+]
+"#;
+    let cfg = parse_config_str(toml, &dir.0).unwrap();
+    assert_eq!(cfg.forwarding.unwrap().upstreams.len(), 5);
+
+    let bad = parse_config_str(
+        "schema_version = 1\n[listeners]\nudp = [\"127.0.0.1:0\"]\n[forwarding]\nupstreams = [\"dns.example:53\"]\n",
+        &dir.0,
+    );
+    assert!(bad.is_err());
+}
