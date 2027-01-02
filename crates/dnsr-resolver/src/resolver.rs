@@ -647,7 +647,11 @@ where
                 result
             }
             Role::Waiter(mut rx) => {
-                let wait_deadline = Instant::now().checked_add(self.config.timeout);
+                // why: the leader may spend up to `overall_timeout` failing over across
+                // upstreams; waiting only one per-attempt `timeout` SERVFAILs every duplicate
+                // query whenever the first upstream is dead.
+                let wait_deadline = Instant::now()
+                    .checked_add(self.config.overall_timeout.max(self.config.timeout));
                 loop {
                     if let Some(res) = rx.borrow_and_update().clone() {
                         return match res {
@@ -1536,6 +1540,90 @@ mod tests {
         let out = waiter.await.unwrap().unwrap();
         assert_eq!(out.status, ResolveStatus::Answer);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// Regression: a coalesced waiter must wait for the leader's whole failover budget
+    /// (`overall_timeout`), not a single per-attempt `timeout`. Otherwise every concurrent
+    /// duplicate query gets SERVFAIL whenever the first upstream is dead, although the leader
+    /// then succeeds on the next upstream.
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn coalesced_waiter_outlives_leader_failover_past_per_attempt_timeout() {
+        use tokio::sync::Notify;
+
+        let dead: SocketAddr = "192.0.2.1:53".parse().unwrap();
+        let live: SocketAddr = "192.0.2.2:53".parse().unwrap();
+
+        #[derive(Clone)]
+        struct DeadFirstTransport {
+            dead: SocketAddr,
+            entered: Arc<Notify>,
+        }
+        impl DnsTransport for DeadFirstTransport {
+            fn exchange<'a>(
+                &'a self,
+                req: &'a ExchangeRequest,
+            ) -> impl Future<Output = Result<ExchangeResponse, TransportError>> + Send + 'a
+            {
+                let is_dead = req.server == self.dead;
+                let entered = Arc::clone(&self.entered);
+                let query = req.query_wire.clone();
+                let proto = req.protocol;
+                async move {
+                    if is_dead {
+                        entered.notify_waiters();
+                        // Simulates the real transport burning its timeout on a dead peer.
+                        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                        return Err(TransportError::Timeout);
+                    }
+                    Ok(ExchangeResponse {
+                        wire: build_response(
+                            &query,
+                            ResponseCode::NOERROR,
+                            &[a_rr("fo.example.my.", Ipv4Addr::new(192, 0, 2, 9), 60)],
+                            &[],
+                        ),
+                        protocol: proto,
+                        elapsed: std::time::Duration::ZERO,
+                    })
+                }
+            }
+        }
+
+        let entered = Arc::new(Notify::new());
+        let transport = DeadFirstTransport {
+            dead,
+            entered: Arc::clone(&entered),
+        };
+        let mut cfg = ResolverConfig::new(vec![dead, live]);
+        cfg.timeout = std::time::Duration::from_millis(100);
+        cfg.overall_timeout = std::time::Duration::from_secs(5);
+        cfg.max_udp_retries = 0;
+        let clock = Arc::new(ManualClock::new(0));
+        let resolver = Arc::new(
+            EmbeddedResolver::with_transports(cfg, transport.clone(), transport, clock).unwrap(),
+        );
+        let qname = Name::from_presentation("fo.example.my.").unwrap();
+
+        let r_leader = Arc::clone(&resolver);
+        let q_leader = qname.clone();
+        let leader =
+            tokio::spawn(async move { r_leader.resolve("p", &q_leader, RecordType::A).await });
+        entered.notified().await;
+
+        let r_waiter = Arc::clone(&resolver);
+        let q_waiter = qname.clone();
+        let waiter =
+            tokio::spawn(async move { r_waiter.resolve("p", &q_waiter, RecordType::A).await });
+
+        let out_leader = leader.await.unwrap().unwrap();
+        assert_eq!(out_leader.status, ResolveStatus::Answer);
+        let out_waiter = waiter
+            .await
+            .unwrap()
+            .expect("waiter must receive the leader's answer, not a per-attempt timeout");
+        assert_eq!(out_waiter.status, ResolveStatus::Answer);
+        assert!(out_waiter.coalesced);
     }
 
     #[test]
