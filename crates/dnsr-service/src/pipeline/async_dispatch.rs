@@ -334,6 +334,13 @@ where
                                 rdata,
                             )
                         })
+                        // why: RPZ local data answers only its own type (or CNAME); other qtypes get NODATA
+                        // instead of e.g. an `A` record in the answer to an `AAAA` question.
+                        .filter(|rr| {
+                            qtype == RecordType::ANY
+                                || rr.rtype() == qtype
+                                || rr.rtype() == RecordType::CNAME
+                        })
                         .collect(),
                     _ => Vec::new(),
                 };
@@ -632,6 +639,13 @@ where
                                                 Ttl::from_wire(REDIRECT_TTL_SECS),
                                                 rdata,
                                             )
+                                        })
+                                        // why: RPZ local data answers only its own type (or CNAME); other qtypes get NODATA
+                                        // instead of e.g. an `A` record in the answer to an `AAAA` question.
+                                        .filter(|rr| {
+                                            qtype == RecordType::ANY
+                                                || rr.rtype() == qtype
+                                                || rr.rtype() == RecordType::CNAME
                                         })
                                         .collect();
                                     encode_policy_response(
