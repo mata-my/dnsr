@@ -738,6 +738,41 @@ async fn handle_doh_stream<S: AsyncRead + AsyncWrite + Unpin>(
                 body
             }
             "GET" => {
+                if extract_header(head_str, "transfer-encoding").is_some() {
+                    write_error_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "",
+                        "transfer encoding not permitted on GET\n",
+                    )
+                    .await;
+                    break;
+                }
+                if count_header(head_str, "content-length") > 1 {
+                    write_error_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "",
+                        "duplicate Content-Length header\n",
+                    )
+                    .await;
+                    break;
+                }
+                if let Some(cl_raw) = extract_header(head_str, "content-length") {
+                    match cl_raw.parse::<usize>() {
+                        Ok(0) => {}
+                        _ => {
+                            write_error_response(
+                                &mut stream,
+                                "400 Bad Request",
+                                "",
+                                "non-zero Content-Length not permitted on GET\n",
+                            )
+                            .await;
+                            break;
+                        }
+                    }
+                }
                 let Some(query_str) = query_opt else {
                     write_error_response(
                         &mut stream,

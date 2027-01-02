@@ -431,5 +431,20 @@ file = "doh.example.zone"
     assert_eq!(v.header().id, 0x7777);
     assert_eq!(runtime.doh_accepted_connections(), Some(2));
 
+    // Malformed GET with Transfer-Encoding or non-zero Content-Length is rejected with 400 + close.
+    let te_get = format!(
+        "GET /dns-query?dns={encoded} HTTP/1.1\r\nHost: doh-ka.example\r\nTransfer-Encoding: chunked\r\n\r\n"
+    );
+    let (h_te, _) = send_https(&close_client, addr, te_get.as_bytes()).await;
+    assert!(h_te.starts_with("HTTP/1.1 400"), "got: {h_te}");
+    assert!(h_te.contains("Connection: close"), "got: {h_te}");
+
+    let cl_get = format!(
+        "GET /dns-query?dns={encoded} HTTP/1.1\r\nHost: doh-ka.example\r\nContent-Length: 4\r\n\r\ntest"
+    );
+    let (h_cl, _) = send_https(&close_client, addr, cl_get.as_bytes()).await;
+    assert!(h_cl.starts_with("HTTP/1.1 400"), "got: {h_cl}");
+    assert!(h_cl.contains("Connection: close"), "got: {h_cl}");
+
     runtime.shutdown().await;
 }
